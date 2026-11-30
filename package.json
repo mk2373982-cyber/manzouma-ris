@@ -1,0 +1,37 @@
+{
+  "name": "radiology-center-system",
+  "version": "1.0.0",
+  "description": "Local management system for radiology centers",
+  "main": "server.js",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "dev": "node server.js",
+    "start": "node server.js",
+    "build": "npm run build:css && npm run lint",
+    "build:css": "tailwindcss --content \"./public/*.html,./public/common.js\" -o public/tailwind.css --minify",
+    "lint": "node --check database.js && node --check server.js && node --check whatsapp-outbox.js && node --check public/common.js",
+    "test": "node --test tests/*.test.js"
+  },
+  "dependencies": {
+    "@fontsource-variable/cairo": "5.3.0",
+    "@fontsource-variable/inter": "5.3.0",
+    "@fontsource/ibm-plex-mono": "5.3.0",
+    "@fontsource/ibm-plex-sans-arabic": "5.3.0",
+    "archiver": "^8.0.0",
+    "cors": "^2.8.5",
+    "express": "^4.18.2",
+    "html2canvas": "1.4.1",
+    "jspdf": "4.2.1",
+    "multer": "^2.5.0",
+    "pdfjs-dist": "4.10.38",
+    "qrcode": "^1.5.4",
+    "sharp": "^0.35.6",
+    "sqlite3": "^5.1.7"
+  },
+  "devDependencies": {
+    "jsdom": "^26.1.0",
+    "tailwindcss": "3.4.17"
+  }
+}

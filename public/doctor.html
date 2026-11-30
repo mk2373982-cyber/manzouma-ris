@@ -1,0 +1,3131 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>بوابة الطبيب — نظام إدارة المركز</title>
+  <meta name="description" content="محطة عمل أطباء الأشعة للمركز — محرر تقارير Word A4 الرسمي مع معرض صور الفحص وتصدير PDF موحد">
+  <link rel="stylesheet" href="/fonts.css">
+  <link rel="stylesheet" href="/tailwind.css">
+  <script src="/vendor/html2canvas.js"></script>
+  <script src="/vendor/jspdf.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+  <!-- Installable PWA: dynamic manifest + icons generated from the center logo -->
+  <link rel="manifest" href="/manifest.json">
+  <meta name="theme-color" content="#0F766E">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <link rel="icon" type="image/png" sizes="32x32" href="/app-icon-32.png" data-pwa-icon="32">
+  <link rel="icon" type="image/png" sizes="192x192" href="/app-icon-192.png" data-pwa-icon="192">
+  <link rel="apple-touch-icon" sizes="180x180" href="/app-icon-180.png" data-pwa-icon="180">
+  <script>
+    (function () {
+      if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+        window.addEventListener('load', function () { navigator.serviceWorker.register('/sw.js').catch(function () {}); });
+      }
+      // Point icon links at the versioned (logo-updated) URLs from the dynamic manifest.
+      fetch('/manifest.json', { cache: 'no-store' }).then(function (r) { return r.ok ? r.json() : null; }).then(function (m) {
+        if (!m || !m.icons || !m.icons[0]) return;
+        var v = (m.icons[0].src.split('?')[1] || '');
+        if (!v) return;
+        document.querySelectorAll('link[data-pwa-icon]').forEach(function (l) { l.href = '/app-icon-' + l.getAttribute('data-pwa-icon') + '.png?' + v; });
+        if (m.short_name) document.querySelectorAll('meta[name="apple-mobile-web-app-title"]').forEach(function (x) { x.content = m.short_name; });
+      }).catch(function () {});
+    })();
+  </script>
+  <meta name="apple-mobile-web-app-title" content="RIS">
+</head>
+<body class="doctor-workstation">
+
+  <!-- Compact Top Navigation Bar (full width) -->
+  <header class="doc-topbar">
+    <div class="doc-topbar-inner">
+      <a href="index.html" data-brand-link class="doc-topbar-brand font-display text-base font-extrabold tracking-tight whitespace-nowrap shrink-0">
+        نظام إدارة المركز
+      </a>
+
+      <nav class="flex items-center gap-5 text-sm font-semibold">
+        <a href="index.html" class="doc-nav-link py-4 whitespace-nowrap">الريسبشن</a>
+        <a href="doctor.html" class="doc-nav-active py-4 whitespace-nowrap">بوابة الطبيب</a>
+        <a href="admin.html" class="doc-nav-link py-4 whitespace-nowrap">الإدارة والحسابات</a>
+      </nav>
+
+      <div class="flex items-center gap-2 shrink-0">
+        <div class="relative">
+          <button type="button" id="alertBellBtn" class="doc-topbar-chip is-solid relative" aria-label="التنبيهات غير المقروءة" title="التنبيهات غير المقروءة">
+            <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M15 17h5l-1.4-1.4A2 2 0 0118 14.2V11a6 6 0 00-4-5.66V5a2 2 0 10-4 0v.34A6 6 0 006 11v3.2c0 .53-.21 1.04-.59 1.41L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9"/></svg>
+            <span id="alertBellBadge" class="hidden absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold flex items-center justify-center border-2 border-white">0</span>
+          </button>
+          <div id="alertBellPanel" class="hidden absolute right-0 top-full mt-2 w-80 max-w-[88vw] bg-white border border-slate-200 rounded-xl shadow-2xl z-50 overflow-hidden"></div>
+        </div>
+        <button type="button" id="soundToggleBtn" class="doc-topbar-chip">التنبيه الصوتي: مفعل</button>
+        <button type="button" id="readingModeToggleBtn" class="doc-topbar-chip">وضع غرفة القراءة الداكن</button>
+        <button type="button" id="topRefreshBtn" class="doc-topbar-chip is-solid">تحديث الحالات</button>
+        <div id="risAuthBar" class="flex items-center gap-2.5 shrink-0"></div>
+      </div>
+    </div>
+  </header>
+
+  <!-- Full-width 2-column workstation: fixed 260px case sidebar (right) + editor workspace -->
+  <main class="doc-shell">
+
+    <!-- Fixed Right Sidebar: pending / approved cases -->
+    <aside class="doc-sidebar" aria-label="قائمة الحالات">
+        <div class="p-3.5 border-b border-slate-800/90 space-y-2.5 bg-[#08111F]">
+          <div class="flex items-center justify-between">
+            <h2 class="font-display text-sm font-bold text-white">قائمة الحالات الواردة</h2>
+            <span class="text-xs font-mono text-teal-300 tabular-nums" id="worklistCount">0 حالة</span>
+          </div>
+
+          <!-- Unified Instant Search & Case ID Open Bar (Case ID · Phone · Name · Accession) -->
+          <form id="docCaseLookupForm" class="relative flex items-center gap-1.5">
+            <input
+              type="search"
+              id="docCaseLookupInput"
+              autocomplete="off"
+              placeholder="بحث شامل: رقم الملف (1001) أو الهاتف أو الاسم..."
+              class="flex-1 min-w-0 border border-teal-500/45 rounded-lg px-2.5 py-1.5 text-xs bg-slate-900/95 text-white placeholder:text-slate-400 focus:border-teal-400 focus:outline-none"
+            >
+            <button type="submit" id="docCaseLookupBtn" class="px-2.5 py-1.5 text-[11px] font-bold rounded-lg bg-teal-600 hover:bg-teal-500 text-white transition-colors whitespace-nowrap shrink-0">
+              فتح
+            </button>
+            <div id="docCaseLookupResults" class="hidden absolute left-0 right-0 top-full mt-1 bg-[#0E1E36] border border-slate-700 rounded-xl shadow-2xl max-h-64 overflow-y-auto z-30 divide-y divide-slate-800 ris-scroll"></div>
+          </form>
+
+          <div class="grid grid-cols-5 gap-1 p-1 bg-slate-900/90 rounded-xl border border-slate-800">
+            <button type="button" data-doc-mod="" class="doc-mod-btn py-1 text-[11px] font-bold rounded-lg bg-teal-600 text-white">الكل</button>
+            <button type="button" data-doc-mod="X-Ray" class="doc-mod-btn py-1 text-[11px] font-medium rounded-lg text-slate-400 hover:text-white">X-Ray</button>
+            <button type="button" data-doc-mod="CT" class="doc-mod-btn py-1 text-[11px] font-medium rounded-lg text-slate-400 hover:text-white">CT</button>
+            <button type="button" data-doc-mod="MRI" class="doc-mod-btn py-1 text-[11px] font-medium rounded-lg text-slate-400 hover:text-white">MRI</button>
+            <button type="button" data-doc-mod="US" class="doc-mod-btn py-1 text-[11px] font-medium rounded-lg text-slate-400 hover:text-white">US</button>
+          </div>
+
+          <div>
+            <select id="docStatusFilter" aria-label="حالة التقرير" class="w-full border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs bg-slate-900 text-slate-200 focus:border-teal-500 focus:outline-none">
+              <option value="pending">بانتظار التقرير</option>
+              <option value="ready_for_review">المرسلة والجاهزة للمراجعة</option>
+              <option value="all">جميع الحالات</option>
+              <option value="completed">المكتملة فقط</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="worklistContainer" class="flex-1 overflow-y-auto divide-y divide-slate-800/80 ris-scroll">
+          <div class="p-6 text-center text-xs text-slate-400">جاري تحميل الحالات...</div>
+        </div>
+
+        <!-- Developer Promo & Support Banner -->
+        <div class="mk-promo-wrap" role="complementary" aria-label="مصمم المنظومة والدعم الفني">
+          <div class="mk-promo">
+            <span class="mk-promo-icon" aria-hidden="true">&lt;/&gt;</span>
+            <span class="mk-promo-text">
+              <span class="mk-promo-eyebrow">مصمم المنظومة • <bdi>MK Media</bdi></span>
+              <strong class="mk-promo-title">خدمات رقمية متكاملة</strong>
+              <span class="mk-promo-sub">تصميم، برمجة أنظمة، وحلول ذكية...</span>
+            </span>
+            <a class="mk-promo-btn" href="https://wajha-mk2373982.pages.dev/" target="_blank" rel="noopener noreferrer" title="صفحة البورتفوليو والدعم الفني — MK Media">تصفح الآن <svg class="mk-promo-btn-arrow" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17L17 7M9 7h8v8"/></svg></a>
+          </div>
+        </div>
+    </aside>
+
+    <!-- Editor Workspace -->
+    <section class="doc-workspace doc-surface">
+
+      <!-- Real-Time Incoming Review Alert Banner -->
+      <div id="reviewAlertBanner" class="hidden doc-alert-banner">
+        <div class="flex items-center gap-3 min-w-0">
+          <span class="w-8 h-8 rounded-lg bg-white/15 flex items-center justify-center shrink-0">
+            <svg class="w-4 h-4 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9"/></svg>
+          </span>
+          <div class="min-w-0">
+            <div class="font-display text-sm font-extrabold" id="reviewAlertTitle">حالة جديدة جاهزة للمراجعة والتقرير!</div>
+            <div class="text-xs text-indigo-100 truncate mt-0.5" id="reviewAlertSubtitle">—</div>
+          </div>
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          <button type="button" id="alertOpenStudyBtn" class="px-3.5 py-1.5 text-xs font-extrabold bg-white text-indigo-900 hover:bg-indigo-50 rounded-lg whitespace-nowrap">فتح الحالة للمراجعة</button>
+          <button type="button" id="alertDismissBtn" class="px-3 py-1.5 text-xs font-semibold bg-white/15 hover:bg-white/25 text-white rounded-lg whitespace-nowrap">إخفاء</button>
+        </div>
+      </div>
+
+      <!-- Active Case Strip -->
+      <div class="doc-case-strip doc-surface-sub">
+        <div id="noStudySelectedState" class="text-xs font-semibold doc-text-muted">
+          اختر حالة من القائمة الجانبية لملء بيانات الورقة تلقائياً والبدء في كتابة التقرير.
+        </div>
+        <div id="selectedStudyHeader" class="hidden flex-1 flex flex-wrap items-center justify-between gap-2 min-w-0">
+          <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs min-w-0">
+            <span class="doc-text-primary font-display text-sm font-extrabold truncate" id="hdrPatientName"></span>
+            <span class="text-slate-400">·</span>
+            <span class="font-mono text-[11px] font-bold text-teal-700" id="hdrPatientCaseId"></span>
+            <span class="text-slate-400">·</span>
+            <span class="font-mono font-bold text-[#0f766e]" id="hdrModality"></span>
+            <span class="text-slate-400">·</span>
+            <span class="doc-text-primary font-semibold truncate" id="hdrStudyName"></span>
+          </div>
+          <div class="flex items-center gap-2.5 text-xs shrink-0">
+            <span id="hdrStatusText" class="font-bold"></span>
+            <span class="font-mono text-[11px] font-bold text-[#1e293b] bg-slate-100 border border-slate-300 px-2 py-0.5 rounded-md" id="hdrAccession"></span>
+          </div>
+        </div>
+      </div>
+
+      <div id="hdrTechNotesWrap" class="hidden px-4 py-1.5 bg-amber-50 border-b border-amber-300 text-xs text-amber-950">
+        <span class="font-bold">ملاحظة الاستقبال / الفني:</span>
+        <span id="hdrTechNotes"></span>
+      </div>
+
+      <div id="docPriorHistoryAlertBar" class="hidden px-4 py-1.5 bg-teal-50 border-b border-teal-300 text-xs text-teal-950 flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="font-extrabold text-teal-800 whitespace-nowrap">سجل طبي سابق:</span>
+          <span id="docPriorHistoryAlertText" class="truncate">يوجد فحوصات سابقة محفوظة لهذا المريض</span>
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          <button type="button" id="docOpenPriorTabBtn" class="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-teal-700 hover:bg-teal-800 text-white whitespace-nowrap">عرض الفحوصات السابقة</button>
+          <button type="button" id="docMergeArchiveBtn" class="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-[#0f3b68] hover:bg-[#154e87] text-white whitespace-nowrap">دمج أرشيف المريض الشامل</button>
+        </div>
+      </div>
+
+      <!-- Word Ribbon Toolbar + Templates -->
+      <div class="doc-toolbar-wrap doc-surface-sub">
+          <div id="doctorReportToolbar" class="flex items-center gap-2 flex-wrap w-full">
+            <!-- Row 1: Templates + Undo/Redo + Fonts + Basic Formatting + Colors -->
+            <div class="flex flex-wrap items-center gap-1.5 w-full">
+              <!-- Ready Medical Templates Dropdown -->
+              <div class="flex items-center gap-1.5 min-w-[230px] flex-1 max-w-[340px]">
+                <label for="reportTemplateSelector" class="flex items-center gap-1 text-[11px] font-extrabold text-[#142c57] doc-text-primary whitespace-nowrap">
+                  <svg class="w-3.5 h-3.5 text-[#006794] shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/>
+                  </svg>
+                  <span>قوالب التقارير</span>
+                </label>
+                <select id="reportTemplateSelector" aria-label="قوالب التقارير" class="word-toolbar-btn px-2 flex-1 min-w-0 text-xs font-medium focus:border-[#006794] focus:outline-none">
+                  <option value="">-- اختر قالباً للإدراج --</option>
+                </select>
+              </div>
+
+              <span class="hidden sm:inline-block w-px h-5 bg-slate-200"></span>
+
+              <div class="flex items-center gap-1">
+                <button type="button" id="saveAsTemplateBtn" class="doc-tpl-btn is-primary" title="حفظ نص التقرير الحالي كقالب جديد">
+                  <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4v16m8-8H4"/></svg>
+                  حفظ التقرير كقالب جديد
+                </button>
+                <button type="button" id="manageTemplatesBtn" class="doc-tpl-btn" title="تعديل وحذف القوالب">إدارة القوالب</button>
+              </div>
+
+              <span class="w-px h-4 bg-slate-200"></span>
+
+              <!-- Undo / Redo -->
+              <div class="flex items-center gap-1" dir="ltr">
+                <button type="button" data-cmd="undo" title="تراجع (Undo · Ctrl+Z)" aria-label="Undo" class="editor-tool word-toolbar-btn">
+                  <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 14L4 9l5-5"/><path stroke-linecap="round" stroke-linejoin="round" d="M20 20v-7a4 4 0 00-4-4H4"/></svg>
+                </button>
+                <button type="button" data-cmd="redo" title="إعادة (Redo · Ctrl+Y)" aria-label="Redo" class="editor-tool word-toolbar-btn">
+                  <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path stroke-linecap="round" stroke-linejoin="round" d="M15 14l5-5-5-5"/><path stroke-linecap="round" stroke-linejoin="round" d="M4 20v-7a4 4 0 014-4h12"/></svg>
+                </button>
+              </div>
+
+              <span class="hidden sm:inline-block w-px h-5 bg-slate-200"></span>
+
+              <!-- Font Family & Font Size (pt) -->
+              <div class="flex items-center gap-1" dir="ltr">
+                <select id="wordFontFamily" aria-label="Font Family" title="نوع الخط" class="doc-input h-[29px] border border-slate-200 rounded-md px-1.5 text-xs bg-white text-slate-800 focus:border-[#006794] focus:outline-none">
+                  <option value="'Times New Roman', Times, serif" selected>Times New Roman</option>
+                  <option value="Arial, Helvetica, sans-serif">Arial</option>
+                  <option value="Calibri, 'Segoe UI', sans-serif">Calibri</option>
+                  <option value="'Cairo Variable', 'IBM Plex Sans Arabic', sans-serif">Cairo (عربي)</option>
+                </select>
+
+                <select id="wordFontSize" aria-label="Font Size" title="حجم الخط (pt)" class="doc-input h-[29px] border border-slate-200 rounded-md px-1.5 text-xs bg-white text-slate-800 font-mono focus:border-[#006794] focus:outline-none">
+                  <option value="11pt">11pt</option>
+                  <option value="12pt" selected>12pt</option>
+                  <option value="13pt">13pt</option>
+                  <option value="14pt">14pt</option>
+                  <option value="16pt">16pt</option>
+                  <option value="18pt">18pt</option>
+                </select>
+              </div>
+
+              <span class="hidden sm:inline-block w-px h-5 bg-slate-200"></span>
+
+              <!-- Bold / Italic / Underline / Strikethrough -->
+              <div class="flex items-center gap-1" dir="ltr">
+                <button type="button" data-cmd="bold" title="عريض (Bold · Ctrl+B)" class="editor-tool word-toolbar-btn font-extrabold">B</button>
+                <button type="button" data-cmd="italic" title="مائل (Italic · Ctrl+I)" class="editor-tool word-toolbar-btn italic font-serif">I</button>
+                <button type="button" data-cmd="underline" title="تسطير (Underline · Ctrl+U)" class="editor-tool word-toolbar-btn underline">U</button>
+                <button type="button" data-cmd="strikeThrough" title="يتوسطه خط (Strikethrough)" class="editor-tool word-toolbar-btn line-through">S</button>
+              </div>
+
+              <span class="hidden sm:inline-block w-px h-5 bg-slate-200"></span>
+
+              <!-- Text Color Swatches + Custom Color Picker -->
+              <div class="flex items-center gap-1 px-1.5 h-[29px] rounded-md border border-slate-200/90 bg-slate-50/70 doc-surface-sub" dir="ltr" title="لون النص (Text Color)">
+                <span class="text-[11px] font-extrabold text-slate-600 doc-text-muted pr-0.5 select-none">A</span>
+                <button type="button" data-text-color="#0f172a" title="أسود (عادي)" class="word-color-swatch" style="background:#0f172a;"></button>
+                <button type="button" data-text-color="#142c57" title="أزرق داكن (عناوين)" class="word-color-swatch" style="background:#142c57;"></button>
+                <button type="button" data-text-color="#dc2626" title="أحمر (نتائج غير طبيعية)" class="word-color-swatch" style="background:#dc2626;"></button>
+                <button type="button" data-text-color="#006794" title="أزرق سماوي طبي" class="word-color-swatch" style="background:#006794;"></button>
+                <input type="color" id="wordTextColorInput" value="#0f172a" title="اختيار لون نص مخصص" aria-label="لون نص مخصص" class="w-5 h-5 p-0 border-0 bg-transparent cursor-pointer">
+              </div>
+
+              <!-- Highlight Color Swatches -->
+              <div class="flex items-center gap-1 px-1.5 h-[29px] rounded-md border border-slate-200/90 bg-slate-50/70 doc-surface-sub" dir="ltr" title="تظليل النص (Highlight)">
+                <span class="text-[10px] font-extrabold text-slate-600 doc-text-muted pr-0.5 select-none">HL</span>
+                <button type="button" data-highlight-color="transparent" title="بدون تظليل" class="word-color-swatch bg-white text-[10px] font-bold text-slate-500">×</button>
+                <button type="button" data-highlight-color="#fef08a" title="تظليل أصفر" class="word-color-swatch" style="background:#fef08a;"></button>
+                <button type="button" data-highlight-color="#fed7aa" title="تظليل برتقالي فاتح" class="word-color-swatch" style="background:#fed7aa;"></button>
+                <button type="button" data-highlight-color="#bbf7d0" title="تظليل أخضر فاتح" class="word-color-swatch" style="background:#bbf7d0;"></button>
+              </div>
+            </div>
+
+            <!-- Row 2: Paragraph Alignment + Direction + Lists + Line Height + Quick Clinical Headings + Clear Formatting -->
+            <div class="flex flex-wrap items-center gap-1.5 w-full pt-1.5 border-t border-slate-100">
+              <!-- Alignment -->
+              <div class="flex items-center gap-1" dir="ltr">
+                <button type="button" data-cmd="justifyLeft" title="محاذاة يسار (Align Left)" class="editor-tool word-toolbar-btn" aria-label="Align Left">
+                  <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M4 6h16M4 12h10M4 18h14"/></svg>
+                </button>
+                <button type="button" data-cmd="justifyCenter" title="توسيط (Align Center)" class="editor-tool word-toolbar-btn" aria-label="Align Center">
+                  <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M4 6h16M7 12h10M5 18h14"/></svg>
+                </button>
+                <button type="button" data-cmd="justifyRight" title="محاذاة يمين (Align Right)" class="editor-tool word-toolbar-btn" aria-label="Align Right">
+                  <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M4 6h16M10 12h10M6 18h14"/></svg>
+                </button>
+                <button type="button" data-cmd="justifyFull" title="ضبط النص (Justify)" class="editor-tool word-toolbar-btn" aria-label="Justify">
+                  <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+                </button>
+              </div>
+
+              <span class="w-px h-4 bg-slate-200"></span>
+
+              <!-- Text Direction (LTR English / RTL Arabic) -->
+              <div class="flex items-center gap-1" dir="ltr">
+                <button type="button" id="dirLtrBtn" title="اتجاه إنجليزي (Left-to-Right)" class="word-toolbar-btn text-[11px] font-mono is-active">LTR</button>
+                <button type="button" id="dirRtlBtn" title="اتجاه عربي (Right-to-Left)" class="word-toolbar-btn text-[11px] font-mono">RTL</button>
+              </div>
+
+              <span class="w-px h-4 bg-slate-200"></span>
+
+              <!-- Bullet & Numbered Lists -->
+              <div class="flex items-center gap-1" dir="ltr">
+                <button type="button" data-cmd="insertUnorderedList" title="قائمة نقطية (Bullets)" class="editor-tool word-toolbar-btn text-[11px]">• List</button>
+                <button type="button" data-cmd="insertOrderedList" title="قائمة رقمية (Numbered List)" class="editor-tool word-toolbar-btn text-[11px]">1. List</button>
+              </div>
+
+              <span class="w-px h-4 bg-slate-200"></span>
+
+              <!-- Line Height Selector -->
+              <div class="flex items-center gap-1" dir="ltr" title="تباعد السطور (Line Height)">
+                <span class="text-[10.5px] font-bold text-slate-500 doc-text-muted select-none">↕</span>
+                <select id="wordLineHeight" aria-label="تباعد السطور" title="تباعد السطور (Line Height)" class="doc-input h-[29px] border border-slate-200 rounded-md px-1.5 text-xs bg-white text-slate-800 font-mono focus:border-[#006794] focus:outline-none">
+                  <option value="1.0">1.0</option>
+                  <option value="1.15">1.15</option>
+                  <option value="1.5" selected>1.5</option>
+                  <option value="2.0">2.0</option>
+                </select>
+              </div>
+
+              <span class="w-px h-4 bg-slate-200"></span>
+
+              <!-- Quick Clinical Section Headings (styled FINDINGS / IMPRESSION / RECOMMENDATION) -->
+              <div class="flex items-center gap-1 flex-wrap" dir="ltr">
+                <button type="button" data-quick-section="TECHNIQUE" title="إدراج عنوان TECHNIQUE" class="doc-quick-heading">+ TECHNIQUE</button>
+                <button type="button" data-quick-section="FINDINGS" title="إدراج عنوان FINDINGS" class="doc-quick-heading">+ FINDINGS</button>
+                <button type="button" data-quick-section="IMPRESSION" title="إدراج عنوان IMPRESSION" class="doc-quick-heading is-teal">+ IMPRESSION</button>
+                <button type="button" data-quick-section="RECOMMENDATION" title="إدراج عنوان RECOMMENDATION" class="doc-quick-heading is-teal">+ RECOMMENDATION</button>
+              </div>
+
+              <span class="w-px h-4 bg-slate-200"></span>
+
+              <!-- Clear Formatting & Clear Text & Zoom Fit -->
+              <div class="flex items-center gap-1 mr-auto">
+                <button type="button" id="clearFormatBtn" title="مسح التنسيق من النص المحدد أو النص المنسوخ (Clear Formatting)" class="word-toolbar-btn text-[11px] !text-amber-800 hover:!bg-amber-50 whitespace-nowrap">مسح التنسيق</button>
+                <button type="button" id="clearEditorBtn" title="مسح محتوى التقرير بالكامل" class="word-toolbar-btn text-[11px] !text-red-600 hover:!bg-red-50 whitespace-nowrap">مسح</button>
+                <button type="button" id="toggleSidePanelBtn" class="word-toolbar-btn text-[11px] shrink-0 whitespace-nowrap" title="إظهار/إخفاء لوحة صور الفحص والمرفقات">الصور والمرفقات (<span id="sidePanelCountBadge" class="font-mono">0</span>)</button>
+                <button type="button" id="togglePaperZoomBtn" class="word-toolbar-btn text-[11px] font-mono shrink-0" title="تبديل عرض الورقة بين ملاءمة الشاشة والحجم الكامل">ملاءمة A4</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+
+      <div id="pageOverflowBanner" class="hidden px-3.5 py-2 bg-red-50 border-b border-red-200 text-red-900 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+          <div class="flex items-center gap-2">
+            <span class="inline-flex items-center justify-center w-5 h-5 rounded-full bg-red-600 text-white font-bold text-[11px] shrink-0">!</span>
+            <div>
+              <span class="font-extrabold">التقرير متعدد الصفحات:</span>
+              <span id="pageOverflowDetails">تجاوز التقرير مساحة الصفحة الواحدة — سيتم تقسيمه تلقائياً إلى صفحات عند الطباعة وتصدير PDF.</span>
+            </div>
+          </div>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button type="button" id="quickFitLineHeightBtn" class="px-2.5 py-1 rounded-md bg-white hover:bg-red-100 border border-red-300 text-red-900 font-bold text-[11px] transition-colors whitespace-nowrap">
+              تباعد السطور 1.15
+            </button>
+            <button type="button" id="quickFitFontSizeBtn" class="px-2.5 py-1 rounded-md bg-red-600 hover:bg-red-700 text-white font-bold text-[11px] transition-colors whitespace-nowrap">
+              تصغير الخط 11pt
+            </button>
+          </div>
+        </div>
+
+
+      <div class="doc-workspace-body" id="docWorkspaceBody">
+
+        <!-- Paper desk: centered sheet -->
+        <div id="wordDeskCanvas" class="word-desk-canvas ris-scroll">
+          <div id="paperScaleOuter" class="mx-auto" dir="ltr">
+            <div id="paperScaleInner" style="transform-origin: top left;">
+
+              <article id="liveAlamalA4Sheet" class="alamal-a4-sheet">
+                <div id="paperCustomBgSlot"></div>
+                <div id="paperWatermarkSlot"></div>
+
+                <div id="a4InnerContainer" class="alamal-a4-inner">
+                  <div id="paperHeaderSlot"></div>
+                  <div id="paperMetaSlot"></div>
+                  <div class="lh-report-title"><span id="a4ReportHeading">RADIOLOGY REPORT</span></div>
+
+                  <div
+                    id="reportEditor"
+                    contenteditable="true"
+                    spellcheck="true"
+                    data-placeholder="Select a patient study from the worklist, pick a template above, or begin typing the report directly on this sheet..."
+                    class="report-editor flex-1 min-h-[430px] focus:outline-none"
+                  ></div>
+
+                  <!-- Doctor signature + digital stamp (inserted on demand / on final approval) -->
+                  <div id="paperSignatureSlot" class="paper-signature-slot"></div>
+                </div>
+
+                <div id="paperFooterSlot"></div>
+              </article>
+
+            </div>
+          </div>
+        </div>
+
+        <!-- Collapsible images / PDF / prior exams panel -->
+        <aside id="docSidePanel" class="doc-side-panel" aria-label="صور الفحص والمرفقات">
+          <div class="p-3 border-b border-slate-300 doc-surface-sub space-y-2.5">
+            <!-- Segmented Switcher: Current Images vs Prior Exams -->
+          <div class="grid grid-cols-2 gap-1 p-1 bg-slate-100/95 rounded-xl border border-slate-200/80" role="tablist">
+            <button type="button" data-side-tab="images" class="doc-side-tab-btn py-1.5 px-2 text-xs font-bold rounded-lg bg-white text-[#0f3b68] shadow-sm transition-colors whitespace-nowrap">
+              صور الفحص (<span id="docTabImagesCount" class="font-mono tabular-nums">0</span>)
+            </button>
+            <button type="button" data-side-tab="history" class="doc-side-tab-btn py-1.5 px-2 text-xs font-semibold rounded-lg text-slate-600 hover:text-[#0f3b68] transition-colors whitespace-nowrap">
+              الفحوصات السابقة (<span id="docTabHistoryCount" class="font-mono tabular-nums">0</span>)
+            </button>
+          </div>
+
+          <div id="docImagesHeaderMeta" class="flex items-center justify-between gap-2">
+            <div>
+              <h2 class="doc-text-primary font-display text-sm font-bold text-[#0f3b68]">معرض صور الفحص (WebP)</h2>
+              <p class="doc-text-muted text-[11px] text-slate-500">اضغط على أي صورة للتكبير أثناء كتابة التقرير</p>
+            </div>
+            <span id="docImagesCountLabel" class="text-xs font-mono font-bold text-teal-700 tabular-nums shrink-0">0 صورة</span>
+          </div>
+
+          <div id="docImagesActionsBar" class="hidden flex items-center justify-between gap-2">
+            <button type="button" id="docPickImagesBtn" class="btn-atelier-sapphire flex-1 py-1.5 px-3 text-xs font-bold whitespace-nowrap">
+              + رفع صور أو ملفات PDF
+            </button>
+            <span id="docFolderPathLabel" class="hidden" dir="ltr"></span>
+          </div>
+          <input type="file" id="docImageFileInput" accept="image/*,.pdf,application/pdf" multiple class="hidden">
+        </div>
+
+        <div class="flex-1 overflow-y-auto p-3 space-y-3 ris-scroll">
+          <!-- Empty state when no study is selected -->
+          <div id="sideGalleryNoStudy" class="py-12 px-4 text-center border border-dashed border-slate-200 rounded-xl">
+            <div class="doc-text-primary text-xs font-bold text-slate-600">لم يتم اختيار حالة بعد</div>
+            <div class="doc-text-muted text-[11px] text-slate-400 mt-1">عند اختيار أي مريض أو إدخال رقم الحالة (ID) ستظهر صوره وفحوصاته السابقة تلقائياً</div>
+          </div>
+
+          <!-- Tab 1: Active Study Dropzone + Progress + Vertical Image Gallery -->
+          <div id="sideGalleryActiveWrap" class="hidden space-y-3">
+            <!-- Compact Drag & Drop Zone -->
+            <div id="docDropzone" class="dropzone-atelier p-3.5 text-center cursor-pointer select-none">
+              <div class="w-8 h-8 mx-auto mb-1.5 rounded-xl bg-teal-50 border border-teal-200/80 text-teal-700 flex items-center justify-center">
+                <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12"/>
+                </svg>
+              </div>
+              <div class="doc-text-primary text-xs font-bold text-[#0f3b68]">اسحب صور الفحص أو ملفات PDF وأفلتها هنا</div>
+              <div class="doc-text-muted text-[10.5px] text-slate-500 mt-0.5">الصور تُضغط WebP بجودة طبية · ملفات PDF تُحفظ كما هي (تقارير خارجية/تحاليل)</div>
+            </div>
+
+            <!-- Unified Case PDF: print the report + all images + attached PDF pages in one file -->
+            <button type="button" id="docPrintUnifiedBtn" class="w-full flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl bg-[#0f3b68] hover:bg-[#154e87] disabled:opacity-55 disabled:cursor-not-allowed text-white text-xs font-bold shadow-sm transition-colors whitespace-nowrap">
+              <svg class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M6 9V2h12v7M6 18H4a2 2 0 01-2-2v-5a2 2 0 012-2h16a2 2 0 012 2v5a2 2 0 01-2 2h-2M6 14h12v8H6z"/></svg>
+              طباعة الملف الموحد (تقرير + مرفقات)
+            </button>
+
+            <!-- Upload Progress Bar -->
+            <div id="docUploadProgressWrap" class="hidden space-y-1">
+              <div class="flex items-center justify-between text-[11px] font-semibold text-teal-700">
+                <span id="docUploadProgressLabel">جاري رفع وضغط الصور (WebP)...</span>
+                <span id="docUploadProgressPct" class="font-mono tabular-nums">0%</span>
+              </div>
+              <div class="w-full h-2 bg-slate-200 rounded-full overflow-hidden">
+                <div id="docUploadProgressBar" class="h-full bg-gradient-to-l from-teal-500 to-[#0f3b68] transition-all duration-150" style="width: 0%"></div>
+              </div>
+            </div>
+
+            <!-- Attached PDF Documents -->
+            <div id="docDocumentsWrap" class="hidden space-y-2">
+              <div class="flex items-center justify-between text-[11px] font-extrabold text-slate-700">
+                <span>ملفات PDF المرفقة</span>
+                <span id="docDocumentsCount" class="font-mono text-rose-700">0</span>
+              </div>
+              <div id="docDocumentsList" class="space-y-2"></div>
+            </div>
+
+            <!-- Study Images Stack -->
+            <div id="docImagesGrid" class="grid grid-cols-1 gap-3"></div>
+          </div>
+
+          <!-- Tab 2: Patient Prior Exams & Reports History -->
+          <div id="docPriorHistoryWrap" class="hidden space-y-3">
+            <div id="docPriorHistoryList" class="space-y-2.5">
+              <div class="py-8 px-3 text-center border border-dashed border-slate-200 rounded-xl text-xs text-slate-400">
+                لا توجد فحوصات سابقة لهذا المريض.
+              </div>
+            </div>
+          </div>
+        </div>
+
+        </aside>
+      </div>
+
+      <!-- Bottom Action Bar -->
+      <div class="doc-actionbar doc-surface-sub">
+        <div class="flex flex-wrap items-center gap-2">
+          <label class="doc-sig-field" title="الاسم الذي يظهر في توقيع التقرير">
+            <span>اسم الطبيب في التوقيع</span>
+            <input type="text" id="doctorSignatureInput" aria-label="اسم الطبيب في التوقيع" placeholder="Dr. Consultant Radiologist" dir="auto">
+          </label>
+          <button type="button" id="insertSignatureBtn" disabled class="doc-action-btn is-sign">
+            <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M15.232 5.232l3.536 3.536M9 13l6.232-6.232a2.5 2.5 0 113.536 3.536L12.536 16.536 8 18l1-5z"/><path stroke-linecap="round" d="M4 21h16"/></svg>
+            <span id="insertSignatureLabel">إدراج توقيع الطبيب</span>
+          </button>
+          <span class="w-px h-6 bg-slate-300 mx-0.5"></span>
+          <button type="button" id="saveDraftBtn" disabled class="doc-action-btn">حفظ كمسودة</button>
+          <button type="button" id="previewReportPagesBtn" disabled class="doc-action-btn">معاينة صفحات التقرير</button>
+          <button type="button" id="printReportBtn" disabled class="doc-action-btn">طباعة التقرير</button>
+          <button type="button" id="downloadCasePdfBtn" disabled class="doc-action-btn is-navy">تحميل ملف الحالة (PDF واحد)</button>
+          <button type="button" id="retryApprovedPdfBtn" class="doc-action-btn hidden">إعادة تجهيز الملف المعتمد</button>
+        </div>
+
+        <button type="button" id="approveReportBtn" disabled class="doc-approve-btn">
+          اعتماد التقرير النهائي
+        </button>
+      </div>
+    </section>
+  </main>
+
+  <!-- Templates Modal: save current report as template · edit · delete -->
+  <div id="tplModal" class="hidden fixed inset-0 z-[45] bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="tplModalTitle">
+    <div class="tpl-modal-panel">
+      <div class="tpl-modal-head">
+        <div>
+          <h2 id="tplModalTitle" class="font-display text-base font-extrabold text-slate-900">قوالب التقارير</h2>
+          <p class="text-xs text-slate-600 mt-0.5">احفظ نص التقرير الحالي كقالب قابل لإعادة الاستخدام، أو عدّل واحذف القوالب الموجودة.</p>
+        </div>
+        <button type="button" id="tplModalCloseBtn" class="tpl-close" aria-label="إغلاق"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true" style="display:block;margin:auto"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      </div>
+
+      <form id="tplForm" class="tpl-form" autocomplete="off">
+        <input type="hidden" id="tplEditId" value="">
+        <div class="tpl-form-grid">
+          <label class="tpl-field">
+            <span>اسم القالب</span>
+            <input type="text" id="tplNameInput" maxlength="200" required placeholder="مثال: CT Brain — Normal Study">
+          </label>
+          <label class="tpl-field">
+            <span>نوع الفحص (Modality)</span>
+            <select id="tplModalitySelect" required>
+              <option value="X-Ray">X-Ray</option>
+              <option value="CT">CT</option>
+              <option value="MRI">MRI</option>
+              <option value="US">US (Ultrasound)</option>
+            </select>
+          </label>
+        </div>
+        <label id="tplReplaceBodyWrap" class="hidden tpl-check">
+          <input type="checkbox" id="tplReplaceBodyChk">
+          <span>استبدال محتوى القالب بنص التقرير المكتوب حالياً في المحرر</span>
+        </label>
+        <div id="tplBodyHint" class="tpl-hint"></div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="submit" id="tplSubmitBtn" class="doc-approve-btn !py-2 !text-sm">حفظ كقالب جديد</button>
+          <button type="button" id="tplCancelEditBtn" class="hidden doc-action-btn">إلغاء التعديل</button>
+        </div>
+      </form>
+
+      <div class="tpl-list-head">
+        <span class="font-extrabold text-sm text-slate-900">القوالب المحفوظة</span>
+        <div class="flex items-center gap-2">
+          <select id="tplListFilter" class="tpl-mini-input" aria-label="تصفية حسب نوع الفحص">
+            <option value="">كل الأنواع</option>
+            <option value="X-Ray">X-Ray</option>
+            <option value="CT">CT</option>
+            <option value="MRI">MRI</option>
+            <option value="US">US</option>
+          </select>
+          <input type="search" id="tplListSearch" class="tpl-mini-input" placeholder="بحث بالاسم...">
+        </div>
+      </div>
+      <div id="tplList" class="tpl-list ris-scroll"></div>
+    </div>
+  </div>
+
+  <script src="common.js"></script>
+  <script>
+    /* Page-local printing adapter. Deliberately embedded in each requested HTML file:
+       common.js, server.js and database.js remain unchanged. */
+    (() => {
+      'use strict';
+      const legacyReport = RIS.buildA4ReportHtml;
+      const legacyReceipt = RIS.buildThermalReceiptHtml;
+      const escape = RIS.escapeHtml;
+      const mm = 96 / 25.4;
+      function settings(override) {
+        const cfg = {...RIS.getCenterSettings(), ...(override || {})};
+        cfg.receipt_paper_size = ['a4_split','a5_half','thermal_80mm','thermal_58mm'].includes(cfg.receipt_paper_size) ? cfg.receipt_paper_size : 'a4_split';
+        cfg.report_paper_size = cfg.report_paper_size === 'A5' ? 'A5' : 'A4';
+        cfg.print_mode = cfg.print_mode === 'preprinted_paper' ? 'preprinted_paper' : 'digital_letterhead';
+        for (const key of ['top_margin_mm','bottom_margin_mm']) cfg[key] = Math.max(0, Math.min(120, Number(cfg[key]) || 0));
+        return cfg;
+      }
+      const style = document.createElement('style');
+      style.textContent = `
+        .configured-sheet.alamal-a4-sheet {width:var(--paper-w);height:var(--paper-h);min-height:var(--paper-h);max-height:var(--paper-h);border:0;box-shadow:none;box-sizing:border-box;flex:none;}
+        .configured-sheet .alamal-a4-inner {height:100%;min-height:0;flex:none;padding:10mm 12mm 23mm;overflow:hidden;}
+        .configured-sheet .alamal-a4-inner > * {flex-shrink:0;}
+        .configured-sheet .report-rendered {flex:1 1 0!important;min-height:0!important;overflow:hidden;overflow-wrap:anywhere;box-sizing:border-box;}
+        .configured-sheet .report-rendered > :first-child {margin-top:0;}
+        .configured-sheet .report-rendered > :last-child {margin-bottom:0;}
+        .configured-sheet .configured-signature {flex-shrink:0;margin-top:8px!important;}
+        .configured-sheet .configured-signature > div:last-child {min-width:0!important;max-width:60%;}
+        .configured-sheet.is-paper-a5 .configured-signature {gap:8px!important;}
+        .configured-sheet.is-paper-a5 .alamal-a4-inner > table {font-size:10px!important;}
+        .configured-sheet.is-paper-a5 .alamal-a4-inner > table td {padding:4px!important;overflow-wrap:anywhere;}
+        .configured-sheet.is-paper-a5 .configured-signature > div {font-size:9px!important;}
+        .configured-sheet .alamal-dual-footer {position:absolute;bottom:0;left:0;right:0;}
+        .configured-sheet.is-preprinted .alamal-custom-letterhead-bg,
+        .configured-sheet.is-preprinted .alamal-watermark,
+        .configured-sheet.is-preprinted .alamal-dual-footer {display:none!important;}
+        .configured-page-number {position:absolute;bottom:var(--number-bottom,20mm);left:12mm;right:12mm;text-align:right;font:9px Arial;color:#475569;z-index:4;}
+        .configured-receipt {direction:rtl;background:white;color:#111;font-family:'IBM Plex Sans Arabic',Tahoma,Arial,sans-serif;box-sizing:border-box;}
+        .configured-wide {width:210mm;height:297mm;padding:7mm 10mm;display:grid;grid-template-rows:1fr 10mm 1fr;}
+        .configured-wide.is-single {width:210mm;height:148mm;display:block;}
+        .configured-copy {height:100%;min-height:0;border:1px solid #334155;border-radius:6px;padding:5mm;box-sizing:border-box;overflow-wrap:anywhere;display:flex;flex-direction:column;justify-content:space-between;gap:3mm;}
+        .configured-copy header {display:flex;justify-content:space-between;align-items:center;gap:4mm;}
+        .configured-copy table {width:100%;border-collapse:collapse;font-size:12px;table-layout:fixed;}
+        .configured-copy td {border:1px solid #cbd5e1;padding:2mm;overflow-wrap:anywhere;}
+        .configured-copy footer {text-align:center;font-size:10px;}
+        .configured-cut {display:flex;align-items:center;justify-content:center;position:relative;font-size:10px;}
+        .configured-cut:before {content:'';position:absolute;left:0;right:0;border-top:1px dashed #475569;}
+        .configured-cut span {background:white;z-index:1;padding:0 4mm;}
+        .configured-thermal {width:80mm;padding:2mm;}
+        .configured-thermal.is-narrow {width:58mm;}
+        .configured-thermal .thermal-receipt-sheet {width:100%!important;max-width:none;padding:0!important;box-sizing:border-box;overflow-wrap:anywhere;}
+        .configured-thermal.is-narrow .thermal-receipt-sheet {font-size:10px;}
+        .configured-thermal.is-narrow table {font-size:10px!important;}
+        .configured-preview {position:fixed;inset:0;z-index:100;background:#0f172abf;display:flex;align-items:center;justify-content:center;padding:16px;}
+        .configured-preview > section {background:white;border-radius:12px;width:min(100%,1000px);max-height:94vh;display:flex;flex-direction:column;overflow:hidden;}
+        .configured-preview nav {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px;flex-wrap:wrap;}
+        .configured-preview main {overflow:auto;background:#e2e8f0;padding:16px;direction:ltr;}
+        .configured-preview .configured-receipt {margin:auto;}
+        @media print {
+          #printHost .configured-sheet {width:var(--paper-w)!important;min-height:var(--paper-h)!important;height:auto!important;max-height:none!important;overflow:visible!important;break-after:page!important;page-break-after:always!important;page-break-inside:auto!important;break-inside:auto!important;}
+          #printHost .configured-sheet:last-child {break-after:auto!important;page-break-after:auto!important;}
+          #printHost .configured-sheet .report-rendered {page-break-inside:auto!important;break-inside:auto!important;overflow-wrap:anywhere;}
+          #printHost .configured-sheet .lh-header,#printHost .configured-sheet table.lh-meta,#printHost .configured-sheet .lh-footer,#printHost .configured-sheet .report-signature-block,#printHost .configured-sheet .configured-signature {page-break-inside:avoid!important;break-inside:avoid!important;page-break-after:avoid!important;break-after:avoid!important;}
+          #printHost .alamal-a4-document {gap:0!important;display:block!important;}
+          #printHost .configured-receipt {margin:0!important;max-width:none!important;}
+          #printHost .configured-thermal .thermal-receipt-sheet {width:100%!important;padding:0!important;}
+        }
+      `;
+      document.head.appendChild(style);
+      function receipt(study, queue, override) {
+        const cfg = settings(override), size = cfg.receipt_paper_size;
+        if (size.startsWith('thermal')) return `<div class="configured-receipt configured-thermal ${size==='thermal_58mm'?'is-narrow':''}" data-receipt-size="${size}">${legacyReceipt(study,queue,cfg)}</div>`;
+        const cell = value => `<td>${escape(value ?? '—')}</td>`;
+        const copy = title => `<article class="configured-copy"><header><div><strong style="font-size:18px">${escape(cfg.center_name_ar)}</strong><div>${escape(cfg.center_name_en)}</div></div><div>${escape(title)}<br><strong>دور #${escape(queue || study.queue_number || study.id || '—')}</strong></div>${cfg.logo_path?`<img src="${escape(cfg.logo_path)}" style="width:17mm;height:17mm;object-fit:contain" alt="">`:''}</header>
+          <table><tbody><tr>${cell('اسم المريض')}${cell(study.full_name)}${cell('رقم الملف')}${cell(study.patient_code || study.patient_id)}</tr>
+          <tr>${cell('الفحص / الخدمة')}${cell(study.study_name)}${cell('الرقم المرجعي')}${cell(study.accession_number)}</tr>
+          <tr>${cell('التاريخ')}${cell(RIS.formatDateTime(study.created_at))}${cell('وسيلة السداد')}${cell(RIS.paymentMethodLabel(study.payment_method))}</tr>
+          <tr>${cell('إجمالي التكلفة')}${cell(RIS.formatCurrency(study.price))}${cell('المدفوع')}${cell(RIS.formatCurrency(study.paid_amount))}</tr>
+          <tr>${cell('المتبقي')}${cell(RIS.formatCurrency(study.remaining_amount ?? Math.max(0,Number(study.price)-Number(study.paid_amount))))}${cell('الهاتف')}${cell(study.phone || '—')}</tr></tbody></table>
+          <footer><div>${escape(cfg.receipt_footer_note)}</div><div>${escape(cfg.address)} · ${escape(cfg.phones)}</div></footer></article>`;
+        return `<div class="configured-receipt configured-wide ${size==='a5_half'?'is-single':''}" data-receipt-size="${size}">${copy('نسخة المريض')}${size==='a4_split'?'<div class="configured-cut"><span>✂ خط القص — نسخة المركز بالأسفل</span></div>'+copy('نسخة المركز'):''}</div>`;
+      }
+      function reportShell(study, doctor, override) {
+        const cfg = settings(override), a5 = cfg.report_paper_size === 'A5';
+        const wrap = document.createElement('div');
+        wrap.innerHTML = legacyReport(study, doctor, cfg);
+        const sheet = wrap.firstElementChild, inner = sheet.querySelector('.alamal-a4-inner');
+        sheet.classList.add('configured-sheet','alamal-a4-page');
+        sheet.classList.toggle('is-paper-a5', a5);
+        sheet.style.setProperty('--paper-w', a5?'148mm':'210mm');
+        sheet.style.setProperty('--paper-h', a5?'210mm':'297mm');
+        sheet.dataset.reportSize = cfg.report_paper_size;
+        const preprinted = cfg.print_mode === 'preprinted_paper';
+        sheet.classList.toggle('is-preprinted', preprinted);
+        if (preprinted) {
+          sheet.querySelectorAll('.alamal-custom-letterhead-bg,.alamal-watermark,.alamal-dual-footer').forEach(node => node.remove());
+          // Legacy header consists of a grid and its SVG divider, immediately before metadata.
+          while (inner.firstElementChild && inner.firstElementChild.tagName !== 'TABLE') inner.firstElementChild.remove();
+        }
+        if (preprinted || (cfg.use_custom_letterhead && cfg.letterhead_path)) {
+          inner.style.padding = `${cfg.top_margin_mm}mm ${a5?10:15}mm ${cfg.bottom_margin_mm}mm`;
+          sheet.style.setProperty('--number-bottom', `${Math.max(1,cfg.bottom_margin_mm-4)}mm`);
+        } else {
+          inner.style.padding = '';
+        }
+        inner.lastElementChild.classList.add('configured-signature');
+        const number = document.createElement('div'); number.className = 'configured-page-number'; sheet.appendChild(number);
+        return sheet;
+      }
+      function stage() {
+        const element = document.createElement('div');
+        element.setAttribute('aria-hidden','true');
+        element.style.cssText = 'position:absolute;left:-15000px;top:0;width:max-content;pointer-events:none;background:white;';
+        document.body.appendChild(element); return element;
+      }
+      async function ready(element) {
+        if (document.fonts?.ready) await document.fonts.ready;
+        await Promise.all([...element.querySelectorAll('img')].map(image => new Promise(resolve => {
+          if (image.complete) return resolve();
+          image.addEventListener('load',resolve,{once:true}); image.addEventListener('error',resolve,{once:true});
+        })));
+        await new Promise(resolve => requestAnimationFrame(resolve));
+      }
+      // Range-based splitting retains inline styles, RTL text, list/table ancestors and
+      // every character. Page boundaries are measured on DOM before rasterizing to PDF.
+      function prefixRange(root, length) {
+        const range = document.createRange(); range.selectNodeContents(root);
+        if (length >= root.textContent.length) return range;
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        let node, remaining = length;
+        while ((node = walker.nextNode())) {
+          if (remaining <= node.length) { range.setEnd(node,remaining); return range; }
+          remaining -= node.length;
+        }
+        return range;
+      }
+      async function paginate(study, doctor, override, { reserveApprovalSpace = false } = {}) {
+        const cfg = settings(override), host = stage();
+        try {
+          const unsignedPreview = reserveApprovalSpace && !RIS.resolveSignatureForStudy(study, doctor, cfg).signed;
+          const template = reportShell(unsignedPreview ? { ...study, include_signature: true } : study, doctor, cfg);
+          const source = document.createElement('div');
+          source.innerHTML = RIS.sanitizeReportHtml(study.report_text || '<p>No report findings recorded.</p>');
+          host.appendChild(template);
+          await ready(host);
+          const pages = [];
+          while (source.childNodes.length) {
+            const page = template.cloneNode(true), body = page.querySelector('.report-rendered');
+            body.innerHTML = ''; host.appendChild(page);
+            // Always reserve room for the signature; show it on the final page only.
+            page.querySelector('.configured-signature').style.visibility = 'hidden';
+            const fits = () => body.scrollHeight <= body.clientHeight + 1 && body.scrollWidth <= body.clientWidth + 1;
+            if (body.clientHeight < 24) throw new Error('هوامش الورق لا تترك مساحة كافية للتقرير. قلّل الهوامش في إعدادات المنشأة.');
+            body.innerHTML = source.innerHTML;
+            if (fits()) { source.replaceChildren(); }
+            else {
+              const length = source.textContent.length;
+              let low = 0, high = length;
+              while (low < high) {
+                const mid = Math.ceil((low+high)/2);
+                body.replaceChildren(prefixRange(source,mid).cloneContents());
+                if (fits()) low = mid; else high = mid-1;
+              }
+              if (low === 0) throw new Error('يوجد عنصر أو تنسيق أعرض من مساحة الصفحة؛ قلّل حجم الخط أو عرض الجدول أو الهوامش.');
+              // Prefer the last paragraph/list item boundary if it uses >= half a page;
+              // otherwise split on a word boundary, including very long paragraphs.
+              const text = source.textContent;
+              let cut = low;
+              const blockWalker = document.createTreeWalker(source,NodeFilter.SHOW_TEXT);
+              let textNode, offset = 0, blockEnd = 0;
+              while ((textNode = blockWalker.nextNode())) {
+                offset += textNode.length;
+                if (offset > low) break;
+                if (textNode.parentElement?.matches('p,li,h1,h2,h3,h4,td,div') && textNode === textNode.parentElement.lastChild) blockEnd = offset;
+              }
+              if (blockEnd > low*0.55) cut = blockEnd;
+              else {
+                const before = text.slice(0,low), lastSpace = Math.max(before.lastIndexOf(' '),before.lastIndexOf('\n'));
+                if (lastSpace > low*0.7) cut = lastSpace+1;
+              }
+              const range = prefixRange(source,cut);
+              body.replaceChildren(range.cloneContents()); range.deleteContents();
+              // Remove empty ancestors left at the range boundary, not visible content.
+              while (source.firstChild && !source.firstChild.textContent && source.firstChild.nodeType !== Node.TEXT_NODE && !source.firstChild.querySelector?.('br,hr')) source.firstChild.remove();
+            }
+            pages.push(page);
+            if (pages.length > 300) throw new Error('التقرير يتجاوز 300 صفحة؛ قسّمه إلى تقارير أصغر.');
+          }
+          if (!pages.length) { const page = template.cloneNode(true); page.querySelector('.report-rendered').innerHTML=''; pages.push(page); }
+          pages[pages.length-1].querySelector('.configured-signature').style.visibility = unsignedPreview ? 'hidden' : 'visible';
+          pages.forEach((page,index) => page.querySelector('.configured-page-number').textContent = `${index+1} / ${pages.length}`);
+          return pages;
+        } finally {host.remove();}
+      }
+      async function execute(html, mode) {
+        const host = document.getElementById('printHost') || Object.assign(document.createElement('div'),{id:'printHost'});
+        if (!host.isConnected) document.body.appendChild(host);
+        host.innerHTML = html;
+        const receiptEl = host.querySelector('[data-receipt-size]'), sheet = host.querySelector('[data-report-size]');
+        let pageRule, className;
+        document.body.classList.remove('print-mode-receipt','print-mode-receipt-58','print-mode-receipt-a4','print-mode-receipt-a5','print-mode-report','print-mode-report-a5');
+        if (mode === 'receipt') {
+          const size = receiptEl?.dataset.receiptSize || settings().receipt_paper_size;
+          // printHost is display:none on screen, so measure on a visible off-screen stage.
+          const measure = stage(); measure.innerHTML = html;
+          let height;
+          try { await ready(measure); height = Math.ceil(measure.firstElementChild.scrollHeight/mm) + 2; }
+          finally { measure.remove(); }
+          pageRule = size === 'a4_split' ? '210mm 297mm' : size === 'a5_half' ? '210mm 148mm' : `${size==='thermal_58mm'?58:80}mm ${height}mm`;
+          className = {'a4_split':'print-mode-receipt-a4','a5_half':'print-mode-receipt-a5','thermal_58mm':'print-mode-receipt-58','thermal_80mm':'print-mode-receipt'}[size];
+        } else {
+          const size = sheet?.dataset.reportSize || settings().report_paper_size;
+          pageRule = size + ' portrait'; className = size === 'A5' ? 'print-mode-report-a5' : 'print-mode-report';
+        }
+        document.body.classList.add(className);
+        let pageStyle = document.getElementById('dynamicPrintPageStyle');
+        if (!pageStyle) {pageStyle = document.createElement('style');pageStyle.id='dynamicPrintPageStyle';document.head.appendChild(pageStyle);}
+        pageStyle.textContent = `@page {size:${pageRule};margin:0;}`;
+        await ready(host);
+        window.print();
+      }
+      let previewRevision = 0, closeCurrentPreview = null;
+      async function preview(html, title, mode) {
+        if (closeCurrentPreview) closeCurrentPreview();
+        const overlay = document.createElement('div'); overlay.className='configured-preview';overlay.id='configuredPrintPreview';
+        overlay.setAttribute('role','dialog'); overlay.setAttribute('aria-modal','true');overlay.setAttribute('aria-label', title);
+        overlay.innerHTML=`<section><nav><strong>${escape(title)}</strong><span><button type="button" data-print class="btn-atelier-primary px-4 py-2">طباعة</button> <button type="button" data-close class="px-4 py-2">إغلاق</button></span><small>طباعة 100% دون ترويسات المتصفح — اختر المقاس نفسه في الطابعة.</small></nav><main>${html}</main></section>`;
+        const previous = document.activeElement;
+        const keydown = event => {
+          if (event.key==='Escape') close();
+          if (event.key==='Tab') {
+            const buttons=[...overlay.querySelectorAll('button')];
+            if(event.shiftKey && document.activeElement===buttons[0]) {event.preventDefault();buttons.at(-1).focus();}
+            else if(!event.shiftKey && document.activeElement===buttons.at(-1)) {event.preventDefault();buttons[0].focus();}
+          }
+        };
+        const close = () => {overlay.remove();document.removeEventListener('keydown',keydown);previous?.focus();closeCurrentPreview=null;};
+        closeCurrentPreview = close;
+        overlay.querySelector('[data-close]').onclick=close;
+        overlay.onclick=event=>{if(event.target===overlay) close();};
+        overlay.querySelector('[data-print]').onclick=()=>execute(html,mode).catch(error=>RIS.showToast(error.message,'error'));
+        document.addEventListener('keydown',keydown);document.body.appendChild(overlay);overlay.querySelector('button').focus();
+      }
+      const documentHtml = pages => `<div class="alamal-a4-document">${pages.map(page=>page.outerHTML).join('')}</div>`;
+      async function printReport(study,doctor='',override) {
+        const cfg = override ? settings(override) : settings(await RIS.loadCenterSettings(true));
+        const pages = await paginate(study,doctor,cfg); await execute(documentHtml(pages),'report');
+      }
+      async function previewReceipt(study,queue,override) {
+        try {
+          const cfg = override ? settings(override) : settings(await RIS.loadCenterSettings(true));
+          await preview(receipt(study,queue,cfg), `معاينة الإيصال — ${cfg.receipt_paper_size}`, 'receipt');
+        } catch(error) {RIS.showToast(error.message,'error');}
+      }
+      async function previewReport(study,doctor='') {
+        try {
+          const revision = ++previewRevision, cfg = settings(await RIS.loadCenterSettings(true));
+          const pages = await paginate(study, doctor, cfg, { reserveApprovalSpace: true });
+          if (revision===previewRevision) await preview(documentHtml(pages),`معاينة التقرير — ${cfg.report_paper_size} — ${pages.length} صفحة`,'report');
+        } catch(error) {RIS.showToast(error.message,'error');}
+      }
+      async function pdf(studies, options={}) {
+        if (!Array.isArray(studies) || !studies.length || studies.some(study=>!study?.id)) throw new Error('بيانات الحالة غير مكتملة.');
+        if (typeof window.html2canvas !== 'function' || !window.jspdf?.jsPDF) throw new Error('تعذر تحميل مكتبات PDF من خادم المركز. حدّث الصفحة ثم أعد المحاولة.');
+        const progress = options.onProgress || (()=>{}), cfg = settings(await RIS.loadCenterSettings(true));
+        const width = cfg.report_paper_size==='A5'?148:210, height = cfg.report_paper_size==='A5'?210:297;
+        const output = new window.jspdf.jsPDF({unit:'mm',format:cfg.report_paper_size.toLowerCase(),orientation:'portrait',compress:true});
+        const host = stage(); let pageCount=0, imageCount=0, documentCount=0;
+        async function add(page) {
+          host.replaceChildren(page); await ready(host);
+          const canvas = await window.html2canvas(page,{scale:2,useCORS:true,backgroundColor:'#ffffff',logging:false,windowWidth:Math.ceil(width*mm)});
+          if(pageCount++) output.addPage([width,height],'portrait');
+          output.addImage(canvas.toDataURL('image/jpeg',0.95),'JPEG',0,0,width,height,undefined,'FAST');
+          canvas.width=canvas.height=1;
+        }
+        // Fit an already-rendered canvas (a PDF page) onto a fresh A4 page, keeping aspect ratio.
+        function addCanvasFitted(canvas) {
+          if(pageCount++) output.addPage([width,height],'portrait');
+          const imgData=canvas.toDataURL('image/jpeg',0.92);
+          const cw=canvas.width, ch=canvas.height, imgAspect=cw/ch, boxAspect=width/height;
+          let imgW, imgH;
+          if (imgAspect > boxAspect) { imgW=width; imgH=width/imgAspect; }
+          else { imgH=height; imgW=height*imgAspect; }
+          output.addImage(imgData,'JPEG',(width-imgW)/2,(height-imgH)/2,imgW,imgH,undefined,'FAST');
+          canvas.width=canvas.height=1;
+        }
+        // Render every page of an attached PDF document to white-background canvases.
+        function pdfCoverPage(study, doc, index, total) {
+          const page=reportShell({...study,report_text:''},options.doctorName,cfg);
+          page.querySelector('.configured-signature').remove();
+          const body=page.querySelector('.report-rendered');
+          body.style.cssText='flex:1;min-height:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;text-align:center;';
+          body.innerHTML=`<div style="font-size:14px;font-weight:800;color:#0f3b68;" dir="auto">${escape(doc.display_name || doc.filename)}</div>`+
+            `<div style="font-size:11px;color:#64748b;" class="font-mono">مرفق PDF · ${escape(study.accession_number || '')}</div>`+
+            `<div style="font-size:10.5px;color:#94a3b8;" dir="auto">${escape(study.full_name || '')} · ${escape(study.study_name || '')}</div>`;
+          page.querySelector('.configured-page-number').textContent=`مرفق PDF ${index+1} / ${total}`;
+          return page;
+        }
+        try {
+          const content = options.content || 'all';
+          const includeReport = ['report','report_images','report_documents','all'].includes(content);
+          const includeImages = ['images','report_images','all'].includes(content);
+          const includeDocuments = ['documents','report_documents','all'].includes(content);
+          if (!includeReport && !includeImages && !includeDocuments) throw new Error('المحتوى المطلوب لا يحتوي على أي عنصر قابل للتصدير.');
+          for (const study of studies) {
+            if (includeReport) {
+              progress('جاري تقسيم التقرير إلى صفحات…');
+              const pages = await paginate(study,options.doctorName || study.assigned_doctor_name || '',cfg);
+              for(const page of pages) await add(page);
+            }
+            // Resolve images + attached PDF documents only when the selected content needs them.
+            let images = [];
+            let documents = [];
+            if (includeImages || includeDocuments) {
+              images = Array.isArray(study.images) ? study.images : studies.length===1 && Array.isArray(options.images) ? options.images : null;
+              documents = Array.isArray(study.documents) ? study.documents : studies.length===1 && Array.isArray(options.documents) ? options.documents : null;
+              if ((includeImages && images === null) || (includeDocuments && documents === null)) {
+                const attachments = await RIS.apiFetch(`/api/studies/${study.id}/images`);
+                if (images === null) images = attachments.images || [];
+                if (documents === null) documents = attachments.documents || [];
+              }
+            }
+            if (includeImages) {
+            for(let index=0;index<images.length;index++) {
+              progress(`جاري إضافة الصورة ${index+1} من ${images.length}…`);
+              const image=images[index], page=reportShell({...study,report_text:''},options.doctorName,cfg);
+              page.querySelector('.configured-signature').remove();
+              const body=page.querySelector('.report-rendered');
+              body.style.cssText='flex:1;min-height:0;display:flex;align-items:center;justify-content:center;';
+              const img = document.createElement('img');
+              const rawUrl=image.url || image.path || '';
+              const url=new URL(rawUrl,location.origin);
+              if (!rawUrl || url.origin!==location.origin || !['http:','https:'].includes(url.protocol)) throw new Error('رابط مرفق غير صالح.');
+              img.src=url.href;img.style.cssText='width:100%;height:100%;object-fit:contain;';body.replaceChildren(img);
+              host.replaceChildren(page);await ready(host);
+              if(!img.naturalWidth) throw new Error('تعذر تحميل إحدى صور الفحص؛ لم يتم حفظ PDF ناقص.');
+              page.querySelector('.configured-page-number').textContent=`Image ${index+1} / ${images.length}`;
+              await add(page);imageCount++;
+            }
+            }
+            if (includeDocuments) {
+            for(let dIndex=0;dIndex<documents.length;dIndex++) {
+              const doc=documents[dIndex];
+              progress(`جاري إضافة ملف PDF ${dIndex+1} من ${documents.length}…`);
+              const canvases=await RIS.renderPdfPages(doc.url);
+              await add(pdfCoverPage(study,doc,dIndex,documents.length));
+              for(const canvas of canvases) addCanvasFitted(canvas);
+              documentCount++;
+            }
+            }
+          }
+          // Append extra standalone PDF documents (e.g. patient archive files) after the studies.
+          if (Array.isArray(options.extraDocuments) && options.extraDocuments.length) {
+            const total = options.extraDocuments.length;
+            for(let eIndex=0;eIndex<total;eIndex++) {
+              const ex=options.extraDocuments[eIndex];
+              progress(`جاري إضافة أرشيف المريض ${eIndex+1} من ${total}…`);
+              const canvases=await RIS.renderPdfPages(ex.url);
+              await add(pdfCoverPage(studies[studies.length-1] || studies[0], ex, eIndex, total));
+              for(const canvas of canvases) addCanvasFitted(canvas);
+              documentCount++;
+            }
+          }
+          const filename=String(options.filename || `${studies[0].full_name || 'Patient'}_${studies.length>1?'ملف_طبي':studies[0].study_name || 'Report'}`).replace(/[\\/:*?"<>|\x00-\x1f]/g,'_').slice(0,150).replace(/\.pdf$/i,'')+'.pdf';
+          progress('جاري حفظ الملف…');
+          if (options.open !== true && options.download !== false) output.save(filename);
+          const blob=output.output('blob');
+          return {filename,pageCount,imageCount,documentCount,studyCount:studies.length,blob};
+        } finally {host.remove();}
+      }
+      // Open a generated PDF blob in a new tab for immediate printing.
+      // Generate the Unified Case PDF (report + images + attached PDF pages) and open it for printing.
+      RIS.openUnifiedCasePdf = async (study, options={}) => {
+        const result = await pdf([study], {...options, open:true});
+        if (result && result.blob) RIS.openPdfBlob(result.blob, result.filename);
+        return result;
+      };
+      // Generate the compiled PDF blob only (no open, no browser download) — used by the Print/Export options modal.
+      RIS.compileCasePdf = async (study, options={}) => pdf([study], {...options, open:true});
+      const priorReportModal = RIS.openPriorReportModal;
+      RIS.openPriorReportModal = (study,options) => {
+        priorReportModal(study,options);
+        const button=document.querySelector('#risPriorReportModal [data-prior-action="print"]');
+        if(button) {
+          button.textContent='طباعة حسب إعدادات المنشأة';
+          button.addEventListener('click',event=>{event.stopImmediatePropagation();printReport(study).catch(error=>RIS.showToast(error.message,'error'));},true);
+        }
+      };
+      const selectiveModal = RIS.openSelectiveWhatsAppModal;
+      RIS.openSelectiveWhatsAppModal = async (options={}) => {
+        await selectiveModal(options);
+        const overlay=document.getElementById('risSelectiveWaModal') || document.querySelector('#risWaSendBtn')?.closest('[role="dialog"]');
+        const button=overlay?.querySelector('#risWaSendBtn');
+        if(!button) return;
+        button.addEventListener('click',async event=>{
+          event.stopImmediatePropagation();
+          if(button.dataset.busy) return;
+          const selected=[...overlay.querySelectorAll('.ris-wa-study-cb:checked')].map(input=>input.value);
+          const rawPhone=overlay.querySelector('#risWaPhoneInput')?.value.trim() || '';
+          const phone=RIS.formatWhatsAppPhone(rawPhone);
+          if(!selected.length || !phone) {RIS.showToast('اختر خدمة وأدخل رقم هاتف صحيحاً','warning');return;}
+          button.dataset.busy='1';button.disabled=true;
+          const status=overlay.querySelector('#risWaStatusText');
+          try {
+            const chosen=await Promise.all(selected.map(id=>RIS.apiFetch('/api/studies/'+encodeURIComponent(id))));
+            const first=chosen[0];
+            if(first.patient_id && rawPhone!==String(first.phone || '')) {
+              const patient=await RIS.apiFetch('/api/patients/'+first.patient_id);
+              await RIS.apiFetch('/api/patients/'+first.patient_id,{method:'PUT',body:{full_name:patient.full_name,age:patient.age,gender:patient.gender,referring_doctor:patient.referring_doctor || '',phone:rawPhone}});
+              if(options.onPhoneUpdated) await options.onPhoneUpdated(rawPhone);
+            }
+            const result=await pdf(chosen,{download:false,onProgress:message=>{if(status) status.textContent=message;}});
+            const message=overlay.querySelector('#risWaMessageInput')?.value.trim() || '';
+            await RIS.queueWhatsAppDraft(phone, message, chosen, result);
+            overlay.querySelector('#risWaDoneBanner')?.classList.remove('hidden');
+            const detail=overlay.querySelector('#risWaDoneDetail');
+            if(detail) detail.textContent=`تم حفظ ${result.filename} مع رسالة واتساب المؤجلة.`;
+            if(status) status.textContent='تم حفظ الرسالة والمرفق على خادم المركز.';
+          } catch(error) {RIS.showToast(error.message,'error');if(status) status.textContent=error.message;}
+          finally {delete button.dataset.busy;button.disabled=false;}
+        },true);
+      };
+      RIS.buildThermalReceiptHtml = receipt;
+      RIS.previewThermalReceipt = previewReceipt;
+      RIS.previewConfiguredReceipt = previewReceipt;
+      RIS.buildA4ReportHtml = (study,doctor='',override) => reportShell(study,doctor,override).outerHTML;
+      RIS.previewA4Report = previewReport;
+      RIS.executePrint = execute;
+      RIS.printConfiguredReport = printReport;
+      RIS.generateUnifiedCasePdf = (study,options) => pdf([study],options);
+      RIS.generateMultiStudyCasePdf = pdf;
+      RIS.paginateConfiguredReport = paginate;
+    })();
+  </script>
+
+  <script>
+    (function () {
+      'use strict';
+
+      const state = {
+        studies: [],
+        studiesMap: new Map(),
+        templates: [],
+        templatesMap: new Map(),
+        selectedStudyId: null,
+        selectedStudyImages: [],
+        patientPriorStudies: [],
+        activeSideTab: 'images',
+        soundEnabled: localStorage.getItem('ris_doctor_sound') !== '0',
+        alertStudyId: null,
+        alerts: [],
+        unreadAlerts: 0,
+        docModalityFilter: '',
+        docStatusFilter: 'pending',
+        docSearch: '',
+        docLookupDebounce: null,
+        paperFitMode: true,
+        currentUser: null,
+        savedEditorRange: null,
+        selectedStudyDocuments: [],
+        signatureInserted: false,
+        tplEditingId: null,
+        sidePanelOpen: localStorage.getItem('ris_doc_side_panel') !== null
+          ? localStorage.getItem('ris_doc_side_panel') === '1'
+          : window.innerWidth >= 1500
+      };
+
+      const els = {
+        topRefreshBtn: document.getElementById('topRefreshBtn'),
+        soundToggleBtn: document.getElementById('soundToggleBtn'),
+        alertBellBtn: document.getElementById('alertBellBtn'),
+        alertBellBadge: document.getElementById('alertBellBadge'),
+        alertBellPanel: document.getElementById('alertBellPanel'),
+        readingModeToggleBtn: document.getElementById('readingModeToggleBtn'),
+        reviewAlertBanner: document.getElementById('reviewAlertBanner'),
+        reviewAlertTitle: document.getElementById('reviewAlertTitle'),
+        reviewAlertSubtitle: document.getElementById('reviewAlertSubtitle'),
+        alertOpenStudyBtn: document.getElementById('alertOpenStudyBtn'),
+        alertDismissBtn: document.getElementById('alertDismissBtn'),
+
+        docCaseLookupForm: document.getElementById('docCaseLookupForm'),
+        docCaseLookupInput: document.getElementById('docCaseLookupInput'),
+        docCaseLookupBtn: document.getElementById('docCaseLookupBtn'),
+        docCaseLookupResults: document.getElementById('docCaseLookupResults'),
+
+        worklistCount: document.getElementById('worklistCount'),
+        worklistContainer: document.getElementById('worklistContainer'),
+        docStatusFilter: document.getElementById('docStatusFilter'),
+
+        noStudySelectedState: document.getElementById('noStudySelectedState'),
+        selectedStudyHeader: document.getElementById('selectedStudyHeader'),
+        hdrPatientName: document.getElementById('hdrPatientName'),
+        hdrPatientCaseId: document.getElementById('hdrPatientCaseId'),
+        hdrAccession: document.getElementById('hdrAccession'),
+        hdrModality: document.getElementById('hdrModality'),
+        hdrStudyName: document.getElementById('hdrStudyName'),
+        hdrStatusText: document.getElementById('hdrStatusText'),
+        hdrTechNotesWrap: document.getElementById('hdrTechNotesWrap'),
+        hdrTechNotes: document.getElementById('hdrTechNotes'),
+        docPriorHistoryAlertBar: document.getElementById('docPriorHistoryAlertBar'),
+        docPriorHistoryAlertText: document.getElementById('docPriorHistoryAlertText'),
+        docOpenPriorTabBtn: document.getElementById('docOpenPriorTabBtn'),
+        docMergeArchiveBtn: document.getElementById('docMergeArchiveBtn'),
+
+        reportTemplateSelector: document.getElementById('reportTemplateSelector'),
+        wordFontFamily: document.getElementById('wordFontFamily'),
+        wordFontSize: document.getElementById('wordFontSize'),
+        wordLineHeight: document.getElementById('wordLineHeight'),
+        wordTextColorInput: document.getElementById('wordTextColorInput'),
+        dirLtrBtn: document.getElementById('dirLtrBtn'),
+        dirRtlBtn: document.getElementById('dirRtlBtn'),
+        clearFormatBtn: document.getElementById('clearFormatBtn'),
+        clearEditorBtn: document.getElementById('clearEditorBtn'),
+        togglePaperZoomBtn: document.getElementById('togglePaperZoomBtn'),
+
+        pageOverflowBanner: document.getElementById('pageOverflowBanner'),
+        pageOverflowDetails: document.getElementById('pageOverflowDetails'),
+        quickFitLineHeightBtn: document.getElementById('quickFitLineHeightBtn'),
+        quickFitFontSizeBtn: document.getElementById('quickFitFontSizeBtn'),
+
+        doctorHeroTitle: document.getElementById('doctorHeroTitle'),
+        doctorHeroSubtitle: document.getElementById('doctorHeroSubtitle'),
+        wordDeskCanvas: document.getElementById('wordDeskCanvas'),
+        paperScaleOuter: document.getElementById('paperScaleOuter'),
+        paperScaleInner: document.getElementById('paperScaleInner'),
+        liveAlamalA4Sheet: document.getElementById('liveAlamalA4Sheet'),
+        paperCustomBgSlot: document.getElementById('paperCustomBgSlot'),
+        paperWatermarkSlot: document.getElementById('paperWatermarkSlot'),
+        a4InnerContainer: document.getElementById('a4InnerContainer'),
+        paperHeaderSlot: document.getElementById('paperHeaderSlot'),
+        paperFooterSlot: document.getElementById('paperFooterSlot'),
+        a4ReportHeading: document.getElementById('a4ReportHeading'),
+        paperMetaSlot: document.getElementById('paperMetaSlot'),
+        paperSignatureSlot: document.getElementById('paperSignatureSlot'),
+        reportEditor: document.getElementById('reportEditor'),
+        doctorSignatureInput: document.getElementById('doctorSignatureInput'),
+        insertSignatureBtn: document.getElementById('insertSignatureBtn'),
+        insertSignatureLabel: document.getElementById('insertSignatureLabel'),
+        saveAsTemplateBtn: document.getElementById('saveAsTemplateBtn'),
+        manageTemplatesBtn: document.getElementById('manageTemplatesBtn'),
+        toggleSidePanelBtn: document.getElementById('toggleSidePanelBtn'),
+        sidePanelCountBadge: document.getElementById('sidePanelCountBadge'),
+        docWorkspaceBody: document.getElementById('docWorkspaceBody'),
+        docSidePanel: document.getElementById('docSidePanel'),
+        docDocumentsWrap: document.getElementById('docDocumentsWrap'),
+        docDocumentsList: document.getElementById('docDocumentsList'),
+        docDocumentsCount: document.getElementById('docDocumentsCount'),
+        tplModal: document.getElementById('tplModal'),
+        tplModalCloseBtn: document.getElementById('tplModalCloseBtn'),
+        tplForm: document.getElementById('tplForm'),
+        tplNameInput: document.getElementById('tplNameInput'),
+        tplModalitySelect: document.getElementById('tplModalitySelect'),
+        tplReplaceBodyWrap: document.getElementById('tplReplaceBodyWrap'),
+        tplReplaceBodyChk: document.getElementById('tplReplaceBodyChk'),
+        tplBodyHint: document.getElementById('tplBodyHint'),
+        tplSubmitBtn: document.getElementById('tplSubmitBtn'),
+        tplCancelEditBtn: document.getElementById('tplCancelEditBtn'),
+        tplListFilter: document.getElementById('tplListFilter'),
+        tplListSearch: document.getElementById('tplListSearch'),
+        tplList: document.getElementById('tplList'),
+
+        saveDraftBtn: document.getElementById('saveDraftBtn'),
+        previewReportPagesBtn: document.getElementById('previewReportPagesBtn'),
+        retryApprovedPdfBtn: document.getElementById('retryApprovedPdfBtn'),
+        printReportBtn: document.getElementById('printReportBtn'),
+        downloadCasePdfBtn: document.getElementById('downloadCasePdfBtn'),
+        approveReportBtn: document.getElementById('approveReportBtn'),
+
+        docTabImagesCount: document.getElementById('docTabImagesCount'),
+        docTabHistoryCount: document.getElementById('docTabHistoryCount'),
+        docImagesHeaderMeta: document.getElementById('docImagesHeaderMeta'),
+        docImagesCountLabel: document.getElementById('docImagesCountLabel'),
+        docImagesActionsBar: document.getElementById('docImagesActionsBar'),
+        docFolderPathLabel: document.getElementById('docFolderPathLabel'),
+        docPickImagesBtn: document.getElementById('docPickImagesBtn'),
+        docImageFileInput: document.getElementById('docImageFileInput'),
+        sideGalleryNoStudy: document.getElementById('sideGalleryNoStudy'),
+        sideGalleryActiveWrap: document.getElementById('sideGalleryActiveWrap'),
+        docPriorHistoryWrap: document.getElementById('docPriorHistoryWrap'),
+        docPriorHistoryList: document.getElementById('docPriorHistoryList'),
+        docDropzone: document.getElementById('docDropzone'),
+        docPrintUnifiedBtn: document.getElementById('docPrintUnifiedBtn'),
+        docUploadProgressWrap: document.getElementById('docUploadProgressWrap'),
+        docUploadProgressLabel: document.getElementById('docUploadProgressLabel'),
+        docUploadProgressPct: document.getElementById('docUploadProgressPct'),
+        docUploadProgressBar: document.getElementById('docUploadProgressBar'),
+        docImagesGrid: document.getElementById('docImagesGrid')
+      };
+
+      let lastAppliedDefaultDoctor = '';
+
+      function applyDoctorStationery(rawSettings) {
+        const cfg = RIS.getCenterSettings(rawSettings);
+        els.printReportBtn.textContent = `طباعة التقرير (${cfg.report_paper_size || 'A4'})`;
+        const preprinted = cfg.print_mode === 'preprinted_paper';
+        const isCustom = !preprinted && Boolean(cfg.use_custom_letterhead && cfg.letterhead_path);
+        els.liveAlamalA4Sheet.classList.add('is-live-editor');
+        els.liveAlamalA4Sheet.classList.toggle('is-paper-a5', cfg.report_paper_size === 'A5');
+
+        els.liveAlamalA4Sheet.classList.toggle('is-custom-letterhead', isCustom);
+        els.liveAlamalA4Sheet.classList.toggle('is-preprinted', preprinted);
+
+        if (preprinted) {
+          els.paperCustomBgSlot.innerHTML = '';
+          els.paperWatermarkSlot.innerHTML = '';
+          els.paperHeaderSlot.innerHTML = '';
+          els.paperFooterSlot.innerHTML = '';
+          els.a4InnerContainer.style.padding = `${cfg.top_margin_mm}mm 10mm ${cfg.bottom_margin_mm}mm`;
+        } else if (isCustom) {
+          els.paperCustomBgSlot.innerHTML = `<img src="${RIS.escapeHtml(cfg.letterhead_path)}" alt="" crossorigin="anonymous" class="alamal-custom-letterhead-bg" />`;
+          els.paperWatermarkSlot.innerHTML = '';
+          els.paperHeaderSlot.innerHTML = '';
+          els.paperFooterSlot.innerHTML = '';
+          els.a4InnerContainer.style.padding = `${cfg.top_margin_mm}mm 15mm ${cfg.bottom_margin_mm}mm 15mm`;
+        } else {
+          els.paperCustomBgSlot.innerHTML = '';
+          els.a4InnerContainer.style.padding = '';
+          els.paperWatermarkSlot.innerHTML = RIS.buildAlamalWatermarkHtml(cfg);
+          els.paperHeaderSlot.innerHTML = RIS.buildAlamalHeaderHtml(cfg);
+        }
+        renderPaperFooter(cfg);
+
+        const vocab = RIS.getFacilityVocabulary(cfg);
+        if (els.doctorHeroTitle) {
+          els.doctorHeroTitle.textContent = `${vocab.doctorPortalTitle} (${cfg.center_name_en || cfg.center_name_ar})`;
+        }
+        if (els.doctorHeroSubtitle) {
+          els.doctorHeroSubtitle.textContent = `حرر ${vocab.documentNoun} مباشرة على ورقة ${cfg.report_paper_size || 'A4'} لـ ${cfg.center_name_ar} مع معاينة المرفقات والملفات السابقة وطباعة أو تحميل PDF واحد`;
+        }
+        if (els.a4ReportHeading) {
+          els.a4ReportHeading.textContent = vocab.documentEnTitle;
+        }
+
+        const nextDefaultDoctor = cfg.default_doctor_name || 'Dr. Consultant Radiologist';
+        els.doctorSignatureInput.placeholder = nextDefaultDoctor;
+        const savedLocalDoctor = localStorage.getItem('ris_doctor_name');
+        const currentInputVal = els.doctorSignatureInput.value.trim();
+        // Never overwrite a name the doctor typed or the signed-in doctor's own name.
+        const signedInName = state.currentUser && state.currentUser.role === 'doctor' ? state.currentUser.full_name : '';
+        if (!savedLocalDoctor && (currentInputVal === '' || currentInputVal === lastAppliedDefaultDoctor)) {
+          els.doctorSignatureInput.value = signedInName || nextDefaultDoctor;
+        }
+        lastAppliedDefaultDoctor = nextDefaultDoctor;
+
+        renderPaperSignature();
+        requestAnimationFrame(updatePaperScale);
+      }
+
+      // Footer (address · phones · verification QR) — hidden entirely on pre-printed paper
+      function renderPaperFooter(rawSettings) {
+        const cfg = RIS.getCenterSettings(rawSettings);
+        const preprinted = cfg.print_mode === 'preprinted_paper';
+        const isCustom = !preprinted && Boolean(cfg.use_custom_letterhead && cfg.letterhead_path);
+        if (preprinted || isCustom) {
+          els.paperFooterSlot.innerHTML = '';
+          return;
+        }
+        const study = state.selectedStudyId ? state.studiesMap.get(String(state.selectedStudyId)) : null;
+        els.paperFooterSlot.innerHTML = RIS.buildAlamalFooterHtml(cfg, study || null);
+      }
+
+      function currentSignatureName() {
+        return els.doctorSignatureInput.value.trim()
+          || (state.currentUser && state.currentUser.role === 'doctor' ? state.currentUser.full_name : '')
+          || RIS.getCenterSettings().default_doctor_name
+          || 'Dr. Consultant Radiologist';
+      }
+
+      // Signature + digital stamp: shown only after "إدراج توقيع الطبيب" or final approval
+      function renderPaperSignature() {
+        if (!els.paperSignatureSlot) return;
+        const cfg = RIS.getCenterSettings();
+        const study = state.selectedStudyId ? state.studiesMap.get(String(state.selectedStudyId)) : null;
+        const show = Boolean(state.selectedStudyId && state.signatureInserted);
+        els.paperSignatureSlot.classList.toggle('is-filled', show);
+        els.paperSignatureSlot.innerHTML = show
+          ? RIS.buildDoctorSignatureHtml({
+              signed: true,
+              name: currentSignatureName(),
+              title: cfg.default_doctor_title || 'Consultant Radiologist',
+              signedAt: study && study.status === 'completed' ? (study.signed_at || '') : '',
+              settings: cfg
+            })
+          : '';
+        if (els.insertSignatureLabel) {
+          els.insertSignatureLabel.textContent = show ? 'إزالة التوقيع' : 'إدراج توقيع الطبيب';
+        }
+        if (els.insertSignatureBtn) els.insertSignatureBtn.classList.toggle('is-active', show);
+        requestAnimationFrame(updatePaperScale);
+      }
+
+      // Render A4 stationery immediately from cached defaults, then refresh from DB
+      applyDoctorStationery(RIS.getCenterSettings());
+      RIS.loadCenterSettings(true).then(applyDoctorStationery).catch(() => {});
+      window.addEventListener('ris:settings-updated', (ev) => {
+        applyDoctorStationery(ev.detail);
+      });
+
+      // ─── Responsive A4 Paper Auto-Fit Scaling & Page Overflow Protection ───
+
+      function checkPageOverflow() {
+        const paper = RIS.getCenterSettings().report_paper_size === 'A5' ? 'A5' : 'A4';
+        const maxHeight = (paper === 'A5' ? 210 : 297) * 96 / 25.4;
+        const actualHeight = els.liveAlamalA4Sheet.scrollHeight || maxHeight;
+        const isOverflowing = actualHeight > maxHeight + 4;
+        els.liveAlamalA4Sheet.classList.toggle('is-overflowing', isOverflowing);
+        els.pageOverflowBanner.classList.toggle('hidden', !isOverflowing);
+        if (isOverflowing) els.pageOverflowDetails.textContent = `يمتد التقرير لأكثر من صفحة ${paper}. سيتم تقسيم النص تلقائياً عند الطباعة وتصدير PDF دون اقتصاص؛ المعاينة التحريرية متصلة.`;
+      }
+
+      function updatePaperScale() {
+        const paperW = (RIS.getCenterSettings().report_paper_size === 'A5' ? 148 : 210) * 96 / 25.4;
+        const availableW = Math.max(320, els.wordDeskCanvas.clientWidth - 48);
+        const scale = state.paperFitMode ? Math.min(1.25, availableW / paperW) : 1;
+        const naturalH = els.liveAlamalA4Sheet.offsetHeight || 1123;
+
+        els.paperScaleInner.style.width = `${paperW}px`;
+        els.paperScaleInner.style.transform = Math.abs(scale - 1) > 0.005 ? `scale(${scale})` : 'none';
+        els.paperScaleOuter.style.width = `${Math.round(paperW * scale)}px`;
+        els.paperScaleOuter.style.height = `${Math.round(naturalH * scale)}px`;
+        els.togglePaperZoomBtn.textContent = state.paperFitMode
+          ? `ملاءمة (${Math.round(scale * 100)}%)`
+          : 'حجم 100%';
+
+        checkPageOverflow();
+      }
+
+      els.togglePaperZoomBtn?.addEventListener('click', () => {
+        state.paperFitMode = !state.paperFitMode;
+        updatePaperScale();
+      });
+
+      window.addEventListener('resize', updatePaperScale);
+      if (typeof ResizeObserver !== 'undefined') {
+        const ro = new ResizeObserver(updatePaperScale);
+        ro.observe(els.wordDeskCanvas);
+        ro.observe(els.liveAlamalA4Sheet);
+      }
+      requestAnimationFrame(updatePaperScale);
+
+      // ─── Sound & Reading Room Theme Toggles ─────────────────────────────────
+
+      function syncSoundButton() {
+        els.soundToggleBtn.textContent = state.soundEnabled ? 'التنبيه الصوتي: مفعل' : 'التنبيه الصوتي: صامت';
+      }
+      syncSoundButton();
+      // Unlock the shared Web Audio context on the first user gesture so notification chimes can play.
+      const unlockOnGesture = () => { RIS.unlockAudio(); };
+      document.addEventListener('pointerdown', unlockOnGesture, { once: true });
+      document.addEventListener('keydown', unlockOnGesture, { once: true });
+      document.addEventListener('touchstart', unlockOnGesture, { once: true });
+      els.soundToggleBtn?.addEventListener('click', () => {
+        state.soundEnabled = !state.soundEnabled;
+        localStorage.setItem('ris_doctor_sound', state.soundEnabled ? '1' : '0');
+        syncSoundButton();
+        if (state.soundEnabled) {
+          RIS.playNotificationChime();
+          RIS.showToast('تم تفعيل التنبيه الصوتي للحالات الجاهزة للمراجعة', 'info', 2200);
+        }
+      });
+
+      function applyReadingRoomTheme(isDark) {
+        document.body.classList.toggle('reading-room-dark', isDark);
+        els.readingModeToggleBtn.textContent = isDark ? 'الوضع النهاري المشرق' : 'وضع غرفة القراءة الداكن';
+        localStorage.setItem('ris_reading_dark', isDark ? '1' : '0');
+      }
+      applyReadingRoomTheme(localStorage.getItem('ris_reading_dark') === '1');
+      els.readingModeToggleBtn?.addEventListener('click', () => {
+        applyReadingRoomTheme(!document.body.classList.contains('reading-room-dark'));
+      });
+
+      // Persist Consultant Signature Name (defaults to center_settings.default_doctor_name)
+      const savedDocName = localStorage.getItem('ris_doctor_name');
+      els.doctorSignatureInput.value = savedDocName || RIS.getCenterSettings().default_doctor_name || 'Dr. Consultant Radiologist';
+      els.doctorSignatureInput?.addEventListener('input', () => {
+        const val = els.doctorSignatureInput.value.trim();
+        if (!val || val === lastAppliedDefaultDoctor) {
+          localStorage.removeItem('ris_doctor_name');
+        } else {
+          localStorage.setItem('ris_doctor_name', val);
+        }
+        renderPaperSignature();
+      });
+
+      // ─── Load Studies & Templates ───────────────────────────────────────────
+
+      async function loadStudies(silent = false) {
+        try {
+          const rows = await RIS.apiFetch('/api/studies');
+          state.studies = rows;
+          state.studiesMap = new Map(rows.map((r) => [String(r.id), r]));
+          renderWorklist();
+          if (state.selectedStudyId && state.studiesMap.has(String(state.selectedStudyId))) {
+            populateA4FromStudy(state.studiesMap.get(String(state.selectedStudyId)));
+          }
+        } catch (err) {
+          if (err && err.isNavigationAbort) return;
+          if (!silent) RIS.showToast(err.message, 'error');
+        }
+      }
+
+      async function loadTemplates() {
+        try {
+          const rows = await RIS.apiFetch('/api/report_templates');
+          state.templates = rows;
+          state.templatesMap = new Map(rows.map((r) => [String(r.id), r]));
+          const study = state.selectedStudyId ? state.studiesMap.get(String(state.selectedStudyId)) : null;
+          populateTemplatesDropdown(study ? study.modality : '');
+          renderTemplatesList();
+        } catch (err) {
+          if (err && err.isNavigationAbort) return;
+          RIS.showToast(err.message, 'error');
+        }
+      }
+
+      function populateTemplatesDropdown(preferredModality = '') {
+        const grouped = new Map();
+        const modOrder = preferredModality
+          ? [preferredModality, 'X-Ray', 'CT', 'MRI', 'US']
+          : ['X-Ray', 'CT', 'MRI', 'US'];
+        const seenMods = new Set();
+
+        for (const t of state.templates) {
+          const m = t.modality || 'Other';
+          if (!grouped.has(m)) grouped.set(m, []);
+          grouped.get(m).push(t);
+        }
+
+        let html = '<option value="">-- اختر قالباً لإدراجه عند موضع المؤشر --</option>';
+        for (const mod of modOrder) {
+          if (seenMods.has(mod) || !grouped.has(mod)) continue;
+          seenMods.add(mod);
+          const label = mod === preferredModality ? `${mod} ★ (قوالب هذا الفحص)` : mod;
+          html += `<optgroup label="${RIS.escapeHtml(label)}">`;
+          for (const t of grouped.get(mod)) {
+            html += `<option value="${t.id}">[${RIS.escapeHtml(t.modality)}] ${RIS.escapeHtml(t.title)}</option>`;
+          }
+          html += '</optgroup>';
+        }
+        for (const [mod, list] of grouped.entries()) {
+          if (seenMods.has(mod)) continue;
+          html += `<optgroup label="${RIS.escapeHtml(mod)}">`;
+          for (const t of list) {
+            html += `<option value="${t.id}">[${RIS.escapeHtml(t.modality)}] ${RIS.escapeHtml(t.title)}</option>`;
+          }
+          html += '</optgroup>';
+        }
+        els.reportTemplateSelector.innerHTML = html;
+      }
+
+      function renderWorklist() {
+        const q = state.docSearch.toLowerCase();
+        const myId = state.currentUser ? Number(state.currentUser.id) : null;
+        const vocab = RIS.getFacilityVocabulary();
+
+        const filtered = state.studies.filter((s) => {
+          if (s.status === 'cancelled' || s.status === 'rescheduled') return false;
+          if (state.docModalityFilter && s.modality !== state.docModalityFilter) return false;
+          if (state.docStatusFilter === 'pending' && s.status === 'completed') return false;
+          if (state.docStatusFilter === 'ready_for_review' && s.status !== 'in_review' && s.status !== 'ready_for_review') return false;
+          if (state.docStatusFilter === 'completed' && s.status !== 'completed') return false;
+          if (q) {
+            const hay = `${s.full_name} #${s.patient_id} ${s.patient_id} ${s.accession_number} ${s.patient_code} ${s.phone || ''} ${s.study_name} ${s.assigned_doctor_name || ''}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        });
+
+        const getPriority = (item) => {
+          const isAssignedToMe = myId && Number(item.assigned_doctor_id) === myId;
+          if (item.status === 'in_review' && isAssignedToMe) return 0;
+          if (item.status === 'in_review') return 1;
+          if (item.status === 'ready_for_review') return 2;
+          if (item.status === 'in_progress') return 3;
+          if (item.status === 'waiting') return 4;
+          return 5;
+        };
+
+        filtered.sort((a, b) => {
+          const diff = getPriority(a) - getPriority(b);
+          if (diff !== 0) return diff;
+          const sentA = a.sent_to_doctor_at ? Date.parse(a.sent_to_doctor_at.replace(' ', 'T') + 'Z') || 0 : 0;
+          const sentB = b.sent_to_doctor_at ? Date.parse(b.sent_to_doctor_at.replace(' ', 'T') + 'Z') || 0 : 0;
+          if (sentA !== sentB) return sentB - sentA;
+          return (Number(b.id) || 0) - (Number(a.id) || 0);
+        });
+
+        els.worklistCount.textContent = `${filtered.length} حالة`;
+
+        if (!filtered.length) {
+          els.worklistContainer.innerHTML = `<div class="p-8 text-center text-xs text-slate-400">لا توجد حالات مطابقة حالياً.</div>`;
+          return;
+        }
+
+        els.worklistContainer.innerHTML = filtered.map((s) => {
+          const isSelected = String(s.id) === String(state.selectedStudyId);
+          const isInReview = s.status === 'in_review';
+          const isAssignedToMe = isInReview && myId && Number(s.assigned_doctor_id) === myId;
+          const isReady = s.status === 'ready_for_review' || isInReview;
+          const imgCount = Number(s.image_count) || 0;
+          const totalExams = Number(s.patient_study_count) || 1;
+          const statusColor = s.status === 'completed'
+            ? 'text-emerald-400'
+            : isAssignedToMe
+              ? 'text-cyan-300'
+              : isReady
+                ? 'text-indigo-300'
+                : s.status === 'in_progress'
+                  ? 'text-sky-400'
+                  : 'text-amber-400';
+          const statusLabel = s.status === 'completed'
+            ? 'مكتمل'
+            : isAssignedToMe
+              ? 'مرسلة لك ✓'
+              : isInReview
+                ? (s.assigned_doctor_name ? `مرسلة · ${s.assigned_doctor_name}` : 'مرسلة للمراجعة ✓')
+                : s.status === 'ready_for_review'
+                  ? 'جاهز للمراجعة'
+                  : s.status === 'in_progress'
+                    ? 'قيد الكتابة'
+                    : 'في الانتظار';
+
+          const rowBg = isSelected
+            ? 'bg-teal-900/55 ring-1 ring-inset ring-teal-400/50'
+            : isAssignedToMe
+              ? 'bg-indigo-950/80 hover:bg-indigo-900/65 ring-1 ring-inset ring-cyan-400/35'
+              : isReady
+                ? 'bg-indigo-950/50 hover:bg-indigo-900/45'
+                : 'hover:bg-white/5';
+
+          return `
+            <button
+              type="button"
+              data-study-id="${s.id}"
+              class="worklist-item w-full text-right p-3.5 transition-colors block ${rowBg}"
+            >
+              <div class="flex items-center justify-between gap-2 mb-1">
+                <span class="font-bold text-sm text-white truncate">${RIS.escapeHtml(s.full_name)}</span>
+                <span class="text-[11px] font-mono font-bold text-teal-300 shrink-0">${RIS.escapeHtml(s.modality)}</span>
+              </div>
+              <div class="text-xs text-slate-300 truncate">${RIS.escapeHtml(s.study_name)}</div>
+              <div class="flex items-center justify-between gap-2 mt-2 text-[11px]">
+                <span class="font-mono text-slate-400 truncate"><span class="text-teal-300 font-extrabold">ID ${RIS.escapeHtml(s.patient_code)}</span> · ${RIS.escapeHtml(s.accession_number)} · <span class="${imgCount > 0 ? 'text-cyan-300 font-semibold' : 'text-slate-500'}">${imgCount} صور</span>${totalExams > 1 ? ` · <span class="text-teal-300 font-semibold">${totalExams} ${RIS.escapeHtml(vocab.servicePlural)}</span>` : ''}</span>
+                <span class="font-bold ${statusColor} shrink-0">${RIS.escapeHtml(statusLabel)}</span>
+              </div>
+            </button>
+          `;
+        }).join('');
+      }
+
+      function setActiveSideTab(tabName) {
+        state.activeSideTab = tabName === 'history' ? 'history' : 'images';
+        document.querySelectorAll('.doc-side-tab-btn').forEach((btn) => {
+          const active = btn.dataset.sideTab === state.activeSideTab;
+          btn.className = active
+            ? 'doc-side-tab-btn py-1.5 px-2 text-xs font-bold rounded-lg bg-white text-[#0f3b68] shadow-sm transition-colors whitespace-nowrap'
+            : 'doc-side-tab-btn py-1.5 px-2 text-xs font-semibold rounded-lg text-slate-600 hover:text-[#0f3b68] transition-colors whitespace-nowrap';
+        });
+
+        const hasStudy = Boolean(state.selectedStudyId);
+        els.sideGalleryNoStudy.classList.toggle('hidden', hasStudy);
+        if (!hasStudy) {
+          els.sideGalleryActiveWrap.classList.add('hidden');
+          els.docPriorHistoryWrap.classList.add('hidden');
+          els.docImagesActionsBar.classList.add('hidden');
+          return;
+        }
+
+        const showImages = state.activeSideTab === 'images';
+        els.sideGalleryActiveWrap.classList.toggle('hidden', !showImages);
+        els.docImagesActionsBar.classList.toggle('hidden', !showImages);
+        els.docImagesHeaderMeta.classList.toggle('hidden', !showImages);
+        els.docPriorHistoryWrap.classList.toggle('hidden', showImages);
+      }
+
+      document.querySelectorAll('.doc-side-tab-btn').forEach((btn) => {
+        btn.addEventListener('click', () => setActiveSideTab(btn.dataset.sideTab));
+      });
+
+      els.docOpenPriorTabBtn?.addEventListener('click', () => {
+        setActiveSideTab('history');
+      });
+
+      els.docMergeArchiveBtn?.addEventListener('click', async () => {
+        const study = state.studiesMap.get(String(state.selectedStudyId));
+        if (!study) return;
+        const button = els.docMergeArchiveBtn;
+        const label = button.textContent;
+        button.disabled = true;
+        try {
+          const ordered = await RIS.loadStudiesForMerge(study, state.patientPriorStudies || []);
+          if (!ordered.length) return;
+          button.textContent = 'جاري الدمج…';
+          const result = await RIS.generateMultiStudyCasePdf(ordered, {
+            content: 'all',
+            open: true,
+            filename: `${study.patient_code || study.id}_merged.pdf`
+          });
+          await RIS.saveCompiledPdf(study.id, result.blob, result.filename);
+          RIS.openPdfBlob(result.blob, result.filename);
+          RIS.showToast(`تم حفظ الملف المدمج في أرشيف المريض (${result.studyCount} فحص)`, 'success');
+        } catch (error) {
+          RIS.showToast(error.message || 'تعذر إنشاء الملف المدمج', 'error');
+        } finally {
+          button.disabled = false;
+          button.textContent = label;
+        }
+      });
+
+      function populateA4FromStudy(study) {
+        const st = RIS.statusMeta(study.status);
+        els.noStudySelectedState.classList.add('hidden');
+        els.selectedStudyHeader.classList.remove('hidden');
+
+        els.hdrPatientName.textContent = study.full_name;
+        els.hdrPatientCaseId.textContent = `Case ID: ${study.patient_code || study.patient_id || '—'}`;
+        els.hdrAccession.textContent = study.accession_number;
+        els.hdrModality.textContent = study.modality;
+        els.hdrStudyName.textContent = study.study_name;
+        els.hdrStatusText.textContent = st.shortLabel;
+        els.hdrStatusText.className = st.textClass;
+
+        if (study.technician_notes) {
+          els.hdrTechNotes.textContent = study.technician_notes;
+          els.hdrTechNotesWrap.classList.remove('hidden');
+        } else {
+          els.hdrTechNotesWrap.classList.add('hidden');
+        }
+
+        // Letterhead patient metadata grid (same builder as print / PDF)
+        els.paperMetaSlot.innerHTML = RIS.buildReportMetaTableHtml(study);
+        renderPaperFooter();
+
+        els.insertSignatureBtn.disabled = false;
+        els.saveDraftBtn.disabled = false;
+        els.previewReportPagesBtn.disabled = false;
+        els.printReportBtn.disabled = false;
+        els.downloadCasePdfBtn.disabled = false;
+        els.approveReportBtn.disabled = false;
+        syncApprovedPdfButton();
+
+        // Activate Side Images Gallery & History Tabs
+        els.docFolderPathLabel.textContent = study.folder_path || `uploads/patient_${study.patient_id}/study_${study.id}`;
+        const initialCount = Number(study.image_count) || state.selectedStudyImages.length || 0;
+        els.docImagesCountLabel.textContent = `${initialCount} صورة`;
+        els.docTabImagesCount.textContent = String(initialCount + (Number(study.document_count) || state.selectedStudyDocuments.length || 0));
+        updateSidePanelBadge();
+        setActiveSideTab(state.activeSideTab);
+        requestAnimationFrame(updatePaperScale);
+      }
+
+      function formatFileSize(bytes) {
+        const n = Number(bytes) || 0;
+        if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+        if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+        return `${n} B`;
+      }
+
+      function renderDocStudyDocuments(documents) {
+        state.selectedStudyDocuments = Array.isArray(documents) ? documents : [];
+        const docs = state.selectedStudyDocuments;
+        els.docDocumentsWrap.classList.toggle('hidden', !docs.length);
+        els.docDocumentsCount.textContent = String(docs.length);
+        els.docDocumentsList.innerHTML = docs.map((d) => `
+          <div class="pdf-card">
+            <div class="pdf-card-icon" aria-hidden="true">PDF</div>
+            <div class="pdf-card-body">
+              <div class="pdf-card-name" dir="auto" title="${RIS.escapeHtml(d.display_name || d.filename)}">${RIS.escapeHtml(d.display_name || d.filename)}</div>
+              <div class="pdf-card-meta">${RIS.escapeHtml(formatFileSize(d.size))}${d.uploaded_at ? ` · ${RIS.escapeHtml(RIS.formatDateEn(d.uploaded_at))}` : ''}</div>
+            </div>
+            <div class="pdf-card-actions">
+              <a href="${RIS.escapeHtml(d.url)}" target="_blank" rel="noopener" class="pdf-card-open">فتح / معاينة</a>
+              <button type="button" data-doc-pdf-del="${RIS.escapeHtml(d.filename)}" class="pdf-card-del" title="حذف الملف">حذف</button>
+            </div>
+          </div>
+        `).join('');
+        updateSidePanelBadge();
+      }
+
+      function updateSidePanelBadge() {
+        const total = state.selectedStudyImages.length + state.selectedStudyDocuments.length;
+        if (els.sidePanelCountBadge) els.sidePanelCountBadge.textContent = String(total);
+        if (els.docTabImagesCount) els.docTabImagesCount.textContent = String(total);
+      }
+
+      function renderDocStudyImages(images, documents) {
+        state.selectedStudyImages = images || [];
+        if (documents !== undefined) renderDocStudyDocuments(documents);
+        els.docImagesCountLabel.textContent = `${state.selectedStudyImages.length} صورة${state.selectedStudyDocuments.length ? ` · ${state.selectedStudyDocuments.length} PDF` : ''}`;
+        updateSidePanelBadge();
+
+        if (!state.selectedStudyImages.length) {
+          els.docImagesGrid.innerHTML = `
+            <div class="col-span-full py-8 px-3 text-center border border-dashed border-slate-200 rounded-xl">
+              <div class="doc-text-muted text-xs text-slate-400">لا توجد صور مرفوعة بعد لهذه الحالة.</div>
+            </div>
+          `;
+          return;
+        }
+
+        els.docImagesGrid.innerHTML = state.selectedStudyImages.map((img, idx) => `
+          <div class="bg-[#08111F] border border-slate-300/70 rounded-xl overflow-hidden group shadow-sm">
+            <button type="button" data-doc-img-open="${idx}" class="relative block w-full aspect-[4/3] overflow-hidden focus:outline-none">
+              <img src="${RIS.escapeHtml(img.url)}" alt="${RIS.escapeHtml(img.filename)}" loading="lazy" class="w-full h-full object-contain bg-[#040912] group-hover:scale-[1.03] transition-transform duration-150">
+              <span class="absolute top-2 left-2 px-2 py-0.5 rounded-md bg-black/65 text-[10px] font-mono font-bold text-white">#${idx + 1}</span>
+            </button>
+            <div class="px-2.5 py-1.5 bg-slate-900 text-slate-200 flex items-center justify-between gap-2 text-[11px]">
+              <button type="button" data-doc-img-open="${idx}" class="font-mono truncate text-left hover:text-teal-300 transition-colors" dir="ltr" title="اضغط للتكبير: ${RIS.escapeHtml(img.filename)}">
+                ${RIS.escapeHtml(img.filename)}
+              </button>
+              <button type="button" data-doc-img-del="${RIS.escapeHtml(img.filename)}" class="text-red-400 hover:text-red-300 font-bold px-1 shrink-0" title="حذف الصورة">حذف</button>
+            </div>
+          </div>
+        `).join('');
+      }
+
+      function renderPriorStudiesHistory(priorStudies, patientMeta) {
+        state.patientPriorStudies = Array.isArray(priorStudies) ? priorStudies : [];
+        els.docTabHistoryCount.textContent = String(state.patientPriorStudies.length);
+
+        if (!state.patientPriorStudies.length) {
+          els.docPriorHistoryAlertBar.classList.add('hidden');
+          els.docPriorHistoryList.innerHTML = `
+            <div class="py-8 px-3 text-center border border-dashed border-slate-200 rounded-xl">
+              <div class="doc-text-primary text-xs font-semibold text-slate-600">لا توجد فحوصات سابقة لهذا المريض</div>
+              <div class="doc-text-muted text-[11px] text-slate-400 mt-1">هذا أول فحص مسجل تحت رقم الملف ${RIS.escapeHtml(patientMeta ? patientMeta.patient_code : '')}</div>
+            </div>
+          `;
+          return;
+        }
+
+        const count = state.patientPriorStudies.length;
+        const latestPrior = state.patientPriorStudies[0];
+        els.docPriorHistoryAlertText.textContent = `يوجد ${count} ${count === 1 ? 'فحص سابق' : 'فحوصات سابقة'} لهذا المريض (أحدثها: ${latestPrior.modality} · ${latestPrior.study_name} بتاريخ ${RIS.formatDateEn(latestPrior.created_at)})`;
+        els.docOpenPriorTabBtn.textContent = `عرض الفحوصات السابقة (${count})`;
+        els.docPriorHistoryAlertBar.classList.remove('hidden');
+
+        els.docPriorHistoryList.innerHTML = state.patientPriorStudies.map((p) => {
+          const st = RIS.statusMeta(p.status);
+          const imgs = Array.isArray(p.images) ? p.images : [];
+          const plainSnippet = String(p.report_text || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+          return `
+            <div class="rounded-xl border border-slate-200/90 bg-slate-50/75 p-3 space-y-2">
+              <div class="flex items-start justify-between gap-2">
+                <div class="min-w-0">
+                  <div class="flex items-center gap-1.5 text-[11px] font-mono">
+                    <span class="font-bold text-teal-700">${RIS.escapeHtml(p.modality)}</span>
+                    <span class="text-slate-300">·</span>
+                    <span class="text-slate-500">${RIS.escapeHtml(RIS.formatDateEn(p.created_at))}</span>
+                  </div>
+                  <div class="doc-text-primary text-xs font-bold text-[#0B1F3A] mt-0.5">${RIS.escapeHtml(p.study_name)}</div>
+                  <div class="text-[10.5px] font-mono text-slate-500 mt-0.5">${RIS.escapeHtml(p.accession_number)} · <span class="${st.textClass}">${RIS.escapeHtml(st.shortLabel)}</span></div>
+                </div>
+              </div>
+              ${plainSnippet ? `<div class="text-[11px] text-slate-600 line-clamp-2 bg-white border border-slate-100 rounded-lg px-2.5 py-1.5" dir="auto">${RIS.escapeHtml(plainSnippet.slice(0, 140))}${plainSnippet.length > 140 ? '…' : ''}</div>` : ''}
+              <div class="flex flex-wrap items-center gap-1.5 pt-0.5">
+                <button type="button" data-prior-view="${p.id}" class="px-2.5 py-1 text-[11px] font-bold bg-[#0f3b68] hover:bg-[#154e87] text-white rounded-lg transition-colors">
+                  عرض التقرير والمقارنة
+                </button>
+                ${imgs.length > 0 ? `
+                  <button type="button" data-prior-images="${p.id}" class="px-2.5 py-1 text-[11px] font-bold bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 rounded-lg transition-colors">
+                    الصور (${imgs.length})
+                  </button>
+                ` : ''}
+                <button type="button" data-prior-open="${p.id}" class="px-2 py-1 text-[11px] font-semibold text-slate-600 hover:text-[#0f3b68] hover:bg-slate-200/70 rounded-lg transition-colors">
+                  فتح للتعديل
+                </button>
+              </div>
+            </div>
+          `;
+        }).join('');
+      }
+
+      async function loadPatientPriorHistory(patientId, currentStudyId) {
+        if (!patientId) {
+          renderPriorStudiesHistory([], null);
+          return;
+        }
+        try {
+          const dossier = await RIS.getPatientHistory(patientId);
+          if (String(state.selectedStudyId) !== String(currentStudyId)) return;
+          const allStudies = Array.isArray(dossier.studies) ? dossier.studies : [];
+          allStudies.forEach((item) => {
+            if (!state.studiesMap.has(String(item.id))) {
+              state.studiesMap.set(String(item.id), item);
+            }
+          });
+          const priorOnly = allStudies.filter((item) => String(item.id) !== String(currentStudyId));
+          renderPriorStudiesHistory(priorOnly, dossier.patient || null);
+        } catch (err) {
+          if (err && err.isNavigationAbort) return;
+          renderPriorStudiesHistory([], null);
+        }
+      }
+
+      els.docPriorHistoryList?.addEventListener('click', (e) => {
+        const viewBtn = e.target.closest('button[data-prior-view]');
+        if (viewBtn) {
+          const prior = state.patientPriorStudies.find((item) => String(item.id) === String(viewBtn.dataset.priorView));
+          if (prior) {
+            RIS.openPriorReportModal(prior, {
+              onInsertComparison: (priorStudy) => {
+                const dateLabel = RIS.formatDateEn(priorStudy.created_at);
+                const compHtml = `<p style="color:#142c57;"><b><u>COMPARISON:</u></b> Compared with prior ${RIS.escapeHtml(priorStudy.study_name)} (${RIS.escapeHtml(priorStudy.modality)}, Acc: ${RIS.escapeHtml(priorStudy.accession_number)}) dated ${RIS.escapeHtml(dateLabel)}.</p><p><br></p>`;
+                insertHtmlAtEditorCursor(compHtml);
+                RIS.showToast('تم إدراج مرجع المقارنة داخل التقرير الحالي', 'success', 2400);
+              }
+            });
+          }
+          return;
+        }
+        const imgBtn = e.target.closest('button[data-prior-images]');
+        if (imgBtn) {
+          const prior = state.patientPriorStudies.find((item) => String(item.id) === String(imgBtn.dataset.priorImages));
+          if (prior && Array.isArray(prior.images) && prior.images.length) {
+            RIS.openImageLightbox(prior.images, 0);
+          }
+          return;
+        }
+        const openBtn = e.target.closest('button[data-prior-open]');
+        if (openBtn) {
+          selectStudy(openBtn.dataset.priorOpen);
+        }
+      });
+
+      async function loadSelectedStudyImages(studyId, silent = false) {
+        if (!studyId) return;
+        try {
+          const data = await RIS.apiFetch(`/api/studies/${studyId}/images`);
+          if (String(state.selectedStudyId) !== String(studyId)) return;
+          els.docFolderPathLabel.textContent = data.folder || els.docFolderPathLabel.textContent;
+          renderDocStudyImages(data.images || [], data.documents || []);
+        } catch (err) {
+          if (err && err.isNavigationAbort) return;
+          if (!silent) RIS.showToast(err.message, 'error');
+        }
+      }
+
+      function selectStudy(studyId) {
+        const study = state.studiesMap.get(String(studyId));
+        if (!study) return;
+        state.selectedStudyId = study.id;
+        state.selectedStudyImages = [];
+        state.patientPriorStudies = [];
+        state.signatureInserted = study.status === 'completed';
+        renderDocStudyDocuments([]);
+        if (study.status === 'completed' && study.signed_by_name) {
+          els.doctorSignatureInput.value = study.signed_by_name;
+        }
+        els.docPriorHistoryAlertBar.classList.add('hidden');
+        els.docTabHistoryCount.textContent = '0';
+        populateA4FromStudy(study);
+        els.reportEditor.removeAttribute('style');
+        els.reportEditor.removeAttribute('dir');
+        els.reportEditor.innerHTML = RIS.sanitizeReportHtml(study.report_text || '');
+        const firstDir = els.reportEditor.querySelector('[dir]')?.getAttribute('dir') || 'ltr';
+        els.dirLtrBtn.classList.toggle('is-active', firstDir !== 'rtl');
+        els.dirRtlBtn.classList.toggle('is-active', firstDir === 'rtl');
+        populateTemplatesDropdown(study.modality);
+        renderPaperSignature();
+        renderWorklist();
+        loadSelectedStudyImages(study.id, true);
+        loadPatientPriorHistory(study.patient_id, study.id);
+        if (String(state.alertStudyId) === String(study.id)) {
+          els.reviewAlertBanner.classList.add('hidden');
+        }
+        requestAnimationFrame(updatePaperScale);
+      }
+
+      // ─── Doctor Unified Instant Search & Case ID Open ───────────────────────
+
+      function renderDocSearchMatches(matches) {
+        if (!matches.length) {
+          els.docCaseLookupResults.classList.add('hidden');
+          return;
+        }
+        els.docCaseLookupResults.innerHTML = matches.map((p) => `
+          <button type="button" data-doc-case-pat="${p.id}" class="w-full text-right px-3 py-2.5 hover:bg-teal-900/50 transition-colors flex items-center justify-between gap-2 text-xs">
+            <div class="min-w-0">
+              <div class="flex items-center gap-1.5">
+                <span class="font-mono font-extrabold text-teal-300">ID ${RIS.escapeHtml(p.patient_code)}</span>
+                <span class="text-slate-600">·</span>
+                <span class="font-bold text-white truncate">${RIS.escapeHtml(p.full_name)}</span>
+              </div>
+              ${p.phone ? `<div class="text-[10.5px] font-mono text-slate-400 mt-0.5">${RIS.escapeHtml(p.phone)}</div>` : ''}
+            </div>
+            <span class="text-[11px] font-mono text-slate-300 shrink-0">${p.study_count ?? p.studies_count ?? 0} فحص</span>
+          </button>
+        `).join('');
+        els.docCaseLookupResults.classList.remove('hidden');
+      }
+
+      async function openDoctorDossier(dossier) {
+        if (!dossier || !dossier.patient) return;
+        const studies = Array.isArray(dossier.studies) ? dossier.studies : [];
+        if (!studies.length) {
+          RIS.showToast(`ملف الحالة ${dossier.patient.patient_code} (${dossier.patient.full_name}) لا يحتوي على فحوصات مسجلة بعد`, 'warning', 3500);
+          return;
+        }
+        studies.forEach((s) => state.studiesMap.set(String(s.id), s));
+        const targetId = dossier.matched_study_id || studies[0].id;
+        selectStudy(targetId);
+        const priorCount = Math.max(0, studies.length - 1);
+        RIS.showToast(
+          `تم فتح ملف الحالة ${dossier.patient.patient_code} (${dossier.patient.full_name})${priorCount > 0 ? ` — يتوفر ${priorCount} فحوصات سابقة للمقارنة` : ''}`,
+          'success',
+          4000
+        );
+      }
+
+      // Live unified search: filters worklist immediately + shows global patient matches across DB
+      els.docCaseLookupInput?.addEventListener('input', () => {
+        const q = els.docCaseLookupInput.value.trim();
+        state.docSearch = q;
+        renderWorklist();
+
+        clearTimeout(state.docLookupDebounce);
+        if (q.length < 2) {
+          els.docCaseLookupResults.classList.add('hidden');
+          return;
+        }
+        state.docLookupDebounce = setTimeout(async () => {
+          try {
+            const patients = await RIS.apiFetch(`/api/patients?q=${encodeURIComponent(q)}`);
+            if (els.docCaseLookupInput.value.trim() !== q) return;
+            renderDocSearchMatches(Array.isArray(patients) ? patients.slice(0, 6) : []);
+          } catch (_) {}
+        }, 220);
+      });
+
+      els.docCaseLookupForm?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const q = els.docCaseLookupInput.value.trim();
+        if (!q) {
+          RIS.showToast('أدخل رقم الملف (Case ID) أو رقم الهاتف أو اسم المريض أولاً', 'warning');
+          els.docCaseLookupInput.focus();
+          return;
+        }
+        clearTimeout(state.docLookupDebounce);
+        els.docCaseLookupBtn.disabled = true;
+        try {
+          const res = await RIS.lookupCaseById(q);
+          if (res.multiple && Array.isArray(res.matches)) {
+            renderDocSearchMatches(res.matches);
+          } else {
+            els.docCaseLookupResults.classList.add('hidden');
+            els.docCaseLookupInput.value = '';
+            state.docSearch = '';
+            renderWorklist();
+            await openDoctorDossier(res);
+          }
+        } catch (err) {
+          RIS.showToast(err.message, 'error');
+        } finally {
+          els.docCaseLookupBtn.disabled = false;
+        }
+      });
+
+      els.docCaseLookupResults?.addEventListener('click', async (e) => {
+        const item = e.target.closest('button[data-doc-case-pat]');
+        if (!item) return;
+        try {
+          const dossier = await RIS.getPatientHistory(item.dataset.docCasePat);
+          els.docCaseLookupResults.classList.add('hidden');
+          els.docCaseLookupInput.value = '';
+          state.docSearch = '';
+          renderWorklist();
+          await openDoctorDossier(dossier);
+        } catch (err) {
+          RIS.showToast(err.message, 'error');
+        }
+      });
+
+      document.addEventListener('click', (e) => {
+        if (!els.docCaseLookupResults.contains(e.target) && e.target !== els.docCaseLookupInput) {
+          els.docCaseLookupResults.classList.add('hidden');
+        }
+      });
+
+      // ─── Mini-Word Formatting Ribbon Toolbar Logic ──────────────────────────
+
+      function syncToolbarActiveStates() {
+        const sel = window.getSelection();
+        if (!sel || !sel.anchorNode || !els.reportEditor.contains(sel.anchorNode)) return;
+        document.querySelectorAll('.editor-tool[data-cmd]').forEach((btn) => {
+          const cmd = btn.dataset.cmd;
+          if (cmd === 'undo' || cmd === 'redo') return;
+          try {
+            const active = document.queryCommandState(cmd);
+            btn.classList.toggle('is-active', Boolean(active));
+          } catch (_) {}
+        });
+      }
+
+      function applyStyleToWholeReport(styleProp, value, extraAttr) {
+        if (!els.reportEditor.innerHTML.trim()) {
+          els.reportEditor.style[styleProp] = value;
+          return;
+        }
+        // Apply to top-level wrapper or wrap cleanly so inline formatting persists to DB, Print & PDF
+        const children = Array.from(els.reportEditor.children);
+        if (children.length === 1 && children[0].tagName === 'DIV' && children[0].dataset.reportWrap === '1') {
+          children[0].style[styleProp] = value;
+          if (extraAttr) children[0].setAttribute(extraAttr.name, extraAttr.value);
+        } else {
+          const wrapper = document.createElement('div');
+          wrapper.dataset.reportWrap = '1';
+          wrapper.style[styleProp] = value;
+          if (extraAttr) wrapper.setAttribute(extraAttr.name, extraAttr.value);
+          wrapper.innerHTML = els.reportEditor.innerHTML;
+          els.reportEditor.innerHTML = '';
+          els.reportEditor.appendChild(wrapper);
+        }
+        // Override nested conflicting inline values for uniform whole-report fit
+        if (styleProp === 'lineHeight' || styleProp === 'fontSize') {
+          els.reportEditor.querySelectorAll('*').forEach((node) => {
+            if (node.dataset && node.dataset.reportWrap === '1') return;
+            if (node.style && node.style[styleProp]) {
+              node.style[styleProp] = value;
+            }
+          });
+        }
+      }
+
+      document.querySelectorAll('.editor-tool').forEach((btn) => {
+        btn.addEventListener('mousedown', (e) => e.preventDefault());
+        btn.addEventListener('click', () => {
+          const cmd = btn.dataset.cmd;
+          const val = btn.dataset.val || null;
+          els.reportEditor.focus();
+          try {
+            document.execCommand('styleWithCSS', false, true);
+          } catch (_) {}
+          document.execCommand(cmd, false, val);
+          syncToolbarActiveStates();
+          requestAnimationFrame(updatePaperScale);
+        });
+      });
+
+      // Apply Font Family to selection (or entire report body if no selection)
+      els.wordFontFamily?.addEventListener('change', () => {
+        const family = els.wordFontFamily.value;
+        els.reportEditor.focus();
+        const sel = window.getSelection();
+        if (sel && !sel.isCollapsed && els.reportEditor.contains(sel.anchorNode)) {
+          try {
+            document.execCommand('styleWithCSS', false, true);
+            document.execCommand('fontName', false, family);
+          } catch (_) {
+            applyStyleToWholeReport('fontFamily', family);
+          }
+        } else {
+          els.reportEditor.style.fontFamily = family;
+          applyStyleToWholeReport('fontFamily', family);
+        }
+        requestAnimationFrame(updatePaperScale);
+      });
+
+      // Apply Font Size (11pt–18pt) to selection or entire report body
+      function applyWordFontSize(sizeValue, forceWholeReport = false) {
+        els.reportEditor.focus();
+        const sel = window.getSelection();
+        if (!forceWholeReport && sel && !sel.isCollapsed && els.reportEditor.contains(sel.anchorNode)) {
+          try {
+            document.execCommand('styleWithCSS', false, false);
+            document.execCommand('fontSize', false, '7');
+            els.reportEditor.querySelectorAll('font[size="7"]').forEach((fontEl) => {
+              const span = document.createElement('span');
+              span.style.fontSize = sizeValue;
+              span.innerHTML = fontEl.innerHTML;
+              fontEl.replaceWith(span);
+            });
+          } catch (_) {
+            applyStyleToWholeReport('fontSize', sizeValue);
+          }
+        } else {
+          els.reportEditor.style.fontSize = sizeValue;
+          applyStyleToWholeReport('fontSize', sizeValue);
+        }
+        els.wordFontSize.value = sizeValue;
+        requestAnimationFrame(updatePaperScale);
+      }
+
+      els.wordFontSize?.addEventListener('change', () => {
+        applyWordFontSize(els.wordFontSize.value, false);
+      });
+
+      // Apply Text Color (Black, Dark Navy, Abnormal Red, Clinical Teal, or custom picker)
+      function applyTextColor(hexColor) {
+        els.reportEditor.focus();
+        try {
+          document.execCommand('styleWithCSS', false, true);
+          document.execCommand('foreColor', false, hexColor);
+        } catch (_) {}
+        els.wordTextColorInput.value = hexColor;
+        requestAnimationFrame(updatePaperScale);
+      }
+
+      document.querySelectorAll('[data-text-color]').forEach((btn) => {
+        btn.addEventListener('mousedown', (e) => e.preventDefault());
+        btn.addEventListener('click', () => applyTextColor(btn.dataset.textColor));
+      });
+
+      els.wordTextColorInput?.addEventListener('input', () => {
+        applyTextColor(els.wordTextColorInput.value);
+      });
+
+      // Apply Highlight Color (transparent / yellow / peach / green)
+      function applyHighlightColor(bgColor) {
+        els.reportEditor.focus();
+        try {
+          document.execCommand('styleWithCSS', false, true);
+          const ok = document.execCommand('hiliteColor', false, bgColor);
+          if (!ok) document.execCommand('backColor', false, bgColor);
+        } catch (_) {
+          try { document.execCommand('backColor', false, bgColor); } catch (__) {}
+        }
+        requestAnimationFrame(updatePaperScale);
+      }
+
+      document.querySelectorAll('[data-highlight-color]').forEach((btn) => {
+        btn.addEventListener('mousedown', (e) => e.preventDefault());
+        btn.addEventListener('click', () => applyHighlightColor(btn.dataset.highlightColor));
+      });
+
+      // Apply Text Direction (LTR for English / RTL for Arabic)
+      function applyTextDirection(dir) {
+        els.reportEditor.focus();
+        const sel = window.getSelection();
+        let targetBlock = null;
+        if (sel && sel.rangeCount > 0 && els.reportEditor.contains(sel.anchorNode)) {
+          let node = sel.anchorNode.nodeType === Node.TEXT_NODE ? sel.anchorNode.parentElement : sel.anchorNode;
+          while (node && node !== els.reportEditor) {
+            if (/^(P|DIV|H1|H2|H3|H4|LI|UL|OL)$/.test(node.tagName)) {
+              targetBlock = node;
+              break;
+            }
+            node = node.parentElement;
+          }
+        }
+
+        if (targetBlock && (!sel || !sel.isCollapsed)) {
+          targetBlock.setAttribute('dir', dir);
+          targetBlock.style.direction = dir;
+          targetBlock.style.textAlign = dir === 'rtl' ? 'right' : 'left';
+        } else {
+          els.reportEditor.setAttribute('dir', dir);
+          els.reportEditor.style.direction = dir;
+          applyStyleToWholeReport('direction', dir, { name: 'dir', value: dir });
+          if (dir === 'rtl') {
+            applyStyleToWholeReport('textAlign', 'right');
+          } else {
+            applyStyleToWholeReport('textAlign', 'left');
+          }
+        }
+
+        els.dirLtrBtn.classList.toggle('is-active', dir === 'ltr');
+        els.dirRtlBtn.classList.toggle('is-active', dir === 'rtl');
+        requestAnimationFrame(updatePaperScale);
+      }
+
+      els.dirLtrBtn?.addEventListener('mousedown', (e) => e.preventDefault());
+      els.dirRtlBtn?.addEventListener('mousedown', (e) => e.preventDefault());
+      els.dirLtrBtn?.addEventListener('click', () => applyTextDirection('ltr'));
+      els.dirRtlBtn?.addEventListener('click', () => applyTextDirection('rtl'));
+
+      // Apply Line Height (1.0, 1.15, 1.5, 2.0) — persisted directly in saved HTML for print & PDF
+      function applyLineHeight(lhValue) {
+        els.reportEditor.style.lineHeight = lhValue;
+        applyStyleToWholeReport('lineHeight', lhValue);
+        els.wordLineHeight.value = lhValue;
+        requestAnimationFrame(updatePaperScale);
+      }
+
+      els.wordLineHeight?.addEventListener('change', () => {
+        applyLineHeight(els.wordLineHeight.value);
+      });
+
+      // Overflow Banner 1-Click Quick-Fit Buttons
+      els.quickFitLineHeightBtn?.addEventListener('click', () => {
+        applyLineHeight('1.15');
+        RIS.showToast('تم تقليل تباعد السطور إلى 1.15 لملاءمة صفحة A4 واحدة', 'info', 2200);
+      });
+
+      els.quickFitFontSizeBtn?.addEventListener('click', () => {
+        applyWordFontSize('11pt', true);
+        RIS.showToast('تم ضبط حجم الخط إلى 11pt لملاءمة صفحة A4 واحدة', 'info', 2200);
+      });
+
+      // Quick Medical Headings Insertion (Bold + Underline at cursor)
+      document.querySelectorAll('[data-quick-section]').forEach((btn) => {
+        btn.addEventListener('mousedown', (e) => e.preventDefault());
+        btn.addEventListener('click', () => {
+          const title = btn.dataset.quickSection;
+          const blockHtml = `<h3>${RIS.escapeHtml(title)}</h3><p><br></p>`;
+          insertHtmlAtEditorCursor(blockHtml);
+        });
+      });
+
+      // Clear Formatting (strips messy copied styles/colors/fonts from selection or full report)
+      els.clearFormatBtn?.addEventListener('mousedown', (e) => e.preventDefault());
+      els.clearFormatBtn?.addEventListener('click', () => {
+        els.reportEditor.focus();
+        const sel = window.getSelection();
+        if (sel && !sel.isCollapsed && els.reportEditor.contains(sel.anchorNode)) {
+          try { document.execCommand('removeFormat', false, null); } catch (_) {}
+          try { document.execCommand('unlink', false, null); } catch (_) {}
+          // Also strip residual inline styles from any selected spans/fonts
+          const range = sel.getRangeAt(0);
+          const frag = range.extractContents();
+          const walker = document.createTreeWalker(frag, NodeFilter.SHOW_ELEMENT);
+          const toClean = [];
+          while (walker.nextNode()) toClean.push(walker.currentNode);
+          for (const el of toClean) {
+            el.removeAttribute('style');
+            el.removeAttribute('color');
+            el.removeAttribute('face');
+            el.removeAttribute('size');
+          }
+          range.insertNode(frag);
+          RIS.showToast('تم مسح التنسيق من النص المحدد', 'info', 2000);
+        } else if (els.reportEditor.innerHTML.trim()) {
+          els.reportEditor.querySelectorAll('*').forEach((el) => {
+            el.removeAttribute('style');
+            el.removeAttribute('color');
+            el.removeAttribute('face');
+            el.removeAttribute('size');
+            el.removeAttribute('dir');
+          });
+          els.reportEditor.removeAttribute('style');
+          els.reportEditor.removeAttribute('dir');
+          els.wordFontFamily.value = "'Times New Roman', Times, serif";
+          els.wordFontSize.value = '12pt';
+          els.wordLineHeight.value = '1.5';
+          els.dirLtrBtn.classList.add('is-active');
+          els.dirRtlBtn.classList.remove('is-active');
+          RIS.showToast('تم تنظيف جميع التنسيقات الزائدة في التقرير', 'info', 2200);
+        }
+        requestAnimationFrame(updatePaperScale);
+      });
+
+      // Track active cursor position inside #reportEditor so dropdown selection inserts at exact caret
+      function saveEditorCursorPosition() {
+        const sel = window.getSelection();
+        if (!sel || sel.rangeCount === 0) return;
+        const range = sel.getRangeAt(0);
+        if (els.reportEditor.contains(range.commonAncestorContainer)) {
+          state.savedEditorRange = range.cloneRange();
+          syncToolbarActiveStates();
+        }
+      }
+
+      ['keyup', 'mouseup', 'focus', 'blur'].forEach((evName) => {
+        els.reportEditor?.addEventListener(evName, saveEditorCursorPosition);
+      });
+      document.addEventListener('selectionchange', saveEditorCursorPosition);
+
+      function insertHtmlAtEditorCursor(templateBody) {
+        els.reportEditor.focus();
+        const sel = window.getSelection();
+        if (state.savedEditorRange && els.reportEditor.contains(state.savedEditorRange.commonAncestorContainer)) {
+          const restored = state.savedEditorRange.cloneRange();
+          restored.collapse(false);
+          sel.removeAllRanges();
+          sel.addRange(restored);
+        } else if (sel && (!sel.rangeCount || !els.reportEditor.contains(sel.anchorNode))) {
+          const endRange = document.createRange();
+          endRange.selectNodeContents(els.reportEditor);
+          endRange.collapse(false);
+          sel.removeAllRanges();
+          sel.addRange(endRange);
+        }
+
+        const inserted = document.execCommand('insertHTML', false, templateBody);
+        if (!inserted) {
+          els.reportEditor.insertAdjacentHTML('beforeend', templateBody);
+        }
+        saveEditorCursorPosition();
+        requestAnimationFrame(updatePaperScale);
+      }
+
+      // Dynamically fetch selected template body and insert at cursor position using execCommand('insertHTML')
+      els.reportTemplateSelector.onchange = async () => {
+        const tplId = els.reportTemplateSelector.value;
+        if (!tplId) return;
+
+        els.reportTemplateSelector.disabled = true;
+        try {
+          let tpl = null;
+          try {
+            tpl = await RIS.apiFetch(`/api/report_templates/${encodeURIComponent(tplId)}`);
+          } catch (_) {
+            tpl = state.templatesMap.get(String(tplId)) || null;
+          }
+          if (!tpl) {
+            RIS.showToast('تعذر تحميل محتوى القالب المحدد', 'error');
+            return;
+          }
+
+          const templateBody = RIS.sanitizeReportHtml(tpl.template_body || '');
+          insertHtmlAtEditorCursor(templateBody);
+          RIS.showToast(`تم إدراج القالب عند موضع المؤشر: ${tpl.title}`, 'success', 2400);
+        } finally {
+          els.reportTemplateSelector.disabled = false;
+          els.reportTemplateSelector.value = '';
+        }
+      };
+
+      els.clearEditorBtn?.addEventListener('click', async () => {
+        if (!els.reportEditor.textContent.trim()) return;
+        const ok = await RIS.showConfirmModal({
+          title: 'مسح نص التقرير',
+          message: 'هل تريد مسح النص الحالي داخل ورقة التقرير؟',
+          confirmLabel: 'مسح النص',
+          dangerous: true
+        });
+        if (ok) {
+          els.reportEditor.innerHTML = '';
+          els.reportEditor.focus();
+          requestAnimationFrame(updatePaperScale);
+        }
+      });
+
+      // Keep scale height and page overflow warning updated while doctor types
+      els.reportEditor?.addEventListener('input', () => {
+        requestAnimationFrame(updatePaperScale);
+      });
+
+      // ─── Save Draft, Approve, Print A4 & Unified Case PDF ───────────────────
+
+      function getSerializedReportHtml() {
+        const inner = els.reportEditor.innerHTML || '';
+        if (!inner.trim()) return '';
+        const edStyle = els.reportEditor.getAttribute('style') || '';
+        const edDir = els.reportEditor.getAttribute('dir') || '';
+        if (edStyle || edDir) {
+          const dirAttr = edDir ? ` dir="${RIS.escapeHtml(edDir)}"` : '';
+          const styleAttr = edStyle ? ` style="${RIS.escapeHtml(edStyle)}"` : '';
+          return RIS.sanitizeReportHtml(`<div${dirAttr}${styleAttr}>${inner}</div>`);
+        }
+        return RIS.sanitizeReportHtml(inner);
+      }
+
+      function buildLiveStudyPayload() {
+        const study = state.studiesMap.get(String(state.selectedStudyId));
+        if (!study) return null;
+        return {
+          ...study,
+          include_signature: Boolean(state.signatureInserted),
+          signed_by_name: state.signatureInserted ? currentSignatureName() : (study.signed_by_name || ''),
+          report_text: getSerializedReportHtml() || RIS.sanitizeReportHtml(study.report_text || '')
+        };
+      }
+
+      const publishingApprovedPdfs = new Set();
+
+      function syncApprovedPdfButton() {
+        const study = state.studiesMap.get(String(state.selectedStudyId));
+        const pending = study?.status === 'completed' && study.approved_pdf_revision && !study.approved_pdf_url;
+        const publishing = pending && publishingApprovedPdfs.has(study.approved_pdf_revision);
+        els.retryApprovedPdfBtn.classList.toggle('hidden', !pending);
+        els.retryApprovedPdfBtn.disabled = Boolean(publishing);
+        els.retryApprovedPdfBtn.textContent = publishing ? 'جاري تجهيز الملف المعتمد…' : 'إعادة تجهيز الملف المعتمد';
+      }
+
+      async function publishApprovedPdf(study) {
+        const revision = study.approved_pdf_revision;
+        if (publishingApprovedPdfs.has(revision)) return;
+        publishingApprovedPdfs.add(revision);
+        syncApprovedPdfButton();
+        try {
+          const result = await RIS.compileCasePdf(study, { content: 'all', doctorName: study.signed_by_name });
+          const saved = await RIS.saveApprovedCasePdf(study, result.blob);
+          const current = state.studiesMap.get(String(study.id));
+          if (current?.approved_pdf_revision === revision) {
+            state.studiesMap.set(String(study.id), { ...current, ...saved });
+          }
+          RIS.showToast('الملف المعتمد جاهز للتسليم في الاستقبال', 'success');
+        } catch (error) {
+          RIS.showToast(`التقرير معتمد. تعذر تجهيز الملف: ${error.message}`, 'warning', 6000);
+        } finally {
+          publishingApprovedPdfs.delete(revision);
+          syncApprovedPdfButton();
+        }
+      }
+
+      async function persistReport(targetStatus) {
+        if (!state.selectedStudyId) {
+          RIS.showToast('اختر حالة أولاً قبل الحفظ', 'warning');
+          return;
+        }
+        const plain = els.reportEditor.textContent.trim();
+        if (targetStatus === 'completed' && !plain) {
+          RIS.showToast('لا يمكن اعتماد تقرير فارغ — اكتب التقرير أو أدرج قالباً أولاً', 'warning');
+          return;
+        }
+
+        // Final approval always places the doctor's signature + digital stamp
+        // at the end of the report (right above the footer line).
+        if (targetStatus === 'completed' && !state.signatureInserted) {
+          state.signatureInserted = true;
+          renderPaperSignature();
+        }
+
+        const sanitized = getSerializedReportHtml();
+        els.approveReportBtn.disabled = true;
+        els.saveDraftBtn.disabled = true;
+
+        try {
+          const body = { report_text: sanitized, status: targetStatus };
+          // Always persist the signature name the doctor typed/selected — on both
+          // draft save and final approval — so it is stored in signed_by_name
+          // instead of being replaced by the account default.
+          body.signature_name = currentSignatureName();
+          const updated = await RIS.apiFetch(`/api/studies/${state.selectedStudyId}/report`, {
+            method: 'PUT',
+            body
+          });
+          state.studiesMap.set(String(updated.id), updated);
+          if (String(state.selectedStudyId) === String(updated.id)) {
+            populateA4FromStudy(updated);
+            renderPaperSignature();
+          }
+          RIS.showToast(
+            targetStatus === 'completed'
+              ? 'تم اعتماد التقرير. جاري تجهيز الملف للاستقبال…'
+              : 'تم حفظ المسودة بنجاح',
+            'success'
+          );
+          if (targetStatus === 'completed') {
+            await publishApprovedPdf(updated);
+          }
+          await loadStudies(true);
+        } catch (err) {
+          RIS.showToast(err.message, 'error');
+        } finally {
+          els.approveReportBtn.disabled = false;
+          els.saveDraftBtn.disabled = false;
+        }
+      }
+
+      els.saveDraftBtn?.addEventListener('click', () => persistReport('in_progress'));
+      els.approveReportBtn?.addEventListener('click', () => persistReport('completed'));
+      els.previewReportPagesBtn?.addEventListener('click', () => {
+        const study = buildLiveStudyPayload();
+        if (study) RIS.previewA4Report(study, currentSignatureName());
+      });
+      els.retryApprovedPdfBtn?.addEventListener('click', () => {
+        const study = state.studiesMap.get(String(state.selectedStudyId));
+        if (study?.status === 'completed' && study.approved_pdf_revision && !study.approved_pdf_url) {
+          void publishApprovedPdf(study);
+        }
+      });
+
+      // Direct A4 Print: prints ONLY the clean Alamal Scan A4 paper (zero toolbars/sidebars)
+      els.printReportBtn?.addEventListener('click', () => {
+        const liveStudy = buildLiveStudyPayload();
+        if (!liveStudy) return;
+        RIS.openPrintExportModal({
+          title: 'طباعة / تصدير التقرير الطبي',
+          studies: [liveStudy],
+          defaultContent: 'report',
+          onConfirm: async ({ content, action }) => {
+            els.printReportBtn.disabled = true;
+            try {
+              const result = await RIS.compileCasePdf(liveStudy, {
+                content,
+                images: state.selectedStudyImages,
+                documents: state.selectedStudyDocuments,
+                doctorName: currentSignatureName()
+              });
+              if (action === 'print') {
+                RIS.openPdfBlob(result.blob, result.filename);
+                RIS.showToast(`تم فتح الملف للطباعة (${result.pageCount} صفحة)`, 'success', 3500);
+              } else {
+                await RIS.saveCompiledPdf(liveStudy.id, result.blob, result.filename);
+                RIS.showToast(`تم حفظ الملف في أرشيف المريض: ${result.filename}`, 'success', 4000);
+                await loadStudies(true);
+                if (String(state.selectedStudyId) === String(liveStudy.id)) await loadSelectedStudyImages(liveStudy.id, true);
+              }
+            } catch (error) {
+              RIS.showToast(error.message, 'error');
+            } finally {
+              els.printReportBtn.disabled = false;
+            }
+          }
+        });
+      });
+
+      // Single Unified Case PDF (Page 1: Alamal Scan Report + Pages 2+: Attached Study Images)
+      els.downloadCasePdfBtn?.addEventListener('click', () => {
+        const liveStudy = buildLiveStudyPayload();
+        if (!liveStudy) return;
+        RIS.openPrintExportModal({
+          title: 'تصدير / طباعة ملف الحالة الموحد',
+          studies: [liveStudy],
+          defaultContent: 'all',
+          onConfirm: async ({ content, action }) => {
+            const originalLabel = els.downloadCasePdfBtn.textContent;
+            els.downloadCasePdfBtn.disabled = true;
+            els.downloadCasePdfBtn.textContent = 'جاري التجهيز...';
+            try {
+              const imagesForPdf =
+                state.selectedStudyImages.length > 0 || Number(liveStudy.image_count || 0) === 0
+                  ? state.selectedStudyImages
+                  : undefined;
+              const result = await RIS.compileCasePdf(liveStudy, {
+                content,
+                images: imagesForPdf,
+                documents: state.selectedStudyDocuments,
+                doctorName: currentSignatureName()
+              });
+              if (action === 'print') {
+                RIS.openPdfBlob(result.blob, result.filename);
+                RIS.showToast(`تم فتح ملف الحالة الموحد للطباعة (${result.pageCount} صفحة)`, 'success', 4000);
+              } else {
+                await RIS.saveCompiledPdf(liveStudy.id, result.blob, result.filename);
+                RIS.showToast(`تم حفظ ملف الحالة في أرشيف المريض: ${result.filename}`, 'success', 4500);
+                await loadStudies(true);
+                if (String(state.selectedStudyId) === String(liveStudy.id)) await loadSelectedStudyImages(liveStudy.id, true);
+              }
+            } catch (err) {
+              RIS.showToast(err.message || 'تعذر إنشاء ملف PDF المجمّع', 'error');
+            } finally {
+              els.downloadCasePdfBtn.disabled = false;
+              els.downloadCasePdfBtn.textContent = originalLabel;
+            }
+          }
+        });
+      });
+
+      // ─── Worklist Filters & Selection ───────────────────────────────────────
+
+      els.worklistContainer?.addEventListener('click', (e) => {
+        const item = e.target.closest('button[data-study-id]');
+        if (!item) return;
+        selectStudy(item.dataset.studyId);
+      });
+
+      document.querySelectorAll('.doc-mod-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.docModalityFilter = btn.dataset.docMod;
+          document.querySelectorAll('.doc-mod-btn').forEach((b) => {
+            const active = b.dataset.docMod === state.docModalityFilter;
+            b.className = active
+              ? 'doc-mod-btn py-1 text-[11px] font-bold rounded-lg bg-teal-600 text-white'
+              : 'doc-mod-btn py-1 text-[11px] font-medium rounded-lg text-slate-400 hover:text-white';
+          });
+          renderWorklist();
+        });
+      });
+
+      els.docStatusFilter?.addEventListener('change', () => {
+        state.docStatusFilter = els.docStatusFilter.value;
+        renderWorklist();
+      });
+
+      els.topRefreshBtn?.addEventListener('click', () => {
+        loadStudies();
+        RIS.showToast('تم تحديث قائمة الحالات', 'info', 1800);
+      });
+
+      // ─── Side Images Gallery Upload & Lightbox ──────────────────────────────
+
+      async function handleDocImageUpload(fileList) {
+        const studyId = state.selectedStudyId;
+        if (!studyId || !fileList || !fileList.length) return;
+
+        els.docUploadProgressWrap.classList.remove('hidden');
+        els.docUploadProgressBar.style.width = '0%';
+        els.docUploadProgressPct.textContent = '0%';
+        els.docUploadProgressLabel.textContent = `جاري رفع ${fileList.length} ملف (صور / PDF) لمجلد الحالة...`;
+
+        try {
+          const result = await RIS.uploadStudyImagesWithProgress(studyId, fileList, (pct) => {
+            els.docUploadProgressBar.style.width = `${pct}%`;
+            els.docUploadProgressPct.textContent = `${pct}%`;
+          });
+          renderDocStudyImages(result.images || [], Array.isArray(result.documents) ? result.documents : undefined);
+          if (!state.sidePanelOpen) setSidePanelOpen(true);
+          RIS.showToast(
+            result.message || `تم رفع ${(result.uploaded || []).length} ملف بنجاح وظهرت لحظياً في الريسبشن`,
+            'success',
+            4000
+          );
+          await loadStudies(true);
+        } catch (err) {
+          RIS.showToast(err.message, 'error');
+        } finally {
+          els.docImageFileInput.value = '';
+          setTimeout(() => {
+            els.docUploadProgressWrap.classList.add('hidden');
+          }, 900);
+        }
+      }
+
+      els.docPickImagesBtn?.addEventListener('click', () => {
+        if (state.selectedStudyId) els.docImageFileInput.click();
+      });
+
+      // Unified Case PDF button: generate & open (report + images + attached PDFs) for printing.
+      els.docPrintUnifiedBtn?.addEventListener('click', async () => {
+        if (!state.selectedStudyId) {
+          RIS.showToast('اختر حالة أولاً قبل طباعة الملف الموحد', 'warning');
+          return;
+        }
+        const liveStudy = buildLiveStudyPayload();
+        if (!liveStudy) return;
+        const originalLabel = els.docPrintUnifiedBtn.textContent;
+        els.docPrintUnifiedBtn.disabled = true;
+        try {
+          const result = await RIS.openUnifiedCasePdf(liveStudy, {
+            images: state.selectedStudyImages,
+            documents: state.selectedStudyDocuments,
+            doctorName: currentSignatureName(),
+            onProgress: (msg) => { els.docPrintUnifiedBtn.textContent = msg; }
+          });
+          RIS.showToast(`تم فتح ملف PDF الموحد (${result.pageCount} صفحة: تقرير + صور + مرفقات) جاهزاً للطباعة`, 'success', 4500);
+        } catch (err) {
+          RIS.showToast(err.message || 'تعذر إنشاء ملف PDF الموحد', 'error');
+        } finally {
+          els.docPrintUnifiedBtn.disabled = false;
+          els.docPrintUnifiedBtn.textContent = originalLabel;
+        }
+      });
+
+      els.docDropzone?.addEventListener('click', () => {
+        if (state.selectedStudyId) els.docImageFileInput.click();
+      });
+
+      els.docImageFileInput?.addEventListener('change', (e) => {
+        if (e.target.files && e.target.files.length) {
+          handleDocImageUpload(e.target.files);
+        }
+      });
+
+      ['dragenter', 'dragover'].forEach((evName) => {
+        els.docDropzone?.addEventListener(evName, (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          els.docDropzone.classList.add('is-dragover');
+        });
+      });
+
+      ['dragleave', 'drop'].forEach((evName) => {
+        els.docDropzone?.addEventListener(evName, (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          els.docDropzone.classList.remove('is-dragover');
+        });
+      });
+
+      els.docDropzone?.addEventListener('drop', (e) => {
+        const files = e.dataTransfer && e.dataTransfer.files;
+        if (files && files.length) {
+          handleDocImageUpload(files);
+        }
+      });
+
+      els.docImagesGrid?.addEventListener('click', async (e) => {
+        const openBtn = e.target.closest('button[data-doc-img-open]');
+        if (openBtn) {
+          const idx = Number(openBtn.dataset.docImgOpen) || 0;
+          RIS.openImageLightbox(state.selectedStudyImages, idx);
+          return;
+        }
+        const delBtn = e.target.closest('button[data-doc-img-del]');
+        if (delBtn && state.selectedStudyId) {
+          const filename = delBtn.dataset.docImgDel;
+          const ok = await RIS.showConfirmModal({
+            title: 'حذف صورة من الحالة',
+            message: `هل تريد حذف الصورة "${filename}" من مجلد هذا المريض؟`,
+            confirmLabel: 'حذف الصورة',
+            dangerous: true
+          });
+          if (!ok) return;
+          try {
+            const res = await RIS.apiFetch(`/api/studies/${state.selectedStudyId}/images/${encodeURIComponent(filename)}`, {
+              method: 'DELETE'
+            });
+            renderDocStudyImages(res.images || [], res.documents);
+            RIS.showToast('تم حذف الصورة من المجلد', 'success');
+            await loadStudies(true);
+          } catch (err) {
+            RIS.showToast(err.message, 'error');
+          }
+        }
+      });
+
+      // ─── Attached PDF documents: delete ─────────────────────────────────────
+
+      els.docDocumentsList?.addEventListener('click', async (e) => {
+        const delBtn = e.target.closest('button[data-doc-pdf-del]');
+        if (!delBtn || !state.selectedStudyId) return;
+        const filename = delBtn.dataset.docPdfDel;
+        const doc = state.selectedStudyDocuments.find((d) => d.filename === filename);
+        const ok = await RIS.showConfirmModal({
+          title: 'حذف ملف PDF',
+          message: `هل تريد حذف الملف "${doc ? (doc.display_name || doc.filename) : filename}" من مجلد هذه الحالة؟`,
+          confirmLabel: 'حذف الملف',
+          dangerous: true
+        });
+        if (!ok) return;
+        try {
+          const res = await RIS.apiFetch(`/api/studies/${state.selectedStudyId}/images/${encodeURIComponent(filename)}`, { method: 'DELETE' });
+          renderDocStudyImages(res.images || [], res.documents || []);
+          RIS.showToast('تم حذف ملف PDF من مجلد الحالة', 'success');
+          await loadStudies(true);
+        } catch (err) {
+          RIS.showToast(err.message, 'error');
+        }
+      });
+
+      // ─── Collapsible images / attachments panel ─────────────────────────────
+
+      function setSidePanelOpen(open) {
+        state.sidePanelOpen = Boolean(open);
+        localStorage.setItem('ris_doc_side_panel', state.sidePanelOpen ? '1' : '0');
+        els.docWorkspaceBody.classList.toggle('is-panel-open', state.sidePanelOpen);
+        els.toggleSidePanelBtn.classList.toggle('is-active', state.sidePanelOpen);
+        requestAnimationFrame(updatePaperScale);
+      }
+      setSidePanelOpen(state.sidePanelOpen);
+      els.toggleSidePanelBtn?.addEventListener('click', () => setSidePanelOpen(!state.sidePanelOpen));
+      els.docOpenPriorTabBtn?.addEventListener('click', () => setSidePanelOpen(true));
+
+      // ─── Doctor signature: manual insert / remove ───────────────────────────
+
+      els.insertSignatureBtn?.addEventListener('click', () => {
+        if (!state.selectedStudyId) return;
+        state.signatureInserted = !state.signatureInserted;
+        renderPaperSignature();
+        if (state.signatureInserted) {
+          RIS.showToast('تم إدراج توقيع الطبيب والختم الرقمي أسفل التقرير مباشرة فوق التذييل', 'success', 2600);
+          requestAnimationFrame(() => {
+            els.paperSignatureSlot.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          });
+        }
+      });
+
+      // ─── Templates modal: save as new · edit · delete ───────────────────────
+
+      const TEMPLATE_MODALITIES = ['X-Ray', 'CT', 'MRI', 'US'];
+
+      function editorHasContent() {
+        return Boolean(els.reportEditor.textContent.trim());
+      }
+
+      function updateTplHint() {
+        const len = els.reportEditor.textContent.trim().length;
+        if (state.tplEditingId) {
+          els.tplBodyHint.textContent = els.tplReplaceBodyChk.checked
+            ? (len ? `سيتم استبدال محتوى القالب بنص التقرير الحالي (${len} حرف).` : 'المحرر فارغ — لا يمكن استبدال المحتوى بنص فارغ.')
+            : 'سيتم تحديث اسم القالب ونوع الفحص فقط مع الإبقاء على محتواه.';
+          els.tplSubmitBtn.disabled = els.tplReplaceBodyChk.checked && !len;
+        } else {
+          els.tplBodyHint.textContent = len
+            ? `سيتم حفظ نص التقرير المكتوب حالياً (${len} حرف) كمحتوى للقالب الجديد.`
+            : 'المحرر فارغ — اكتب التقرير أو عدّله أولاً ثم احفظه كقالب جديد.';
+          els.tplSubmitBtn.disabled = !len;
+        }
+      }
+
+      function resetTplForm() {
+        state.tplEditingId = null;
+        els.tplForm.reset();
+        const study = state.selectedStudyId ? state.studiesMap.get(String(state.selectedStudyId)) : null;
+        els.tplModalitySelect.value = study && TEMPLATE_MODALITIES.includes(study.modality) ? study.modality : 'CT';
+        els.tplNameInput.value = study ? `${study.study_name || ''}`.trim() : '';
+        els.tplSubmitBtn.textContent = 'حفظ كقالب جديد';
+        els.tplCancelEditBtn.classList.add('hidden');
+        els.tplReplaceBodyWrap.classList.add('hidden');
+        updateTplHint();
+        renderTemplatesList();
+      }
+
+      function startTplEdit(tpl) {
+        state.tplEditingId = tpl.id;
+        els.tplNameInput.value = tpl.title || '';
+        els.tplModalitySelect.value = TEMPLATE_MODALITIES.includes(tpl.modality) ? tpl.modality : 'CT';
+        els.tplReplaceBodyChk.checked = false;
+        els.tplReplaceBodyWrap.classList.remove('hidden');
+        els.tplSubmitBtn.textContent = 'حفظ التعديلات';
+        els.tplCancelEditBtn.classList.remove('hidden');
+        updateTplHint();
+        renderTemplatesList();
+        els.tplNameInput.focus();
+        els.tplNameInput.select();
+      }
+
+      function renderTemplatesList() {
+        if (!els.tplList) return;
+        const filterMod = els.tplListFilter.value;
+        const q = els.tplListSearch.value.trim().toLowerCase();
+        const rows = state.templates.filter((t) => {
+          if (filterMod && t.modality !== filterMod) return false;
+          if (q && !String(t.title || '').toLowerCase().includes(q)) return false;
+          return true;
+        });
+        if (!rows.length) {
+          els.tplList.innerHTML = '<div class="tpl-empty">لا توجد قوالب مطابقة.</div>';
+          return;
+        }
+        els.tplList.innerHTML = rows.map((t) => {
+          const snippet = String(t.template_body || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 110);
+          const editing = String(state.tplEditingId) === String(t.id);
+          return `
+            <div class="tpl-row${editing ? ' is-editing' : ''}">
+              <span class="tpl-mod">${RIS.escapeHtml(t.modality)}</span>
+              <div class="tpl-row-body">
+                <div class="tpl-row-title" dir="auto">${RIS.escapeHtml(t.title)}</div>
+                ${snippet ? `<div class="tpl-row-snippet" dir="auto">${RIS.escapeHtml(snippet)}…</div>` : ''}
+              </div>
+              <div class="tpl-row-actions">
+                <button type="button" data-tpl-insert="${t.id}" class="tpl-act is-insert">إدراج</button>
+                <button type="button" data-tpl-edit="${t.id}" class="tpl-act">تعديل</button>
+                <button type="button" data-tpl-del="${t.id}" class="tpl-act is-del">حذف</button>
+              </div>
+            </div>
+          `;
+        }).join('');
+      }
+
+      function openTemplatesModal(mode) {
+        resetTplForm();
+        if (mode === 'new' && !editorHasContent()) {
+          RIS.showToast('اكتب التقرير أولاً ثم احفظه كقالب جديد', 'warning', 2600);
+        }
+        els.tplModal.classList.remove('hidden');
+        setTimeout(() => (mode === 'new' ? els.tplNameInput : els.tplListSearch).focus(), 30);
+      }
+
+      function closeTemplatesModal() {
+        els.tplModal.classList.add('hidden');
+        state.tplEditingId = null;
+      }
+
+      els.saveAsTemplateBtn?.addEventListener('mousedown', (e) => e.preventDefault());
+      els.saveAsTemplateBtn?.addEventListener('click', () => openTemplatesModal('new'));
+      els.manageTemplatesBtn?.addEventListener('click', () => openTemplatesModal('manage'));
+      els.tplModalCloseBtn?.addEventListener('click', closeTemplatesModal);
+      els.tplModal?.addEventListener('click', (e) => { if (e.target === els.tplModal) closeTemplatesModal(); });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && !els.tplModal.classList.contains('hidden') && !document.querySelector('.fixed.z-50')) closeTemplatesModal();
+      });
+      els.tplCancelEditBtn?.addEventListener('click', resetTplForm);
+      els.tplReplaceBodyChk?.addEventListener('change', updateTplHint);
+      els.tplListFilter?.addEventListener('change', renderTemplatesList);
+      els.tplListSearch?.addEventListener('input', renderTemplatesList);
+
+      els.tplForm?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const title = els.tplNameInput.value.trim();
+        const modality = els.tplModalitySelect.value;
+        if (!title) { els.tplNameInput.focus(); return; }
+        if (!TEMPLATE_MODALITIES.includes(modality)) return;
+        els.tplSubmitBtn.disabled = true;
+        try {
+          if (state.tplEditingId) {
+            const body = { title, modality };
+            if (els.tplReplaceBodyChk.checked) {
+              const html = getSerializedReportHtml();
+              if (!html) throw new Error('المحرر فارغ — لا يمكن استبدال محتوى القالب.');
+              body.template_body = html;
+            }
+            await RIS.apiFetch(`/api/templates/${state.tplEditingId}`, { method: 'PUT', body });
+            RIS.showToast(`تم تحديث القالب: ${title}`, 'success');
+          } else {
+            const html = getSerializedReportHtml();
+            if (!html) throw new Error('المحرر فارغ — اكتب التقرير أولاً.');
+            await RIS.apiFetch('/api/templates', { method: 'POST', body: { title, modality, template_body: html } });
+            RIS.showToast(`تم حفظ القالب الجديد "${title}" (${modality}) ويظهر الآن في قائمة القوالب`, 'success', 3200);
+          }
+          await loadTemplates();
+          resetTplForm();
+        } catch (err) {
+          RIS.showToast(err.message, 'error');
+        } finally {
+          updateTplHint();
+        }
+      });
+
+      els.tplList?.addEventListener('click', async (e) => {
+        const insertBtn = e.target.closest('button[data-tpl-insert]');
+        const editBtn = e.target.closest('button[data-tpl-edit]');
+        const delBtn = e.target.closest('button[data-tpl-del]');
+        const id = (insertBtn || editBtn || delBtn)?.dataset.tplInsert || (insertBtn || editBtn || delBtn)?.dataset.tplEdit || (insertBtn || editBtn || delBtn)?.dataset.tplDel;
+        if (!id) return;
+        const tpl = state.templatesMap.get(String(id));
+        if (!tpl) return;
+        if (insertBtn) {
+          closeTemplatesModal();
+          insertHtmlAtEditorCursor(RIS.sanitizeReportHtml(tpl.template_body || ''));
+          RIS.showToast(`تم إدراج القالب: ${tpl.title}`, 'success', 2200);
+          return;
+        }
+        if (editBtn) {
+          startTplEdit(tpl);
+          return;
+        }
+        const ok = await RIS.showConfirmModal({
+          title: 'حذف قالب',
+          message: `هل تريد حذف القالب "${tpl.title}" (${tpl.modality}) نهائياً؟ لن يتأثر أي تقرير محفوظ.`,
+          confirmLabel: 'حذف القالب',
+          dangerous: true
+        });
+        if (!ok) return;
+        try {
+          await RIS.apiFetch(`/api/templates/${tpl.id}`, { method: 'DELETE' });
+          if (String(state.tplEditingId) === String(tpl.id)) state.tplEditingId = null;
+          RIS.showToast('تم حذف القالب', 'success');
+          await loadTemplates();
+          if (!state.tplEditingId) resetTplForm();
+        } catch (err) {
+          RIS.showToast(err.message, 'error');
+        }
+      });
+
+      // ─── Review Alert Banner & Real-Time SSE Sync ───────────────────────────
+
+      function showReviewAlertBanner(data, mode = 'ready') {
+        state.alertStudyId = data.study_id;
+        const prefix = mode === 'sent'
+          ? 'حالة جديدة مرسلة لك من الريسبشن:'
+          : 'حالة جاهزة للمراجعة الفورية:';
+        const assignedNote = data.assigned_doctor_name ? ` · إلى: ${data.assigned_doctor_name}` : '';
+        els.reviewAlertTitle.textContent = `${prefix} ${data.full_name || 'مريض'}`;
+        els.reviewAlertSubtitle.textContent = `${data.modality || ''} · ${data.study_name || ''} · رقم ${data.accession_number || ''} · ${data.image_count || 0} صور مرفوعة${assignedNote}`;
+        els.reviewAlertBanner.classList.remove('hidden');
+      }
+
+      els.alertOpenStudyBtn?.addEventListener('click', async () => {
+        if (!state.alertStudyId) return;
+        await loadStudies(true);
+        selectStudy(state.alertStudyId);
+        els.reviewAlertBanner.classList.add('hidden');
+      });
+
+      els.alertDismissBtn?.addEventListener('click', () => {
+        els.reviewAlertBanner.classList.add('hidden');
+      });
+
+      // ─── Notification Bell: unread list + sound toggle + desktop notifications ─
+      function updateAlertBellBadge() {
+        const count = state.unreadAlerts;
+        if (els.alertBellBadge) {
+          els.alertBellBadge.textContent = String(count);
+          els.alertBellBadge.classList.toggle('hidden', count <= 0);
+        }
+      }
+
+      function renderAlertBellPanel() {
+        if (!els.alertBellPanel) return;
+        els.alertBellPanel.innerHTML = `
+          <div class="px-3 py-2 border-b border-slate-100 flex items-center justify-between gap-2">
+            <span class="text-xs font-bold text-slate-700">التنبيهات (${state.alerts.length})</span>
+            <label class="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 cursor-pointer select-none">
+              <input type="checkbox" id="alertBellSoundChk" ${state.soundEnabled ? 'checked' : ''} class="accent-teal-700">
+              صوت
+            </label>
+          </div>
+          <div class="max-h-80 overflow-y-auto">
+            ${state.alerts.length
+              ? state.alerts.map((a) => `
+                <button type="button" data-alert-open="${RIS.escapeHtml(a.study_id || '')}" class="w-full text-right px-3 py-2.5 border-b border-slate-50 hover:bg-teal-50/60 transition-colors ${a.read ? 'opacity-60' : ''}">
+                  <div class="text-xs font-bold text-slate-800">${RIS.escapeHtml(a.title)}</div>
+                  <div class="text-[11px] text-slate-500 mt-0.5">${RIS.escapeHtml(a.body)}</div>
+                  <div class="text-[10px] text-slate-400 mt-1">${RIS.escapeHtml(RIS.formatDateTime(a.time))}</div>
+                </button>
+              `).join('')
+              : `<div class="px-3 py-6 text-center text-xs text-slate-400">لا توجد تنبيهات سابقة.</div>`
+            }
+          </div>
+        `;
+      }
+
+      function pushAlert(alert) {
+        state.alerts.unshift({ ...alert, time: Date.now(), read: false });
+        state.unreadAlerts = state.alerts.filter((a) => !a.read).length;
+        updateAlertBellBadge();
+        renderAlertBellPanel();
+        if (state.soundEnabled) RIS.playNotificationChime();
+        RIS.notifyBrowser(alert.title, alert.body);
+        if (alert.toast) RIS.showToast(alert.toast, alert.type || 'info', alert.toastDuration || 5200);
+      }
+
+      els.alertBellBtn?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        RIS.requestNotificationPermission();
+        if (els.alertBellPanel.classList.contains('hidden')) {
+          renderAlertBellPanel();
+          els.alertBellPanel.classList.remove('hidden');
+        } else {
+          els.alertBellPanel.classList.add('hidden');
+        }
+      });
+
+      document.addEventListener('click', (e) => {
+        if (els.alertBellPanel && !els.alertBellPanel.classList.contains('hidden')
+          && !els.alertBellPanel.contains(e.target) && !els.alertBellBtn.contains(e.target)) {
+          els.alertBellPanel.classList.add('hidden');
+        }
+      });
+
+      els.alertBellPanel?.addEventListener('change', (e) => {
+        if (e.target.id === 'alertBellSoundChk') {
+          state.soundEnabled = e.target.checked;
+          localStorage.setItem('ris_doctor_sound', state.soundEnabled ? '1' : '0');
+          syncSoundButton();
+          renderAlertBellPanel();
+          if (state.soundEnabled) RIS.playNotificationChime();
+        }
+      });
+
+      els.alertBellPanel?.addEventListener('click', async (e) => {
+        const btn = e.target.closest('button[data-alert-open]');
+        if (!btn) return;
+        const sid = btn.dataset.alertOpen;
+        state.alerts.forEach((a) => { if (String(a.study_id) === String(sid)) a.read = true; });
+        state.unreadAlerts = state.alerts.filter((a) => !a.read).length;
+        updateAlertBellBadge();
+        renderAlertBellPanel();
+        els.alertBellPanel.classList.add('hidden');
+        if (sid) { await loadStudies(true); selectStudy(sid); }
+      });
+
+      function initRealtimeSync() {
+        RIS.subscribeRealtime({
+          onStudyCreated: async (data) => {
+            await loadStudies(true);
+            if (data && data.study_id) {
+              pushAlert({
+                study_id: data.study_id,
+                title: `حالة جديدة: ${data.full_name || 'مريض'}`,
+                body: `${data.modality || ''} · ${data.study_name || ''} · رقم ${data.accession_number || ''}`,
+                toast: `حالة جديدة من الريسبشن: ${data.full_name || 'مريض'} (${data.study_name || data.modality || ''})`,
+                type: 'info'
+              });
+            }
+          },
+          onStudyUpdated: async (data) => {
+            await loadStudies(true);
+            if (data && data.study_id && ['pending', 'in_progress'].includes(data.status)
+              && String(data.study_id) !== String(state.selectedStudyId)) {
+              pushAlert({
+                study_id: data.study_id,
+                title: `تحديث حالة: ${data.full_name || 'مريض'}`,
+                body: `${data.modality || ''} · ${data.study_name || ''} · الحالة: ${data.status === 'pending' ? 'قيد الانتظار' : 'قيد الفحص'}`,
+                toast: `تم تحويل حالة ${data.full_name || 'المريض'} إلى ${data.status === 'pending' ? 'قيد الانتظار' : 'قيد الفحص'}`,
+                type: 'warning'
+              });
+            }
+          },
+          onStudyDeleted: async (data) => {
+            if (data && String(data.study_id) === String(state.selectedStudyId)) {
+              state.selectedStudyId = null;
+              state.selectedStudyImages = [];
+              state.patientPriorStudies = [];
+              els.selectedStudyHeader.classList.add('hidden');
+              els.hdrTechNotesWrap.classList.add('hidden');
+              els.docPriorHistoryAlertBar.classList.add('hidden');
+              els.noStudySelectedState.classList.remove('hidden');
+              setActiveSideTab('images');
+              state.signatureInserted = false;
+              renderPaperSignature();
+              renderDocStudyDocuments([]);
+              els.insertSignatureBtn.disabled = true;
+              els.saveDraftBtn.disabled = true;
+              els.printReportBtn.disabled = true;
+              els.previewReportPagesBtn.disabled = true;
+              els.retryApprovedPdfBtn.classList.add('hidden');
+              els.downloadCasePdfBtn.disabled = true;
+              els.approveReportBtn.disabled = true;
+            }
+            await loadStudies(true);
+          },
+          onImagesUpdated: async (data) => {
+            await loadStudies(true);
+            if (data && String(data.study_id) === String(state.selectedStudyId)) {
+              await loadSelectedStudyImages(data.study_id, true);
+            }
+            if (data && data.action === 'upload' && data.full_name) {
+              RIS.showToast(`تم رفع صور جديدة لحالة ${data.full_name} (${data.image_count} صورة)`, 'info', 3500);
+            }
+          },
+          onSentToDoctor: async (data) => {
+            await loadStudies(true);
+            const myId = state.currentUser ? Number(state.currentUser.id) : null;
+            const isForMe = !data.assigned_doctor_id
+              || (myId && Number(data.assigned_doctor_id) === myId)
+              || (state.currentUser && state.currentUser.role === 'admin');
+            if (isForMe && data && data.study_id) {
+              showReviewAlertBanner(data, 'sent');
+              pushAlert({
+                study_id: data.study_id,
+                title: `حالة جديدة مرسلة لك: ${data.full_name || 'مريض'}`,
+                body: `${data.modality || ''} · ${data.study_name || ''} · رقم ${data.accession_number || ''}`,
+                toast: `حالة جديدة من الريسبشن: ${data.full_name || 'مريض'} (${data.study_name || ''}) في أعلى القائمة`,
+                type: 'info'
+              });
+            }
+          },
+          onReadyForReview: async (data) => {
+            await loadStudies(true);
+            if (data && data.study_id) {
+              showReviewAlertBanner(data, 'ready');
+              pushAlert({
+                study_id: data.study_id,
+                title: `صور جاهزة للتقرير: ${data.full_name || 'مريض'}`,
+                body: `${data.modality || ''} · ${data.study_name || ''} · ${data.image_count || 0} صور`,
+                toast: `تنبيه مراجعة: صور ${data.full_name || 'المريض'} جاهزة للتقرير في أعلى القائمة`,
+                type: 'warning'
+              });
+            }
+          },
+          onReportCompleted: async () => {
+            await loadStudies(true);
+          },
+          onSettingsUpdated: (freshSettings) => {
+            applyDoctorStationery(freshSettings);
+            renderWorklist();
+          }
+        });
+      }
+
+      async function bootDoctorPage() {
+        const user = await RIS.initAuthGuard({ allowedRoles: ['doctor', 'admin'] });
+        if (!user) return;
+        state.currentUser = user;
+
+        // Pre-fill doctor signature with signed-in doctor's name if not customized yet
+        if (user.role === 'doctor' && els.doctorSignatureInput && !localStorage.getItem('ris_doctor_name')) {
+          els.doctorSignatureInput.value = user.full_name;
+        }
+        renderPaperSignature();
+
+        setInterval(() => {
+          if (!document.hidden) loadStudies(true);
+        }, 15000);
+        loadStudies();
+        loadTemplates();
+        initRealtimeSync();
+      }
+
+      bootDoctorPage();
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,404 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawn, spawnSync } = require('node:child_process');
+const vm = require('node:vm');
+const root = path.resolve(__dirname, '..');
+
+test('all JavaScript and inline scripts parse and have no conflict markers', () => {
+  const conflictMarker = /^(?:<{7} |={7}\s*$|>{7} )/m;
+  for (const file of ['server.js', 'database.js', 'whatsapp-outbox.js', 'public/common.js']) {
+    assert.doesNotMatch(fs.readFileSync(path.join(root, file), 'utf8'), conflictMarker, file);
+    const result = spawnSync(process.execPath, ['--check', file], { cwd: root });
+    assert.equal(result.status, 0, String(result.stderr));
+  }
+  for (const file of ['public/index.html', 'public/admin.html', 'public/doctor.html', 'public/login.html']) {
+    const html = fs.readFileSync(path.join(root, file), 'utf8');
+    assert.doesNotMatch(html, conflictMarker, file);
+    for (const match of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)) {
+      if (!/\bsrc\s*=/.test(match[1])) new vm.Script(match[2], { filename: file });
+    }
+  }
+});
+
+test('API, permissions, audit, approvals, expenses and realtime', { timeout: 60000 }, async () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-audit-'));
+  const port = 32000 + Math.floor(Math.random() * 20000);
+  const env = { ...process.env, PORT: String(port), RIS_DB_PATH: path.join(temp, 'db.sqlite'), RIS_UPLOADS_DIR: path.join(temp, 'uploads'), DEFAULT_ADMIN_PASSWORD: 'testadmin', DEFAULT_RECEPTION_PASSWORD: 'testrec' };
+  const child = spawn(process.execPath, ['server.js'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const childClosed = new Promise(resolve => child.once('close', resolve));
+  let output = ''; child.stdout.on('data', b => output += b); child.stderr.on('data', b => output += b);
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    let ready = false;
+    for (let i = 0; i < 100 && !ready; i++) {
+      if (child.exitCode !== null) throw new Error(output);
+      try { ready = (await fetch(base + '/api/settings')).ok; } catch {}
+      if (!ready) await new Promise(r => setTimeout(r, 100));
+    }
+    assert.ok(ready, output);
+    async function call(url, { cookie, method = 'GET', body, expected = 200 } = {}) {
+      const res = await fetch(base + url, {method, headers: {'content-type':'application/json', ...(cookie ? {cookie} : {})}, ...(body ? {body:JSON.stringify(body)} : {})});
+      const data = await res.json();
+      assert.equal(res.status, expected, `${method} ${url}: ${JSON.stringify(data)}\n${output}`);
+      return {data, cookie: res.headers.get('set-cookie')?.split(';')[0]};
+    }
+    const admin = (await call('/api/login', {method:'POST', body:{username:'admin',password:'testadmin'}})).cookie;
+    const freshUsers = (await call('/api/users', {cookie:admin})).data;
+    assert.deepEqual(freshUsers.map(u => u.username), ['admin']);
+    const freshSettings = (await call('/api/settings')).data;
+    for (const field of ['center_name_ar', 'center_name_en', 'tagline', 'address', 'phones', 'logo_path', 'default_doctor_name', 'default_doctor_title', 'receipt_footer_note']) assert.equal(freshSettings[field], '', field);
+    const sqlite3 = require('sqlite3');
+    const raw = new sqlite3.Database(env.RIS_DB_PATH, sqlite3.OPEN_READONLY);
+    try {
+      for (const table of ['patients', 'studies', 'daily_expenses', 'expenses', 'referring_doctor_contacts', 'exam_presets', 'report_templates']) {
+        const row = await new Promise((resolve, reject) => raw.get(`SELECT COUNT(*) AS count FROM ${table}`, (err, value) => err ? reject(err) : resolve(value)));
+        assert.equal(row.count, 0, table);
+      }
+    } finally { await new Promise(resolve => raw.close(resolve)); }
+    await call('/api/users', {cookie:admin, method:'POST', expected:201, body:{username:'reception',full_name:'موظف الاستقبال',role:'reception',password:'testrec'}});
+    await call('/api/users', {cookie:admin, method:'POST', expected:201, body:{username:'doctor',full_name:'طبيب',role:'doctor',password:'testdoctor'}});
+    const rec = (await call('/api/login', {method:'POST', body:{username:'reception',password:'testrec'}})).cookie;
+    const doctor = (await call('/api/login', {method:'POST', body:{username:'doctor',password:'testdoctor'}})).cookie;
+    await call('/api/admin/manager-pin', {cookie:admin, method:'PUT', body:{manager_pin:'8391'}});
+    const settings = (await call('/api/settings')).data;
+    assert.equal(settings.manager_pin, undefined); assert.equal(settings.manager_pin_set, true);
+    const ac = new AbortController();
+    const stream = await fetch(base + '/api/events', {headers:{cookie: rec}, signal: ac.signal});
+    assert.equal(stream.status, 200);
+    const reader = stream.body.getReader();
+    const expense = (await call('/api/daily-expenses', {cookie:rec, method:'POST', expected:201, body:{amount:35,category:'صيانة',description:'test'}})).data.expense;
+    let frames = ''; while (!frames.includes('expense:created')) { const {value,done} = await reader.read(); assert.ok(!done); frames += Buffer.from(value).toString(); }
+    ac.abort();
+    assert.equal((await call('/api/daily-expenses', {cookie:rec})).data.total, 35);
+    assert.equal((await call('/api/stats', {cookie:rec})).data.net_cash, -35);
+    await call('/api/daily-expenses/'+expense.id, {cookie:rec, method:'DELETE', body:{}, expected:403});
+    await call('/api/daily-expenses/'+expense.id, {cookie:rec, method:'DELETE', body:{manager_pin:'8391'}});
+    assert.equal((await call('/api/daily-expenses', {cookie:rec})).data.total, 0);
+    const study = (await call('/api/studies', {cookie:rec, method:'POST', expected:201, body:{full_name:'مريض اختبار',modality:'CT',study_name:'CT',price:100,paid_amount:50}})).data;
+    assert.ok(study.id);
+    for (const asset of ['/tailwind.css', '/fonts.css', '/vendor/fonts/cairo/index.css',
+      '/vendor/html2canvas.js', '/vendor/jspdf.js', '/vendor/pdfjs/pdf.worker.min.mjs']) {
+      const assetResponse = await fetch(base + asset);
+      assert.equal(assetResponse.status, 200, asset);
+      await assetResponse.body.cancel();
+    }
+
+    const attachment = Buffer.from('%PDF-1.7\n');
+    const studyFiles = new FormData();
+    studyFiles.set('images', new Blob([attachment], {type:'application/pdf'}), 'report.pdf');
+    const sentFiles = await fetch(base + `/api/studies/${study.id}/images`, {method:'POST', headers:{cookie:rec}, body:studyFiles});
+    assert.equal(sentFiles.status, 201);
+    const {documents} = await sentFiles.json();
+    const rawPdf = await fetch(base + `/api/studies/${study.id}/document-content?file=${encodeURIComponent(documents[0].filename)}`, {headers:{cookie:rec}});
+    assert.equal(rawPdf.headers.get('content-type'), 'application/octet-stream');
+    assert.deepEqual(Buffer.from(await rawPdf.arrayBuffer()), attachment);
+
+    const draftBody = new FormData();
+    draftBody.set('phone', '201012345678');
+    draftBody.set('message', 'رسالة اختبار مؤجلة');
+    draftBody.set('study_ids', JSON.stringify([study.id]));
+    draftBody.set('pdf', new Blob([attachment], {type:'application/pdf'}), 'تقرير.pdf');
+    const outbox = '/api/whatsapp-outbox';
+    const queued = await fetch(base + outbox, {method:'POST', headers:{cookie:rec}, body:draftBody});
+    assert.equal(queued.status, 201, output);
+    const {id: draftId} = await queued.json();
+    assert.equal((await call(outbox, {cookie:rec})).data.drafts[0].pdf_name, 'تقرير.pdf');
+    assert.deepEqual((await call(outbox, {cookie:doctor})).data.drafts, []);
+    await call(`${outbox}/${draftId}/attachment`, {cookie:doctor, expected:404});
+    await call(`${outbox}/${draftId}/sent`, {cookie:doctor, method:'POST', expected:404});
+    const localPdf = await fetch(base + `${outbox}/${draftId}/attachment`, {headers:{cookie:rec}});
+    assert.equal(localPdf.status, 200);
+    assert.deepEqual(Buffer.from(await localPdf.arrayBuffer()), attachment);
+    assert.equal((await call(`/api/studies/${study.id}`, {cookie:rec})).data.whatsapp_sent_at, null);
+    await call(`${outbox}/${draftId}/sent`, {cookie:rec, method:'POST'});
+    assert.ok((await call(`/api/studies/${study.id}`, {cookie:rec})).data.whatsapp_sent_at);
+    assert.deepEqual((await call(outbox, {cookie:rec})).data.drafts, []);
+    assert.deepEqual(fs.readdirSync(path.join(env.RIS_UPLOADS_DIR, 'whatsapp-outbox')), []);
+    // Execute the real reception scripts against the isolated API, not just parse them.
+    const { JSDOM } = require('jsdom');
+    const html = fs.readFileSync(path.join(root, 'public/index.html'), 'utf8');
+    const dom = new JSDOM(html, {url:base + '/', runScripts:'outside-only', pretendToBeVisual:true});
+    const w = dom.window, errors = [];
+    w.addEventListener('error', event => errors.push(event.error || event.message));
+    w.fetch = (url, options = {}) => fetch(new URL(url, base), {...options, headers:{...options.headers, cookie:rec}});
+    w.EventSource = class { addEventListener() {} close() {} };
+    w.eval(fs.readFileSync(path.join(root, 'public/common.js'), 'utf8'));
+    for (const match of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)) {
+      if (!/\bsrc\s*=/.test(match[1])) w.eval(match[2]);
+    }
+    async function waitFor(fn) {
+      for (let i=0; i<100; i++) { if (fn()) return; await new Promise(r => setTimeout(r, 30)); }
+      throw Error('Timed out waiting for UI: ' + errors.map(String).join('; '));
+    }
+    try {
+      await waitFor(() => w.document.querySelector(`[data-action="request-change"][data-id="${study.id}"]`));
+      let printed = false, whatsapp = false;
+      w.RIS.previewThermalReceipt = () => { printed = true; };
+      w.RIS.openSelectiveWhatsAppModal = () => { whatsapp = true; };
+      w.document.querySelector(`[data-action="receipt"][data-id="${study.id}"]`).click();
+      w.document.querySelector(`[data-action="whatsapp"][data-id="${study.id}"]`).click();
+      assert.ok(printed && whatsapp);
+      w.document.querySelector(`[data-action="folder"][data-id="${study.id}"]`).click();
+      await waitFor(() => !w.document.getElementById('studyFolderModal').classList.contains('hidden'));
+      w.document.getElementById('closeFolderModalBtn').click();
+      w.document.getElementById('openExpenseModalBtn').click();
+      assert.equal(w.document.getElementById('expenseModal').classList.contains('hidden'), false);
+      w.document.getElementById('expense_amount').value = '12';
+      w.document.getElementById('expenseForm').dispatchEvent(new w.Event('submit',{bubbles:true,cancelable:true}));
+      await waitFor(() => w.document.getElementById('expenseModal').classList.contains('hidden'));
+      await waitFor(() => w.document.getElementById('expenseModalTotal').textContent.includes('12'));
+      const uiExpense = (await call('/api/daily-expenses', {cookie:rec})).data.expenses[0];
+      await call(`/api/daily-expenses/${uiExpense.id}`,{cookie:admin,method:'DELETE',body:{}});
+      w.document.querySelector(`[data-action="request-change"][data-id="${study.id}"]`).click();
+      assert.equal(w.document.getElementById('requestChangeModal').classList.contains('hidden'), false);
+      assert.equal(w.document.getElementById('rcManagerPinRow').classList.contains('hidden'), false);
+      const approvalMode = w.document.querySelector('input[name="rc_mode"][value="approval"]');
+      approvalMode.click();
+      assert.equal(w.document.getElementById('rcManagerPinRow').classList.contains('hidden'), true);
+      w.document.getElementById('closeRequestChangeModalBtn').click();
+      assert.equal(w.document.getElementById('requestChangeModal').classList.contains('hidden'), true);
+      assert.deepEqual(errors, []);
+    } finally { dom.window.close(); }
+    // Smoke-test startup of the other two pages with their real role sessions.
+    for (const [file, cookie] of [['admin.html', admin], ['doctor.html', doctor]]) {
+      const markup = fs.readFileSync(path.join(root, 'public', file), 'utf8');
+      const page = new JSDOM(markup, {url:base + '/' + file, runScripts:'outside-only', pretendToBeVisual:true});
+      const win = page.window, pageErrors = [];
+      win.addEventListener('error', e => pageErrors.push(e.error || e.message));
+      win.fetch = (url, options = {}) => fetch(new URL(url, base), {...options, headers:{...options.headers, cookie}});
+      win.EventSource = class { addEventListener() {} close() {} };
+      try {
+        win.eval(fs.readFileSync(path.join(root, 'public/common.js'), 'utf8'));
+        for (const match of markup.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)) {
+          if (!/\bsrc\s*=/.test(match[1])) win.eval(match[2]);
+        }
+        await new Promise(r => setTimeout(r, 300));
+        assert.deepEqual(pageErrors, [], file + ': ' + pageErrors.map(String).join('; '));
+      } finally { win.close(); }
+    }
+    await call(`/api/studies/${study.id}/edit-details`, {cookie:rec, method:'PUT', expected:403, body:{study_name:'x'}});
+    await call(`/api/studies/${study.id}/edit-details`, {cookie:rec, method:'PUT', body:{manager_pin:'8391',reason:'test',study_name:'instant edit'}});
+    await call(`/api/studies/${study.id}/reschedule`, {cookie:rec, method:'POST', body:{manager_pin:'8391',reason:'test',scheduled_date:'2027-01-30'}});
+    const makeRequest = async body => (await call(`/api/studies/${study.id}/request-change`, {cookie:rec,method:'POST',expected:201,body})).data.request;
+    await call(`/api/studies/${study.id}/request-change`, {cookie:rec, method:'POST', expected:400, body:{request_type:'reschedule',reason:'test',scheduled_date:''}});
+    const edit = await makeRequest({request_type:'edit',reason:'test',study_name:'CT revised'});
+    const decisions = await Promise.all([1, 2].map(() => fetch(base + `/api/admin/approvals/${edit.id}/approve`, {
+      method:'POST', headers:{cookie:admin, 'content-type':'application/json'}
+    })));
+    assert.deepEqual(decisions.map(r => r.status).sort(), [200, 409]);
+    await call(`/api/admin/approvals/${edit.id}/approve`, {cookie:admin,method:'POST',expected:409});
+    const schedule = await makeRequest({request_type:'reschedule',reason:'test',scheduled_date:'2027-02-01'});
+    await call(`/api/admin/approvals/${schedule.id}/reject`, {cookie:admin,method:'POST'});
+    const cancel = await makeRequest({request_type:'cancel',reason:'test',refund_amount:20});
+    await call(`/api/admin/approvals/${cancel.id}/approve`, {cookie:admin,method:'POST'});
+    const stats = (await call('/api/stats', {cookie:rec})).data;
+    assert.equal(stats.refunds, 20); assert.equal(stats.net_cash, 30);
+    await call('/api/studies', {cookie:rec,method:'POST',expected:201,body:{full_name:'تحويل',modality:'CT',study_name:'CT',price:70,paid_amount:70,payment_method:'InstaPay'}});
+    const mixed = (await call('/api/stats', {cookie:rec})).data;
+    assert.equal(mixed.total_collection, 100); assert.equal(mixed.cash_collection, 30); assert.equal(mixed.net_cash, 30);
+    assert.ok((await call('/api/admin/audit-logs', {cookie:admin})).data.logs.length >= 5);
+    await call(`/api/studies/${study.id}`, {cookie:admin,method:'DELETE',expected:409,body:{}});
+    const free = (await call('/api/studies', {cookie:rec,method:'POST',expected:201,body:{full_name:'مريض مجاني',modality:'CT',study_name:'CT',price:0,paid_amount:0}})).data;
+    await call(`/api/studies/${free.id}`, {cookie:rec,method:'DELETE',expected:403,body:{}});
+    await call(`/api/studies/${free.id}`, {cookie:rec,method:'DELETE',body:{manager_pin:'8391'}});
+    const logs = (await call('/api/admin/audit-logs',{cookie:admin})).data.logs;
+    assert.ok(logs.some(l => l.action_type === 'delete' && JSON.parse(l.old_values).study_id === free.id));
+
+    const patients = await Promise.all(Array.from({length: 4}, (_, index) =>
+      call('/api/patients', {cookie:rec, method:'POST', expected:201, body:{full_name:`Concurrent patient ${index}`}})
+    ));
+    assert.equal(new Set(patients.map(({data}) => data.patient_code)).size, patients.length);
+
+    const studies = await Promise.all(Array.from({length: 4}, (_, index) =>
+      call('/api/studies', {cookie:rec, method:'POST', expected:201, body:{
+        full_name:`Concurrent study patient ${index}`, modality:'CT', study_name:'CT', price:25, paid_amount:10
+      }})
+    ));
+    assert.equal(new Set(studies.map(({data}) => data.accession_number)).size, studies.length);
+    assert.equal(new Set(studies.map(({data}) => data.patient_code)).size, studies.length);
+
+    const backup = await fetch(base + '/api/backup', {headers:{cookie:admin}});
+    assert.equal(backup.status, 200);
+    assert.equal(backup.headers.get('cache-control'), 'no-store');
+    const snapshot = Buffer.from(await backup.arrayBuffer());
+    assert.equal(snapshot.subarray(0, 16).toString(), 'SQLite format 3\0');
+
+    const fullBackup = await fetch(base + '/api/backup/full', {headers:{cookie:admin}});
+    assert.equal(fullBackup.status, 200);
+    const zip = Buffer.from(await fullBackup.arrayBuffer());
+    assert.equal(zip.readUInt32LE(0), 0x04034b50);
+    assert.ok(zip.includes('radiology.db') && zip.includes('backup-manifest.json'));
+
+    const invalidPath = path.join(temp, 'incompatible.sqlite');
+    const invalid = new sqlite3.Database(invalidPath);
+    try {
+      await new Promise((resolve, reject) => invalid.run('CREATE TABLE users (id INTEGER PRIMARY KEY)',
+        error => error ? reject(error) : resolve()));
+    } finally {
+      await new Promise((resolve, reject) => invalid.close(error => error ? reject(error) : resolve()));
+    }
+    async function restore(body, expected) {
+      const response = await fetch(base + '/api/restore', {
+        method:'POST', headers:{cookie:admin, 'content-type':'application/octet-stream'}, body
+      });
+      assert.equal(response.status, expected, await response.text());
+    }
+
+    await restore(fs.readFileSync(invalidPath), 400);
+    const lastStudyId = studies.at(-1).data.id;
+    assert.equal((await call(`/api/studies/${lastStudyId}`, {cookie:admin})).data.id, lastStudyId);
+
+    const laterPatient = (await call('/api/patients', {
+      cookie:rec, method:'POST', expected:201, body:{full_name:'Created after the snapshot'}
+    })).data;
+    await restore(snapshot, 200);
+    assert.equal((await call(`/api/studies/${lastStudyId}`, {cookie:admin})).data.id, lastStudyId);
+    await call(`/api/patients/${laterPatient.id}`, {cookie:admin, expected:404});
+    assert.ok(fs.existsSync(`${env.RIS_DB_PATH}.pre-restore.bak`));
+    assert.deepEqual(fs.readdirSync(temp).filter(name => name.startsWith('.restore-')), []);
+
+    const reportUrl = `/api/studies/${lastStudyId}/report`;
+    const report = await call(reportUrl, {cookie:doctor, method:'PUT', body:{report_text:'<p>Approved version</p>', status:'completed'}});
+    assert.ok(report.data.approved_pdf_revision);
+    assert.equal(report.data.approved_pdf_url, null);
+    const approvedUrl = study => `/api/studies/${study.id}/approved-pdf?v=${study.approved_pdf_revision}`;
+    const firstPdfUrl = approvedUrl(report.data);
+    await call(firstPdfUrl, {cookie:rec, expected:404});
+    async function publish(url, cookie) {
+      return fetch(base + url, {
+        method:'PUT', headers:{cookie, 'content-type':'application/pdf'}, body:attachment
+      });
+    }
+    assert.equal((await publish(firstPdfUrl, rec)).status, 403);
+    assert.equal((await publish(firstPdfUrl, doctor)).status, 200);
+    assert.equal((await publish(firstPdfUrl, doctor)).status, 200);
+    const readyStudy = (await call(`/api/studies/${lastStudyId}`, {cookie:rec})).data;
+    assert.equal(readyStudy.approved_pdf_url, firstPdfUrl);
+    assert.equal(readyStudy.document_count, 0);
+    const approvedPdf = await fetch(base + firstPdfUrl, {headers:{cookie:rec}});
+    assert.equal(approvedPdf.status, 200);
+    assert.deepEqual(Buffer.from(await approvedPdf.arrayBuffer()), attachment);
+
+    const newerReport = await call(reportUrl, {cookie:doctor, method:'PUT', body:{report_text:'<p>Reapproved version</p>', status:'completed'}});
+    assert.notEqual(newerReport.data.approved_pdf_revision, report.data.approved_pdf_revision);
+    await call(firstPdfUrl, {cookie:rec, expected:404});
+    assert.equal((await publish(firstPdfUrl, doctor)).status, 409);
+    assert.equal((await publish(approvedUrl(newerReport.data), doctor)).status, 200);
+  } finally {
+    child.kill('SIGTERM');
+    await childClosed;
+    fs.rmSync(temp, {recursive:true,force:true,maxRetries:5});
+  }
+});
+
+test('old status constraints migrate idempotently without breaking dependent foreign keys', {timeout: 30000}, () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-migration-'));
+  const env = {...process.env, RIS_DB_PATH:path.join(temp, 'old.sqlite')};
+  const script = `
+    const db = require('./database');
+    (async () => {
+      await db.initDatabase();
+      if (process.argv[1] === 'prepare') {
+        await db.run("INSERT INTO patients (patient_code,full_name) VALUES ('legacy-patient','Legacy')");
+        await db.run("INSERT INTO studies (accession_number,patient_id,modality,study_name,price,paid_amount,remaining_amount,signed_by_name,refund_amount) VALUES ('legacy-study',1,'CT','Legacy',10,0,10,'kept',3)");
+        await db.run("INSERT INTO approval_requests(study_id,request_type) VALUES (1,'edit')");
+        await db.run("INSERT INTO study_audit_logs(study_id,action_type) VALUES (1,'edit')");
+        // Model the older NOT NULL / CASCADE audit schema too.
+        await db.run('PRAGMA foreign_keys = OFF');
+        await db.run('ALTER TABLE study_audit_logs RENAME TO audit_before');
+        await db.run(\`CREATE TABLE study_audit_logs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, study_id INTEGER NOT NULL REFERENCES studies(id) ON DELETE CASCADE,
+          action_type TEXT NOT NULL, old_values TEXT DEFAULT '{}', new_values TEXT DEFAULT '{}', reason TEXT DEFAULT '',
+          changed_by INTEGER, approved_by INTEGER, created_at DATETIME DEFAULT CURRENT_TIMESTAMP)\`);
+        await db.run('INSERT INTO study_audit_logs SELECT * FROM audit_before');
+        await db.run('DROP TABLE audit_before');
+        await db.run('PRAGMA foreign_keys = ON');
+        await db.run('PRAGMA writable_schema = ON');
+        await db.run("UPDATE sqlite_master SET sql = replace(sql, char(39)||'ready_for_review'||char(39)||', ', '') WHERE type='table' AND name='studies'");
+        await db.run('PRAGMA writable_schema = OFF');
+      } else {
+        const row = await db.get('SELECT signed_by_name,refund_amount FROM studies WHERE id=1');
+        if (row.signed_by_name !== 'kept' || row.refund_amount !== 3) throw Error('lost legacy data');
+        const invalid = await db.all('PRAGMA foreign_key_check');
+        if (invalid.length) throw Error(JSON.stringify(invalid));
+        const auditFk = await db.all('PRAGMA foreign_key_list(study_audit_logs)');
+        if (!auditFk.some(f => f.table === 'studies' && f.on_delete === 'SET NULL')) throw Error('audit FK not migrated');
+        if (!(await db.get('SELECT id FROM study_audit_logs WHERE study_id = 1'))) throw Error('audit data lost');
+        const fks = await db.all('PRAGMA foreign_key_list(approval_requests)');
+        if (!fks.some(f => f.table === 'studies')) throw Error('approval FK not migrated');
+        await db.run("UPDATE studies SET status='ready_for_review' WHERE id=1");
+      }
+      await db.closeConnection();
+    })().catch(e => { console.error(e); process.exitCode=1 });
+  `;
+  try {
+    for (const step of ['prepare', 'verify', 'verify']) {
+      const result = spawnSync(process.execPath, ['-e', script, step], {cwd:root,env,encoding:'utf8'});
+      assert.equal(result.status, 0, `${step}: ${result.stdout}\n${result.stderr}`);
+    }
+  } finally { fs.rmSync(temp,{recursive:true,force:true}); }
+});
+
+test('very old flat studies database migrates on first and subsequent startup', {timeout: 30000}, () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-flat-'));
+  const env = {...process.env, RIS_DB_PATH:path.join(temp, 'old.sqlite')};
+  const script = `
+    const db = require('./database');
+    (async () => {
+      if (process.argv[1] === 'prepare') {
+        await db.openConnection();
+        await db.run("CREATE TABLE studies (id INTEGER PRIMARY KEY, patient_name TEXT, patient_age INTEGER, patient_gender TEXT, phone TEXT, modality TEXT, study_name TEXT, price REAL, status TEXT, report_text TEXT, created_at TEXT)");
+        await db.run("INSERT INTO studies VALUES (1,'Legacy',30,'ذكر','', 'CT','Legacy CT',50,'waiting','','2024-01-01')");
+        await db.closeConnection();
+      }
+      await db.initDatabase();
+      const rows = await db.all('SELECT s.study_name, p.full_name FROM studies s JOIN patients p ON p.id = s.patient_id');
+      if (rows.length !== 1 || rows[0].full_name !== 'Legacy' || rows[0].study_name !== 'Legacy CT') throw Error('legacy data lost');
+      if ((await db.all('PRAGMA foreign_key_check')).length) throw Error('foreign keys invalid');
+      await db.closeConnection();
+    })().catch(e => { console.error(e); process.exitCode = 1 });
+  `;
+  try {
+    for (const step of ['prepare', 'verify']) {
+      const result = spawnSync(process.execPath, ['-e', script, step], {cwd:root, env, encoding:'utf8'});
+      assert.equal(result.status, 0, `${step}: ${result.stdout}\n${result.stderr}`);
+    }
+  } finally { fs.rmSync(temp, {recursive:true,force:true}); }
+});
+
+test('restart preserves existing data and never repopulates deleted presets or users', {timeout:30000}, () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-restart-'));
+  const env = {...process.env, RIS_DB_PATH:path.join(temp, 'db.sqlite'), DEFAULT_ADMIN_PASSWORD:'testadmin'};
+  const script = `
+    const db = require('./database');
+    (async () => {
+      await db.initDatabase();
+      if (process.argv[1] === 'prepare') {
+        await db.run("UPDATE center_settings SET center_name_ar = 'مركز قائم' WHERE id = 1");
+        await db.run("INSERT INTO patients(patient_code, full_name) VALUES ('1001', 'مريض قائم')");
+        await db.run("INSERT INTO daily_expenses(amount, category, expense_date) VALUES (20, 'صيانة', '2025-01-01')");
+        await db.run("INSERT INTO referring_doctor_contacts(doctor_name) VALUES ('طبيب قائم')");
+        await db.run("INSERT INTO users(username, password_hash, full_name, role) VALUES ('existingdoc', 'hash', 'طبيب قائم', 'doctor')");
+      } else {
+        for (const table of ['patients','daily_expenses','referring_doctor_contacts']) {
+          if ((await db.get('SELECT COUNT(*) AS n FROM ' + table)).n !== 1) throw Error('lost ' + table);
+        }
+        if ((await db.get('SELECT COUNT(*) AS n FROM users')).n !== 2) throw Error('unexpected users');
+        for (const table of ['studies','exam_presets','report_templates']) {
+          if ((await db.get('SELECT COUNT(*) AS n FROM ' + table)).n !== 0) throw Error('reseeded ' + table);
+        }
+        if ((await db.getCenterSettings()).center_name_ar !== 'مركز قائم') throw Error('settings overwritten');
+      }
+      await db.closeConnection();
+    })().catch(e => {console.error(e); process.exitCode=1});
+  `;
+  try {
+    for (const step of ['prepare','verify','verify']) {
+      const result = spawnSync(process.execPath, ['-e', script, step], {cwd:root,env,encoding:'utf8'});
+      assert.equal(result.status,0,`${step}: ${result.stdout}\n${result.stderr}`);
+    }
+  } finally { fs.rmSync(temp,{recursive:true,force:true}); }
+});

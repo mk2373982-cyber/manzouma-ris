@@ -1,0 +1,4935 @@
+const express = require('express');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const crypto = require('crypto');
+const multer = require('multer');
+const archiver = require('archiver');
+const sharp = require('sharp');
+const QRCode = require('qrcode');
+const sqlite3 = require('sqlite3').verbose();
+const db = require('./database');
+const registerWhatsAppOutbox = require('./whatsapp-outbox');
+
+const app = express();
+app.set('trust proxy', 1);
+const PORT = parseInt(process.env.PORT, 10) || 3000;
+
+const UPLOADS_DIR = path.resolve(process.env.RIS_UPLOADS_DIR || path.join(__dirname, 'uploads'));
+const PUBLIC_DIR = path.resolve(__dirname, 'public');
+const BRANDING_DIR = path.resolve(PUBLIC_DIR, 'uploads', 'branding');
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+fs.mkdirSync(BRANDING_DIR, { recursive: true });
+
+const ALLOWED_ROLES = ['admin', 'reception', 'doctor'];
+const ALLOWED_FACILITY_TYPES = ['radiology', 'clinic', 'lab'];
+const ALLOWED_MODALITIES = ['X-Ray', 'CT', 'MRI', 'US'];
+const ALLOWED_PAYMENT_METHODS = ['Cash', 'InstaPay', 'Vodafone Cash', 'Insurance'];
+const ALLOWED_STATUSES = ['waiting', 'in_progress', 'in_review', 'ready_for_review', 'completed', 'cancelled', 'rescheduled'];
+const ALLOWED_EXPENSE_CATEGORIES = ['مستلزمات طبية', 'أفلام وورق', 'ضيافة وبوفيه', 'صيانة', 'نثريات أخرى'];
+const ALLOWED_RECEIPT_PAPER_SIZES = ['a4_split', 'a5_half', 'thermal_80mm', 'thermal_58mm'];
+const ALLOWED_REPORT_PAPER_SIZES = ['A4', 'A5'];
+const ALLOWED_PRINT_MODES = ['digital_letterhead', 'preprinted_paper'];
+const ALLOWED_IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp']);
+const ALLOWED_IMAGE_MIMES = new Set([
+  'image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif', 'image/bmp'
+]);
+// Study attachments may also be PDF documents (external reports, referrals, scanned CDs...)
+const ALLOWED_DOCUMENT_EXTS = new Set(['.pdf']);
+const ALLOWED_DOCUMENT_MIMES = new Set(['application/pdf', 'application/x-pdf', 'application/octet-stream']);
+const ALLOWED_BRANDING_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp']);
+const ALLOWED_BRANDING_MIMES = new Set([
+  'image/jpeg', 'image/jpg', 'image/png', 'image/webp'
+]);
+const ALLOWED_HTML_TAGS = new Set([
+  'b', 'strong', 'i', 'em', 'u', 's', 'strike', 'del', 'sub', 'sup',
+  'h1', 'h2', 'h3', 'h4', 'p', 'br', 'ul', 'ol', 'li', 'div', 'span', 'font'
+]);
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 50 * 1024 * 1024 } // 50 MB max for DB restore
+});
+
+const uploadStudyImages = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 25 * 1024 * 1024, files: 30 },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    const mime = (file.mimetype || '').toLowerCase();
+    if (ALLOWED_IMAGE_EXTS.has(ext) && ALLOWED_IMAGE_MIMES.has(mime)) {
+      return cb(null, true);
+    }
+    if (ALLOWED_DOCUMENT_EXTS.has(ext) && ALLOWED_DOCUMENT_MIMES.has(mime)) {
+      return cb(null, true);
+    }
+    return cb(new Error('يُسمح برفع الصور (JPG, PNG, WEBP, GIF, BMP) أو ملفات PDF فقط.'));
+  }
+});
+
+function isPdfUpload(file) {
+  const ext = path.extname((file && file.originalname) || '').toLowerCase();
+  return ALLOWED_DOCUMENT_EXTS.has(ext);
+}
+
+// PDFs are stored byte-for-byte (no re-encoding) after a magic-number check.
+function savePdfDocument(file, targetDir) {
+  const buffer = file && file.buffer;
+  if (!buffer || buffer.length < 8 || buffer.subarray(0, 5).toString('latin1') !== '%PDF-') {
+    throw new Error('الملف المرفوع ليس ملف PDF صالحاً.');
+  }
+  const rawExt = path.extname(file.originalname || '').toLowerCase();
+  const rawStem = path.basename(file.originalname || 'document', rawExt)
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .replace(/_+/g, '_')
+    .slice(0, 50) || 'document';
+  const unique = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  const filename = `${unique}-${rawStem}.pdf`;
+  const destPath = path.resolve(targetDir, filename);
+  if (!destPath.startsWith(targetDir + path.sep)) {
+    throw new Error('مسار حفظ الملف غير آمن.');
+  }
+  fs.mkdirSync(targetDir, { recursive: true });
+  fs.writeFileSync(destPath, buffer, { flag: 'wx' });
+  return {
+    filename,
+    original_name: file.originalname || filename,
+    original_bytes: buffer.length,
+    compressed_bytes: buffer.length
+  };
+}
+
+async function saveCompressedWebpImage(file, targetDir) {
+  const rawExt = path.extname(file.originalname || '').toLowerCase();
+  const rawStem = path.basename(file.originalname || 'scan', rawExt)
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .replace(/_+/g, '_')
+    .slice(0, 40) || 'scan';
+  const unique = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  const filename = `${unique}-${rawStem}.webp`;
+  const destPath = path.resolve(targetDir, filename);
+  if (!destPath.startsWith(targetDir + path.sep)) {
+    throw new Error('مسار حفظ الصورة غير آمن.');
+  }
+
+  fs.mkdirSync(targetDir, { recursive: true });
+  const info = await sharp(file.buffer, { failOn: 'error', limitInputPixels: 100_000_000 })
+    .rotate()
+    .resize({ width: 2048, height: 2048, fit: 'inside', withoutEnlargement: true })
+    .webp({ quality: 88, effort: 4, smartSubsample: true })
+    .toFile(destPath);
+
+  return {
+    filename,
+    original_bytes: file.buffer ? file.buffer.length : 0,
+    compressed_bytes: info.size || 0
+  };
+}
+
+const brandingStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    try {
+      fs.mkdirSync(BRANDING_DIR, { recursive: true });
+      cb(null, BRANDING_DIR);
+    } catch (err) {
+      cb(err);
+    }
+  },
+  filename: (_req, file, cb) => {
+    const rawExt = path.extname(file.originalname || '').toLowerCase();
+    const safeExt = ALLOWED_BRANDING_EXTS.has(rawExt) ? rawExt : '.png';
+    const prefix = file.fieldname === 'letterhead' ? 'letterhead' : 'logo';
+    const unique = `${Date.now()}-${crypto.randomBytes(5).toString('hex')}`;
+    cb(null, `${prefix}-${unique}${safeExt}`);
+  }
+});
+
+const uploadBrandingAssets = multer({
+  storage: brandingStorage,
+  limits: { fileSize: 15 * 1024 * 1024, files: 2 },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    if (ALLOWED_BRANDING_EXTS.has(ext) && ALLOWED_BRANDING_MIMES.has((file.mimetype || '').toLowerCase())) {
+      return cb(null, true);
+    }
+    return cb(new Error('يُسمح فقط برفع صور اللوجو أو الفورمة بصيغة PNG أو JPG أو WEBP.'));
+  }
+});
+
+// ─── Real-Time Server-Sent Events (SSE) Bus ─────────────────────────────────
+
+const sseClients = new Set();
+
+function broadcastEvent(eventName, payload = {}) {
+  const frame = `event: ${eventName}\ndata: ${JSON.stringify({ ...payload, timestamp: Date.now() })}\n\n`;
+  for (const clientRes of sseClients) {
+    try {
+      clientRes.write(frame);
+    } catch (_err) {
+      sseClients.delete(clientRes);
+    }
+  }
+}
+
+setInterval(() => {
+  for (const clientRes of sseClients) {
+    try {
+      clientRes.write(': ping\n\n');
+    } catch (_err) {
+      sseClients.delete(clientRes);
+    }
+  }
+}, 20000);
+
+// ─── Authentication, HTTP-Only Sessions & RBAC Guards ──────────────────────
+
+const SESSION_COOKIE_NAME = 'ris_session';
+const SESSION_TTL_SECONDS = 12 * 60 * 60; // 12 hours
+const LOGIN_RATE_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
+const LOGIN_MAX_ATTEMPTS = 12;
+const loginAttemptsMap = new Map();
+
+function parseCookies(req) {
+  const header = req.headers.cookie;
+  const parsed = {};
+  if (!header || typeof header !== 'string') return parsed;
+  for (const part of header.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const val = part.slice(eqIdx + 1).trim();
+    if (!key) continue;
+    try {
+      parsed[key] = decodeURIComponent(val);
+    } catch (_) {
+      parsed[key] = val;
+    }
+  }
+  return parsed;
+}
+
+function isSecureRequest(req) {
+  if (req.secure) return true;
+  const fwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return fwdProto === 'https';
+}
+
+function setSessionCookie(req, res, rawToken, maxAgeSeconds = SESSION_TTL_SECONDS) {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
+    'Path=/',
+    `Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`,
+    'HttpOnly'
+  ];
+  if (isSecureRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req, res) {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'Max-Age=0',
+    'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+    'HttpOnly'
+  ];
+  if (isSecureRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function extractRawSessionToken(req) {
+  const cookies = parseCookies(req);
+  if (cookies[SESSION_COOKIE_NAME]) {
+    return cookies[SESSION_COOKIE_NAME];
+  }
+  const authHeader = String(req.headers.authorization || '');
+  if (authHeader.startsWith('Bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  return '';
+}
+
+function getHomeRouteForRole(role) {
+  if (role === 'admin') return '/admin.html';
+  if (role === 'doctor') return '/doctor.html';
+  return '/index.html';
+}
+
+async function resolveSessionUser(req) {
+  if (req._sessionResolved) return req.user || null;
+  req._sessionResolved = true;
+  const rawToken = extractRawSessionToken(req);
+  if (!rawToken || rawToken.length < 32) {
+    req.user = null;
+    return null;
+  }
+  const tokenHash = db.hashSessionToken(rawToken);
+  const row = await db.get(
+    `SELECT u.id, u.username, u.full_name, u.role, u.is_active, s.token_hash
+     FROM user_sessions s
+     INNER JOIN users u ON u.id = s.user_id
+     WHERE s.token_hash = ?
+       AND s.expires_at > datetime('now')
+       AND u.is_active = 1
+     LIMIT 1`,
+    [tokenHash]
+  );
+  if (!row) {
+    req.user = null;
+    return null;
+  }
+  req.sessionTokenHash = row.token_hash;
+  req.user = {
+    id: row.id,
+    username: row.username,
+    full_name: row.full_name,
+    role: row.role,
+    is_active: row.is_active
+  };
+  return req.user;
+}
+
+async function requireAuth(req, res, next) {
+  try {
+    const user = await resolveSessionUser(req);
+    if (!user) {
+      return res.status(401).json({ error: 'يرجى تسجيل الدخول للمتابعة.', code: 'UNAUTHENTICATED' });
+    }
+    return next();
+  } catch (err) {
+    console.error('requireAuth error:', err);
+    return res.status(500).json({ error: 'تعذر التحقق من جلسة المستخدم.' });
+  }
+}
+
+function requireRoles(...allowedRoles) {
+  return async (req, res, next) => {
+    try {
+      const user = await resolveSessionUser(req);
+      if (!user) {
+        return res.status(401).json({ error: 'يرجى تسجيل الدخول للمتابعة.', code: 'UNAUTHENTICATED' });
+      }
+      if (!allowedRoles.includes(user.role)) {
+        return res.status(403).json({ error: 'ليس لديك صلاحية تنفيذ هذا الإجراء.', code: 'FORBIDDEN' });
+      }
+      return next();
+    } catch (err) {
+      console.error('requireRoles error:', err);
+      return res.status(500).json({ error: 'تعذر التحقق من صلاحيات المستخدم.' });
+    }
+  };
+}
+
+// Zero-Trust guard: protects any data-edit / status / cancel / reschedule / delete
+// path. Allows the request ONLY if a valid manager_pin is supplied (in the body
+// as manager_pin, or in the x-manager-pin header) OR the session user has the
+// admin role. Otherwise returns 403 Forbidden.
+async function requireManagerPin(req, res, next) {
+  try {
+    const user = await resolveSessionUser(req);
+    if (user && user.role === 'admin') {
+      req.manager = user;
+      return next();
+    }
+    const raw = (req.body && req.body.manager_pin)
+      || req.headers['x-manager-pin']
+      || req.query.manager_pin;
+    const supplied = typeof raw === 'string' ? raw.trim() : '';
+    if (!supplied) {
+      return res.status(403).json({ error: 'هذا الإجراء محجوز للمدیر. أدخل رمز المدير أو سجّل دخول كمدير.', code: 'MANAGER_PIN_REQUIRED' });
+    }
+    const expected = await db.getManagerPin();
+    if (!expected) {
+      return res.status(403).json({ error: 'لم يتم تعيين رمز المدير في إعدادات المركز.', code: 'MANAGER_PIN_NOT_SET' });
+    }
+    const a = Buffer.from(String(supplied));
+    const b = Buffer.from(String(expected));
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return res.status(403).json({ error: 'رمز المدير غير صحيح.', code: 'MANAGER_PIN_INVALID' });
+    }
+    return next();
+  } catch (err) {
+    console.error('requireManagerPin error:', err);
+    return res.status(500).json({ error: 'تعذر التحقق من رمز المدير.' });
+  }
+}
+
+function checkLoginRateLimit(key) {
+  const now = Date.now();
+  const entry = loginAttemptsMap.get(key);
+  if (!entry || now - entry.windowStart > LOGIN_RATE_WINDOW_MS) {
+    return { blocked: false };
+  }
+  if (entry.count >= LOGIN_MAX_ATTEMPTS) {
+    return { blocked: true, retryAfterSec: Math.ceil((LOGIN_RATE_WINDOW_MS - (now - entry.windowStart)) / 1000) };
+  }
+  return { blocked: false };
+}
+
+function recordFailedLogin(key) {
+  const now = Date.now();
+  const entry = loginAttemptsMap.get(key);
+  if (!entry || now - entry.windowStart > LOGIN_RATE_WINDOW_MS) {
+    loginAttemptsMap.set(key, { count: 1, windowStart: now });
+  } else {
+    entry.count += 1;
+  }
+  if (loginAttemptsMap.size > 2000) {
+    for (const [k, v] of loginAttemptsMap.entries()) {
+      if (now - v.windowStart > LOGIN_RATE_WINDOW_MS) loginAttemptsMap.delete(k);
+    }
+  }
+}
+
+function clearFailedLogin(key) {
+  loginAttemptsMap.delete(key);
+}
+
+// Same-Origin CSRF & Origin Guard for Cookie-Authenticated State-Changing API Requests
+function verifySameOriginMutation(req, res, next) {
+  const method = (req.method || 'GET').toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    return next();
+  }
+  const originHeader = req.headers.origin;
+  if (originHeader) {
+    try {
+      const originHost = new URL(originHeader).host.toLowerCase();
+      const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+        .split(',')[0]
+        .trim()
+        .toLowerCase();
+      if (expectedHost && originHost !== expectedHost) {
+        return res.status(403).json({ error: 'طلب غير مصرح به من مصدر خارجي.' });
+      }
+    } catch (_err) {
+      return res.status(403).json({ error: 'مصدر الطلب غير صالح.' });
+    }
+  }
+  return next();
+}
+
+let restoreInProgress = false;
+app.use('/api', (_req, res, next) => {
+  if (restoreInProgress) {
+    return res.status(503).json({ error: 'قاعدة البيانات قيد الاستعادة؛ أعد المحاولة بعد اكتمالها.' });
+  }
+  next();
+});
+app.use(express.json({ limit: '5mb' }));
+app.use('/api', verifySameOriginMutation);
+
+// ─── Server-Side Protected HTML Pages (Before express.static) ───────────────
+
+async function serveProtectedHtml(req, res, filename, allowedRoles) {
+  try {
+    const user = await resolveSessionUser(req);
+    if (!user) {
+      const nextTarget = filename === 'index.html' ? '' : `?next=${encodeURIComponent(`/${filename}`)}`;
+      return res.redirect(302, `/login.html${nextTarget}`);
+    }
+    if (allowedRoles && !allowedRoles.includes(user.role)) {
+      const deniedTag = filename.replace('.html', '');
+      return res.redirect(302, `${getHomeRouteForRole(user.role)}?denied=${encodeURIComponent(deniedTag)}`);
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    return res.sendFile(path.join(PUBLIC_DIR, filename));
+  } catch (err) {
+    console.error(`serveProtectedHtml (${filename}) error:`, err);
+    return res.redirect(302, '/login.html');
+  }
+}
+
+// ─── Installable App (PWA): Dynamic Manifest, Logo Icons & Service Worker ───
+// The manifest and icons are generated from center_settings (name + uploaded
+// logo) so the desktop/taskbar shortcut always carries the facility identity.
+
+const APP_ICON_SIZES = new Set([32, 180, 192, 512]);
+const appIconCache = new Map();
+const FALLBACK_APP_ICON_SVG = Buffer.from(`
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 64 64">
+  <circle cx="32" cy="32" r="30" fill="#0F766E"/>
+  <circle cx="32" cy="32" r="22" fill="none" stroke="#ffffff" stroke-opacity="0.55" stroke-width="2.4"/>
+  <path d="M20 32H44M32 20V44" stroke="#ffffff" stroke-width="3.2" stroke-linecap="round"/>
+  <circle cx="32" cy="32" r="4.5" fill="#ffffff"/>
+</svg>`);
+
+function resolvePublicAssetFile(assetUrl) {
+  if (typeof assetUrl !== 'string' || !assetUrl.startsWith('/') || assetUrl.startsWith('//')) return null;
+  let clean;
+  try {
+    clean = decodeURIComponent(assetUrl.split('?')[0]);
+  } catch (_) {
+    return null;
+  }
+  const fullPath = path.resolve(PUBLIC_DIR, `.${clean}`);
+  if (!fullPath.startsWith(PUBLIC_DIR + path.sep)) return null;
+  try {
+    return fs.statSync(fullPath).isFile() ? fullPath : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function renderAppIconPng(size, maskable) {
+  const settings = await db.getCenterSettings();
+  const logoFile = resolvePublicAssetFile(settings.logo_path);
+  let mtime = 0;
+  try { mtime = logoFile ? fs.statSync(logoFile).mtimeMs : 0; } catch (_) {}
+  const cacheKey = `${logoFile || 'fallback'}:${mtime}:${size}:${maskable ? 1 : 0}`;
+  if (appIconCache.has(cacheKey)) return appIconCache.get(cacheKey);
+
+  const innerSize = Math.round(size * (maskable ? 0.7 : 0.86));
+  const transparent = { r: 255, g: 255, b: 255, alpha: 0 };
+  let logoPng;
+  try {
+    logoPng = await sharp(logoFile || FALLBACK_APP_ICON_SVG, { limitInputPixels: 100_000_000 })
+      .resize(innerSize, innerSize, { fit: 'contain', background: transparent })
+      .png()
+      .toBuffer();
+  } catch (_) {
+    logoPng = await sharp(FALLBACK_APP_ICON_SVG)
+      .resize(innerSize, innerSize, { fit: 'contain', background: transparent })
+      .png()
+      .toBuffer();
+  }
+
+  const radius = maskable ? 0 : Math.round(size * 0.2);
+  const plate = Buffer.from(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}"><rect width="${size}" height="${size}" rx="${radius}" ry="${radius}" fill="#ffffff"/></svg>`
+  );
+  const output = await sharp(plate)
+    .composite([{ input: logoPng, gravity: 'center' }])
+    .png()
+    .toBuffer();
+
+  if (appIconCache.size > 24) appIconCache.clear();
+  appIconCache.set(cacheKey, output);
+  return output;
+}
+
+async function sendAppIcon(res, size, maskable) {
+  try {
+    const png = await renderAppIconPng(size, maskable);
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    return res.send(png);
+  } catch (err) {
+    console.error('App icon render error:', err);
+    return res.status(500).end();
+  }
+}
+
+app.get('/app-icon-maskable-512.png', (_req, res) => sendAppIcon(res, 512, true));
+
+app.get('/app-icon-:size.png', (req, res) => {
+  const size = Number(req.params.size);
+  if (!APP_ICON_SIZES.has(size)) return res.status(404).end();
+  return sendAppIcon(res, size, false);
+});
+app.get('/favicon.ico', (_req, res) => sendAppIcon(res, 32, false));
+
+app.get(['/manifest.json', '/manifest.webmanifest'], async (_req, res) => {
+  try {
+    const s = await db.getCenterSettings();
+    const version = encodeURIComponent(String(s.updated_at || '1'));
+    const fullName = [s.center_name_ar, s.center_name_en].filter(Boolean).join(' — ') || 'Radiology Center';
+    const shortName = String(s.center_name_en || s.center_name_ar || 'RIS').slice(0, 24);
+    res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.send(JSON.stringify({
+      id: '/',
+      name: fullName,
+      short_name: shortName,
+      description: `${s.center_name_ar || ''} — نظام الريسبشن وبوابة الطبيب والإدارة`.trim(),
+      lang: 'ar',
+      dir: 'rtl',
+      start_url: '/',
+      scope: '/',
+      display: 'standalone',
+      orientation: 'any',
+      background_color: '#E2E8F0',
+      theme_color: '#0F766E',
+      icons: [
+        { src: `/app-icon-192.png?v=${version}`, sizes: '192x192', type: 'image/png', purpose: 'any' },
+        { src: `/app-icon-512.png?v=${version}`, sizes: '512x512', type: 'image/png', purpose: 'any' },
+        { src: `/app-icon-maskable-512.png?v=${version}`, sizes: '512x512', type: 'image/png', purpose: 'maskable' }
+      ],
+      shortcuts: [
+        { name: 'الريسبشن', url: '/', icons: [{ src: `/app-icon-192.png?v=${version}`, sizes: '192x192', type: 'image/png' }] },
+        { name: 'بوابة الطبيب', url: '/doctor.html', icons: [{ src: `/app-icon-192.png?v=${version}`, sizes: '192x192', type: 'image/png' }] },
+        { name: 'الإدارة والحسابات', url: '/admin.html', icons: [{ src: `/app-icon-192.png?v=${version}`, sizes: '192x192', type: 'image/png' }] }
+      ]
+    }));
+  } catch (err) {
+    console.error('GET /manifest.json error:', err);
+    res.status(500).json({ error: 'تعذر إنشاء ملف التطبيق.' });
+  }
+});
+
+// Minimal network-first service worker: makes the system installable and shows
+// a friendly Arabic page when the local server is unreachable. Nothing is cached,
+// so protected pages/data are never served stale.
+const SERVICE_WORKER_SOURCE = `
+const OFFLINE_HTML = '<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>الخادم غير متاح</title></head>'
+  + '<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#E2E8F0;color:#0F172A;font-family:Tahoma,Arial,sans-serif">'
+  + '<div style="background:#fff;border:1.5px solid #94A3B8;border-radius:14px;padding:28px 32px;max-width:440px;text-align:center">'
+  + '<h1 style="font-size:20px;margin:0 0 10px">تعذر الاتصال بخادم المركز</h1>'
+  + '<p style="color:#334155;line-height:1.8;margin:0 0 18px">تأكد أن جهاز الخادم يعمل وأنك متصل بنفس الشبكة المحلية، ثم أعد المحاولة.</p>'
+  + '<button onclick="location.reload()" style="background:#0F766E;color:#fff;border:0;border-radius:10px;padding:10px 24px;font-size:15px;cursor:pointer">إعادة المحاولة</button>'
+  + '</div></body></html>';
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
+self.addEventListener('fetch', (event) => {
+  if (event.request.mode !== 'navigate') return;
+  event.respondWith(fetch(event.request).catch(() => new Response(OFFLINE_HTML, {
+    status: 503,
+    headers: { 'Content-Type': 'text/html; charset=utf-8' }
+  })));
+});
+`;
+
+app.get('/sw.js', (_req, res) => {
+  res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Service-Worker-Allowed', '/');
+  res.send(SERVICE_WORKER_SOURCE);
+});
+
+// ─── Report QR Verification (Footer QR → public minimal verification page) ──
+
+let reportVerifySecretPromise = null;
+function getReportVerifySecret() {
+  if (!reportVerifySecretPromise) {
+    reportVerifySecretPromise = db.getOrCreateAppSecret('report_verify_secret').catch((err) => {
+      reportVerifySecretPromise = null;
+      throw err;
+    });
+  }
+  return reportVerifySecretPromise;
+}
+
+async function buildReportVerifyToken(accessionNumber) {
+  const secret = await getReportVerifySecret();
+  return crypto
+    .createHmac('sha256', secret)
+    .update(`report-verify:${accessionNumber}`)
+    .digest('base64url')
+    .slice(0, 22);
+}
+
+function getPublicBaseUrl(req) {
+  let host = String(req.get('host') || `localhost:${PORT}`).split(',')[0].trim();
+  const portMatch = host.match(/:(\d+)$/);
+  const hostname = host.replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase();
+  // A QR pointing at "localhost" is useless for a phone; prefer the LAN address.
+  if (['localhost', '127.0.0.1', '::1'].includes(hostname)) {
+    const lan = getLocalNetworkIPs()[0];
+    if (lan) host = `${lan.address}${portMatch ? `:${portMatch[1]}` : ''}`;
+  }
+  return `${req.protocol === 'https' ? 'https' : 'http'}://${host}`;
+}
+
+function maskPatientName(fullName) {
+  const parts = String(fullName || '').trim().split(/\s+/).filter(Boolean);
+  if (!parts.length) return '—';
+  return [parts[0], ...parts.slice(1).map((p) => `${Array.from(p)[0]}.`)].join(' ');
+}
+
+app.get('/api/studies/:id/verify-qr.png', requireAuth, async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
+    const study = await db.get(`SELECT accession_number FROM studies WHERE id = ?`, [id]);
+    if (!study) return res.status(404).json({ error: 'الفحص غير موجود.' });
+    const token = await buildReportVerifyToken(study.accession_number);
+    const url = `${getPublicBaseUrl(req)}/verify/${encodeURIComponent(study.accession_number)}?t=${token}`;
+    const png = await QRCode.toBuffer(url, {
+      type: 'png',
+      width: 264,
+      margin: 1,
+      errorCorrectionLevel: 'M',
+      color: { dark: '#0F172A', light: '#FFFFFF' }
+    });
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'private, max-age=600');
+    res.setHeader('X-Verify-Url', url);
+    res.send(png);
+  } catch (err) {
+    console.error('GET verify-qr error:', err);
+    res.status(500).json({ error: 'تعذر إنشاء رمز التحقق.' });
+  }
+});
+
+app.get('/verify/:accession', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  try {
+    const settings = await db.getCenterSettings();
+    const accession = cleanText(req.params.accession, 64);
+    const token = String(req.query.t || '');
+    let study = null;
+    let tokenValid = false;
+    if (accession && /^[A-Za-z0-9_-]{16,64}$/.test(token)) {
+      const expected = Buffer.from(await buildReportVerifyToken(accession));
+      const given = Buffer.from(token);
+      tokenValid = expected.length === given.length && crypto.timingSafeEqual(expected, given);
+      if (tokenValid) {
+        study = await db.get(
+          `SELECT s.accession_number, s.study_name, s.modality, s.status, s.created_at,
+                  s.signed_by_name, s.signed_at, p.full_name, p.patient_code
+           FROM studies s INNER JOIN patients p ON p.id = s.patient_id
+           WHERE s.accession_number = ?`,
+          [accession]
+        );
+      }
+    }
+    const e = escapeHtmlServer;
+    const approved = Boolean(study && study.status === 'completed');
+    const stateColor = !study ? '#B91C1C' : approved ? '#15803D' : '#B45309';
+    const stateTitle = !study
+      ? 'رمز تحقق غير صالح'
+      : approved ? 'تقرير طبي معتمد وموثّق' : 'التقرير مسجل ولم يُعتمد بعد';
+    const stateNote = !study
+      ? 'تعذر التحقق من هذا التقرير. تأكد من مسح رمز QR الأصلي المطبوع على التقرير أو تواصل مع المركز.'
+      : approved
+        ? 'هذا التقرير صادر من المركز ومعتمد إلكترونياً من الطبيب المختص.'
+        : 'الحالة مسجلة في المركز ولكن التقرير ما زال قيد الإعداد أو المراجعة.';
+    const rows = study ? [
+      ['المريض', maskPatientName(study.full_name)],
+      ['كود الحالة', study.patient_code],
+      ['رقم الفحص', study.accession_number],
+      ['الفحص', `${study.study_name} (${study.modality})`],
+      ['تاريخ الفحص', String(study.created_at || '').slice(0, 10)],
+      ...(approved ? [
+        ['الطبيب الموقّع', study.signed_by_name || '—'],
+        ['تاريخ الاعتماد', String(study.signed_at || '').slice(0, 16)]
+      ] : [])
+    ] : [];
+    res.status(study ? 200 : 404).type('html').send(`<!DOCTYPE html>
+<html lang="ar" dir="rtl"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>التحقق من التقرير — ${e(settings.center_name_ar)}</title>
+<link rel="icon" href="/app-icon-32.png"><meta name="theme-color" content="#0F766E">
+<style>
+  body{margin:0;min-height:100vh;background:#E2E8F0;color:#0F172A;font-family:'Cairo Variable',Tahoma,Arial,sans-serif;display:flex;align-items:center;justify-content:center;padding:18px;box-sizing:border-box}
+  .card{background:#fff;border:1.5px solid #94A3B8;border-radius:16px;max-width:460px;width:100%;overflow:hidden}
+  .head{display:flex;align-items:center;gap:12px;padding:16px 18px;border-bottom:3px double #0F766E}
+  .head img{width:52px;height:52px;object-fit:contain}
+  .head b{display:block;font-size:17px}.head small{color:#334155}
+  .state{margin:16px 18px 6px;padding:12px 14px;border-radius:12px;border:1.5px solid ${stateColor};color:${stateColor};font-weight:800;font-size:16px}
+  .note{margin:0 18px 12px;color:#334155;font-size:13.5px;line-height:1.7}
+  table{width:calc(100% - 36px);margin:0 18px 18px;border-collapse:collapse;font-size:14px}
+  td{border-bottom:1px solid #CBD5E1;padding:9px 4px}td:first-child{color:#334155;width:38%}td:last-child{font-weight:700}
+  .foot{background:#F8FAFC;border-top:1px solid #CBD5E1;padding:10px 18px;font-size:12px;color:#334155}
+</style></head><body>
+<main class="card">
+  <div class="head"><img src="${e(settings.logo_path || '/app-icon-192.png')}" alt="" onerror="this.style.display='none'"><div><b>${e(settings.center_name_ar)}</b><small>${e(settings.center_name_en)}</small></div></div>
+  <div class="state">${approved ? '✓ ' : ''}${e(stateTitle)}</div>
+  <p class="note">${e(stateNote)}</p>
+  ${rows.length ? `<table>${rows.map(([k, v]) => `<tr><td>${e(k)}</td><td dir="auto">${e(v)}</td></tr>`).join('')}</table>` : ''}
+  <div class="foot">${e(settings.address || '')}${settings.phones ? ` · <span dir="ltr">${e(settings.phones)}</span>` : ''}</div>
+</main></body></html>`);
+  } catch (err) {
+    console.error('GET /verify error:', err);
+    res.status(500).type('text').send('تعذر التحقق من التقرير حالياً.');
+  }
+});
+
+app.get('/login.html', async (req, res) => {
+  try {
+    const user = await resolveSessionUser(req);
+    if (user) {
+      return res.redirect(302, getHomeRouteForRole(user.role));
+    }
+  } catch (_) {}
+  res.setHeader('Cache-Control', 'no-store');
+  return res.sendFile(path.join(PUBLIC_DIR, 'login.html'));
+});
+
+app.get(['/', '/index.html'], (req, res) => serveProtectedHtml(req, res, 'index.html', ['reception', 'admin']));
+app.get('/doctor.html', (req, res) => serveProtectedHtml(req, res, 'doctor.html', ['doctor', 'admin']));
+app.get('/admin.html', (req, res) => serveProtectedHtml(req, res, 'admin.html', ['admin']));
+
+app.get('/assets/*.html', (_req, res) => res.redirect(302, '/login.html'));
+
+for (const [url, specifier] of [
+  ['/vendor/html2canvas.js', 'html2canvas/dist/html2canvas.min.js'],
+  ['/vendor/jspdf.js', 'jspdf/dist/jspdf.umd.min.js'],
+  ['/vendor/pdfjs/pdf.min.mjs', 'pdfjs-dist/legacy/build/pdf.min.mjs'],
+  ['/vendor/pdfjs/pdf.worker.min.mjs', 'pdfjs-dist/legacy/build/pdf.worker.min.mjs']
+]) {
+  const assetPath = require.resolve(specifier);
+  app.get(url, (_req, res) => res.sendFile(assetPath, { maxAge: '1h' }));
+}
+const pdfjsRoot = path.dirname(require.resolve('pdfjs-dist/package.json'));
+for (const directory of ['cmaps', 'standard_fonts']) {
+  app.use(`/vendor/pdfjs/${directory}`, express.static(path.join(pdfjsRoot, directory), { index: false, maxAge: '1h' }));
+}
+for (const [name, css] of [
+  ['cairo', '@fontsource-variable/cairo/index.css'],
+  ['inter', '@fontsource-variable/inter/index.css'],
+  ['ibm-plex-mono', '@fontsource/ibm-plex-mono/400.css'],
+  ['ibm-plex-sans-arabic', '@fontsource/ibm-plex-sans-arabic/400.css']
+]) {
+  const root = path.dirname(require.resolve(css));
+  app.use(`/vendor/fonts/${name}`, express.static(root, { index: false, maxAge: '1h' }));
+}
+
+app.use(express.static(PUBLIC_DIR, { index: false }));
+app.use('/assets', express.static(PUBLIC_DIR, { index: false }));
+
+// ─── Security & Sanitization Helpers ────────────────────────────────────────
+
+const SAFE_CSS_COLOR_RE = /^(?:#[0-9a-f]{3,8}|transparent|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)|[a-z]{3,20})$/i;
+
+function sanitizeInlineStyle(rawStyle) {
+  if (!rawStyle || typeof rawStyle !== 'string') return '';
+  if (/url\s*\(|expression\s*\(|javascript:|behavior:|@import/i.test(rawStyle)) return '';
+  const safeParts = [];
+  for (const decl of rawStyle.split(';')) {
+    const idx = decl.indexOf(':');
+    if (idx === -1) continue;
+    const prop = decl.slice(0, idx).trim().toLowerCase();
+    const val = decl.slice(idx + 1).trim();
+    if (!val) continue;
+    if (prop === 'text-align' && /^(left|right|center|justify|start|end)$/i.test(val)) {
+      safeParts.push(`text-align:${val.toLowerCase()}`);
+    } else if (prop === 'font-size' && /^\d+(?:\.\d+)?(px|pt|em|rem|%)$/i.test(val)) {
+      safeParts.push(`font-size:${val}`);
+    } else if (prop === 'font-family' && /^[a-zA-Z0-9\s,'"-]{1,120}$/.test(val)) {
+      safeParts.push(`font-family:${val.replace(/"/g, "'")}`);
+    } else if (prop === 'font-weight' && /^(normal|bold|[1-9]00)$/i.test(val)) {
+      safeParts.push(`font-weight:${val}`);
+    } else if (prop === 'font-style' && /^(normal|italic)$/i.test(val)) {
+      safeParts.push(`font-style:${val.toLowerCase()}`);
+    } else if (prop === 'text-decoration' && /^(?:none|underline|line-through|underline\s+line-through|line-through\s+underline)$/i.test(val)) {
+      safeParts.push(`text-decoration:${val.toLowerCase()}`);
+    } else if (prop === 'color' && SAFE_CSS_COLOR_RE.test(val)) {
+      safeParts.push(`color:${val}`);
+    } else if (prop === 'background-color' && SAFE_CSS_COLOR_RE.test(val)) {
+      safeParts.push(`background-color:${val}`);
+    } else if (prop === 'line-height' && /^(?:[0-3](?:\.\d{1,2})?|\d+(?:\.\d+)?(?:px|pt|%))$/i.test(val)) {
+      safeParts.push(`line-height:${val}`);
+    } else if (prop === 'direction' && /^(ltr|rtl)$/i.test(val)) {
+      safeParts.push(`direction:${val.toLowerCase()}`);
+    }
+  }
+  return safeParts.join('; ');
+}
+
+function sanitizeHtml(input) {
+  if (typeof input !== 'string') return '';
+  let clean = input
+    .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
+    .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, '')
+    .replace(/<(iframe|object|embed|form|input|button|textarea|select|meta|link|base|svg|math)[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<(iframe|object|embed|form|input|button|textarea|select|meta|link|base|svg|math)[^>]*\/?>/gi, '');
+
+  // Keep only allowed tags and strictly allowlisted Word formatting attributes
+  clean = clean.replace(/<\/?([a-zA-Z][a-zA-Z0-9]*)(\s[^>]*)?>/g, (match, tagName, rawAttrs = '') => {
+    const lower = tagName.toLowerCase();
+    if (!ALLOWED_HTML_TAGS.has(lower)) {
+      return '';
+    }
+    const isClosing = match.startsWith('</');
+    if (lower === 'br') return '<br>';
+    if (isClosing) return `</${lower}>`;
+
+    const keptAttrs = [];
+    const styleMatch = rawAttrs.match(/\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+    if (styleMatch) {
+      const safeStyle = sanitizeInlineStyle(styleMatch[1] || styleMatch[2] || '');
+      if (safeStyle) keptAttrs.push(`style="${safeStyle}"`);
+    }
+    const alignMatch = rawAttrs.match(/\balign\s*=\s*(?:"([^"]*)"|'([^']*)'|([a-zA-Z]+))/i);
+    if (alignMatch) {
+      const alignVal = (alignMatch[1] || alignMatch[2] || alignMatch[3] || '').toLowerCase();
+      if (/^(left|right|center|justify)$/.test(alignVal)) {
+        keptAttrs.push(`align="${alignVal}"`);
+      }
+    }
+    const dirMatch = rawAttrs.match(/\bdir\s*=\s*(?:"([^"]*)"|'([^']*)'|([a-zA-Z]+))/i);
+    if (dirMatch) {
+      const dirVal = (dirMatch[1] || dirMatch[2] || dirMatch[3] || '').toLowerCase();
+      if (dirVal === 'ltr' || dirVal === 'rtl') {
+        keptAttrs.push(`dir="${dirVal}"`);
+      }
+    }
+    if (lower === 'font') {
+      const faceMatch = rawAttrs.match(/\bface\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+      if (faceMatch) {
+        const faceVal = (faceMatch[1] || faceMatch[2] || '').trim();
+        if (/^[a-zA-Z0-9\s,'-]{1,80}$/.test(faceVal)) {
+          keptAttrs.push(`face="${faceVal}"`);
+        }
+      }
+      const sizeMatch = rawAttrs.match(/\bsize\s*=\s*(?:"([1-7])"|'([1-7])'|([1-7]))/i);
+      if (sizeMatch) {
+        keptAttrs.push(`size="${sizeMatch[1] || sizeMatch[2] || sizeMatch[3]}"`);
+      }
+      const colorMatch = rawAttrs.match(/\bcolor\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+      if (colorMatch) {
+        const colorVal = (colorMatch[1] || colorMatch[2] || '').trim();
+        if (SAFE_CSS_COLOR_RE.test(colorVal)) {
+          keptAttrs.push(`color="${colorVal}"`);
+        }
+      }
+    }
+
+    return keptAttrs.length ? `<${lower} ${keptAttrs.join(' ')}>` : `<${lower}>`;
+  });
+
+  return clean.trim();
+}
+
+function cleanText(val, maxLen = 300) {
+  if (val === undefined || val === null) return '';
+  return String(val).trim().slice(0, maxLen);
+}
+
+function parseNonNegativeNumber(val, fallback = 0) {
+  if (val === undefined || val === null || val === '') return fallback;
+  const num = Number(val);
+  if (!Number.isFinite(num) || num < 0) return null;
+  return Math.round(num * 100) / 100;
+}
+
+function parsePositiveId(raw) {
+  const id = Number(raw);
+  if (!Number.isInteger(id) || id <= 0) return null;
+  return id;
+}
+
+function getLocalNetworkIPs() {
+  const interfaces = os.networkInterfaces();
+  const ips = [];
+  for (const name of Object.keys(interfaces)) {
+    for (const iface of interfaces[name] || []) {
+      if (iface.family === 'IPv4' && !iface.internal) {
+        ips.push({ interface: name, address: iface.address });
+      }
+    }
+  }
+  return ips;
+}
+
+function isValidDateString(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(value + 'T00:00:00Z');
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+function getTodayDateString() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function getMonthPrefixString() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  return `${y}-${m}`;
+}
+
+function formatDicomDate(dateObj) {
+  const y = dateObj.getFullYear();
+  const m = String(dateObj.getMonth() + 1).padStart(2, '0');
+  const d = String(dateObj.getDate()).padStart(2, '0');
+  return `${y}${m}${d}`;
+}
+
+function formatDicomTime(dateObj) {
+  const hh = String(dateObj.getHours()).padStart(2, '0');
+  const mm = String(dateObj.getMinutes()).padStart(2, '0');
+  const ss = String(dateObj.getSeconds()).padStart(2, '0');
+  return `${hh}${mm}${ss}`;
+}
+
+function buildDicomAndHl7Item(study) {
+  const created = study.created_at ? new Date(study.created_at.replace(' ', 'T')) : new Date();
+  const validDate = Number.isNaN(created.getTime()) ? new Date() : created;
+  const dicomDate = formatDicomDate(validDate);
+  const dicomTime = formatDicomTime(validDate);
+  const hl7Timestamp = `${dicomDate}${dicomTime}`;
+  const dicomModalityMap = { 'X-Ray': 'CR', 'CT': 'CT', 'MRI': 'MR', 'US': 'US' };
+  const dicomModality = dicomModalityMap[study.modality] || 'OT';
+  const dicomSex = study.gender === 'أنثى' ? 'F' : study.gender === 'ذكر' ? 'M' : 'O';
+  const dicomAge = study.age ? `${String(study.age).padStart(3, '0')}Y` : '';
+  const uidSuffix = `${study.id}.${validDate.getTime()}`;
+  const studyInstanceUid = `1.2.826.0.1.3680043.10.543.${uidSuffix}`;
+  const safeName = (study.full_name || '').replace(/\^/g, ' ');
+  const safeDoc = (study.referring_doctor || '').replace(/\^/g, ' ');
+  const safeStudyName = (study.study_name || '').replace(/[|^~\\&]/g, ' ');
+
+  const hl7Lines = [
+    `MSH|^~\\&|RIS_LOCAL|RADIOLOGY_CENTER|MODALITY_MWL|${dicomModality}_STATION|${hl7Timestamp}||ORM^O01|MSG${study.id}|P|2.5`,
+    `PID|1||${study.patient_code}^^^RAD_CENTER||${safeName}||${dicomAge}|${dicomSex}|||||${study.phone || ''}`,
+    `PV1|1|O||||||${safeDoc}`,
+    `ORC|NW|${study.accession_number}|${study.accession_number}||SC||||${hl7Timestamp}|||${safeDoc}`,
+    `OBR|1|${study.accession_number}|${study.accession_number}|${dicomModality}^${safeStudyName}|||${hl7Timestamp}|||||||||${safeDoc}||||||||${dicomModality}`
+  ];
+
+  return {
+    study_id: study.id,
+    accession_number: study.accession_number,
+    patient_code: study.patient_code,
+    status: study.status,
+    dicom_mwl: {
+      '00080005': { vr: 'CS', Value: ['ISO_IR 192'] },
+      '00080050': { vr: 'SH', Value: [study.accession_number] },
+      '00080060': { vr: 'CS', Value: [dicomModality] },
+      '00080090': { vr: 'PN', Value: [{ Alphabetic: safeDoc }] },
+      '00100010': { vr: 'PN', Value: [{ Alphabetic: safeName }] },
+      '00100020': { vr: 'LO', Value: [study.patient_code] },
+      '00100040': { vr: 'CS', Value: [dicomSex] },
+      '00101010': { vr: 'AS', Value: dicomAge ? [dicomAge] : [] },
+      '0020000D': { vr: 'UI', Value: [studyInstanceUid] },
+      '00321060': { vr: 'LO', Value: [study.study_name] },
+      '00400100': {
+        vr: 'SQ',
+        Value: [
+          {
+            '00080060': { vr: 'CS', Value: [dicomModality] },
+            '00400001': { vr: 'AE', Value: [`${dicomModality}_AET`] },
+            '00400002': { vr: 'DA', Value: [dicomDate] },
+            '00400003': { vr: 'TM', Value: [dicomTime] },
+            '00400007': { vr: 'LO', Value: [study.study_name] },
+            '00400009': { vr: 'SH', Value: [`SPS-${study.id}`] },
+            '00400020': { vr: 'CS', Value: [study.status === 'completed' ? 'COMPLETED' : 'SCHEDULED'] }
+          }
+        ]
+      }
+    },
+    hl7_orm_o01: hl7Lines.join('\r\n')
+  };
+}
+
+function validateSqliteBuffer(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 100) {
+    return 'الملف المرفوع صغير جداً أو تالف وليس قاعدة بيانات صالحة.';
+  }
+  const magic = buffer.subarray(0, 16).toString('utf8');
+  if (magic !== 'SQLite format 3\u0000') {
+    return 'صيغة الملف غير صحيحة؛ يجب رفع ملف قاعدة بيانات SQLite (.db) صالح.';
+  }
+  return null;
+}
+
+function verifySqliteFileIntegrity(filePath) {
+  return new Promise((resolve, reject) => {
+    const testDb = new sqlite3.Database(filePath, sqlite3.OPEN_READONLY, (openErr) => {
+      if (openErr) {
+        return reject(new Error('تعذر فتح ملف قاعدة البيانات المرفوع.'));
+      }
+      testDb.get('PRAGMA quick_check', [], (checkErr, row) => {
+        testDb.close(() => {
+          if (checkErr || !row || row.quick_check !== 'ok') {
+            return reject(new Error('ملف قاعدة البيانات المرفوع تالف أو غير سليم.'));
+          }
+          resolve(true);
+        });
+      });
+    });
+  });
+}
+
+function escapeHtmlServer(str) {
+  if (str === null || str === undefined) return '';
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function getStudyUploadDir(patientId, studyId) {
+  const pId = parsePositiveId(patientId);
+  const sId = parsePositiveId(studyId);
+  if (!pId || !sId) return null;
+  const folderName = `patient_${pId}_study_${sId}`;
+  const fullPath = path.resolve(UPLOADS_DIR, folderName);
+  if (!fullPath.startsWith(UPLOADS_DIR + path.sep)) return null;
+  return {
+    folderName,
+    relativePath: `uploads/${folderName}`,
+    fullPath
+  };
+}
+
+function ensureStudyUploadDir(patientId, studyId) {
+  const info = getStudyUploadDir(patientId, studyId);
+  if (!info) return null;
+  fs.mkdirSync(info.fullPath, { recursive: true });
+  return info;
+}
+
+// ─── Patient Archive Folder (compiled / merged PDFs saved by doctor & reception) ─
+
+function getPatientArchiveDir(patientId) {
+  const pId = parsePositiveId(patientId);
+  if (!pId) return null;
+  const folderName = `patient_${pId}_archive`;
+  const fullPath = path.resolve(UPLOADS_DIR, folderName);
+  if (!fullPath.startsWith(UPLOADS_DIR + path.sep)) return null;
+  return {
+    folderName,
+    relativePath: `uploads/${folderName}`,
+    fullPath
+  };
+}
+
+function ensurePatientArchiveDir(patientId) {
+  const info = getPatientArchiveDir(patientId);
+  if (!info) return null;
+  fs.mkdirSync(info.fullPath, { recursive: true });
+  return info;
+}
+
+function listPatientArchives(patientId) {
+  const info = getPatientArchiveDir(patientId);
+  if (!info || !fs.existsSync(info.fullPath)) return [];
+  try {
+    const docs = [];
+    for (const entry of fs.readdirSync(info.fullPath, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const ext = path.extname(entry.name).toLowerCase();
+      if (!ALLOWED_DOCUMENT_EXTS.has(ext)) continue;
+      const absFile = path.resolve(info.fullPath, entry.name);
+      if (!absFile.startsWith(info.fullPath + path.sep)) continue;
+      const stat = fs.statSync(absFile);
+      docs.push({
+        filename: entry.name,
+        display_name: entry.name.replace(/^\d+-[0-9a-f]{8}-/, '') || entry.name,
+        type: 'pdf',
+        mime: 'application/pdf',
+        url: `/api/patients/${patientId}/archives/${encodeURIComponent(entry.name)}`,
+        size: stat.size,
+        uploaded_at: stat.mtime.toISOString()
+      });
+    }
+    docs.sort((a, b) => new Date(b.uploaded_at).getTime() - new Date(a.uploaded_at).getTime());
+    return docs;
+  } catch (err) {
+    console.warn('listPatientArchives warning:', err.message);
+    return [];
+  }
+}
+
+function listStudyImages(study) {
+  const info = getStudyUploadDir(study.patient_id, study.id);
+  if (!info || !fs.existsSync(info.fullPath)) return [];
+  try {
+    const entries = fs.readdirSync(info.fullPath, { withFileTypes: true });
+    const images = [];
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const ext = path.extname(entry.name).toLowerCase();
+      if (!ALLOWED_IMAGE_EXTS.has(ext)) continue;
+      const absFile = path.resolve(info.fullPath, entry.name);
+      if (!absFile.startsWith(info.fullPath + path.sep)) continue;
+      const stat = fs.statSync(absFile);
+      images.push({
+        filename: entry.name,
+        url: `/api/studies/${study.id}/images/${encodeURIComponent(entry.name)}`,
+        size: stat.size,
+        uploaded_at: stat.mtime.toISOString()
+      });
+    }
+    images.sort((a, b) => new Date(b.uploaded_at).getTime() - new Date(a.uploaded_at).getTime());
+    return images;
+  } catch (err) {
+    console.warn('listStudyImages warning:', err.message);
+    return [];
+  }
+}
+
+// PDF attachments live in the same unified study folder as the images but are
+// listed separately so that every existing image consumer (gallery, lightbox,
+// unified PDF export, ZIP images/) keeps receiving images only.
+function listStudyDocuments(study) {
+  const info = getStudyUploadDir(study.patient_id, study.id);
+  if (!info || !fs.existsSync(info.fullPath)) return [];
+  try {
+    const docs = [];
+    for (const entry of fs.readdirSync(info.fullPath, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const ext = path.extname(entry.name).toLowerCase();
+      if (!ALLOWED_DOCUMENT_EXTS.has(ext)) continue;
+      const absFile = path.resolve(info.fullPath, entry.name);
+      if (!absFile.startsWith(info.fullPath + path.sep)) continue;
+      const stat = fs.statSync(absFile);
+      const displayName = entry.name.replace(/^\d+-[0-9a-f]{8}-/, '') || entry.name;
+      docs.push({
+        filename: entry.name,
+        display_name: displayName,
+        type: 'pdf',
+        mime: 'application/pdf',
+        url: `/api/studies/${study.id}/images/${encodeURIComponent(entry.name)}`,
+        size: stat.size,
+        uploaded_at: stat.mtime.toISOString()
+      });
+    }
+    docs.sort((a, b) => new Date(b.uploaded_at).getTime() - new Date(a.uploaded_at).getTime());
+    return docs;
+  } catch (err) {
+    console.warn('listStudyDocuments warning:', err.message);
+    return [];
+  }
+}
+
+function getApprovedPdfPath(study) {
+  const revision = study.approved_pdf_revision;
+  if (study.status !== 'completed' || typeof revision !== 'string' || !/^[a-f0-9-]{36}$/.test(revision)) return null;
+  const directory = getStudyUploadDir(study.patient_id, study.id);
+  return directory ? path.join(directory.fullPath, 'approved', `${revision}.pdf`) : null;
+}
+
+function attachStudyFolderMeta(study) {
+  if (!study) return study;
+  const info = getStudyUploadDir(study.patient_id, study.id);
+  const images = listStudyImages(study);
+  const documents = listStudyDocuments(study);
+  const approvedPdf = getApprovedPdfPath(study);
+  return {
+    ...study,
+    folder_path: info ? info.relativePath : '',
+    image_count: images.length,
+    document_count: documents.length,
+    approved_pdf_url: approvedPdf && fs.existsSync(approvedPdf)
+      ? `/api/studies/${study.id}/approved-pdf?v=${study.approved_pdf_revision}`
+      : null
+  };
+}
+
+function removeStudyUploadDir(patientId, studyId) {
+  const info = getStudyUploadDir(patientId, studyId);
+  if (!info) return;
+  try {
+    if (fs.existsSync(info.fullPath)) {
+      fs.rmSync(info.fullPath, { recursive: true, force: true });
+    }
+  } catch (err) {
+    console.warn('removeStudyUploadDir warning:', err.message);
+  }
+}
+
+function stripHtmlToPlainText(html) {
+  if (!html) return 'No radiology report recorded yet.';
+  return html
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|h1|h2|h3|h4|li)>/gi, '\n')
+    .replace(/<li>/gi, ' - ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function buildStandaloneReportHtml(study, imageFilenames = [], settings = null) {
+  const cfg = settings || db.DEFAULT_CENTER_SETTINGS;
+  const safeReport = sanitizeHtml(study.report_text || '<p>Report pending radiologist sign-off.</p>');
+  const genderEn = study.gender === 'أنثى' ? 'Female' : study.gender === 'ذكر' ? 'Male' : (study.gender || '—');
+  const ageDisplay = study.age ? `${study.age} Yrs` : '—';
+  const refDoctor = study.referring_doctor || 'Self / Not Specified';
+  const studyDate = study.created_at ? study.created_at.slice(0, 10) : getTodayDateString();
+  const imagesSection = imageFilenames.length > 0
+    ? `<div style="margin-top:32px; page-break-before:auto;">
+         <h3 style="font-size:13px; text-transform:uppercase; letter-spacing:0.06em; color:#0f766e; border-bottom:1px solid #cbd5e1; padding-bottom:4px; margin-bottom:12px;">
+           ATTACHED EXAMINATION IMAGES (${imageFilenames.length})
+         </h3>
+         <div style="display:grid; grid-template-columns:repeat(2, 1fr); gap:14px;">
+           ${imageFilenames.map((fn) => `
+             <div style="border:1px solid #cbd5e1; padding:8px; border-radius:6px; background:#f8fafc; text-align:center;">
+               <img src="images/${encodeURIComponent(fn)}" alt="${escapeHtmlServer(fn)}" style="max-width:100%; max-height:260px; object-fit:contain; display:block; margin:0 auto;">
+               <div style="font-size:10px; color:#64748b; margin-top:6px; word-break:break-all;">${escapeHtmlServer(fn)}</div>
+             </div>
+           `).join('')}
+         </div>
+       </div>`
+    : '';
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Radiology Report - ${escapeHtmlServer(study.accession_number)}</title>
+  <style>
+    body { font-family: 'Segoe UI', Arial, sans-serif; color: #0f172a; margin: 0; padding: 28px; background: #f8fafc; }
+    .sheet { max-width: 820px; margin: 0 auto; background: #fff; padding: 36px 40px; border: 1px solid #e2e8f0; border-radius: 8px; }
+    table { width: 100%; border-collapse: collapse; margin: 18px 0 24px; font-size: 13px; }
+    td { border: 1px solid #cbd5e1; padding: 7px 10px; }
+    td.lbl { background: #f1f5f9; font-weight: 600; color: #475569; width: 18%; }
+    h3 { font-size: 13px; color: #0f766e; letter-spacing: 0.05em; text-transform: uppercase; margin: 16px 0 6px; }
+    p, li { font-size: 14px; line-height: 1.7; }
+    ul { padding-left: 22px; }
+    @media print { body { background: #fff; padding: 0; } .sheet { border: none; padding: 0; } }
+  </style>
+</head>
+<body>
+  <div class="sheet">
+    <div style="display:flex; justify-content:space-between; align-items:flex-end; border-bottom:2px solid #0f172a; padding-bottom:14px;">
+      <div>
+        <div style="font-size:20px; font-weight:700;">${escapeHtmlServer(cfg.center_name_en || 'DIAGNOSTIC RADIOLOGY CENTER')}</div>
+        <div style="font-size:12px; color:#475569; margin-top:2px;">${escapeHtmlServer(cfg.phones || 'Digital X-Ray · Multi-Slice CT · MRI · Ultrasound')}</div>
+      </div>
+      <div style="text-align:right; direction:rtl;">
+        <div style="font-size:18px; font-weight:700; color:#0f766e;">${escapeHtmlServer(cfg.center_name_ar || 'مركز الأشعة التشخيصي')}</div>
+        <div style="font-size:11.5px; color:#475569;">${escapeHtmlServer(cfg.tagline || 'الملف الموحد للفحص والتقرير الطبي')}</div>
+      </div>
+    </div>
+
+    <table>
+      <tr>
+        <td class="lbl">Patient Name</td>
+        <td style="font-weight:700;">${escapeHtmlServer(study.full_name)}</td>
+        <td class="lbl">Patient ID</td>
+        <td style="font-family:monospace;">${escapeHtmlServer(study.patient_code)}</td>
+      </tr>
+      <tr>
+        <td class="lbl">Age / Gender</td>
+        <td>${escapeHtmlServer(ageDisplay)} / ${escapeHtmlServer(genderEn)}</td>
+        <td class="lbl">Accession No.</td>
+        <td style="font-family:monospace;">${escapeHtmlServer(study.accession_number)}</td>
+      </tr>
+      <tr>
+        <td class="lbl">Referring Doctor</td>
+        <td>${escapeHtmlServer(refDoctor)}</td>
+        <td class="lbl">Study Date</td>
+        <td style="font-family:monospace;">${escapeHtmlServer(studyDate)}</td>
+      </tr>
+      <tr>
+        <td class="lbl">Modality</td>
+        <td style="font-weight:700; color:#0f766e;">${escapeHtmlServer(study.modality)}</td>
+        <td class="lbl">Examination</td>
+        <td style="font-weight:700;">${escapeHtmlServer(study.study_name)}</td>
+      </tr>
+    </table>
+
+    <div style="text-align:center; margin-bottom:18px;">
+      <strong style="font-size:15px; letter-spacing:0.08em; border-bottom:1px solid #cbd5e1; padding-bottom:4px;">RADIOLOGY REPORT</strong>
+    </div>
+
+    <div>${safeReport}</div>
+
+    ${imagesSection}
+
+    <div style="margin-top:42px; padding-top:16px; border-top:1px solid #cbd5e1; display:flex; justify-content:space-between; align-items:flex-end; font-size:11px; color:#64748b;">
+      <div>
+        <div>${escapeHtmlServer(cfg.address || '')}</div>
+        <div>${escapeHtmlServer(cfg.center_name_en || 'Local RIS Unified Archive')} · ${escapeHtmlServer(new Date().toISOString())}</div>
+      </div>
+      <div style="text-align:center; min-width:200px;">
+        <div style="height:36px; border-bottom:1px solid #334155; margin-bottom:6px;"></div>
+        <div style="font-size:12.5px; font-weight:700; color:#0f172a;">${escapeHtmlServer(cfg.default_doctor_name || 'Consultant Radiologist')}</div>
+        <div style="font-size:10.5px; color:#475569; margin-top:2px;">${escapeHtmlServer(cfg.default_doctor_title || 'Consultant Radiologist · Signature & Stamp')}</div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>`;
+}
+
+// ─── Authentication & Staff User Management APIs ────────────────────────────
+
+const USERNAME_RE = /^[a-zA-Z0-9._-]{3,40}$/;
+
+app.post('/api/login', async (req, res) => {
+  try {
+    const username = cleanText(req.body.username, 60).toLowerCase();
+    const password = typeof req.body.password === 'string' ? req.body.password : '';
+
+    if (!username || !password) {
+      return res.status(400).json({ error: 'يرجى إدخال اسم المستخدم وكلمة المرور.' });
+    }
+
+    const rateKey = `${req.ip || 'local'}:${username}`;
+    const rateCheck = checkLoginRateLimit(rateKey);
+    if (rateCheck.blocked) {
+      return res.status(429).json({
+        error: `تم تجاوز الحد المسموح لمحاولات تسجيل الدخول. يرجى المحاولة بعد ${Math.ceil(rateCheck.retryAfterSec / 60)} دقيقة.`
+      });
+    }
+
+    const userRow = await db.get(
+      `SELECT id, username, password_hash, full_name, role, is_active
+       FROM users
+       WHERE LOWER(username) = LOWER(?)
+       LIMIT 1`,
+      [username]
+    );
+
+    if (!userRow || !db.verifyPassword(password, userRow.password_hash)) {
+      recordFailedLogin(rateKey);
+      return res.status(401).json({ error: 'اسم المستخدم أو كلمة المرور غير صحيحة.' });
+    }
+
+    if (Number(userRow.is_active) !== 1) {
+      return res.status(403).json({ error: 'تم تعطيل هذا الحساب من قِبل مدير النظام. تواصل مع الإدارة.' });
+    }
+
+    clearFailedLogin(rateKey);
+
+    // Opportunistically clean expired sessions
+    await db.run(`DELETE FROM user_sessions WHERE expires_at <= datetime('now')`);
+
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = db.hashSessionToken(rawToken);
+    const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000)
+      .toISOString()
+      .replace('T', ' ')
+      .slice(0, 19);
+
+    await db.run(
+      `INSERT INTO user_sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)`,
+      [tokenHash, userRow.id, expiresAt]
+    );
+
+    setSessionCookie(req, res, rawToken, SESSION_TTL_SECONDS);
+
+    const safeUser = {
+      id: userRow.id,
+      username: userRow.username,
+      full_name: userRow.full_name,
+      role: userRow.role,
+      is_active: userRow.is_active
+    };
+
+    res.json({
+      user: safeUser,
+      redirect_to: getHomeRouteForRole(safeUser.role),
+      message: `مرحباً ${safeUser.full_name}`
+    });
+  } catch (err) {
+    console.error('POST /api/login error:', err);
+    res.status(500).json({ error: 'تعذر إتمام تسجيل الدخول حالياً.' });
+  }
+});
+
+app.post('/api/logout', async (req, res) => {
+  try {
+    const rawToken = extractRawSessionToken(req);
+    if (rawToken) {
+      const tokenHash = db.hashSessionToken(rawToken);
+      await db.run(`DELETE FROM user_sessions WHERE token_hash = ?`, [tokenHash]);
+    }
+  } catch (err) {
+    console.warn('POST /api/logout cleanup warning:', err.message);
+  }
+  clearSessionCookie(req, res);
+  res.json({ message: 'تم تسجيل الخروج بنجاح.' });
+});
+
+app.get('/api/me', async (req, res) => {
+  try {
+    const user = await resolveSessionUser(req);
+    if (!user) {
+      return res.status(401).json({ authenticated: false, error: 'غير مسجل الدخول.' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({
+      authenticated: true,
+      user,
+      home_url: getHomeRouteForRole(user.role)
+    });
+  } catch (err) {
+    console.error('GET /api/me error:', err);
+    return res.status(500).json({ error: 'تعذر التحقق من بيانات المستخدم.' });
+  }
+});
+
+// Active Doctors / Specialists list (available to Reception, Doctor & Admin for quick routing)
+app.get('/api/doctors', requireAuth, async (_req, res) => {
+  try {
+    const rows = await db.all(
+      `SELECT id, username, full_name, role
+       FROM users
+       WHERE role = 'doctor' AND is_active = 1
+       ORDER BY id ASC`
+    );
+    res.json(rows);
+  } catch (err) {
+    console.error('GET /api/doctors error:', err);
+    res.status(500).json({ error: 'تعذر جلب قائمة الأطباء/الأخصائيين النشطين.' });
+  }
+});
+
+// Admin-Only Staff & Permissions Management
+app.get('/api/users', requireRoles('admin'), async (_req, res) => {
+  try {
+    const rows = await db.all(
+      `SELECT id, username, full_name, role, is_active, commission_type, commission_value, created_at, updated_at
+       FROM users
+       ORDER BY
+         CASE role WHEN 'admin' THEN 0 WHEN 'doctor' THEN 1 ELSE 2 END,
+         id ASC`
+    );
+    res.json(rows);
+  } catch (err) {
+    console.error('GET /api/users error:', err);
+    res.status(500).json({ error: 'تعذر جلب قائمة المستخدمين.' });
+  }
+});
+
+app.post('/api/users', requireRoles('admin'), async (req, res) => {
+  try {
+    const username = cleanText(req.body.username, 40).toLowerCase();
+    const full_name = cleanText(req.body.full_name, 120);
+    const role = cleanText(req.body.role, 20);
+    const password = typeof req.body.password === 'string' ? req.body.password : '';
+
+    if (!USERNAME_RE.test(username)) {
+      return res.status(400).json({ error: 'اسم المستخدم يجب أن يكون بالإنجليزية (3–40 حرفاً/رقماً بدون مسافات).' });
+    }
+    if (!full_name || full_name.length < 2) {
+      return res.status(400).json({ error: 'الاسم الكامل للموظف مطلوب (حرفين على الأقل).' });
+    }
+    if (!ALLOWED_ROLES.includes(role)) {
+      return res.status(400).json({ error: 'صلاحية المستخدم غير صالحة (admin, reception, doctor).' });
+    }
+    if (password.length < 6 || password.length > 128) {
+      return res.status(400).json({ error: 'كلمة المرور يجب أن تكون 6 أحرف على الأقل.' });
+    }
+
+    const existing = await db.get(`SELECT id FROM users WHERE LOWER(username) = LOWER(?)`, [username]);
+    if (existing) {
+      return res.status(409).json({ error: 'اسم المستخدم مسجل مسبقاً. اختر اسماً آخر.' });
+    }
+
+    const passwordHash = db.hashPassword(password);
+    const result = await db.run(
+      `INSERT INTO users (username, password_hash, full_name, role, is_active)
+       VALUES (?, ?, ?, ?, 1)`,
+      [username, passwordHash, full_name, role]
+    );
+    const created = await db.get(
+      `SELECT id, username, full_name, role, is_active, commission_type, commission_value, created_at, updated_at FROM users WHERE id = ?`,
+      [result.lastID]
+    );
+    res.status(201).json({ ...created, message: `تم إنشاء حساب الموظف "${full_name}" بنجاح.` });
+  } catch (err) {
+    console.error('POST /api/users error:', err);
+    res.status(500).json({ error: 'تعذر إضافة المستخدم الجديد.' });
+  }
+});
+
+app.put('/api/users/:id/password', requireRoles('admin'), async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف المستخدم غير صالح.' });
+
+    const password = typeof req.body.password === 'string' ? req.body.password : '';
+    if (password.length < 6 || password.length > 128) {
+      return res.status(400).json({ error: 'كلمة المرور الجديدة يجب أن تكون 6 أحرف على الأقل.' });
+    }
+
+    const existing = await db.get(`SELECT id, username, full_name FROM users WHERE id = ?`, [id]);
+    if (!existing) return res.status(404).json({ error: 'المستخدم غير موجود.' });
+
+    const passwordHash = db.hashPassword(password);
+    await db.run(
+      `UPDATE users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+      [passwordHash, id]
+    );
+
+    // Revoke existing sessions for the updated user (keep current admin session if changing own password)
+    if (id === req.user.id && req.sessionTokenHash) {
+      await db.run(`DELETE FROM user_sessions WHERE user_id = ? AND token_hash != ?`, [id, req.sessionTokenHash]);
+    } else {
+      await db.run(`DELETE FROM user_sessions WHERE user_id = ?`, [id]);
+    }
+
+    res.json({ message: `تم تحديث كلمة مرور "${existing.full_name}" بنجاح.` });
+  } catch (err) {
+    console.error('PUT /api/users/:id/password error:', err);
+    res.status(500).json({ error: 'تعذر تحديث كلمة المرور.' });
+  }
+});
+
+app.put('/api/users/:id/toggle', requireRoles('admin'), async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف المستخدم غير صالح.' });
+
+    const existing = await db.get(
+      `SELECT id, username, full_name, role, is_active FROM users WHERE id = ?`,
+      [id]
+    );
+    if (!existing) return res.status(404).json({ error: 'المستخدم غير موجود.' });
+
+    const nextActive = req.body.is_active !== undefined
+      ? (Number(req.body.is_active) === 1 || req.body.is_active === true ? 1 : 0)
+      : (Number(existing.is_active) === 1 ? 0 : 1);
+
+    if (id === req.user.id && nextActive === 0) {
+      return res.status(400).json({ error: 'لا يمكنك تعطيل حسابك الحالي أثناء تسجيل الدخول.' });
+    }
+
+    if (existing.role === 'admin' && nextActive === 0) {
+      const activeAdmins = await db.get(
+        `SELECT COUNT(*) AS count FROM users WHERE role = 'admin' AND is_active = 1 AND id != ?`,
+        [id]
+      );
+      if (!activeAdmins || activeAdmins.count === 0) {
+        return res.status(400).json({ error: 'يجب الإبقاء على حساب مدير نشط واحد على الأقل في النظام.' });
+      }
+    }
+
+    await db.run(
+      `UPDATE users SET is_active = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+      [nextActive, id]
+    );
+
+    if (nextActive === 0) {
+      await db.run(`DELETE FROM user_sessions WHERE user_id = ?`, [id]);
+    }
+
+    const updated = await db.get(
+      `SELECT id, username, full_name, role, is_active, commission_type, commission_value, created_at, updated_at FROM users WHERE id = ?`,
+      [id]
+    );
+    res.json({
+      ...updated,
+      message: nextActive === 1
+        ? `تم تفعيل حساب "${updated.full_name}" بنجاح.`
+        : `تم تعطيل حساب "${updated.full_name}" وإلغاء جلساته النشطة.`
+    });
+  } catch (err) {
+    console.error('PUT /api/users/:id/toggle error:', err);
+    res.status(500).json({ error: 'تعذر تحديث حالة الحساب.' });
+  }
+});
+
+// ─── Real-Time Events Stream (SSE) & Network Info ───────────────────────────
+
+app.get('/api/events', requireAuth, (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders();
+
+  sseClients.add(res);
+  res.write(`event: connected\ndata: ${JSON.stringify({ status: 'ok', clients: sseClients.size })}\n\n`);
+
+  req.on('close', () => {
+    sseClients.delete(res);
+  });
+});
+
+app.get('/api/network-info', requireAuth, (req, res) => {
+  const ips = getLocalNetworkIPs();
+  res.json({
+    port: PORT,
+    localhost: `http://localhost:${PORT}`,
+    lan_addresses: ips.map((item) => ({
+      interface: item.interface,
+      ip: item.address,
+      reception_url: `http://${item.address}:${PORT}/`,
+      doctor_url: `http://${item.address}:${PORT}/doctor.html`,
+      admin_url: `http://${item.address}:${PORT}/admin.html`
+    }))
+  });
+});
+
+// ─── Center Branding & Stationery Settings ──────────────────────────────────
+
+function isSafeLocalAssetPath(rawPath) {
+  if (rawPath === '') return true;
+  if (typeof rawPath !== 'string' || rawPath.length > 260) return false;
+  if (rawPath.includes('..') || rawPath.includes('\\')) return false;
+  return /^\/(?:uploads\/branding\/)?[a-zA-Z0-9._-]+$/.test(rawPath);
+}
+
+function parseClampedMargin(val, fallback) {
+  if (val === undefined || val === null || val === '') return fallback;
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(0, Math.min(120, Math.round(num * 10) / 10));
+}
+
+function removeOldBrandingFileIfManaged(assetUrl) {
+  if (typeof assetUrl !== 'string' || !assetUrl.startsWith('/uploads/branding/')) return;
+  const filename = path.basename(assetUrl);
+  if (!filename || filename !== assetUrl.slice('/uploads/branding/'.length)) return;
+  const fullPath = path.resolve(BRANDING_DIR, filename);
+  if (!fullPath.startsWith(BRANDING_DIR + path.sep)) return;
+  try {
+    if (fs.existsSync(fullPath)) {
+      fs.unlinkSync(fullPath);
+    }
+  } catch (err) {
+    console.warn('removeOldBrandingFileIfManaged warning:', err.message);
+  }
+}
+
+app.get('/api/settings', async (_req, res) => {
+  try {
+    const settings = await db.getCenterSettings();
+    res.json(settings);
+  } catch (err) {
+    console.error('GET /api/settings error:', err);
+    res.status(500).json({ error: 'تعذر تحميل إعدادات المركز.' });
+  }
+});
+
+app.post(
+  '/api/settings',
+  requireRoles('admin'),
+  (req, res, next) => {
+    const contentType = req.headers['content-type'] || '';
+    if (contentType.includes('multipart/form-data')) {
+      return uploadBrandingAssets.fields([
+        { name: 'logo', maxCount: 1 },
+        { name: 'letterhead', maxCount: 1 }
+      ])(req, res, (err) => {
+        if (err) {
+          return res.status(400).json({ error: err.message || 'فشل رفع ملفات الهوية. تأكد من الصيغة والحجم.' });
+        }
+        next();
+      });
+    }
+    return next();
+  },
+  async (req, res) => {
+    try {
+      const current = await db.getCenterSettings();
+      const body = req.body || {};
+      if (body.manager_pin !== undefined && cleanText(body.manager_pin, 120).length < 4) {
+        return res.status(400).json({ error: 'رمز المدير يجب أن يتكون من 4 أحرف أو أكثر.' });
+      }
+      const files = req.files || {};
+
+      const uploadedLogo = Array.isArray(files.logo) && files.logo[0] ? files.logo[0] : null;
+      const uploadedLetterhead = Array.isArray(files.letterhead) && files.letterhead[0] ? files.letterhead[0] : null;
+
+      const center_name_ar = body.center_name_ar !== undefined
+        ? (cleanText(body.center_name_ar, 160) || current.center_name_ar)
+        : current.center_name_ar;
+      const center_name_en = body.center_name_en !== undefined
+        ? (cleanText(body.center_name_en, 160) || current.center_name_en)
+        : current.center_name_en;
+      const tagline = body.tagline !== undefined ? cleanText(body.tagline, 260) : current.tagline;
+      const address = body.address !== undefined ? cleanText(body.address, 260) : current.address;
+      const phones = body.phones !== undefined ? cleanText(body.phones, 200) : current.phones;
+      const default_doctor_name = body.default_doctor_name !== undefined
+        ? (cleanText(body.default_doctor_name, 160) || db.DEFAULT_CENTER_SETTINGS.default_doctor_name)
+        : current.default_doctor_name;
+      const default_doctor_title = body.default_doctor_title !== undefined
+        ? (cleanText(body.default_doctor_title, 200) || db.DEFAULT_CENTER_SETTINGS.default_doctor_title)
+        : current.default_doctor_title;
+      const receipt_footer_note = body.receipt_footer_note !== undefined
+        ? cleanText(body.receipt_footer_note, 300)
+        : current.receipt_footer_note;
+
+      let logo_path = current.logo_path;
+      let oldLogoToClean = null;
+      if (uploadedLogo) {
+        oldLogoToClean = current.logo_path;
+        logo_path = `/uploads/branding/${uploadedLogo.filename}`;
+      } else if (body.remove_logo === '1' || body.remove_logo === true) {
+        oldLogoToClean = current.logo_path;
+        logo_path = db.DEFAULT_CENTER_SETTINGS.logo_path;
+      } else if (body.logo_path !== undefined) {
+        const candidate = cleanText(body.logo_path, 260);
+        if (!isSafeLocalAssetPath(candidate)) {
+          return res.status(400).json({ error: 'مسار اللوجو غير صالح.' });
+        }
+        logo_path = candidate;
+      }
+
+      let letterhead_path = current.letterhead_path;
+      let oldLetterheadToClean = null;
+      if (uploadedLetterhead) {
+        oldLetterheadToClean = current.letterhead_path;
+        letterhead_path = `/uploads/branding/${uploadedLetterhead.filename}`;
+      } else if (body.remove_letterhead === '1' || body.remove_letterhead === true) {
+        oldLetterheadToClean = current.letterhead_path;
+        letterhead_path = '';
+      } else if (body.letterhead_path !== undefined) {
+        const candidate = cleanText(body.letterhead_path, 260);
+        if (!isSafeLocalAssetPath(candidate)) {
+          return res.status(400).json({ error: 'مسار صورة الفورمة غير صالح.' });
+        }
+        letterhead_path = candidate;
+      }
+
+      const rawCustomFlag = body.use_custom_letterhead;
+      let use_custom_letterhead = current.use_custom_letterhead ? 1 : 0;
+      if (rawCustomFlag !== undefined) {
+        use_custom_letterhead = (rawCustomFlag === 1 || rawCustomFlag === '1' || rawCustomFlag === true || rawCustomFlag === 'true') ? 1 : 0;
+      }
+      if (!letterhead_path) {
+        use_custom_letterhead = 0;
+      }
+
+      const rawFacilityType = body.facility_type !== undefined
+        ? cleanText(body.facility_type, 30).toLowerCase()
+        : (current.facility_type || 'radiology');
+      const facility_type = ALLOWED_FACILITY_TYPES.includes(rawFacilityType)
+        ? rawFacilityType
+        : (ALLOWED_FACILITY_TYPES.includes(current.facility_type) ? current.facility_type : 'radiology');
+
+      const rawReceiptPaperSize = body.receipt_paper_size !== undefined
+        ? cleanText(body.receipt_paper_size, 30).toLowerCase()
+        : (current.receipt_paper_size || 'a4_split');
+      const receipt_paper_size = ALLOWED_RECEIPT_PAPER_SIZES.includes(rawReceiptPaperSize)
+        ? rawReceiptPaperSize
+        : (ALLOWED_RECEIPT_PAPER_SIZES.includes(current.receipt_paper_size) ? current.receipt_paper_size : 'a4_split');
+
+      const rawReportPaperSize = body.report_paper_size !== undefined
+        ? cleanText(body.report_paper_size, 10).toUpperCase()
+        : (current.report_paper_size || 'A4');
+      const report_paper_size = ALLOWED_REPORT_PAPER_SIZES.includes(rawReportPaperSize)
+        ? rawReportPaperSize
+        : (ALLOWED_REPORT_PAPER_SIZES.includes(current.report_paper_size) ? current.report_paper_size : 'A4');
+
+      const rawPrintMode = body.print_mode !== undefined
+        ? cleanText(body.print_mode, 30).toLowerCase()
+        : (current.print_mode || 'digital_letterhead');
+      const print_mode = ALLOWED_PRINT_MODES.includes(rawPrintMode)
+        ? rawPrintMode
+        : (ALLOWED_PRINT_MODES.includes(current.print_mode) ? current.print_mode : 'digital_letterhead');
+
+      const top_margin_mm = parseClampedMargin(body.top_margin_mm, current.top_margin_mm);
+      const bottom_margin_mm = parseClampedMargin(body.bottom_margin_mm, current.bottom_margin_mm);
+
+      await db.run(
+        `UPDATE center_settings
+         SET center_name_ar = ?,
+             center_name_en = ?,
+             tagline = ?,
+             address = ?,
+             phones = ?,
+             logo_path = ?,
+             letterhead_path = ?,
+             use_custom_letterhead = ?,
+             top_margin_mm = ?,
+             bottom_margin_mm = ?,
+             default_doctor_name = ?,
+             default_doctor_title = ?,
+             receipt_footer_note = ?,
+             facility_type = ?,
+             receipt_paper_size = ?,
+             report_paper_size = ?,
+             print_mode = ?,
+             manager_pin = COALESCE(?, manager_pin),
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = 1`,
+        [
+          center_name_ar,
+          center_name_en,
+          tagline,
+          address,
+          phones,
+          logo_path,
+          letterhead_path,
+          use_custom_letterhead,
+          top_margin_mm,
+          bottom_margin_mm,
+          default_doctor_name,
+          default_doctor_title,
+          receipt_footer_note,
+          facility_type,
+          receipt_paper_size,
+          report_paper_size,
+          print_mode,
+          body.manager_pin !== undefined ? cleanText(body.manager_pin, 120) : null
+        ]
+      );
+
+      if (oldLogoToClean && oldLogoToClean !== logo_path) {
+        removeOldBrandingFileIfManaged(oldLogoToClean);
+      }
+      if (oldLetterheadToClean && oldLetterheadToClean !== letterhead_path) {
+        removeOldBrandingFileIfManaged(oldLetterheadToClean);
+      }
+
+      const updated = await db.getCenterSettings();
+      broadcastEvent('settings:updated', updated);
+      res.json({
+        ...updated,
+        message: 'تم حفظ وتطبيق إعدادات الهوية والفورمة على النظام بنجاح.'
+      });
+    } catch (err) {
+      console.error('POST /api/settings error:', err);
+      res.status(500).json({ error: 'تعذر حفظ إعدادات المركز.' });
+    }
+  }
+);
+
+// ─── Patients CRUD ──────────────────────────────────────────────────────────
+
+app.get('/api/patients', requireAuth, async (req, res) => {
+  try {
+    const q = cleanText(req.query.q, 100);
+    let rows;
+    if (q) {
+      const like = `%${q}%`;
+      rows = await db.all(
+        `SELECT p.*,
+                (SELECT COUNT(*) FROM studies s WHERE s.patient_id = p.id) AS studies_count,
+                (SELECT MAX(created_at) FROM studies s WHERE s.patient_id = p.id) AS last_visit
+         FROM patients p
+         WHERE p.full_name LIKE ? OR p.phone LIKE ? OR p.patient_code LIKE ?
+         ORDER BY p.id DESC
+         LIMIT 50`,
+        [like, like, like]
+      );
+    } else {
+      rows = await db.all(
+        `SELECT p.*,
+                (SELECT COUNT(*) FROM studies s WHERE s.patient_id = p.id) AS studies_count,
+                (SELECT MAX(created_at) FROM studies s WHERE s.patient_id = p.id) AS last_visit
+         FROM patients p
+         ORDER BY p.id DESC
+         LIMIT 200`
+      );
+    }
+    res.json(rows);
+  } catch (err) {
+    console.error('GET /api/patients error:', err);
+    res.status(500).json({ error: 'حدث خطأ أثناء جلب بيانات المرضى.' });
+  }
+});
+
+// Smart Duplicate Patient Detection (by Phone or Full Name during Registration)
+app.get('/api/patients/check-duplicate', requireAuth, async (req, res) => {
+  try {
+    const rawPhone = cleanText(req.query.phone, 40);
+    const rawName = cleanText(req.query.name, 150);
+    const phoneDigits = rawPhone.replace(/\D+/g, '');
+    const normalizedName = rawName.replace(/\s+/g, ' ').trim();
+
+    if (phoneDigits.length < 6 && normalizedName.length < 3) {
+      return res.json({ matches: [] });
+    }
+
+    const conditions = [];
+    const params = [];
+
+    if (phoneDigits.length >= 6) {
+      conditions.push(`REPLACE(REPLACE(REPLACE(COALESCE(p.phone, ''), ' ', ''), '-', ''), '+', '') LIKE ?`);
+      params.push(`%${phoneDigits}%`);
+    }
+    if (normalizedName.length >= 3) {
+      conditions.push(`LOWER(TRIM(p.full_name)) = LOWER(?) OR LOWER(p.full_name) LIKE LOWER(?)`);
+      params.push(normalizedName, `%${normalizedName}%`);
+    }
+
+    const rows = await db.all(
+      `SELECT p.*,
+              (SELECT COUNT(*) FROM studies s WHERE s.patient_id = p.id) AS studies_count,
+              (SELECT MAX(created_at) FROM studies s WHERE s.patient_id = p.id) AS last_visit
+       FROM patients p
+       WHERE ${conditions.join(' OR ')}
+       ORDER BY
+         CASE
+           WHEN ? != '' AND REPLACE(REPLACE(REPLACE(COALESCE(p.phone, ''), ' ', ''), '-', ''), '+', '') = ? THEN 0
+           WHEN ? != '' AND LOWER(TRIM(p.full_name)) = LOWER(?) THEN 1
+           ELSE 2
+         END,
+         p.id DESC
+       LIMIT 5`,
+      [...params, phoneDigits, phoneDigits, normalizedName, normalizedName]
+    );
+
+    const matches = rows.map((p) => {
+      const pDigits = String(p.phone || '').replace(/\D+/g, '');
+      const matchedByPhone = phoneDigits.length >= 6 && pDigits.includes(phoneDigits);
+      const matchedByName = normalizedName.length >= 3 && String(p.full_name || '').toLowerCase().includes(normalizedName.toLowerCase());
+      return {
+        ...p,
+        case_id: p.patient_code,
+        match_reason: matchedByPhone && matchedByName ? 'both' : matchedByPhone ? 'phone' : 'name'
+      };
+    });
+
+    res.json({ matches });
+  } catch (err) {
+    console.error('GET /api/patients/check-duplicate error:', err);
+    res.status(500).json({ error: 'تعذر التحقق من تكرار بيانات المريض.' });
+  }
+});
+
+app.get('/api/patients/:id', requireAuth, async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف المريض غير صالح.' });
+
+    const patient = await db.get(`SELECT * FROM patients WHERE id = ?`, [id]);
+    if (!patient) return res.status(404).json({ error: 'المريض غير موجود.' });
+
+    const studies = await db.all(
+      `SELECT * FROM studies WHERE patient_id = ? ORDER BY id DESC`,
+      [id]
+    );
+    res.json({ ...patient, studies });
+  } catch (err) {
+    console.error('GET /api/patients/:id error:', err);
+    res.status(500).json({ error: 'تعذر جلب ملف المريض.' });
+  }
+});
+
+app.post('/api/patients', requireRoles('reception', 'admin'), async (req, res) => {
+  try {
+    const full_name = cleanText(req.body.full_name, 150);
+    if (!full_name) {
+      return res.status(400).json({ error: 'اسم المريض مطلوب.' });
+    }
+    const ageRaw = req.body.age;
+    let age = null;
+    if (ageRaw !== undefined && ageRaw !== null && ageRaw !== '') {
+      const parsedAge = parseInt(ageRaw, 10);
+      if (Number.isNaN(parsedAge) || parsedAge < 0 || parsedAge > 150) {
+        return res.status(400).json({ error: 'السن يجب أن يكون رقماً بين 0 و 150.' });
+      }
+      age = parsedAge;
+    }
+    const gender = req.body.gender === 'أنثى' ? 'أنثى' : 'ذكر';
+    const phone = cleanText(req.body.phone, 40);
+    const referring_doctor = cleanText(req.body.referring_doctor, 120);
+    const created = await db.withTransaction(async tx => {
+      const patient_code = await db.generatePatientCode(tx);
+      const result = await tx.run(
+        `INSERT INTO patients (patient_code, full_name, age, gender, phone, referring_doctor)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [patient_code, full_name, age, gender, phone, referring_doctor]
+      );
+      return tx.get(`SELECT * FROM patients WHERE id = ?`, [result.lastID]);
+    });
+    res.status(201).json(created);
+  } catch (err) {
+    console.error('POST /api/patients error:', err);
+    financeFail(res, err, 'تعذر إضافة بيانات المريض.');
+  }
+});
+
+app.put('/api/patients/:id', requireRoles('reception', 'admin'), async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف المريض غير صالح.' });
+
+    const existing = await db.get(`SELECT * FROM patients WHERE id = ?`, [id]);
+    if (!existing) return res.status(404).json({ error: 'المريض غير موجود.' });
+
+    const full_name = cleanText(req.body.full_name ?? existing.full_name, 150);
+    if (!full_name) return res.status(400).json({ error: 'اسم المريض مطلوب.' });
+
+    let age = existing.age;
+    if (req.body.age !== undefined) {
+      if (req.body.age === '' || req.body.age === null) {
+        age = null;
+      } else {
+        const parsedAge = parseInt(req.body.age, 10);
+        if (Number.isNaN(parsedAge) || parsedAge < 0 || parsedAge > 150) {
+          return res.status(400).json({ error: 'السن غير صالح.' });
+        }
+        age = parsedAge;
+      }
+    }
+    const gender = req.body.gender ? (req.body.gender === 'أنثى' ? 'أنثى' : 'ذكر') : existing.gender;
+    const phone = req.body.phone !== undefined ? cleanText(req.body.phone, 40) : existing.phone;
+    const referring_doctor = req.body.referring_doctor !== undefined
+      ? cleanText(req.body.referring_doctor, 120)
+      : existing.referring_doctor;
+
+    await db.run(
+      `UPDATE patients SET full_name = ?, age = ?, gender = ?, phone = ?, referring_doctor = ? WHERE id = ?`,
+      [full_name, age, gender, phone, referring_doctor, id]
+    );
+    const updated = await db.get(`SELECT * FROM patients WHERE id = ?`, [id]);
+    res.json(updated);
+  } catch (err) {
+    console.error('PUT /api/patients/:id error:', err);
+    res.status(500).json({ error: 'تعذر تحديث بيانات المريض.' });
+  }
+});
+
+app.delete('/api/patients/:id', requireRoles('admin'), async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف المريض غير صالح.' });
+
+    const patientStudies = await db.all(`SELECT id, patient_id FROM studies WHERE patient_id = ?`, [id]);
+    const result = await db.run(`DELETE FROM patients WHERE id = ?`, [id]);
+    if (result.changes === 0) return res.status(404).json({ error: 'المريض غير موجود.' });
+
+    for (const st of patientStudies) {
+      removeStudyUploadDir(st.patient_id, st.id);
+      broadcastEvent('study:deleted', { study_id: st.id });
+    }
+    res.json({ message: 'تم حذف ملف المريض وجميع فحوصاته ومجلداته بنجاح.' });
+  } catch (err) {
+    console.error('DELETE /api/patients/:id error:', err);
+    financeFail(res, err, 'تعذر حذف المريض.');
+  }
+});
+
+// ─── Studies CRUD ───────────────────────────────────────────────────────────
+
+app.get('/api/studies', requireAuth, async (req, res) => {
+  try {
+    const conditions = [];
+    const params = [];
+
+    if (req.query.modality && ALLOWED_MODALITIES.includes(req.query.modality)) {
+      conditions.push(`s.modality = ?`);
+      params.push(req.query.modality);
+    }
+    if (req.query.status && ALLOWED_STATUSES.includes(req.query.status)) {
+      conditions.push(`s.status = ?`);
+      params.push(req.query.status);
+    }
+    if (req.query.date === 'today') {
+      conditions.push(`date(s.created_at, 'localtime') = date('now', 'localtime')`);
+    } else if (req.query.date && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)) {
+      conditions.push(`date(s.created_at, 'localtime') = ?`);
+      params.push(req.query.date);
+    }
+    if (req.query.q) {
+      const like = `%${cleanText(req.query.q, 100)}%`;
+      conditions.push(`(p.full_name LIKE ? OR p.phone LIKE ? OR p.patient_code LIKE ? OR s.accession_number LIKE ? OR s.study_name LIKE ?)`);
+      params.push(like, like, like, like, like);
+    }
+    // Doctor queue must never show cancelled or rescheduled (next-day) studies.
+    if (req.user && req.user.role === 'doctor') {
+      conditions.push(`s.status NOT IN ('cancelled', 'rescheduled')`);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const rows = await db.all(
+      `SELECT s.*,
+              p.patient_code,
+              p.full_name,
+              p.age,
+              p.gender,
+              p.phone,
+              p.referring_doctor,
+              doc.full_name AS assigned_doctor_name,
+              doc.username AS assigned_doctor_username,
+              (SELECT COUNT(*) FROM studies s2 WHERE s2.patient_id = s.patient_id) AS patient_study_count,
+              (SELECT COUNT(*) FROM approval_requests ar WHERE ar.study_id = s.id AND ar.status = 'pending') AS pending_approvals_count
+       FROM studies s
+       INNER JOIN patients p ON p.id = s.patient_id
+       LEFT JOIN users doc ON doc.id = s.assigned_doctor_id
+       ${whereClause}
+       ORDER BY s.id DESC
+       LIMIT 500`,
+      params
+    );
+    res.json(rows.map(attachStudyFolderMeta));
+  } catch (err) {
+    console.error('GET /api/studies error:', err);
+    res.status(500).json({ error: 'حدث خطأ أثناء جلب قائمة الفحوصات.' });
+  }
+});
+
+app.get('/api/studies/:id', requireAuth, async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
+
+    const row = await db.get(
+      `SELECT s.*,
+              p.patient_code,
+              p.full_name,
+              p.age,
+              p.gender,
+              p.phone,
+              p.referring_doctor,
+              doc.full_name AS assigned_doctor_name,
+              doc.username AS assigned_doctor_username,
+              (SELECT COUNT(*) FROM studies s2 WHERE s2.patient_id = s.patient_id) AS patient_study_count
+       FROM studies s
+       INNER JOIN patients p ON p.id = s.patient_id
+       LEFT JOIN users doc ON doc.id = s.assigned_doctor_id
+       WHERE s.id = ?`,
+      [id]
+    );
+    if (!row) return res.status(404).json({ error: 'الفحص غير موجود.' });
+    res.json(attachStudyFolderMeta(row));
+  } catch (err) {
+    console.error('GET /api/studies/:id error:', err);
+    res.status(500).json({ error: 'تعذر جلب تفاصيل الفحص.' });
+  }
+});
+
+// ─── Unified Case ID Lookup & Longitudinal Patient History ──────────────────
+
+async function buildPatientCaseDossier(patientRow, matchedStudyId = null) {
+  const studyRows = await db.all(
+    `SELECT s.*,
+            p.patient_code,
+            p.full_name,
+            p.age,
+            p.gender,
+            p.phone,
+            p.referring_doctor,
+            doc.full_name AS assigned_doctor_name,
+            doc.username AS assigned_doctor_username
+     FROM studies s
+     INNER JOIN patients p ON p.id = s.patient_id
+     LEFT JOIN users doc ON doc.id = s.assigned_doctor_id
+     WHERE s.patient_id = ?
+     ORDER BY datetime(s.created_at) DESC, s.id DESC`,
+    [patientRow.id]
+  );
+
+  let completedCount = 0;
+  let totalImages = 0;
+  let totalPrice = 0;
+  let totalPaid = 0;
+  let totalRemaining = 0;
+
+  const enrichedStudies = studyRows.map((row) => {
+    const withMeta = attachStudyFolderMeta(row);
+    const images = listStudyImages(row);
+    if (row.status === 'completed') completedCount += 1;
+    totalImages += images.length;
+    totalPrice += Number(row.price) || 0;
+    totalPaid += Number(row.paid_amount) || 0;
+    totalRemaining += Number(row.remaining_amount) || 0;
+    return {
+      ...withMeta,
+      patient_study_count: studyRows.length,
+      images
+    };
+  });
+
+  const resolvedMatchedStudyId = matchedStudyId
+    || (enrichedStudies.length > 0 ? enrichedStudies[0].id : null);
+
+  return {
+    patient: {
+      ...patientRow,
+      case_id: patientRow.patient_code,
+      short_case_id: `#${patientRow.id}`
+    },
+    matched_study_id: resolvedMatchedStudyId,
+    summary: {
+      total_studies: enrichedStudies.length,
+      completed_studies: completedCount,
+      pending_studies: Math.max(0, enrichedStudies.length - completedCount),
+      total_images: totalImages,
+      total_price: Math.round(totalPrice * 100) / 100,
+      total_paid: Math.round(totalPaid * 100) / 100,
+      total_remaining: Math.round(totalRemaining * 100) / 100
+    },
+    studies: enrichedStudies
+  };
+}
+
+app.get('/api/cases/lookup', requireAuth, async (req, res) => {
+  try {
+    const rawQuery = cleanText(req.query.q, 120);
+    if (!rawQuery) {
+      return res.status(400).json({ error: 'أدخل رقم الحالة (ID) أو كود المريض أو رقم الفحص للبحث.' });
+    }
+
+    const normalized = rawQuery.replace(/^#/, '').trim();
+    let matchedPatient = null;
+    let matchedStudyId = null;
+
+    // 1. Exact case-insensitive match on Unified Case ID (patient_code e.g. 1001 or legacy PAT-2026-0001)
+    matchedPatient = await db.get(
+      `SELECT * FROM patients WHERE UPPER(patient_code) = UPPER(?) LIMIT 1`,
+      [normalized]
+    );
+
+    // 2. Exact numeric fallback: check patients.id, then studies.id
+    if (!matchedPatient && /^\d+$/.test(normalized)) {
+      const numericId = parsePositiveId(normalized);
+      if (numericId) {
+        matchedPatient = await db.get(`SELECT * FROM patients WHERE id = ?`, [numericId]);
+        if (!matchedPatient) {
+          const studyMatch = await db.get(`SELECT id, patient_id FROM studies WHERE id = ?`, [numericId]);
+          if (studyMatch) {
+            matchedStudyId = studyMatch.id;
+            matchedPatient = await db.get(`SELECT * FROM patients WHERE id = ?`, [studyMatch.patient_id]);
+          }
+        }
+      }
+    }
+
+    // 3. Exact case-insensitive match on accession_number (e.g. ACC-20261129-001)
+    if (!matchedPatient) {
+      const studyByAcc = await db.get(
+        `SELECT id, patient_id FROM studies WHERE UPPER(accession_number) = UPPER(?) LIMIT 1`,
+        [normalized]
+      );
+      if (studyByAcc) {
+        matchedStudyId = studyByAcc.id;
+        matchedPatient = await db.get(`SELECT * FROM patients WHERE id = ?`, [studyByAcc.patient_id]);
+      }
+    }
+
+    // 4. Fallback: exact phone or partial match on code / accession / phone / full_name
+    if (!matchedPatient) {
+      const like = `%${normalized}%`;
+      const candidates = await db.all(
+        `SELECT DISTINCT p.*
+         FROM patients p
+         LEFT JOIN studies s ON s.patient_id = p.id
+         WHERE UPPER(p.patient_code) LIKE UPPER(?)
+            OR UPPER(COALESCE(s.accession_number, '')) LIKE UPPER(?)
+            OR p.phone LIKE ?
+            OR p.full_name LIKE ?
+         ORDER BY p.id DESC
+         LIMIT 10`,
+        [like, like, like, like]
+      );
+
+      if (candidates.length === 1) {
+        matchedPatient = candidates[0];
+        const matchingStudy = await db.get(
+          `SELECT id FROM studies WHERE patient_id = ? AND UPPER(accession_number) LIKE UPPER(?) ORDER BY id DESC LIMIT 1`,
+          [matchedPatient.id, like]
+        );
+        if (matchingStudy) matchedStudyId = matchingStudy.id;
+      } else if (candidates.length > 1) {
+        const listWithCounts = await Promise.all(
+          candidates.map(async (p) => {
+            const c = await db.get(`SELECT COUNT(*) AS total FROM studies WHERE patient_id = ?`, [p.id]);
+            return {
+              ...p,
+              case_id: p.patient_code,
+              short_case_id: `#${p.id}`,
+              study_count: c ? c.total : 0
+            };
+          })
+        );
+        return res.json({
+          multiple: true,
+          matches: listWithCounts
+        });
+      }
+    }
+
+    if (!matchedPatient) {
+      return res.status(404).json({ error: `لم يتم العثور على ملف حالة مطابق لـ "${rawQuery}".` });
+    }
+
+    const dossier = await buildPatientCaseDossier(matchedPatient, matchedStudyId);
+    res.json({ multiple: false, ...dossier });
+  } catch (err) {
+    console.error('GET /api/cases/lookup error:', err);
+    res.status(500).json({ error: 'حدث خطأ أثناء البحث عن ملف الحالة.' });
+  }
+});
+
+app.get('/api/patients/:id/history', requireAuth, async (req, res) => {
+  try {
+    const patientId = parsePositiveId(req.params.id);
+    if (!patientId) return res.status(400).json({ error: 'معرّف الحالة غير صالح.' });
+
+    const patient = await db.get(`SELECT * FROM patients WHERE id = ?`, [patientId]);
+    if (!patient) return res.status(404).json({ error: 'ملف المريض غير موجود.' });
+
+    const dossier = await buildPatientCaseDossier(patient);
+    res.json(dossier);
+  } catch (err) {
+    console.error('GET /api/patients/:id/history error:', err);
+    res.status(500).json({ error: 'تعذر تحميل سجل الفحوصات السابقة للمريض.' });
+  }
+});
+
+// ─── Quick Registration Exam Presets (Admin-Configurable Ready Forms) ───────
+
+app.get('/api/presets', requireAuth, async (req, res) => {
+  try {
+    const modality = req.query.modality;
+    let rows;
+    if (modality && ALLOWED_MODALITIES.includes(modality)) {
+      rows = await db.all(
+        `SELECT ep.*, rt.title AS template_title
+         FROM exam_presets ep
+         LEFT JOIN report_templates rt ON rt.id = ep.default_template_id
+         WHERE ep.modality = ?
+         ORDER BY ep.sort_order ASC, ep.id ASC`,
+        [modality]
+      );
+    } else {
+      rows = await db.all(
+        `SELECT ep.*, rt.title AS template_title
+         FROM exam_presets ep
+         LEFT JOIN report_templates rt ON rt.id = ep.default_template_id
+         ORDER BY ep.sort_order ASC, ep.id ASC`
+      );
+    }
+    res.json(rows);
+  } catch (err) {
+    console.error('GET /api/presets error:', err);
+    res.status(500).json({ error: 'تعذر تحميل الفورمات الجاهزة.' });
+  }
+});
+
+app.post('/api/presets', requireRoles('admin'), async (req, res) => {
+  try {
+    const preset_name = cleanText(req.body.preset_name, 140);
+    const modality = req.body.modality;
+    const study_name = cleanText(req.body.study_name, 200);
+    const default_price = parseNonNegativeNumber(req.body.default_price, null);
+    const default_notes = cleanText(req.body.default_notes, 400);
+    const sort_order = Number.isFinite(Number(req.body.sort_order)) ? Math.max(0, Math.min(9999, parseInt(req.body.sort_order, 10))) : 0;
+    let default_template_id = null;
+
+    if (req.body.default_template_id !== undefined && req.body.default_template_id !== null && req.body.default_template_id !== '') {
+      const parsedTplId = parsePositiveId(req.body.default_template_id);
+      if (!parsedTplId) return res.status(400).json({ error: 'معرّف قالب التقرير غير صالح.' });
+      const tplExists = await db.get(`SELECT id FROM report_templates WHERE id = ?`, [parsedTplId]);
+      if (!tplExists) return res.status(400).json({ error: 'قالب التقرير المرتبط غير موجود.' });
+      default_template_id = parsedTplId;
+    }
+
+    if (!preset_name) return res.status(400).json({ error: 'اسم الفورمة السريعة مطلوب.' });
+    if (!ALLOWED_MODALITIES.includes(modality)) return res.status(400).json({ error: 'نوع الجهاز غير صالح.' });
+    if (!study_name) return res.status(400).json({ error: 'اسم الفحص الرسمي مطلوب.' });
+    if (default_price === null) return res.status(400).json({ error: 'السعر الافتراضي غير صالح.' });
+
+    const result = await db.run(
+      `INSERT INTO exam_presets (preset_name, modality, study_name, default_price, default_notes, default_template_id, sort_order)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [preset_name, modality, study_name, default_price, default_notes, default_template_id, sort_order]
+    );
+    const created = await db.get(
+      `SELECT ep.*, rt.title AS template_title
+       FROM exam_presets ep
+       LEFT JOIN report_templates rt ON rt.id = ep.default_template_id
+       WHERE ep.id = ?`,
+      [result.lastID]
+    );
+    broadcastEvent('presets:updated', { action: 'create', preset_id: created.id });
+    res.status(201).json(created);
+  } catch (err) {
+    console.error('POST /api/presets error:', err);
+    res.status(500).json({ error: 'تعذر إضافة الفورمة الجاهزة.' });
+  }
+});
+
+app.put('/api/presets/:id', requireRoles('admin'), async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف الفورمة غير صالح.' });
+
+    const existing = await db.get(`SELECT * FROM exam_presets WHERE id = ?`, [id]);
+    if (!existing) return res.status(404).json({ error: 'الفورمة غير موجودة.' });
+
+    const preset_name = req.body.preset_name !== undefined ? cleanText(req.body.preset_name, 140) : existing.preset_name;
+    const modality = req.body.modality !== undefined ? req.body.modality : existing.modality;
+    const study_name = req.body.study_name !== undefined ? cleanText(req.body.study_name, 200) : existing.study_name;
+    const default_price = req.body.default_price !== undefined ? parseNonNegativeNumber(req.body.default_price, null) : existing.default_price;
+    const default_notes = req.body.default_notes !== undefined ? cleanText(req.body.default_notes, 400) : existing.default_notes;
+    const sort_order = req.body.sort_order !== undefined && Number.isFinite(Number(req.body.sort_order))
+      ? Math.max(0, Math.min(9999, parseInt(req.body.sort_order, 10)))
+      : existing.sort_order;
+
+    let default_template_id = existing.default_template_id;
+    if (req.body.default_template_id !== undefined) {
+      if (req.body.default_template_id === null || req.body.default_template_id === '') {
+        default_template_id = null;
+      } else {
+        const parsedTplId = parsePositiveId(req.body.default_template_id);
+        if (!parsedTplId) return res.status(400).json({ error: 'معرّف قالب التقرير غير صالح.' });
+        const tplExists = await db.get(`SELECT id FROM report_templates WHERE id = ?`, [parsedTplId]);
+        if (!tplExists) return res.status(400).json({ error: 'قالب التقرير المرتبط غير موجود.' });
+        default_template_id = parsedTplId;
+      }
+    }
+
+    if (!preset_name) return res.status(400).json({ error: 'اسم الفورمة السريعة مطلوب.' });
+    if (!ALLOWED_MODALITIES.includes(modality)) return res.status(400).json({ error: 'نوع الجهاز غير صالح.' });
+    if (!study_name) return res.status(400).json({ error: 'اسم الفحص الرسمي مطلوب.' });
+    if (default_price === null) return res.status(400).json({ error: 'السعر الافتراضي غير صالح.' });
+
+    await db.run(
+      `UPDATE exam_presets
+       SET preset_name = ?, modality = ?, study_name = ?, default_price = ?, default_notes = ?, default_template_id = ?, sort_order = ?
+       WHERE id = ?`,
+      [preset_name, modality, study_name, default_price, default_notes, default_template_id, sort_order, id]
+    );
+    const updated = await db.get(
+      `SELECT ep.*, rt.title AS template_title
+       FROM exam_presets ep
+       LEFT JOIN report_templates rt ON rt.id = ep.default_template_id
+       WHERE ep.id = ?`,
+      [id]
+    );
+    broadcastEvent('presets:updated', { action: 'update', preset_id: updated.id });
+    res.json(updated);
+  } catch (err) {
+    console.error('PUT /api/presets/:id error:', err);
+    res.status(500).json({ error: 'تعذر تحديث الفورمة الجاهزة.' });
+  }
+});
+
+app.delete('/api/presets/:id', requireRoles('admin'), async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف الفورمة غير صالح.' });
+
+    const result = await db.run(`DELETE FROM exam_presets WHERE id = ?`, [id]);
+    if (result.changes === 0) return res.status(404).json({ error: 'الفورمة غير موجودة.' });
+    broadcastEvent('presets:updated', { action: 'delete', preset_id: id });
+    res.json({ message: 'تم حذف الفورمة الجاهزة بنجاح.' });
+  } catch (err) {
+    console.error('DELETE /api/presets/:id error:', err);
+    res.status(500).json({ error: 'تعذر حذف الفورمة الجاهزة.' });
+  }
+});
+
+app.post('/api/studies', requireRoles('reception', 'admin'), async (req, res) => {
+  try {
+    const modality = req.body.modality;
+    if (!ALLOWED_MODALITIES.includes(modality)) {
+      return res.status(400).json({ error: 'نوع الجهاز غير صالح (X-Ray, CT, MRI, US).' });
+    }
+    const study_name = cleanText(req.body.study_name, 200);
+    if (!study_name) {
+      return res.status(400).json({ error: 'اسم الفحص مطلوب.' });
+    }
+    const price = parseNonNegativeNumber(req.body.price, null);
+    if (price === null) {
+      return res.status(400).json({ error: 'التكلفة يجب أن تكون رقماً صحيحاً غير سالب.' });
+    }
+    const paid_amount = parseNonNegativeNumber(
+      req.body.paid_amount !== undefined && req.body.paid_amount !== '' ? req.body.paid_amount : price,
+      null
+    );
+    if (paid_amount === null) {
+      return res.status(400).json({ error: 'المبلغ المدفوع غير صالح.' });
+    }
+    financeMoney(price, 'التكلفة');
+    financeMoney(paid_amount, 'المدفوع');
+    if (paid_amount > price) throw financeError(400, 'المدفوع لا يمكن أن يزيد عن التكلفة.');
+    const remaining_amount = Math.max(0, Math.round((price - paid_amount) * 100) / 100);
+    const payment_method = ALLOWED_PAYMENT_METHODS.includes(req.body.payment_method)
+      ? req.body.payment_method
+      : 'Cash';
+    const technician_notes = cleanText(req.body.technician_notes, 500);
+
+    const { createdStudy, todayCountRow } = await db.withTransaction(async tx => {
+      let patientId = req.body.patient_id ? parsePositiveId(req.body.patient_id) : null;
+      if (req.body.patient_id && !patientId) {
+        throw financeError(400, 'معرّف المريض غير صالح.');
+      }
+
+      if (patientId) {
+        const existingPatient = await tx.get(`SELECT * FROM patients WHERE id = ?`, [patientId]);
+        if (!existingPatient) {
+          throw financeError(404, 'المريض المحدد غير موجود في قاعدة البيانات.');
+        }
+        // Update referring_doctor or phone if supplied with visit
+        const updatedDoc = req.body.referring_doctor !== undefined
+          ? cleanText(req.body.referring_doctor, 120)
+          : existingPatient.referring_doctor;
+        const updatedPhone = req.body.phone !== undefined && cleanText(req.body.phone, 40)
+          ? cleanText(req.body.phone, 40)
+          : existingPatient.phone;
+        await tx.run(
+          `UPDATE patients SET referring_doctor = ?, phone = ? WHERE id = ?`,
+          [updatedDoc, updatedPhone, patientId]
+        );
+      } else {
+        const full_name = cleanText(req.body.full_name || req.body.patient_name, 150);
+        if (!full_name) {
+          throw financeError(400, 'اسم المريض مطلوب لتسجيل حالة جديدة.');
+        }
+        const ageRaw = req.body.age ?? req.body.patient_age;
+        let age = null;
+        if (ageRaw !== undefined && ageRaw !== null && ageRaw !== '') {
+          const parsedAge = parseInt(ageRaw, 10);
+          if (Number.isNaN(parsedAge) || parsedAge < 0 || parsedAge > 150) {
+            throw financeError(400, 'السن غير صالح.');
+          }
+          age = parsedAge;
+        }
+        const genderRaw = req.body.gender || req.body.patient_gender;
+        const gender = genderRaw === 'أنثى' ? 'أنثى' : 'ذكر';
+        const phone = cleanText(req.body.phone, 40);
+        const referring_doctor = cleanText(req.body.referring_doctor, 120);
+        const patient_code = await db.generatePatientCode(tx);
+
+        const patResult = await tx.run(
+          `INSERT INTO patients (patient_code, full_name, age, gender, phone, referring_doctor)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          [patient_code, full_name, age, gender, phone, referring_doctor]
+        );
+        patientId = patResult.lastID;
+      }
+
+      const accession_number = await db.generateAccessionNumber(tx);
+      const studyResult = await tx.run(
+        `INSERT INTO studies (
+          accession_number, patient_id, modality, study_name, price, paid_amount,
+          remaining_amount, payment_method, status, report_text, technician_notes, collected_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'waiting', '', ?, ?)`,
+        [
+          accession_number,
+          patientId,
+          modality,
+          study_name,
+          price,
+          paid_amount,
+          remaining_amount,
+          payment_method,
+          technician_notes,
+          paid_amount > 0 ? req.user.id : null
+        ]
+      );
+
+      const createdStudy = await tx.get(
+        `SELECT s.*,
+                p.patient_code,
+                p.full_name,
+                p.age,
+                p.gender,
+                p.phone,
+                p.referring_doctor
+         FROM studies s
+         INNER JOIN patients p ON p.id = s.patient_id
+         WHERE s.id = ?`,
+        [studyResult.lastID]
+      );
+
+      const todayCountRow = await tx.get(
+        `SELECT COUNT(*) AS queue_number FROM studies WHERE date(created_at, 'localtime') = date('now', 'localtime') AND id <= ?`,
+        [studyResult.lastID]
+      );
+
+      return { createdStudy, todayCountRow };
+    });
+
+    // Auto-save the referring (treating) doctor into the contacts table so the
+    // name appears in the reception autocomplete list for future cases.
+    const referringDoctorForContact = cleanText(req.body.referring_doctor, 120);
+    if (referringDoctorForContact) {
+      try {
+        await db.run(
+          `INSERT INTO referring_doctor_contacts (doctor_name, whatsapp_phone, updated_at)
+           VALUES (?, '', CURRENT_TIMESTAMP)
+           ON CONFLICT(doctor_name) DO UPDATE SET updated_at = CURRENT_TIMESTAMP`,
+          [referringDoctorForContact]
+        );
+      } catch (err) { console.warn('Referring doctor autocomplete update failed:', err.message); }
+    }
+
+    try {
+      ensureStudyUploadDir(createdStudy.patient_id, createdStudy.id);
+    } catch (err) {
+      console.warn('Study folder creation will be retried when accessed:', err.message);
+    }
+    const enriched = attachStudyFolderMeta(createdStudy);
+
+    broadcastEvent('study:created', {
+      study_id: enriched.id,
+      accession_number: enriched.accession_number,
+      full_name: enriched.full_name,
+      modality: enriched.modality,
+      study_name: enriched.study_name
+    });
+
+    res.status(201).json({
+      ...enriched,
+      queue_number: todayCountRow ? todayCountRow.queue_number : 1,
+      message: 'تم تسجيل الحالة وإنشاء مجلد المريض الموحد بنجاح.'
+    });
+  } catch (err) {
+    console.error('POST /api/studies error:', err);
+    financeFail(res, err, 'حدث خطأ أثناء تسجيل الحالة.');
+  }
+});
+
+app.put('/api/studies/:id', requireRoles('reception', 'admin'), async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
+
+    await db.withTransaction(async tx => {
+      const existing = await tx.get(`SELECT * FROM studies WHERE id = ?`, [id]);
+      if (!existing) throw financeError(404,'الفحص غير موجود.');
+
+      const modality = req.body.modality !== undefined ? req.body.modality : existing.modality;
+      if (!ALLOWED_MODALITIES.includes(modality)) {
+        throw financeError(400,'نوع الجهاز غير صالح.');
+      }
+      const study_name = req.body.study_name !== undefined ? cleanText(req.body.study_name, 200) : existing.study_name;
+      if (!study_name) throw financeError(400,'اسم الفحص مطلوب.');
+
+      const price = req.body.price !== undefined ? parseNonNegativeNumber(req.body.price, null) : existing.price;
+      const paid_amount = req.body.paid_amount !== undefined ? parseNonNegativeNumber(req.body.paid_amount, null) : existing.paid_amount;
+      if (price === null || paid_amount === null) {
+        throw financeError(400,'القيم المالية غير صالحة.');
+      }
+      financeMoney(price,'التكلفة'); financeMoney(paid_amount,'المدفوع');
+      if (paid_amount > price && (paid_amount !== existing.paid_amount || price !== existing.price)) throw financeError(400,'المدفوع لا يمكن أن يزيد عن التكلفة.');
+      if (req.body.expected_paid_amount !== undefined && financeMoney(req.body.expected_paid_amount) !== existing.paid_amount) throw financeError(409,'تغير رصيد الفحص؛ حدّث البيانات ثم أعد التحصيل.');
+      const paymentChanged = Math.round(paid_amount*100) !== Math.round(existing.paid_amount*100);
+      if (paymentChanged && paid_amount < existing.paid_amount && req.user.role !== 'admin') throw financeError(403,'تصحيح أو استرداد المدفوع متاح للإدارة فقط.');
+      if (req.body.payment_method !== undefined && req.body.payment_method !== existing.payment_method && existing.paid_amount > 0) throw financeError(409,'لا يمكن تغيير وسيلة السداد بعد تسجيل دفعة؛ تبقى الدفعات السابقة بوسيلتها الأصلية.');
+      const remaining_amount = Math.max(0, Math.round((price - paid_amount) * 100) / 100);
+      const payment_method = req.body.payment_method !== undefined
+        ? (ALLOWED_PAYMENT_METHODS.includes(req.body.payment_method) ? req.body.payment_method : existing.payment_method)
+        : existing.payment_method;
+      const status = req.body.status !== undefined
+        ? (ALLOWED_STATUSES.includes(req.body.status) ? req.body.status : existing.status)
+        : existing.status;
+      const technician_notes = req.body.technician_notes !== undefined
+        ? cleanText(req.body.technician_notes, 500)
+        : existing.technician_notes;
+
+      await tx.run(
+        `UPDATE studies
+         SET modality = ?, study_name = ?, price = ?, paid_amount = ?, remaining_amount = ?,
+             payment_method = ?, status = ?, technician_notes = ?, collected_by = ?
+         WHERE id = ?`,
+        [modality, study_name, price, paid_amount, remaining_amount, payment_method, status, technician_notes, paymentChanged ? req.user.id : existing.collected_by, id]
+      );
+
+    });
+
+    const updated = await db.get(
+      `SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor,
+              doc.full_name AS assigned_doctor_name, doc.username AS assigned_doctor_username
+       FROM studies s
+       INNER JOIN patients p ON p.id = s.patient_id
+       LEFT JOIN users doc ON doc.id = s.assigned_doctor_id
+       WHERE s.id = ?`,
+      [id]
+    );
+    const enriched = attachStudyFolderMeta(updated);
+    broadcastEvent('study:updated', {
+      study_id: enriched.id,
+      status: enriched.status,
+      accession_number: enriched.accession_number,
+      full_name: enriched.full_name,
+      modality: enriched.modality,
+      study_name: enriched.study_name
+    });
+    res.json(enriched);
+  } catch (err) {
+    console.error('PUT /api/studies/:id error:', err);
+    financeFail(res, err, 'تعذر تحديث بيانات الفحص.');
+  }
+});
+
+app.put('/api/studies/:id/status', requireAuth, async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
+
+    const { status } = req.body;
+    if (!ALLOWED_STATUSES.includes(status)) {
+      return res.status(400).json({ error: 'حالة الفحص غير صالحة.' });
+    }
+
+    const result = await db.run(`UPDATE studies SET status = ? WHERE id = ?`, [status, id]);
+    if (result.changes === 0) return res.status(404).json({ error: 'الفحص غير موجود.' });
+
+    const updated = await db.get(
+      `SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor,
+              doc.full_name AS assigned_doctor_name, doc.username AS assigned_doctor_username
+       FROM studies s
+       INNER JOIN patients p ON p.id = s.patient_id
+       LEFT JOIN users doc ON doc.id = s.assigned_doctor_id
+       WHERE s.id = ?`,
+      [id]
+    );
+    const enriched = attachStudyFolderMeta(updated);
+
+    if (status === 'ready_for_review') {
+      broadcastEvent('study:ready_for_review', {
+        study_id: enriched.id,
+        accession_number: enriched.accession_number,
+        full_name: enriched.full_name,
+        modality: enriched.modality,
+        study_name: enriched.study_name,
+        image_count: enriched.image_count
+      });
+    } else {
+      broadcastEvent('study:updated', {
+        study_id: enriched.id,
+        status: enriched.status,
+        accession_number: enriched.accession_number,
+        full_name: enriched.full_name,
+        modality: enriched.modality,
+        study_name: enriched.study_name
+      });
+    }
+
+    res.json({
+      ...enriched,
+      message: status === 'ready_for_review'
+        ? 'تم إرسال تنبيه فوري للطبيب ونقل الحالة لأعلى قائمة المراجعة.'
+        : 'تم تحديث حالة الفحص بنجاح.'
+    });
+  } catch (err) {
+    console.error('PUT /api/studies/:id/status error:', err);
+    financeFail(res, err, 'تعذر تحديث حالة الفحص.');
+  }
+});
+
+// Direct Reception -> Doctor / Specialist Routing with Real-Time SSE Alert
+app.post('/api/studies/:id/send-to-doctor', requireRoles('reception', 'admin'), async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
+
+    const existing = await db.get(`SELECT * FROM studies WHERE id = ?`, [id]);
+    if (!existing) return res.status(404).json({ error: 'الفحص غير موجود.' });
+
+    let assignedDoctorId = null;
+    const requestedDoctorRaw = req.body ? req.body.assigned_doctor_id : undefined;
+
+    if (requestedDoctorRaw !== undefined && requestedDoctorRaw !== null && requestedDoctorRaw !== '') {
+      const parsedDocId = parsePositiveId(requestedDoctorRaw);
+      if (!parsedDocId) {
+        return res.status(400).json({ error: 'معرّف الطبيب/الأخصائي غير صالح.' });
+      }
+      const docRow = await db.get(
+        `SELECT id, full_name FROM users WHERE id = ? AND role = 'doctor' AND is_active = 1`,
+        [parsedDocId]
+      );
+      if (!docRow) {
+        return res.status(400).json({ error: 'الطبيب/الأخصائي المختار غير موجود أو حسابه معطّل.' });
+      }
+      assignedDoctorId = docRow.id;
+    } else {
+      const activeDoctors = await db.all(
+        `SELECT id, full_name FROM users WHERE role = 'doctor' AND is_active = 1 ORDER BY id ASC`
+      );
+      if (activeDoctors.length > 0) {
+        const currentMatch = existing.assigned_doctor_id
+          ? activeDoctors.find((d) => d.id === existing.assigned_doctor_id)
+          : null;
+        assignedDoctorId = currentMatch ? currentMatch.id : activeDoctors[0].id;
+      }
+    }
+
+    await db.run(
+      `UPDATE studies
+       SET status = 'in_review',
+           assigned_doctor_id = ?,
+           sent_to_doctor_at = CURRENT_TIMESTAMP
+       WHERE id = ?`,
+      [assignedDoctorId, id]
+    );
+
+    const updated = await db.get(
+      `SELECT s.*,
+              p.patient_code,
+              p.full_name,
+              p.age,
+              p.gender,
+              p.phone,
+              p.referring_doctor,
+              doc.full_name AS assigned_doctor_name,
+              doc.username AS assigned_doctor_username,
+              (SELECT COUNT(*) FROM studies s2 WHERE s2.patient_id = s.patient_id) AS patient_study_count
+       FROM studies s
+       INNER JOIN patients p ON p.id = s.patient_id
+       LEFT JOIN users doc ON doc.id = s.assigned_doctor_id
+       WHERE s.id = ?`,
+      [id]
+    );
+    const enriched = attachStudyFolderMeta(updated);
+
+    broadcastEvent('study:sent_to_doctor', {
+      study_id: enriched.id,
+      accession_number: enriched.accession_number,
+      patient_code: enriched.patient_code,
+      full_name: enriched.full_name,
+      modality: enriched.modality,
+      study_name: enriched.study_name,
+      image_count: enriched.image_count,
+      status: enriched.status,
+      assigned_doctor_id: enriched.assigned_doctor_id,
+      assigned_doctor_name: enriched.assigned_doctor_name || '',
+      sent_to_doctor_at: enriched.sent_to_doctor_at
+    });
+
+    const recipientLabel = enriched.assigned_doctor_name ? ` (${enriched.assigned_doctor_name})` : '';
+    res.json({
+      ...enriched,
+      message: `تم إرسال الحالة بنجاح إلى${recipientLabel || ' الطبيب المختص'} وتثبيتها أعلى قائمة المراجعة.`
+    });
+  } catch (err) {
+    console.error('POST /api/studies/:id/send-to-doctor error:', err);
+    financeFail(res, err, 'تعذر إرسال الحالة للطبيب/الأخصائي حالياً.');
+  }
+});
+
+app.put('/api/studies/:id/report', requireRoles('doctor', 'admin'), async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
+
+    const sanitizedReport = sanitizeHtml(req.body.report_text || '');
+    const targetStatus = req.body.status && ALLOWED_STATUSES.includes(req.body.status)
+      ? req.body.status
+      : 'completed';
+
+    // Final approval stamps the signing physician + timestamp (printed in the
+    // signature/stamp block). The signature name the doctor typed/selected is
+    // always honoured on both save & approve — never silently replaced by the
+    // signed-in account default. A draft keeps the chosen name but no timestamp.
+    const sessionUser = await resolveSessionUser(req).catch(() => null);
+    const signedByName = cleanText(req.body.signature_name, 160)
+      || (sessionUser && sessionUser.full_name)
+      || '';
+    const revision = targetStatus === 'completed' ? crypto.randomUUID() : null;
+    const updated = await db.withTransaction(async tx => {
+      const result = await tx.run(
+        `UPDATE studies SET report_text = ?, status = ?, signed_by_name = ?,
+          signed_at = CASE WHEN ? IS NULL THEN NULL ELSE CURRENT_TIMESTAMP END, approved_pdf_revision = ? WHERE id = ?`,
+        [sanitizedReport, targetStatus, signedByName, revision, revision, id]
+      );
+      if (!result.changes) throw financeError(404, 'الفحص غير موجود.');
+      return tx.get(
+        `SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor,
+                doc.full_name AS assigned_doctor_name, doc.username AS assigned_doctor_username
+         FROM studies s
+         INNER JOIN patients p ON p.id = s.patient_id
+         LEFT JOIN users doc ON doc.id = s.assigned_doctor_id
+         WHERE s.id = ?`,
+        [id]
+      );
+    });
+    const enriched = attachStudyFolderMeta(updated);
+
+    if (targetStatus === 'completed') {
+      broadcastEvent('study:report_completed', {
+        study_id: enriched.id,
+        accession_number: enriched.accession_number,
+        full_name: enriched.full_name,
+        modality: enriched.modality,
+        study_name: enriched.study_name
+      });
+    } else {
+      broadcastEvent('study:updated', {
+        study_id: enriched.id,
+        status: enriched.status,
+        accession_number: enriched.accession_number,
+        full_name: enriched.full_name,
+        modality: enriched.modality,
+        study_name: enriched.study_name
+      });
+    }
+
+    res.json({
+      ...enriched,
+      message: targetStatus === 'completed' ? 'تم اعتماد وحفظ التقرير الطبي بنجاح.' : 'تم حفظ مسودة التقرير.'
+    });
+  } catch (err) {
+    console.error('PUT /api/studies/:id/report error:', err);
+    financeFail(res, err, 'تعذر حفظ التقرير الطبي.');
+  }
+});
+
+app.delete('/api/studies/:id', requireAuth, requireManagerPin, async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
+
+    const existing = await db.get(`SELECT id, patient_id, status, price, paid_amount, remaining_amount, payment_method FROM studies WHERE id = ?`, [id]);
+    if (!existing) return res.status(404).json({ error: 'الفحص غير موجود.' });
+
+    await db.withTransaction(async (tx) => {
+      await tx.run(`DELETE FROM studies WHERE id = ?`, [id]);
+      await db.createAuditLog({
+        study_id: null, action_type: 'delete',
+        old_values: JSON.stringify({ study_id: id, status: existing.status, price: existing.price, paid_amount: existing.paid_amount, remaining_amount: existing.remaining_amount, payment_method: existing.payment_method }),
+        new_values: '{}',
+        reason: cleanText(req.body.reason, 500) || 'حذف فحص',
+        changed_by: req.user.id,
+        approved_by: req.user.role === 'admin' ? null : req.user.id
+      }, tx);
+    });
+    removeStudyUploadDir(existing.patient_id, existing.id);
+    broadcastEvent('study:deleted', { study_id: id });
+    res.json({ message: 'تم حذف الفحص ومجلد الصور الخاص به بنجاح.' });
+  } catch (err) {
+    console.error('DELETE /api/studies/:id error:', err);
+    financeFail(res, err, 'تعذر حذف الفحص.');
+  }
+});
+
+// ─── Zero-Trust: Edit / Cancel / Reschedule / Request-change ───────────────
+
+function computeStudyFields(existing, body, isAdmin = false) {
+  const modality = body.modality !== undefined ? body.modality : existing.modality;
+  if (!ALLOWED_MODALITIES.includes(modality)) {
+    const err = new Error('نوع الجهاز غير صالح.'); err.status = 400; throw err;
+  }
+  const study_name = body.study_name !== undefined ? cleanText(body.study_name, 200) : existing.study_name;
+  if (!study_name) { const err = new Error('اسم الفحص مطلوب.'); err.status = 400; throw err; }
+
+  const price = body.price !== undefined ? parseNonNegativeNumber(body.price, null) : existing.price;
+  const paid_amount = body.paid_amount !== undefined ? parseNonNegativeNumber(body.paid_amount, null) : existing.paid_amount;
+  if (price === null || paid_amount === null) {
+    const err = new Error('القيم المالية غير صالحة.'); err.status = 400; throw err;
+  }
+  if (paid_amount > price && (paid_amount !== existing.paid_amount || price !== existing.price)) {
+    const err = new Error('المدفوع لا يمكن أن يزيد عن التكلفة.'); err.status = 400; throw err;
+  }
+  const paymentChanged = Math.round(paid_amount * 100) !== Math.round(existing.paid_amount * 100);
+  if (paymentChanged && paid_amount < existing.paid_amount && !isAdmin) {
+    const err = new Error('تصحيح أو استرداد المدفوع متاح للإدارة فقط.'); err.status = 403; throw err;
+  }
+  const remaining_amount = Math.max(0, Math.round((price - paid_amount) * 100) / 100);
+  const payment_method = body.payment_method !== undefined
+    ? (ALLOWED_PAYMENT_METHODS.includes(body.payment_method) ? body.payment_method : existing.payment_method)
+    : existing.payment_method;
+  const technician_notes = body.technician_notes !== undefined
+    ? cleanText(body.technician_notes, 500)
+    : existing.technician_notes;
+  return { modality, study_name, price, paid_amount, remaining_amount, payment_method, technician_notes, paymentChanged };
+}
+
+// Secretary submits an edit/cancel/reschedule request for manager approval.
+// No data is changed here; the request is stored as pending.
+app.post('/api/studies/:id/request-change', requireRoles('reception', 'admin'), async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
+
+    const existing = await db.get(`SELECT id FROM studies WHERE id = ?`, [id]);
+    if (!existing) return res.status(404).json({ error: 'الفحص غير موجود.' });
+
+    const request_type = cleanText(req.body.request_type, 30).toLowerCase();
+    if (!['edit', 'cancel', 'reschedule'].includes(request_type)) {
+      return res.status(400).json({ error: 'نوع الطلب غير صالح (تعديل، إلغاء، تأجيل).' });
+    }
+    const reason = cleanText(req.body.reason, 500);
+    if (!reason.trim()) {
+      return res.status(400).json({ error: 'سبب الطلب مطلوب.' });
+    }
+
+    let payload = {};
+    if (request_type === 'edit') {
+      const detail = await db.get(`SELECT * FROM studies WHERE id = ?`, [id]);
+      payload = computeStudyFields(detail, req.body || {}, req.user.role === 'admin');
+      // Include patient fields for the approval flow.
+      const patientBody = req.body || {};
+      if (patientBody.full_name !== undefined || patientBody.age !== undefined
+          || patientBody.phone !== undefined || patientBody.gender !== undefined
+          || patientBody.referring_doctor !== undefined) {
+        payload.patient = {
+          full_name: patientBody.full_name !== undefined ? cleanText(patientBody.full_name, 150) : undefined,
+          age: patientBody.age !== undefined ? patientBody.age : undefined,
+          phone: patientBody.phone !== undefined ? cleanText(patientBody.phone, 40) : undefined,
+          gender: patientBody.gender !== undefined ? patientBody.gender : undefined,
+          referring_doctor: patientBody.referring_doctor !== undefined ? cleanText(patientBody.referring_doctor, 120) : undefined
+        };
+      }
+    } else if (request_type === 'cancel') {
+      const refund = parseNonNegativeNumber(req.body.refund_amount, null);
+      if (refund === null || refund > existing.paid_amount) throw financeError(400, 'مبلغ الاسترداد غير صالح أو يتجاوز المدفوع.');
+      payload = { refund_amount: refund };
+    } else if (request_type === 'reschedule') {
+      const scheduled_date = cleanText(req.body.scheduled_date, 30);
+      if (!isValidDateString(scheduled_date)) throw financeError(400, 'تاريخ التأجيل غير صالح.');
+      payload = { scheduled_date };
+    }
+
+    const created = await db.createApprovalRequest({
+      study_id: id,
+      request_type,
+      payload_json: JSON.stringify(payload),
+      reason,
+      requested_by: req.user.id
+    });
+
+    broadcastEvent('approval:new', {
+      approval_id: created.id,
+      study_id: id,
+      request_type,
+      reason,
+      requested_by: req.user.full_name || req.user.username
+    });
+    res.status(201).json({ message: 'تم إرسال طلب التعديل إلى المدير للموافقة.', request: created });
+  } catch (err) {
+    console.error('POST /api/studies/:id/request-change error:', err);
+    financeFail(res, err, 'تعذر إرسال طلب التعديل.');
+  }
+});
+
+// Execute an edit immediately. Requires manager PIN or admin role (Zero-Trust).
+app.put('/api/studies/:id/edit-details', requireAuth, requireManagerPin, async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
+    const reason = cleanText(req.body.reason, 500) || 'تعديل مباشر';
+
+    const updated = await db.withTransaction(async (tx) => {
+      const existing = await tx.get(`SELECT * FROM studies WHERE id = ?`, [id]);
+      if (!existing) { const e = new Error('الفحص غير موجود.'); e.status = 404; throw e; }
+      const is_admin = req.user && req.user.role === 'admin';
+      const fields = computeStudyFields(existing, req.body || {}, is_admin);
+      const body = req.body || {};
+
+      // Optionally update patient (name / age / phone / gender / referring doctor).
+      let patientNew = null;
+      const patientOld = await tx.get(`SELECT * FROM patients WHERE id = ?`, [existing.patient_id]);
+      if (patientOld) {
+        const patientOldValues = {
+          full_name: patientOld.full_name, age: patientOld.age, phone: patientOld.phone,
+          gender: patientOld.gender, referring_doctor: patientOld.referring_doctor
+        };
+        const patientNewValues = { ...patientOldValues };
+        if (body.full_name !== undefined) {
+          const fn = cleanText(body.full_name, 150);
+          if (!fn) { const e = new Error('اسم المريض مطلوب.'); e.status = 400; throw e; }
+          patientNewValues.full_name = fn;
+        }
+        if (body.age !== undefined) {
+          if (body.age === '' || body.age === null) patientNewValues.age = null;
+          else {
+            const a = parseInt(body.age, 10);
+            if (Number.isNaN(a) || a < 0 || a > 150) { const e = new Error('السن غير صالح.'); e.status = 400; throw e; }
+            patientNewValues.age = a;
+          }
+        }
+        if (body.phone !== undefined) patientNewValues.phone = cleanText(body.phone, 40);
+        if (body.gender !== undefined) patientNewValues.gender = body.gender === 'أنثى' ? 'أنثى' : 'ذكر';
+        if (body.referring_doctor !== undefined) patientNewValues.referring_doctor = cleanText(body.referring_doctor, 120);
+        patientNew = patientNewValues;
+        if (JSON.stringify(patientOldValues) !== JSON.stringify(patientNewValues)) {
+          await tx.run(
+            `UPDATE patients SET full_name = ?, age = ?, phone = ?, gender = ?, referring_doctor = ? WHERE id = ?`,
+            [patientNewValues.full_name, patientNewValues.age, patientNewValues.phone, patientNewValues.gender, patientNewValues.referring_doctor, existing.patient_id]
+          );
+        }
+      }
+
+      const old_values = {
+        modality: existing.modality, study_name: existing.study_name, price: existing.price,
+        paid_amount: existing.paid_amount, remaining_amount: existing.remaining_amount,
+        payment_method: existing.payment_method, technician_notes: existing.technician_notes
+      };
+      await tx.run(
+        `UPDATE studies
+         SET modality = ?, study_name = ?, price = ?, paid_amount = ?, remaining_amount = ?,
+             payment_method = ?, technician_notes = ?, collected_by = ?
+         WHERE id = ?`,
+        [fields.modality, fields.study_name, fields.price, fields.paid_amount, fields.remaining_amount,
+          fields.payment_method, fields.technician_notes,
+          fields.paymentChanged ? req.user.id : existing.collected_by, id]
+      );
+
+      await db.createAuditLog({
+        study_id: id, action_type: 'edit', old_values: JSON.stringify(old_values),
+        new_values: JSON.stringify({ ...old_values, modality: fields.modality, study_name: fields.study_name, price: fields.price, paid_amount: fields.paid_amount, remaining_amount: fields.remaining_amount, payment_method: fields.payment_method, technician_notes: fields.technician_notes, patient: patientNew }),
+        reason, changed_by: req.user.id, approved_by: is_admin ? null : req.user.id
+      }, tx);
+
+      return tx.get(`SELECT * FROM studies WHERE id = ?`, [id]);
+    });
+
+    const full = await db.get(
+      `SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor,
+              doc.full_name AS assigned_doctor_name, doc.username AS assigned_doctor_username
+       FROM studies s INNER JOIN patients p ON p.id = s.patient_id
+       LEFT JOIN users doc ON doc.id = s.assigned_doctor_id WHERE s.id = ?`, [id]);
+    const enriched = attachStudyFolderMeta(full);
+    broadcastEvent('study:updated', { study_id: enriched.id, status: enriched.status, accession_number: enriched.accession_number, full_name: enriched.full_name, modality: enriched.modality, study_name: enriched.study_name });
+    res.json({ message: 'تم تعديل بيانات الفحص بنجاح.', study: enriched });
+  } catch (err) {
+    console.error('PUT /api/studies/:id/edit-details error:', err);
+    financeFail(res, err, 'تعذر تعديل بيانات الفحص.');
+  }
+});
+
+// Cancel/withdraw a study immediately. Requires manager PIN or admin role.
+app.post('/api/studies/:id/cancel', requireAuth, requireManagerPin, async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
+    const reason = cleanText(req.body.reason, 500);
+    if (!reason.trim()) return res.status(400).json({ error: 'سبب الإلغاء مطلوب.' });
+    const refund_amount = parseNonNegativeNumber(req.body.refund_amount, null);
+    if (refund_amount === null) throw financeError(400, 'مبلغ الاسترداد غير صالح.');
+    const is_admin = req.user && req.user.role === 'admin';
+
+    const updated = await db.withTransaction(async (tx) => {
+      const existing = await tx.get(`SELECT * FROM studies WHERE id = ?`, [id]);
+      if (!existing) { const e = new Error('الفحص غير موجود.'); e.status = 404; throw e; }
+      if (existing.status === 'cancelled' || refund_amount > existing.paid_amount) throw financeError(400, 'الفحص ملغى أو مبلغ الاسترداد يتجاوز المدفوع.');
+      const old_values = { status: existing.status, refund_amount: existing.refund_amount };
+
+      await tx.run(
+        `UPDATE studies SET status = 'cancelled', cancel_reason = ?, cancelled_at = CURRENT_TIMESTAMP, refund_amount = ? WHERE id = ?`,
+        [reason, refund_amount, id]
+      );
+      await db.createAuditLog({
+        study_id: id, action_type: 'cancel', old_values: JSON.stringify(old_values),
+        new_values: JSON.stringify({ status: 'cancelled', cancel_reason: reason, cancelled_at: new Date().toISOString(), refund_amount }),
+        reason, changed_by: req.user.id, approved_by: is_admin ? null : req.user.id
+      }, tx);
+      return tx.get(`SELECT * FROM studies WHERE id = ?`, [id]);
+    });
+
+    const full = await db.get(
+      `SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor,
+              doc.full_name AS assigned_doctor_name, doc.username AS assigned_doctor_username
+       FROM studies s INNER JOIN patients p ON p.id = s.patient_id
+       LEFT JOIN users doc ON doc.id = s.assigned_doctor_id WHERE s.id = ?`, [id]);
+    const enriched = attachStudyFolderMeta(full);
+    broadcastEvent('study:updated', { study_id: enriched.id, status: enriched.status, accession_number: enriched.accession_number, full_name: enriched.full_name, modality: enriched.modality, study_name: enriched.study_name });
+    res.json({ message: 'تم إلغاء الفحص بنجاح.', study: enriched });
+  } catch (err) {
+    console.error('POST /api/studies/:id/cancel error:', err);
+    financeFail(res, err, 'تعذر إلغاء الفحص.');
+  }
+});
+
+// Reschedule a study to another day. Payments remain unchanged.
+app.post('/api/studies/:id/reschedule', requireAuth, requireManagerPin, async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
+    const scheduled_date = cleanText(req.body.scheduled_date, 30);
+    if (!isValidDateString(scheduled_date)) return res.status(400).json({ error: 'تاريخ التأجيل غير صالح.' });
+    const reason = cleanText(req.body.reason, 500) || 'تأجيل إلى يوم آخر';
+    const is_admin = req.user && req.user.role === 'admin';
+
+    const updated = await db.withTransaction(async (tx) => {
+      const existing = await tx.get(`SELECT * FROM studies WHERE id = ?`, [id]);
+      if (!existing) { const e = new Error('الفحص غير موجود.'); e.status = 404; throw e; }
+      if (existing.status === 'cancelled') throw financeError(400, 'لا يمكن تأجيل فحص ملغى.');
+      const old_values = { status: existing.status, scheduled_date: existing.scheduled_date };
+
+      await tx.run(`UPDATE studies SET status = 'rescheduled', scheduled_date = ? WHERE id = ?`, [scheduled_date, id]);
+      await db.createAuditLog({
+        study_id: id, action_type: 'reschedule', old_values: JSON.stringify(old_values),
+        new_values: JSON.stringify({ status: 'rescheduled', scheduled_date }),
+        reason, changed_by: req.user.id, approved_by: is_admin ? null : req.user.id
+      }, tx);
+      return tx.get(`SELECT * FROM studies WHERE id = ?`, [id]);
+    });
+
+    const full = await db.get(
+      `SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor,
+              doc.full_name AS assigned_doctor_name, doc.username AS assigned_doctor_username
+       FROM studies s INNER JOIN patients p ON p.id = s.patient_id
+       LEFT JOIN users doc ON doc.id = s.assigned_doctor_id WHERE s.id = ?`, [id]);
+    const enriched = attachStudyFolderMeta(full);
+    broadcastEvent('study:updated', { study_id: enriched.id, status: enriched.status, accession_number: enriched.accession_number, full_name: enriched.full_name, modality: enriched.modality, study_name: enriched.study_name });
+    res.json({ message: 'تم تأجيل الفحص بنجاح.', study: enriched });
+  } catch (err) {
+    console.error('POST /api/studies/:id/reschedule error:', err);
+    financeFail(res, err, 'تعذر تأجيل الفحص.');
+  }
+});
+
+// ─── Manager approvals console (admin only) ──────────────────────────────────
+
+app.get('/api/admin/approvals', requireRoles('admin'), async (req, res) => {
+  try {
+    const status = req.query.status ? cleanText(req.query.status, 30) : '';
+    const rows = await db.listApprovalRequests({ status });
+    res.json({ approvals: rows });
+  } catch (err) {
+    console.error('GET /api/admin/approvals error:', err);
+    financeFail(res, err, 'تعذر تحميل طلبات الموافقة.');
+  }
+});
+
+app.get('/api/admin/audit-logs', requireRoles('admin'), async (req, res) => {
+  try {
+    const study_id = req.query.study_id ? parsePositiveId(req.query.study_id) : null;
+    const rows = await db.listAuditLogs({ study_id });
+    res.json({ logs: rows });
+  } catch (err) {
+    console.error('GET /api/admin/audit-logs error:', err);
+    financeFail(res, err, 'تعذر تحميل سجل المراقبة.');
+  }
+});
+
+function enrichApproval(row) {
+  if (!row) return row;
+  try { row.payload = JSON.parse(row.payload_json || '{}'); } catch { row.payload = {}; }
+  return row;
+}
+
+// Execute a pending request (edit / cancel / reschedule) after manager approval.
+app.post('/api/admin/approvals/:id/approve', requireRoles('admin'), async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف الطلب غير صالح.' });
+
+    const reviewer = req.user;
+    const request = await db.withTransaction(async (tx) => {
+      const request = await tx.get('SELECT * FROM approval_requests WHERE id = ?', [id]);
+      if (!request) throw financeError(404, 'الطلب غير موجود.');
+      if (request.status !== 'pending') throw financeError(409, 'الطلب تم التعامل معه مسبقاً.');
+      const payload = enrichApproval(request).payload || {};
+      const study = await tx.get('SELECT * FROM studies WHERE id = ?', [request.study_id]);
+      if (!study) throw financeError(404, 'الفحص غير موجود.');
+      if (request.request_type === 'edit') {
+        const fields = computeStudyFields(study, payload, true);
+        const old_values = {
+          modality: study.modality, study_name: study.study_name, price: study.price,
+          paid_amount: study.paid_amount, remaining_amount: study.remaining_amount,
+          payment_method: study.payment_method, technician_notes: study.technician_notes
+        };
+        // Patient fields (if included in the approved payload).
+        let patientNew = null;
+        const patientPayload = payload.patient || {};
+        const patientOld = await tx.get(`SELECT * FROM patients WHERE id = ?`, [study.patient_id]);
+        if (patientOld && Object.keys(patientPayload).length > 0) {
+          const patientOldValues = {
+            full_name: patientOld.full_name, age: patientOld.age, phone: patientOld.phone,
+            gender: patientOld.gender, referring_doctor: patientOld.referring_doctor
+          };
+          const patientNewValues = { ...patientOldValues };
+          if (patientPayload.full_name !== undefined) {
+            patientNewValues.full_name = cleanText(patientPayload.full_name, 150);
+            if (!patientNewValues.full_name) throw financeError(400, 'اسم المريض مطلوب.');
+          }
+          if (patientPayload.age !== undefined) {
+            if (patientPayload.age === '' || patientPayload.age === null) patientNewValues.age = null;
+            else {
+              const age = Number(patientPayload.age);
+              if (!Number.isInteger(age) || age < 0 || age > 150) throw financeError(400, 'السن غير صالح.');
+              patientNewValues.age = age;
+            }
+          }
+          if (patientPayload.phone !== undefined) patientNewValues.phone = cleanText(patientPayload.phone, 40);
+          if (patientPayload.gender !== undefined) patientNewValues.gender = patientPayload.gender === 'أنثى' ? 'أنثى' : 'ذكر';
+          if (patientPayload.referring_doctor !== undefined) patientNewValues.referring_doctor = cleanText(patientPayload.referring_doctor, 120);
+          patientNew = patientNewValues;
+          if (JSON.stringify(patientOldValues) !== JSON.stringify(patientNewValues)) {
+            await tx.run(
+              `UPDATE patients SET full_name = ?, age = ?, phone = ?, gender = ?, referring_doctor = ? WHERE id = ?`,
+              [patientNewValues.full_name, patientNewValues.age, patientNewValues.phone, patientNewValues.gender, patientNewValues.referring_doctor, study.patient_id]
+            );
+          }
+        }
+        await tx.run(
+          `UPDATE studies
+           SET modality = ?, study_name = ?, price = ?, paid_amount = ?, remaining_amount = ?,
+               payment_method = ?, technician_notes = ?, collected_by = ?
+           WHERE id = ?`,
+          [fields.modality, fields.study_name, fields.price, fields.paid_amount, fields.remaining_amount,
+            fields.payment_method, fields.technician_notes,
+            fields.paymentChanged ? reviewer.id : study.collected_by, request.study_id]
+        );
+        await db.createAuditLog({
+          study_id: request.study_id, action_type: 'edit', old_values: JSON.stringify(old_values),
+          new_values: JSON.stringify({ ...old_values, modality: fields.modality, study_name: fields.study_name, price: fields.price, paid_amount: fields.paid_amount, remaining_amount: fields.remaining_amount, payment_method: fields.payment_method, technician_notes: fields.technician_notes, patient: patientNew }),
+          reason: request.reason, changed_by: request.requested_by, approved_by: reviewer.id
+        }, tx);
+      } else if (request.request_type === 'cancel') {
+        if (study.status === 'cancelled' || !Number.isFinite(payload.refund_amount) || payload.refund_amount < 0 || payload.refund_amount > study.paid_amount) throw financeError(400, 'الفحص ملغى أو مبلغ الاسترداد غير صالح.');
+        const old_values = { status: study.status, refund_amount: study.refund_amount };
+        await tx.run(
+          `UPDATE studies SET status = 'cancelled', cancel_reason = ?, cancelled_at = CURRENT_TIMESTAMP, refund_amount = ? WHERE id = ?`,
+          [request.reason, payload.refund_amount || 0, request.study_id]
+        );
+        await db.createAuditLog({
+          study_id: request.study_id, action_type: 'cancel', old_values: JSON.stringify(old_values),
+          new_values: JSON.stringify({ status: 'cancelled', cancel_reason: request.reason, refund_amount: payload.refund_amount || 0 }),
+          reason: request.reason, changed_by: request.requested_by, approved_by: reviewer.id
+        }, tx);
+      } else if (request.request_type === 'reschedule') {
+        if (study.status === 'cancelled' || !isValidDateString(payload.scheduled_date)) throw financeError(400, 'لا يمكن تأجيل فحص ملغى أو تحديد تاريخ غير صالح.');
+        const old_values = { status: study.status, scheduled_date: study.scheduled_date };
+        await tx.run(`UPDATE studies SET status = 'rescheduled', scheduled_date = ? WHERE id = ?`,
+          [payload.scheduled_date, request.study_id]);
+        await db.createAuditLog({
+          study_id: request.study_id, action_type: 'reschedule', old_values: JSON.stringify(old_values),
+          new_values: JSON.stringify({ status: 'rescheduled', scheduled_date: payload.scheduled_date }),
+          reason: request.reason, changed_by: request.requested_by, approved_by: reviewer.id
+        }, tx);
+      }
+      await db.updateApprovalStatus(id, 'approved', reviewer.id, tx);
+      return request;
+    });
+
+    const updated = await db.get(
+      `SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor,
+              doc.full_name AS assigned_doctor_name, doc.username AS assigned_doctor_username
+       FROM studies s INNER JOIN patients p ON p.id = s.patient_id
+       LEFT JOIN users doc ON doc.id = s.assigned_doctor_id WHERE s.id = ?`, [request.study_id]);
+    const enriched = attachStudyFolderMeta(updated);
+    broadcastEvent('study:updated', { study_id: enriched.id, status: enriched.status, accession_number: enriched.accession_number, full_name: enriched.full_name, modality: enriched.modality, study_name: enriched.study_name });
+    broadcastEvent('approval:resolved', { approval_id: id, study_id: request.study_id, status: 'approved' });
+    res.json({ message: 'تمت الموافقة وتنفيذ الطلب بنجاح.', study: enriched });
+  } catch (err) {
+    console.error('POST /api/admin/approvals/:id/approve error:', err);
+    financeFail(res, err, 'تعذر تنفيذ طلب الموافقة.');
+  }
+});
+
+app.post('/api/admin/approvals/:id/reject', requireRoles('admin'), async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف الطلب غير صالح.' });
+
+    const request = await db.withTransaction(async (tx) => {
+      const row = await tx.get('SELECT * FROM approval_requests WHERE id = ?', [id]);
+      if (!row) throw financeError(404, 'الطلب غير موجود.');
+      if (row.status !== 'pending') throw financeError(409, 'الطلب تم التعامل معه مسبقاً.');
+      await db.updateApprovalStatus(id, 'rejected', req.user.id, tx);
+      return row;
+    });
+    broadcastEvent('approval:resolved', { approval_id: id, study_id: request.study_id, status: 'rejected' });
+    res.json({ message: 'تم رفض الطلب.' });
+  } catch (err) {
+    console.error('POST /api/admin/approvals/:id/reject error:', err);
+    financeFail(res, err, 'تعذر رفض الطلب.');
+  }
+});
+
+// Set/change the manager PIN (admin only).
+app.put('/api/admin/manager-pin', requireRoles('admin'), async (req, res) => {
+  try {
+    const pin = cleanText(req.body.manager_pin, 120);
+    if (pin.length < 4) {
+      return res.status(400).json({ error: 'رمز المدير يجب أن يتكون من 4 أحرف أو أكثر.' });
+    }
+    await db.setManagerPin(pin);
+    broadcastEvent('settings:updated', await db.getCenterSettings());
+    res.json({ message: 'تم تعيين رمز المدير بنجاح.' });
+  } catch (err) {
+    console.error('PUT /api/admin/manager-pin error:', err);
+    financeFail(res, err, 'تعذر تعيين رمز المدير.');
+  }
+});
+
+// ─── Unified Patient Study Folder: Images CRUD & ZIP Archive ────────────────
+
+async function resolveStudyMiddleware(req, res, next) {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
+
+    const study = await db.get(
+      `SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor,
+              doc.full_name AS assigned_doctor_name, doc.username AS assigned_doctor_username
+       FROM studies s
+       INNER JOIN patients p ON p.id = s.patient_id
+       LEFT JOIN users doc ON doc.id = s.assigned_doctor_id
+       WHERE s.id = ?`,
+      [id]
+    );
+    if (!study) return res.status(404).json({ error: 'الفحص غير موجود.' });
+
+    const dirInfo = ensureStudyUploadDir(study.patient_id, study.id);
+    if (!dirInfo) return res.status(400).json({ error: 'تعذر تجهيز مجلد المريض.' });
+
+    req.studyRecord = study;
+    req.studyDirInfo = dirInfo;
+    next();
+  } catch (err) {
+    console.error('resolveStudyMiddleware error:', err);
+    res.status(500).json({ error: 'حدث خطأ أثناء الوصول لمجلد الفحص.' });
+  }
+}
+
+app.get('/api/studies/:id/images', requireAuth, resolveStudyMiddleware, (req, res) => {
+  const images = listStudyImages(req.studyRecord);
+  const documents = listStudyDocuments(req.studyRecord);
+  res.json({
+    study_id: req.studyRecord.id,
+    patient_id: req.studyRecord.patient_id,
+    folder_path: req.studyDirInfo.relativePath,
+    image_count: images.length,
+    document_count: documents.length,
+    images,
+    documents
+  });
+});
+
+app.post(
+  '/api/studies/:id/images',
+  requireAuth,
+  resolveStudyMiddleware,
+  (req, res, next) => {
+    uploadStudyImages.array('images', 30)(req, res, (err) => {
+      if (err) {
+        return res.status(400).json({ error: err.message || 'فشل رفع الصور. تأكد من الصيغة والحجم.' });
+      }
+      next();
+    });
+  },
+  async (req, res) => {
+    const incomingFiles = req.files || [];
+    if (incomingFiles.length === 0) {
+      return res.status(400).json({ error: 'لم يتم اختيار أي صور أو ملفات PDF للرفع.' });
+    }
+
+    const savedResults = [];
+    let totalOriginalBytes = 0;
+    let totalCompressedBytes = 0;
+    let savedImageCount = 0;
+    let savedPdfCount = 0;
+    let imageOriginalBytes = 0;
+    let imageCompressedBytes = 0;
+
+    try {
+      for (const file of incomingFiles) {
+        if (isPdfUpload(file)) {
+          const result = savePdfDocument(file, req.studyDirInfo.fullPath);
+          savedResults.push(result);
+          savedPdfCount += 1;
+          totalOriginalBytes += result.original_bytes;
+          totalCompressedBytes += result.compressed_bytes;
+          continue;
+        }
+        const result = await saveCompressedWebpImage(file, req.studyDirInfo.fullPath);
+        savedResults.push(result);
+        savedImageCount += 1;
+        imageOriginalBytes += result.original_bytes;
+        imageCompressedBytes += result.compressed_bytes;
+        totalOriginalBytes += result.original_bytes;
+        totalCompressedBytes += result.compressed_bytes;
+      }
+    } catch (err) {
+      console.error('Attachment processing error:', err);
+      // Clean up any files written before failure
+      for (const item of savedResults) {
+        const cleanupPath = path.resolve(req.studyDirInfo.fullPath, item.filename);
+        if (cleanupPath.startsWith(req.studyDirInfo.fullPath + path.sep) && fs.existsSync(cleanupPath)) {
+          try { fs.unlinkSync(cleanupPath); } catch (_) {}
+        }
+      }
+      const pdfError = err && typeof err.message === 'string' && err.message.includes('PDF');
+      return res.status(400).json({
+        error: pdfError ? err.message : 'تعذر معالجة أحد الملفات المرفوعة. تأكد أن الصور أو ملفات PDF صالحة وغير تالفة.'
+      });
+    }
+
+    const savedPercent = imageOriginalBytes > 0
+      ? Math.max(0, Math.round((1 - imageCompressedBytes / imageOriginalBytes) * 100))
+      : 0;
+
+    const images = listStudyImages(req.studyRecord);
+    const documents = listStudyDocuments(req.studyRecord);
+    broadcastEvent('study:images_updated', {
+      study_id: req.studyRecord.id,
+      accession_number: req.studyRecord.accession_number,
+      full_name: req.studyRecord.full_name,
+      image_count: images.length,
+      document_count: documents.length,
+      added_count: savedResults.length,
+      format: 'webp',
+      action: 'upload'
+    });
+
+    const messageParts = [];
+    if (savedImageCount) {
+      messageParts.push(`${savedImageCount} صورة بصيغة WebP${savedPercent > 0 ? ` (توفير ${savedPercent}% من المساحة)` : ''}`);
+    }
+    if (savedPdfCount) {
+      messageParts.push(`${savedPdfCount} ملف PDF`);
+    }
+
+    res.status(201).json({
+      message: `تم رفع ${messageParts.join(' و ')} بنجاح.`,
+      folder_path: req.studyDirInfo.relativePath,
+      added_count: savedResults.length,
+      added_image_count: savedImageCount,
+      added_document_count: savedPdfCount,
+      format: 'webp',
+      original_bytes: totalOriginalBytes,
+      compressed_bytes: totalCompressedBytes,
+      saved_percent: savedPercent,
+      uploaded: savedResults.map((r) => r.filename),
+      image_count: images.length,
+      document_count: documents.length,
+      images,
+      documents
+    });
+  }
+);
+
+app.get(['/api/studies/:id/images/:filename', '/api/studies/:id/document-content'], requireAuth, resolveStudyMiddleware, (req, res) => {
+  const raw = req.params.filename === undefined;
+  const rawName = raw ? req.query.file : req.params.filename;
+  if (typeof rawName !== 'string' || !rawName || path.basename(rawName) !== rawName) {
+    return res.status(400).json({ error: 'اسم الملف غير صالح.' });
+  }
+  const ext = path.extname(rawName).toLowerCase();
+  const isDocument = ALLOWED_DOCUMENT_EXTS.has(ext);
+  if (!ALLOWED_IMAGE_EXTS.has(ext) && !isDocument) {
+    return res.status(400).json({ error: 'نوع الملف غير مسموح به.' });
+  }
+  const targetPath = path.resolve(req.studyDirInfo.fullPath, rawName);
+  if (!targetPath.startsWith(req.studyDirInfo.fullPath + path.sep)) {
+    return res.status(403).json({ error: 'وصول غير مصرح به.' });
+  }
+  if (!fs.existsSync(targetPath)) {
+    return res.status(404).json({ error: isDocument ? 'الملف غير موجود.' : 'الصورة غير موجودة.' });
+  }
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, max-age=3600');
+  if (raw && isDocument) {
+    // Serve bytes for PDF.js without invoking the browser's inline PDF viewer.
+    res.setHeader('Content-Type', 'application/octet-stream');
+  } else if (isDocument) {
+    // Open inline in the browser's built-in PDF viewer (new tab) instead of forcing a download.
+    const asciiName = rawName.replace(/[^\x20-\x7e]/g, '_').replace(/"/g, '');
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="${asciiName}"`);
+  }
+  res.sendFile(targetPath);
+});
+
+app.delete('/api/studies/:id/images/:filename', requireAuth, resolveStudyMiddleware, (req, res) => {
+  const rawName = req.params.filename || '';
+  if (!rawName || path.basename(rawName) !== rawName) {
+    return res.status(400).json({ error: 'اسم الملف غير صالح.' });
+  }
+  const deleteExt = path.extname(rawName).toLowerCase();
+  if (!ALLOWED_IMAGE_EXTS.has(deleteExt) && !ALLOWED_DOCUMENT_EXTS.has(deleteExt)) {
+    return res.status(400).json({ error: 'نوع الملف غير مسموح به.' });
+  }
+  const targetPath = path.resolve(req.studyDirInfo.fullPath, rawName);
+  if (!targetPath.startsWith(req.studyDirInfo.fullPath + path.sep)) {
+    return res.status(403).json({ error: 'وصول غير مصرح به.' });
+  }
+  if (!fs.existsSync(targetPath)) {
+    return res.status(404).json({ error: 'الصورة غير موجودة.' });
+  }
+
+  try {
+    fs.unlinkSync(targetPath);
+    const images = listStudyImages(req.studyRecord);
+    const documents = listStudyDocuments(req.studyRecord);
+    broadcastEvent('study:images_updated', {
+      study_id: req.studyRecord.id,
+      accession_number: req.studyRecord.accession_number,
+      full_name: req.studyRecord.full_name,
+      image_count: images.length,
+      document_count: documents.length,
+      action: 'delete'
+    });
+    res.json({
+      message: ALLOWED_DOCUMENT_EXTS.has(deleteExt) ? 'تم حذف ملف PDF من مجلد المريض.' : 'تم حذف الصورة من مجلد المريض.',
+      image_count: images.length,
+      document_count: documents.length,
+      images,
+      documents
+    });
+  } catch (err) {
+    console.error('DELETE image error:', err);
+    res.status(500).json({ error: 'تعذر حذف الصورة.' });
+  }
+});
+
+app.put('/api/studies/:id/approved-pdf', requireRoles('doctor', 'admin'),
+  resolveStudyMiddleware, express.raw({ type: 'application/pdf', limit: '50mb' }), async (req, res) => {
+    const buffer = req.body;
+    if (!Buffer.isBuffer(buffer) || buffer.length < 8 || buffer.subarray(0, 5).toString('latin1') !== '%PDF-') {
+      return res.status(400).json({ error: 'الملف المرسل ليس ملف PDF صالحاً.' });
+    }
+    const { id, full_name, study_name } = req.studyRecord;
+    try {
+      const published = await db.withTransaction(async tx => {
+        const study = await tx.get('SELECT * FROM studies WHERE id = ?', [id]);
+        const file = study && getApprovedPdfPath(study);
+        if (!file || req.query.v !== study.approved_pdf_revision) {
+          throw financeError(409, 'تغيّر اعتماد التقرير. افتح الفحص من جديد وأعد تجهيز الملف.');
+        }
+        if (fs.existsSync(file)) return false;
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        const temporary = `${file}.${crypto.randomUUID()}.tmp`;
+        try {
+          fs.writeFileSync(temporary, buffer, { flag: 'wx' });
+          fs.renameSync(temporary, file);
+        } finally {
+          if (fs.existsSync(temporary)) removeTemporaryFile(temporary);
+        }
+        return true;
+      });
+      if (published) broadcastEvent('study:approved_pdf_ready', {
+        study_id: id, full_name, study_name, revision: req.query.v
+      });
+      res.json({ approved_pdf_url: `/api/studies/${id}/approved-pdf?v=${req.query.v}` });
+    } catch (error) {
+      financeFail(res, error, 'تعذر حفظ ملف الفحص المعتمد.');
+    }
+  });
+
+app.get('/api/studies/:id/approved-pdf', requireAuth, resolveStudyMiddleware, (req, res) => {
+  const study = req.studyRecord;
+  const file = getApprovedPdfPath(study);
+  if (!file || req.query.v !== study.approved_pdf_revision || !fs.existsSync(file)) {
+    return res.status(404).json({ error: 'ملف هذا الاعتماد غير متاح.' });
+  }
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Content-Type', 'application/octet-stream');
+  res.sendFile(file);
+});
+
+// ─── Save a client-generated compiled PDF into the patient archive folder ────
+app.post(
+  '/api/studies/:id/save-compiled',
+  requireAuth,
+  resolveStudyMiddleware,
+  express.raw({ type: 'application/pdf', limit: '50mb' }),
+  async (req, res) => {
+    try {
+      const study = req.studyRecord;
+      const buffer = Buffer.isBuffer(req.body) ? req.body : null;
+      if (!buffer || buffer.length < 8 || buffer.subarray(0, 5).toString('latin1') !== '%PDF-') {
+        return res.status(400).json({ error: 'الملف المرسل ليس ملف PDF صالحاً.' });
+      }
+      const info = ensurePatientArchiveDir(study.patient_id);
+      if (!info) return res.status(400).json({ error: 'معرّف المريض غير صالح.' });
+
+      let rawName = String(req.query.filename || req.headers['x-filename'] || 'case_archive.pdf');
+      const stem = path.basename(rawName, path.extname(rawName))
+        .replace(/[^a-zA-Z0-9_-]/g, '_')
+        .replace(/_+/g, '_')
+        .slice(0, 60) || 'case_archive';
+      const unique = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+      const filename = `${unique}-${stem}.pdf`;
+      const destPath = path.resolve(info.fullPath, filename);
+      if (!destPath.startsWith(info.fullPath + path.sep)) {
+        return res.status(403).json({ error: 'مسار حفظ الملف غير آمن.' });
+      }
+      fs.writeFileSync(destPath, buffer, { flag: 'wx' });
+
+      const archives = listPatientArchives(study.patient_id);
+      const archive = archives.find((a) => a.filename === filename) || {
+        filename,
+        display_name: filename,
+        url: `/api/patients/${study.patient_id}/archives/${encodeURIComponent(filename)}`,
+        size: buffer.length,
+        type: 'pdf',
+        mime: 'application/pdf',
+        uploaded_at: new Date().toISOString()
+      };
+      broadcastEvent('patient:archive_updated', {
+        patient_id: study.patient_id,
+        study_id: study.id,
+        full_name: study.full_name,
+        filename,
+        action: 'save'
+      });
+      res.json({
+        message: 'تم حفظ الملف المجمّع في أرشيف المريض.',
+        filename,
+        archive,
+        archives
+      });
+    } catch (err) {
+      console.error('POST /api/studies/:id/save-compiled error:', err);
+      res.status(500).json({ error: 'تعذر حفظ الملف في أرشيف المريض.' });
+    }
+  }
+);
+
+// ─── Patient Archive: list / serve / delete compiled & merged PDFs ──────────
+app.get('/api/patients/:id/archives', requireAuth, async (req, res) => {
+  try {
+    const patientId = parsePositiveId(req.params.id);
+    if (!patientId) return res.status(400).json({ error: 'معرّف المريض غير صالح.' });
+    res.json({ archives: listPatientArchives(patientId) });
+  } catch (err) {
+    console.error('GET /api/patients/:id/archives error:', err);
+    res.status(500).json({ error: 'تعذر تحميل أرشيف المريض.' });
+  }
+});
+
+app.get(['/api/patients/:id/archives/:filename', '/api/patients/:id/archive-content'], requireAuth, async (req, res) => {
+  try {
+    const patientId = parsePositiveId(req.params.id);
+    const raw = req.params.filename === undefined;
+    const rawName = raw ? req.query.file : req.params.filename;
+    if (typeof rawName !== 'string' || !rawName || path.basename(rawName) !== rawName || path.extname(rawName).toLowerCase() !== '.pdf') {
+      return res.status(400).json({ error: 'اسم الملف غير صالح.' });
+    }
+    const info = getPatientArchiveDir(patientId);
+    if (!info) return res.status(400).json({ error: 'معرّف المريض غير صالح.' });
+    const targetPath = path.resolve(info.fullPath, rawName);
+    if (!targetPath.startsWith(info.fullPath + path.sep)) {
+      return res.status(403).json({ error: 'وصول غير مصرح به.' });
+    }
+    if (!fs.existsSync(targetPath)) return res.status(404).json({ error: 'الملف غير موجود.' });
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.setHeader('Content-Type', raw ? 'application/octet-stream' : 'application/pdf');
+    if (!raw) res.setHeader('Content-Disposition', `inline; filename="${rawName.replace(/[^\x20-\x7e]/g, '_').replace(/"/g, '')}"`);
+    res.sendFile(targetPath);
+  } catch (err) {
+    console.error('GET patient archive error:', err);
+    res.status(500).json({ error: 'تعذر تحميل الملف.' });
+  }
+});
+
+app.delete('/api/patients/:id/archives/:filename', requireAuth, async (req, res) => {
+  try {
+    const patientId = parsePositiveId(req.params.id);
+    const rawName = req.params.filename || '';
+    if (!rawName || path.basename(rawName) !== rawName) {
+      return res.status(400).json({ error: 'اسم الملف غير صالح.' });
+    }
+    const info = getPatientArchiveDir(patientId);
+    if (!info) return res.status(400).json({ error: 'معرّف المريض غير صالح.' });
+    const targetPath = path.resolve(info.fullPath, rawName);
+    if (!targetPath.startsWith(info.fullPath + path.sep)) {
+      return res.status(403).json({ error: 'وصول غير مصرح به.' });
+    }
+    if (!fs.existsSync(targetPath)) return res.status(404).json({ error: 'الملف غير موجود.' });
+    fs.unlinkSync(targetPath);
+    broadcastEvent('patient:archive_updated', {
+      patient_id: patientId,
+      filename: rawName,
+      action: 'delete'
+    });
+    res.json({
+      message: 'تم حذف الملف من أرشيف المريض.',
+      archives: listPatientArchives(patientId)
+    });
+  } catch (err) {
+    console.error('DELETE patient archive error:', err);
+    res.status(500).json({ error: 'تعذر حذف الملف.' });
+  }
+});
+
+app.get('/api/studies/:id/download-zip', requireAuth, resolveStudyMiddleware, async (req, res) => {
+  try {
+    const study = req.studyRecord;
+    const centerSettings = await db.getCenterSettings();
+    const images = listStudyImages(study);
+    const safeAcc = (study.accession_number || `study_${study.id}`).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const safePatCode = (study.patient_code || `patient_${study.patient_id}`).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const zipFilename = `${safePatCode}_${safeAcc}.zip`;
+
+    const archive = typeof archiver === 'function'
+      ? archiver('zip', { zlib: { level: 6 } })
+      : new archiver.ZipArchive({ zlib: { level: 6 } });
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${zipFilename}"`);
+
+    archive.on('error', (err) => {
+      console.error('ZIP archive error:', err);
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'حدث خطأ أثناء ضغط ملفات المريض.' });
+      } else {
+        res.end();
+      }
+    });
+
+    archive.pipe(res);
+
+    // 1. Add all patient study images inside images/
+    const imageFilenames = [];
+    for (const img of images) {
+      const absPath = path.resolve(req.studyDirInfo.fullPath, img.filename);
+      if (absPath.startsWith(req.studyDirInfo.fullPath + path.sep) && fs.existsSync(absPath)) {
+        archive.file(absPath, { name: `images/${img.filename}` });
+        imageFilenames.push(img.filename);
+      }
+    }
+
+    // 1b. Add PDF attachments inside attachments/
+    for (const doc of listStudyDocuments(study)) {
+      const absPath = path.resolve(req.studyDirInfo.fullPath, doc.filename);
+      if (absPath.startsWith(req.studyDirInfo.fullPath + path.sep) && fs.existsSync(absPath)) {
+        archive.file(absPath, { name: `attachments/${doc.filename}` });
+      }
+    }
+
+    // 2. Add standalone print-ready HTML medical report (with image gallery links)
+    const reportHtml = buildStandaloneReportHtml(study, imageFilenames, centerSettings);
+    archive.append(reportHtml, { name: `Medical_Report_${safeAcc}.html` });
+
+    // 3. Add plain-text medical report summary
+    const plainReport = [
+      `${centerSettings.center_name_en || 'RADIOLOGY CENTER'} — MEDICAL REPORT`,
+      '============================================================',
+      `Patient Name     : ${study.full_name}`,
+      `Patient ID       : ${study.patient_code}`,
+      `Age / Gender     : ${study.age ?? '-'} / ${study.gender || '-'}`,
+      `Phone            : ${study.phone || '-'}`,
+      `Referring Doctor : ${study.referring_doctor || '-'}`,
+      `Accession No.    : ${study.accession_number}`,
+      `Modality         : ${study.modality}`,
+      `Examination      : ${study.study_name}`,
+      `Status           : ${study.status}`,
+      `Date             : ${study.created_at}`,
+      `Attached Images  : ${imageFilenames.length}`,
+      '============================================================',
+      '',
+      stripHtmlToPlainText(study.report_text)
+    ].join('\r\n');
+    archive.append(plainReport, { name: `Medical_Report_${safeAcc}.txt` });
+
+    // 4. Add structured study metadata JSON
+    archive.append(
+      JSON.stringify(
+        {
+          patient_code: study.patient_code,
+          full_name: study.full_name,
+          age: study.age,
+          gender: study.gender,
+          phone: study.phone,
+          referring_doctor: study.referring_doctor,
+          accession_number: study.accession_number,
+          modality: study.modality,
+          study_name: study.study_name,
+          status: study.status,
+          created_at: study.created_at,
+          images: imageFilenames
+        },
+        null,
+        2
+      ),
+      { name: 'Study_Info.json' }
+    );
+
+    archive.finalize();
+  } catch (err) {
+    console.error('GET /api/studies/:id/download-zip error:', err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'تعذر إنشاء الملف المضغوط للمريض.' });
+    }
+  }
+});
+
+// ─── Referring (Treating) Doctor WhatsApp Contacts ───────────────────────────
+
+function normalizeContactPhone(raw) {
+  const cleaned = String(raw || '').replace(/[^\d+]/g, '').slice(0, 20);
+  const digits = cleaned.replace(/\D/g, '');
+  if (digits.length < 8 || digits.length > 15) return null;
+  return cleaned;
+}
+
+app.get('/api/referring-doctor-contacts', requireRoles('reception', 'admin'), async (req, res) => {
+  try {
+    const name = cleanText(req.query.name, 160);
+    if (name) {
+      const row = await db.get(
+        `SELECT doctor_name, whatsapp_phone, updated_at FROM referring_doctor_contacts WHERE doctor_name = ? COLLATE NOCASE`,
+        [name]
+      );
+      return res.json(row || { doctor_name: name, whatsapp_phone: '' });
+    }
+    const rows = await db.all(
+      `SELECT doctor_name, whatsapp_phone, updated_at FROM referring_doctor_contacts ORDER BY doctor_name COLLATE NOCASE ASC LIMIT 500`
+    );
+    res.json(rows);
+  } catch (err) {
+    console.error('GET /api/referring-doctor-contacts error:', err);
+    res.status(500).json({ error: 'تعذر تحميل أرقام الأطباء المعالجين.' });
+  }
+});
+
+app.put('/api/referring-doctor-contacts', requireRoles('reception', 'admin'), async (req, res) => {
+  try {
+    const doctorName = cleanText(req.body && req.body.doctor_name, 160);
+    const phone = normalizeContactPhone(req.body && req.body.whatsapp_phone);
+    if (!doctorName) return res.status(400).json({ error: 'اسم الطبيب المعالج مطلوب.' });
+    if (!phone) return res.status(400).json({ error: 'رقم واتساب الطبيب غير صالح (8 إلى 15 رقماً).' });
+    await db.run(
+      `INSERT INTO referring_doctor_contacts (doctor_name, whatsapp_phone, updated_at)
+       VALUES (?, ?, CURRENT_TIMESTAMP)
+       ON CONFLICT(doctor_name) DO UPDATE SET whatsapp_phone = excluded.whatsapp_phone, updated_at = CURRENT_TIMESTAMP`,
+      [doctorName, phone]
+    );
+    const row = await db.get(
+      `SELECT doctor_name, whatsapp_phone, updated_at FROM referring_doctor_contacts WHERE doctor_name = ? COLLATE NOCASE`,
+      [doctorName]
+    );
+    res.json({ ...row, message: 'تم حفظ رقم واتساب الطبيب المعالج.' });
+  } catch (err) {
+    console.error('PUT /api/referring-doctor-contacts error:', err);
+    res.status(500).json({ error: 'تعذر حفظ رقم الطبيب المعالج.' });
+  }
+});
+
+// Alias endpoint: same as /api/referring-doctor-contacts (GET list / lookup by name).
+app.get('/api/referring-doctors', requireRoles('reception', 'admin'), async (req, res) => {
+  try {
+    const name = cleanText(req.query.name, 160);
+    if (name) {
+      const row = await db.get(
+        `SELECT doctor_name, whatsapp_phone, updated_at FROM referring_doctor_contacts WHERE doctor_name = ? COLLATE NOCASE`,
+        [name]
+      );
+      return res.json(row || { doctor_name: name, whatsapp_phone: '' });
+    }
+    const rows = await db.all(
+      `SELECT doctor_name, whatsapp_phone, updated_at FROM referring_doctor_contacts ORDER BY doctor_name COLLATE NOCASE ASC LIMIT 500`
+    );
+    res.json(rows);
+  } catch (err) {
+    console.error('GET /api/referring-doctors error:', err);
+    res.status(500).json({ error: 'تعذر تحميل أرقام الأطباء المعالجين.' });
+  }
+});
+
+registerWhatsAppOutbox(app, { db, requireAuth, uploadsDir: UPLOADS_DIR, broadcastEvent });
+
+// ─── Mark a study as sent via WhatsApp (whatsapp_sent_at) ───────────────────
+app.post('/api/studies/:id/whatsapp-sent', requireAuth, resolveStudyMiddleware, async (req, res) => {
+  try {
+    const study = req.studyRecord;
+    const target = new Date().toISOString();
+    await db.run(`UPDATE studies SET whatsapp_sent_at = ? WHERE id = ?`, [target, study.id]);
+    const updated = await db.get(
+      `SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor,
+              doc.full_name AS assigned_doctor_name, doc.username AS assigned_doctor_username
+       FROM studies s
+       INNER JOIN patients p ON p.id = s.patient_id
+       LEFT JOIN users doc ON doc.id = s.assigned_doctor_id
+       WHERE s.id = ?`,
+      [study.id]
+    );
+    const enriched = attachStudyFolderMeta(updated);
+    broadcastEvent('study:updated', {
+      study_id: enriched.id,
+      status: enriched.status,
+      accession_number: enriched.accession_number,
+      full_name: enriched.full_name,
+      modality: enriched.modality,
+      study_name: enriched.study_name
+    });
+    res.json({ ...enriched, message: 'تم تسجيل وقت إرسال واتساب الحالة.' });
+  } catch (err) {
+    console.error('POST /api/studies/:id/whatsapp-sent error:', err);
+    res.status(500).json({ error: 'تعذر تسجيل وقت إرسال واتساب الحالة.' });
+  }
+});
+
+// ─── Report Templates CRUD ──────────────────────────────────────────────────
+
+app.get(['/api/templates', '/api/report_templates'], requireAuth, async (req, res) => {
+  try {
+    let rows;
+    if (req.query.modality && ALLOWED_MODALITIES.includes(req.query.modality)) {
+      rows = await db.all(
+        `SELECT * FROM report_templates WHERE modality = ? ORDER BY id ASC`,
+        [req.query.modality]
+      );
+    } else {
+      rows = await db.all(`SELECT * FROM report_templates ORDER BY modality ASC, id ASC`);
+    }
+    res.json(rows);
+  } catch (err) {
+    console.error('GET /api/report_templates error:', err);
+    res.status(500).json({ error: 'تعذر تحميل قوالب التقارير.' });
+  }
+});
+
+app.get(['/api/templates/:id', '/api/report_templates/:id'], requireAuth, async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرف القالب غير صحيح.' });
+    const template = await db.get(`SELECT * FROM report_templates WHERE id = ?`, [id]);
+    if (!template) return res.status(404).json({ error: 'القالب غير موجود.' });
+    res.json(template);
+  } catch (err) {
+    console.error('GET /api/report_templates/:id error:', err);
+    res.status(500).json({ error: 'تعذر تحميل بيانات القالب.' });
+  }
+});
+
+app.post('/api/templates', requireRoles('admin', 'doctor'), async (req, res) => {
+  try {
+    const modality = req.body.modality;
+    const title = cleanText(req.body.title, 200);
+    const template_body = sanitizeHtml(req.body.template_body || '');
+
+    if (!ALLOWED_MODALITIES.includes(modality)) {
+      return res.status(400).json({ error: 'نوع الجهاز غير صالح.' });
+    }
+    if (!title || !template_body) {
+      return res.status(400).json({ error: 'عنوان القالب ومحتوى التقرير مطلوبان.' });
+    }
+
+    const result = await db.run(
+      `INSERT INTO report_templates (modality, title, template_body) VALUES (?, ?, ?)`,
+      [modality, title, template_body]
+    );
+    const created = await db.get(`SELECT * FROM report_templates WHERE id = ?`, [result.lastID]);
+    res.status(201).json(created);
+  } catch (err) {
+    console.error('POST /api/templates error:', err);
+    res.status(500).json({ error: 'تعذر إضافة القالب.' });
+  }
+});
+
+app.put('/api/templates/:id', requireRoles('admin', 'doctor'), async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف القالب غير صالح.' });
+
+    const existing = await db.get(`SELECT * FROM report_templates WHERE id = ?`, [id]);
+    if (!existing) return res.status(404).json({ error: 'القالب غير موجود.' });
+
+    const modality = req.body.modality !== undefined ? req.body.modality : existing.modality;
+    const title = req.body.title !== undefined ? cleanText(req.body.title, 200) : existing.title;
+    const template_body = req.body.template_body !== undefined
+      ? sanitizeHtml(req.body.template_body)
+      : existing.template_body;
+
+    if (!ALLOWED_MODALITIES.includes(modality)) {
+      return res.status(400).json({ error: 'نوع الجهاز غير صالح.' });
+    }
+    if (!title || !template_body) {
+      return res.status(400).json({ error: 'عنوان القالب ومحتوى التقرير مطلوبان.' });
+    }
+
+    await db.run(
+      `UPDATE report_templates SET modality = ?, title = ?, template_body = ? WHERE id = ?`,
+      [modality, title, template_body, id]
+    );
+    const updated = await db.get(`SELECT * FROM report_templates WHERE id = ?`, [id]);
+    res.json(updated);
+  } catch (err) {
+    console.error('PUT /api/templates/:id error:', err);
+    res.status(500).json({ error: 'تعذر تحديث القالب.' });
+  }
+});
+
+app.delete('/api/templates/:id', requireRoles('admin', 'doctor'), async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف القالب غير صالح.' });
+
+    const result = await db.run(`DELETE FROM report_templates WHERE id = ?`, [id]);
+    if (result.changes === 0) return res.status(404).json({ error: 'القالب غير موجود.' });
+    res.json({ message: 'تم حذف القالب بنجاح.' });
+  } catch (err) {
+    console.error('DELETE /api/templates/:id error:', err);
+    res.status(500).json({ error: 'تعذر حذف القالب.' });
+  }
+});
+
+// ─── Durable finance: commission settings, case-level settlements and shifts ──
+// Money is calculated per case in integer piastres, never accepted as an
+// arbitrary payout total from the browser. Dates use the server's local calendar.
+function financeError(status, message) { return Object.assign(new Error(message), { status }); }
+function financeMoney(value, label = 'المبلغ') {
+  if ((typeof value !== 'number' && typeof value !== 'string') || String(value).trim() === '') throw financeError(400, `${label} غير صالح.`);
+  const number = Number(value);
+  if (!Number.isFinite(number) || number < 0 || number > 1e9 || Math.abs(number * 100 - Math.round(number * 100)) > 0.00001) throw financeError(400, `${label} يجب أن يكون رقماً موجباً أو صفراً بدقة منزلتين عشريتين.`);
+  return Math.round(number * 100) / 100;
+}
+function financePeriod(input) {
+  const from = input.from || null, to = input.to || null;
+  const valid = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0,10) === value;
+  if ((from || to) && (!valid(from) || !valid(to) || from > to)) throw financeError(400, 'الفترة الزمنية غير صالحة؛ أرسل from وto بصيغة YYYY-MM-DD.');
+  return { from, to };
+}
+function financeFail(res, error, fallback) {
+  if (error.status) return res.status(error.status).json({ error: error.message });
+  const message = String(error.message || '');
+  if (message.includes('finance_settled_study')) return res.status(409).json({error:'تم صرف مستحقات هذا الفحص؛ لا يمكن تغيير سعره أو طبيبه أو إلغاء اعتماده.'});
+  if (message.includes('finance_payout_expense_locked')) return res.status(409).json({error:'هذا المصروف مرتبط بصرف مستحقات طبيب ولا يمكن تعديله أو حذفه.'});
+  if (message.includes('FOREIGN KEY constraint failed')) return res.status(409).json({error:'السجل مرتبط بحركات مالية محفوظة ولا يمكن حذفه.'});
+  if (error.code === 'SQLITE_BUSY') return res.status(409).json({error:'توجد عملية مالية متزامنة؛ أعد المحاولة.'});
+  console.error(fallback, error);
+  return res.status(500).json({ error: fallback });
+}
+async function unpaidDoctorCases(connection, doctorId, period) {
+  return connection.all(`SELECT s.id, s.price FROM studies s
+    WHERE s.assigned_doctor_id=? AND s.status='completed'
+      AND NOT EXISTS(SELECT 1 FROM doctor_payout_cases pc WHERE pc.study_id=s.id)
+      ${period.from ? "AND date(s.created_at,'localtime') BETWEEN ? AND ?" : ''}
+    ORDER BY s.id`, period.from ? [doctorId,period.from,period.to] : [doctorId]);
+}
+function caseCommission(doctor, price) {
+  return doctor.commission_type === 'fixed' ? Math.round(doctor.commission_value*100)
+    : Math.round(Math.round(price*100)*doctor.commission_value/100);
+}
+async function doctorFinanceSummary(connection, period) {
+  const doctors = await connection.all("SELECT id,username,full_name,is_active,commission_type,commission_value FROM users WHERE role='doctor' ORDER BY id");
+  for (const doctor of doctors) {
+    const rows = await unpaidDoctorCases(connection,doctor.id,period);
+    const approved = await connection.get(`SELECT COUNT(*) AS count, COALESCE(SUM(price),0) AS revenue FROM studies
+      WHERE assigned_doctor_id=? AND status='completed' ${period.from ? "AND date(created_at,'localtime') BETWEEN ? AND ?" : ''}`,
+      period.from ? [doctor.id,period.from,period.to] : [doctor.id]);
+    const paid = await connection.get('SELECT COALESCE(SUM(amount),0) AS total FROM doctor_payouts WHERE doctor_id=?',[doctor.id]);
+    Object.assign(doctor, {approved_cases:approved.count, approved_revenue:approved.revenue, unpaid_cases:rows.length,
+      due_amount:rows.reduce((total,row)=>total+caseCommission(doctor,row.price),0)/100, paid_total:paid.total});
+  }
+  return doctors;
+}
+app.put('/api/users/:id/commission', requireRoles('admin'), async (req,res) => {
+  try {
+    const id=parsePositiveId(req.params.id), type=req.body.commission_type;
+    if (!id || !['percentage','fixed'].includes(type)) throw financeError(400,'نوع العمولة غير صالح (percentage أو fixed).');
+    const value=financeMoney(req.body.commission_value,'قيمة العمولة');
+    if ((type==='percentage' && value>100) || (type==='fixed' && value>1000000)) throw financeError(400,'النسبة بحد أقصى 100% والمبلغ الثابت بحد أقصى مليون.');
+    const result=await db.run(`UPDATE users SET commission_type=?,commission_value=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND role='doctor'`,[type,value,id]);
+    if (!result.changes) throw financeError(404,'حساب الطبيب/الأخصائي غير موجود.');
+    const doctor=await db.get('SELECT id,full_name,commission_type,commission_value FROM users WHERE id=?',[id]);
+    broadcastEvent('finance:updated',{kind:'commission',doctor_id:id});
+    res.json({...doctor,message:'تم حفظ العمولة. التعديل يطبق على الحالات غير المسوّاة فقط.'});
+  } catch(error) {financeFail(res,error,'تعذر حفظ عمولة الطبيب.');}
+});
+app.get('/api/finance/doctors', requireRoles('admin'), async (req,res) => {
+  try {
+    const period=financePeriod(req.query);
+    const doctors=await db.withTransaction(tx=>doctorFinanceSummary(tx,period));
+    res.json({doctors,...period,basis:'study_created_at',message:'النسبة الحالية للحالات المعتمدة غير المسوّاة. المدفوع السابق لا يعاد حسابه.'});
+  } catch(error) {financeFail(res,error,'تعذر جلب مستحقات الأطباء.');}
+});
+app.get('/api/doctor-payouts', requireRoles('admin'), async (req,res) => {
+  try {
+    const period=financePeriod(req.query), params=[], conditions=[];
+    if (req.query.doctor_id !== undefined) {
+      const id=parsePositiveId(req.query.doctor_id);
+      if (!id) throw financeError(400,'معرّف الطبيب غير صالح.');
+      conditions.push('p.doctor_id=?');params.push(id);
+    }
+    if(period.from) {conditions.push("date(p.paid_at,'localtime') BETWEEN ? AND ?");params.push(period.from,period.to);}
+    const rows=await db.all(`SELECT p.*,u.full_name AS doctor_name,actor.full_name AS paid_by_name
+      FROM doctor_payouts p JOIN users u ON u.id=p.doctor_id JOIN users actor ON actor.id=p.paid_by
+      ${conditions.length?'WHERE '+conditions.join(' AND '):''} ORDER BY p.id DESC LIMIT 200`,params);
+    res.json({payouts:rows,limit:200});
+  } catch(error) {financeFail(res,error,'تعذر جلب سجل الصرف.');}
+});
+// Body: {doctor_id, request_key, from?, to?, amount?, cases_count?, period_note?}.
+// from/to select study creation dates; amount/cases_count are optimistic guards.
+// The endpoint settles ALL eligible cases in that range, not arbitrary advances.
+app.post('/api/doctor-payouts', requireRoles('admin'), async (req,res) => {
+  try {
+    const doctorId=parsePositiveId(req.body.doctor_id), period=financePeriod(req.body);
+    if(!doctorId) throw financeError(400,'معرّف الطبيب غير صالح.');
+    const key=req.get('Idempotency-Key') || req.body.request_key;
+    if(typeof key!=='string' || !/^[a-zA-Z0-9_-]{16,100}$/.test(key)) throw financeError(400,'أرسل request_key فريداً (16–100 حرف أو رقم) لمنع تكرار طلب الصرف.');
+    const note=cleanText(req.body.period_note,300);
+    const result=await db.withTransaction(async tx=>{
+      const existing=await tx.get('SELECT * FROM doctor_payouts WHERE request_key=?',[key]);
+      if(existing) {
+        if(existing.doctor_id!==doctorId || existing.period_from!==period.from || existing.period_to!==period.to || existing.period_note!==note
+          || (req.body.amount!==undefined && financeMoney(req.body.amount)!==existing.amount)
+          || (req.body.cases_count!==undefined && Number(req.body.cases_count)!==existing.cases_count)) throw financeError(409,'مفتاح الطلب مستخدم لعملية مختلفة.');
+        return {...existing,replayed:true};
+      }
+      const doctor=await tx.get("SELECT id,full_name,commission_type,commission_value FROM users WHERE id=? AND role='doctor'",[doctorId]);
+      if(!doctor) throw financeError(404,'الطبيب غير موجود.');
+      const cases=await unpaidDoctorCases(tx,doctorId,period);
+      const cents=cases.reduce((total,row)=>total+caseCommission(doctor,row.price),0), amount=cents/100;
+      if(!cases.length || cents<=0) throw financeError(409,'لا توجد مستحقات موجبة غير مسوّاة ضمن الفترة.');
+      if(req.body.amount!==undefined && financeMoney(req.body.amount)!==amount) throw financeError(409,'تغيرت المستحقات؛ حدّث الملخص قبل تأكيد الصرف.');
+      if(req.body.cases_count!==undefined && (!Number.isInteger(req.body.cases_count) || req.body.cases_count!==cases.length)) throw financeError(409,'تغير عدد الحالات؛ حدّث الملخص.');
+      const expense=await tx.run("INSERT INTO expenses(title,amount,category) VALUES (?,?,'مستحقات الأطباء')",[`صرف مستحقات ${doctor.full_name} — ${note || (period.from?period.from+' / '+period.to:'جميع الحالات غير المسوّاة')}`.slice(0,200),amount]);
+      const payout=await tx.run(`INSERT INTO doctor_payouts(doctor_id,amount,cases_count,period_note,paid_by,expense_id,request_key,period_from,period_to)
+        VALUES (?,?,?,?,?,?,?,?,?)`,[doctorId,amount,cases.length,note,req.user.id,expense.lastID,key,period.from,period.to]);
+      for(const row of cases) await tx.run(`INSERT INTO doctor_payout_cases(study_id,payout_id,commission_type,commission_value,study_price,amount) VALUES (?,?,?,?,?,?)`,
+        [row.id,payout.lastID,doctor.commission_type,doctor.commission_value,row.price,caseCommission(doctor,row.price)/100]);
+      return tx.get('SELECT * FROM doctor_payouts WHERE id=?',[payout.lastID]);
+    });
+    broadcastEvent('finance:updated',{kind:'payout',doctor_id:doctorId});
+    res.status(result.replayed?200:201).json({...result,message:'تم تسجيل الصرف وخصمه كمصروف واحد في الخزينة.'});
+  } catch(error) {financeFail(res,error,'تعذر صرف مستحقات الطبيب.');}
+});
+async function shiftSummary(connection, id) {
+  return connection.get(`SELECT s.*,u.full_name AS employee_name,u.username,closer.full_name AS closed_by_name,
+    COUNT(p.id) AS payments_count, COALESCE(ROUND(SUM(p.amount),2),0) AS collected_total,
+    COALESCE(ROUND(SUM(CASE WHEN p.payment_method='Cash' THEN p.amount ELSE 0 END),2),0) AS cash_total,
+    COALESCE(ROUND(SUM(CASE WHEN p.payment_method!='Cash' THEN p.amount ELSE 0 END),2),0) AS electronic_total
+    FROM finance_shifts s JOIN users u ON u.id=s.employee_id LEFT JOIN users closer ON closer.id=s.closed_by
+    LEFT JOIN study_payments p ON p.shift_id=s.id WHERE s.id=? GROUP BY s.id`,[id]);
+}
+app.get('/api/finance/shifts', requireRoles('admin'), async (req,res) => {
+  try {
+    const period=financePeriod(req.query),params=[],where=[];
+    if(req.query.employee_id!==undefined) {
+      const id=parsePositiveId(req.query.employee_id);if(!id) throw financeError(400,'معرّف الموظف غير صالح.');
+      where.push('s.employee_id=?');params.push(id);
+    }
+    // Include every open shift even if opened before the selected date range.
+    if(period.from) {where.push("(s.closed_at IS NULL OR date(s.closed_at,'localtime') BETWEEN ? AND ?)");params.push(period.from,period.to);}
+    const result=await db.withTransaction(async tx=>{
+      const ids=await tx.all(`SELECT s.id FROM finance_shifts s ${where.length?'WHERE '+where.join(' AND '):''} ORDER BY s.id DESC`,params);
+      const shifts=[];for(const row of ids) shifts.push(await shiftSummary(tx,row.id));
+      const legacy=await tx.get("SELECT COUNT(*) AS payments_count,COALESCE(ROUND(SUM(amount),2),0) AS amount FROM study_payments WHERE kind='legacy'");
+      return {shifts,legacy};
+    });
+    res.json({...result,...period,message:'الوردية تبدأ تلقائياً بأول حركة مالية وتستمر حتى التقفيل. الإجماليات كامل الوردية؛ التسليم نقدي فقط. الأرصدة السابقة للترحيل غير منسوبة لموظف.'});
+  } catch(error) {financeFail(res,error,'تعذر جلب ملخص الورديات.');}
+});
+// Body: {handed_amount, expected_cash, payments_count, note?}.
+// expected_cash and payments_count must match the last GET /api/finance/shifts.
+app.post('/api/finance/shifts/:id/close', requireRoles('admin'), async (req,res) => {
+  try {
+    const id=parsePositiveId(req.params.id);if(!id) throw financeError(400,'معرّف الوردية غير صالح.');
+    const handed=financeMoney(req.body.handed_amount,'النقدية المسلّمة'),note=cleanText(req.body.note,300);
+    const result=await db.withTransaction(async tx=>{
+      const shift=await shiftSummary(tx,id);if(!shift) throw financeError(404,'الوردية غير موجودة.');
+      if(shift.closed_at) {
+        if(shift.handed_amount===handed && shift.close_note===note) return {...shift,replayed:true};
+        throw financeError(409,'تم تقفيل الوردية بالفعل؛ لا يمكن تغييرها.');
+      }
+      if(req.body.expected_cash===undefined || !Number.isFinite(Number(req.body.expected_cash)) || Math.round(Number(req.body.expected_cash)*100)!==Math.round(shift.cash_total*100)
+        || !Number.isInteger(req.body.payments_count) || req.body.payments_count!==shift.payments_count) throw financeError(409,'تغيرت حركات الوردية؛ حدّث الملخص قبل التقفيل.');
+      await tx.run(`UPDATE finance_shifts SET closed_at=CURRENT_TIMESTAMP,closed_by=?,expected_cash=?,handed_amount=?,difference=?,close_note=? WHERE id=? AND closed_at IS NULL`,
+        [req.user.id,shift.cash_total,handed,Math.round((handed-shift.cash_total)*100)/100,note,id]);
+      return shiftSummary(tx,id);
+    });
+    broadcastEvent('finance:updated',{kind:'shift',shift_id:id});
+    res.json({...result,message:'تم تقفيل الوردية نهائياً. التحصيل التالي يبدأ وردية جديدة تلقائياً.'});
+  } catch(error) {financeFail(res,error,'تعذر تقفيل الوردية.');}
+});
+
+// ─── Expenses CRUD ──────────────────────────────────────────────────────────
+
+app.get('/api/expenses', requireRoles('admin'), async (req, res) => {
+  try {
+    const conditions = [];
+    const params = [];
+
+    if (req.query.date === 'today') {
+      conditions.push(`date(created_at, 'localtime') = date('now', 'localtime')`);
+    } else if (req.query.date === 'month') {
+      conditions.push(`strftime('%Y-%m', created_at, 'localtime') = strftime('%Y-%m', 'now', 'localtime')`);
+    } else if (req.query.date && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)) {
+      conditions.push(`date(created_at, 'localtime') = ?`);
+      params.push(req.query.date);
+    }
+
+    if (req.query.category) {
+      conditions.push(`category = ?`);
+      params.push(cleanText(req.query.category, 80));
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const rows = await db.all(
+      `SELECT expenses.*, (SELECT id FROM doctor_payouts WHERE expense_id=expenses.id) AS doctor_payout_id
+       FROM expenses ${whereClause} ORDER BY id DESC LIMIT 500`,
+      params
+    );
+    res.json(rows);
+  } catch (err) {
+    console.error('GET /api/expenses error:', err);
+    res.status(500).json({ error: 'تعذر جلب المصروفات.' });
+  }
+});
+
+app.post('/api/expenses', requireRoles('admin'), async (req, res) => {
+  try {
+    const title = cleanText(req.body.title, 200);
+    const amount = parseNonNegativeNumber(req.body.amount, null);
+    const category = cleanText(req.body.category, 80) || 'عام';
+
+    if (!title) return res.status(400).json({ error: 'بيان المصروف مطلوب.' });
+    if (amount === null || amount <= 0) {
+      return res.status(400).json({ error: 'مبلغ المصروف يجب أن يكون أكبر من صفر.' });
+    }
+
+    const result = await db.run(
+      `INSERT INTO expenses (title, amount, category) VALUES (?, ?, ?)`,
+      [title, amount, category]
+    );
+    const created = await db.get(`SELECT * FROM expenses WHERE id = ?`, [result.lastID]);
+    res.status(201).json(created);
+  } catch (err) {
+    console.error('POST /api/expenses error:', err);
+    res.status(500).json({ error: 'تعذر تسجيل المصروف.' });
+  }
+});
+
+app.put('/api/expenses/:id', requireRoles('admin'), async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف المصروف غير صالح.' });
+
+    const existing = await db.get(`SELECT * FROM expenses WHERE id = ?`, [id]);
+    if (!existing) return res.status(404).json({ error: 'المصروف غير موجود.' });
+
+    const title = req.body.title !== undefined ? cleanText(req.body.title, 200) : existing.title;
+    const amount = req.body.amount !== undefined ? parseNonNegativeNumber(req.body.amount, null) : existing.amount;
+    const category = req.body.category !== undefined ? (cleanText(req.body.category, 80) || 'عام') : existing.category;
+
+    if (!title) return res.status(400).json({ error: 'بيان المصروف مطلوب.' });
+    if (amount === null || amount <= 0) return res.status(400).json({ error: 'مبلغ المصروف غير صالح.' });
+
+    await db.run(
+      `UPDATE expenses SET title = ?, amount = ?, category = ? WHERE id = ?`,
+      [title, amount, category, id]
+    );
+    const updated = await db.get(`SELECT * FROM expenses WHERE id = ?`, [id]);
+    res.json(updated);
+  } catch (err) {
+    console.error('PUT /api/expenses/:id error:', err);
+    financeFail(res, err, 'تعذر تحديث المصروف.');
+  }
+});
+
+app.delete('/api/expenses/:id', requireRoles('admin'), async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف المصروف غير صالح.' });
+
+    const result = await db.run(`DELETE FROM expenses WHERE id = ?`, [id]);
+    if (result.changes === 0) return res.status(404).json({ error: 'المصروف غير موجود.' });
+    res.json({ message: 'تم حذف المصروف بنجاح.' });
+  } catch (err) {
+    console.error('DELETE /api/expenses/:id error:', err);
+    financeFail(res, err, 'تعذر حذف المصروف.');
+  }
+});
+
+// ─── Daily Expenses (recorded by secretary, managed by manager) ──────────────
+
+app.get('/api/daily-expenses', requireAuth, async (req, res) => {
+  try {
+    const date = cleanText(req.query.date, 30);
+    if (date && !isValidDateString(date)) {
+      return res.status(400).json({ error: 'تاريخ المصروفات يجب أن يكون بصيغة YYYY-MM-DD.' });
+    }
+    const day = date || getTodayDateString();
+    const rows = await db.listExpenses(day);
+    const totals = await db.getDailyExpensesTotal(day);
+    res.json({ expenses: rows, total: totals.total, count: totals.count });
+  } catch (err) {
+    console.error('GET /api/daily-expenses error:', err);
+    res.status(500).json({ error: 'تعذر جلب المصروفات اليومية.' });
+  }
+});
+
+app.post('/api/daily-expenses', requireRoles('reception', 'admin'), async (req, res) => {
+  try {
+    const amount = parseNonNegativeNumber(req.body.amount, null);
+    if (amount === null || amount <= 0) {
+      return res.status(400).json({ error: 'مبلغ المصروف يجب أن يكون رقماً أكبر من صفر.' });
+    }
+    const category = cleanText(req.body.category, 60);
+    if (!ALLOWED_EXPENSE_CATEGORIES.includes(category)) {
+      return res.status(400).json({ error: 'بند المصروف غير صالح.' });
+    }
+    const description = cleanText(req.body.description, 300);
+    const expense_date = cleanText(req.body.expense_date, 30) || getTodayDateString();
+    if (!isValidDateString(expense_date)) {
+      return res.status(400).json({ error: 'تاريخ المصروف غير صالح.' });
+    }
+
+    const created = await db.createExpense({
+      amount,
+      category,
+      description,
+      recorded_by: req.user.full_name || req.user.username,
+      expense_date
+    });
+
+    broadcastEvent('expense:created', {
+      expense_id: created.id,
+      amount,
+      category,
+      expense_date
+    });
+    res.status(201).json({ message: 'تم تسجيل المصروف بنجاح.', expense: created });
+  } catch (err) {
+    console.error('POST /api/daily-expenses error:', err);
+    financeFail(res, err, 'تعذر تسجيل المصروف.');
+  }
+});
+
+app.delete('/api/daily-expenses/:id', requireAuth, requireManagerPin, async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف المصروف غير صالح.' });
+
+    await db.withTransaction(async (tx) => {
+      const existing = await tx.get('SELECT * FROM daily_expenses WHERE id = ?', [id]);
+      if (!existing) throw financeError(404, 'المصروف غير موجود.');
+      await tx.run('DELETE FROM daily_expenses WHERE id = ?', [id]);
+      await db.createAuditLog({
+      study_id: null, action_type: 'delete',
+      old_values: JSON.stringify({ expense_id: existing.id, amount: existing.amount, category: existing.category, expense_date: existing.expense_date }),
+      new_values: '{}',
+      reason: cleanText(req.body.reason, 500) || 'حذف مصروف يومي',
+      changed_by: req.user.id,
+      approved_by: req.user.role === 'admin' ? null : req.user.id
+      }, tx);
+    });
+    broadcastEvent('expense:deleted', { expense_id: id });
+    res.json({ message: 'تم حذف المصروف بنجاح.' });
+  } catch (err) {
+    console.error('DELETE /api/daily-expenses/:id error:', err);
+    financeFail(res, err, 'تعذر حذف المصروف.');
+  }
+});
+
+// ─── Statistics Endpoint ────────────────────────────────────────────────────
+
+app.get('/api/stats', requireRoles('reception', 'admin'), async (req, res) => {
+  try {
+    const requestedPeriod = ['today', 'month', 'all'].includes(req.query.period) ? req.query.period : 'today';
+    const period = req.user.role === 'admin' ? requestedPeriod : 'today';
+
+    let studyWhere = "WHERE status NOT IN ('cancelled', 'rescheduled')";
+    let expenseWhere = '';
+    const studyExclude = `AND status NOT IN ('cancelled', 'rescheduled')`;
+    if (period === 'today') {
+      studyWhere = `WHERE date(created_at, 'localtime') = date('now', 'localtime') ${studyExclude}`;
+      expenseWhere = `WHERE date(created_at, 'localtime') = date('now', 'localtime')`;
+    } else if (period === 'month') {
+      studyWhere = `WHERE strftime('%Y-%m', created_at, 'localtime') = strftime('%Y-%m', 'now', 'localtime') ${studyExclude}`;
+      expenseWhere = `WHERE strftime('%Y-%m', created_at, 'localtime') = strftime('%Y-%m', 'now', 'localtime')`;
+    }
+
+    const summary = await db.get(
+      `SELECT COUNT(*) AS studies_count,
+              COALESCE(SUM(price), 0) AS total_revenue,
+              COALESCE(SUM(paid_amount), 0) AS collected_amount,
+              COALESCE(SUM(remaining_amount), 0) AS remaining_amount,
+              SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END) AS waiting_count,
+              SUM(CASE WHEN status = 'in_progress' THEN 1 ELSE 0 END) AS in_progress_count,
+              SUM(CASE WHEN status = 'in_review' THEN 1 ELSE 0 END) AS in_review_count,
+              SUM(CASE WHEN status = 'ready_for_review' THEN 1 ELSE 0 END) AS ready_for_review_count,
+              SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_count
+       FROM studies ${studyWhere}`
+    );
+
+    const todaySummary = await db.get(
+      `SELECT COUNT(*) AS today_studies_count,
+              COALESCE(SUM(price), 0) AS today_revenue,
+              COALESCE(SUM(paid_amount), 0) AS today_collected,
+              COALESCE(SUM(remaining_amount), 0) AS today_remaining
+       FROM studies
+       WHERE date(created_at, 'localtime') = date('now', 'localtime')
+         AND status NOT IN ('cancelled', 'rescheduled')`
+    );
+
+    const expRow = await db.get(
+      `SELECT COALESCE(SUM(amount), 0) AS total_expenses, COUNT(*) AS expenses_count FROM expenses ${expenseWhere}`
+    );
+
+    // Collections are associated with the study date; refunds with cancellation date.
+    const dateCondition = (column) => period === 'today'
+      ? ` AND date(${column}, 'localtime') = date('now', 'localtime')`
+      : period === 'month' ? ` AND strftime('%Y-%m', ${column}, 'localtime') = strftime('%Y-%m', 'now', 'localtime')` : '';
+    const refundRow = await db.get(
+      `SELECT COALESCE(SUM(refund_amount), 0) AS refunds, COALESCE(SUM(CASE WHEN payment_method = 'Cash' THEN refund_amount ELSE 0 END), 0) AS cash_refunds FROM studies WHERE status = 'cancelled' ${dateCondition('cancelled_at')}`
+    );
+    const collectionRow = await db.get(
+      `SELECT COALESCE(SUM(paid_amount), 0) AS collected, COALESCE(SUM(CASE WHEN payment_method = 'Cash' THEN paid_amount ELSE 0 END), 0) AS cash_collected FROM studies WHERE 1=1 ${dateCondition('created_at')}`
+    );
+
+    // Daily expenses recorded by the secretary in daily_expenses for today.
+    const todayDate = getTodayDateString();
+    const dailyExpRow = await db.get(
+      `SELECT COALESCE(SUM(amount), 0) AS daily_expenses_total, COUNT(*) AS daily_expenses_count
+       FROM daily_expenses WHERE expense_date = ?`,
+      [todayDate]
+    );
+
+    const modalityRows = await db.all(
+      `SELECT modality,
+              COUNT(*) AS count,
+              COALESCE(SUM(price), 0) AS revenue,
+              COALESCE(SUM(paid_amount), 0) AS collected
+       FROM studies ${studyWhere}
+       GROUP BY modality`
+    );
+
+    const paymentRows = await db.all(
+      `SELECT payment_method,
+              COUNT(*) AS count,
+              COALESCE(SUM(paid_amount), 0) AS collected
+       FROM studies ${studyWhere}
+       GROUP BY payment_method`
+    );
+
+    const totalPatientsRow = await db.get(`SELECT COUNT(*) AS total_patients FROM patients`);
+
+    const byModality = {};
+    for (const m of ALLOWED_MODALITIES) {
+      const found = modalityRows.find((r) => r.modality === m);
+      byModality[m] = {
+        count: found ? found.count : 0,
+        revenue: found ? found.revenue : 0,
+        collected: found ? found.collected : 0
+      };
+    }
+
+    const byPaymentMethod = {};
+    for (const pm of ALLOWED_PAYMENT_METHODS) {
+      const found = paymentRows.find((r) => r.payment_method === pm);
+      byPaymentMethod[pm] = {
+        count: found ? found.count : 0,
+        collected: found ? found.collected : 0
+      };
+    }
+
+    const totalRevenue = Number(summary.total_revenue) || 0;
+    const collectedAmount = Number(summary.collected_amount) || 0;
+    const remainingAmount = Number(summary.remaining_amount) || 0;
+    const totalExpenses = Number(expRow.total_expenses) || 0;
+    const refunds = Number(refundRow.refunds) || 0;
+    const dailyExpensesTotal = Number(dailyExpRow.daily_expenses_total) || 0;
+    const periodDaily = await db.get(`SELECT COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count FROM daily_expenses WHERE 1=1 ${dateCondition('expense_date')}`);
+    const allExpenses = totalExpenses + Number(periodDaily.total || 0);
+    const totalCollection = Math.round((Number(collectionRow.collected || 0) - refunds) * 100) / 100;
+    const cashCollection = Math.round((Number(collectionRow.cash_collected || 0) - Number(refundRow.cash_refunds || 0)) * 100) / 100;
+    const netProfit = Math.round((totalCollection - allExpenses) * 100) / 100;
+    const netCash = Math.round((cashCollection - allExpenses) * 100) / 100;
+
+    res.json({
+      period,
+      date: getTodayDateString(),
+      month: getMonthPrefixString(),
+      today_studies_count: todaySummary.today_studies_count || 0,
+      studies_count: summary.studies_count || 0,
+      total_patients: totalPatientsRow ? totalPatientsRow.total_patients : 0,
+      total_revenue: totalRevenue,
+      collected_amount: collectedAmount,
+      remaining_amount: remainingAmount,
+      total_expenses: allExpenses,
+      expenses_count: (expRow.expenses_count || 0) + (periodDaily.count || 0),
+      refunds: refunds,
+      cash_collection: cashCollection,
+      total_collection: totalCollection,
+      daily_expenses_total: dailyExpensesTotal,
+      daily_expenses_count: dailyExpRow.daily_expenses_count || 0,
+      net_cash: netCash,
+      net_profit: netProfit,
+      by_status: {
+        waiting: summary.waiting_count || 0,
+        in_progress: summary.in_progress_count || 0,
+        in_review: summary.in_review_count || 0,
+        ready_for_review: summary.ready_for_review_count || 0,
+        completed: summary.completed_count || 0
+      },
+      by_modality: byModality,
+      by_payment_method: byPaymentMethod
+    });
+  } catch (err) {
+    console.error('GET /api/stats error:', err);
+    res.status(500).json({ error: 'تعذر حساب الإحصائيات المالية.' });
+  }
+});
+
+// ─── DICOM / HL7 Worklist Export ────────────────────────────────────────────
+
+app.get('/api/dicom/worklist-export', requireRoles('reception', 'admin'), async (req, res) => {
+  try {
+    const format = req.query.format === 'hl7' ? 'hl7' : 'json';
+    const download = req.query.download === '1' || req.query.download === 'true';
+    const studyId = req.query.study_id ? parsePositiveId(req.query.study_id) : null;
+
+    let rows;
+    if (studyId) {
+      rows = await db.all(
+        `SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor
+         FROM studies s INNER JOIN patients p ON p.id = s.patient_id
+         WHERE s.id = ?`,
+        [studyId]
+      );
+      if (rows.length === 0) {
+        return res.status(404).json({ error: 'الفحص المطلوب غير موجود.' });
+      }
+    } else {
+      const statusFilter = ALLOWED_STATUSES.includes(req.query.status) ? req.query.status : null;
+      if (statusFilter) {
+        rows = await db.all(
+          `SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor
+           FROM studies s INNER JOIN patients p ON p.id = s.patient_id
+           WHERE s.status = ?
+           ORDER BY s.id DESC LIMIT 200`,
+          [statusFilter]
+        );
+      } else {
+        rows = await db.all(
+          `SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor
+           FROM studies s INNER JOIN patients p ON p.id = s.patient_id
+           WHERE s.status IN ('waiting', 'in_progress')
+           ORDER BY s.id DESC LIMIT 200`
+        );
+      }
+    }
+
+    const items = rows.map(buildDicomAndHl7Item);
+    const stamp = getTodayDateString();
+
+    if (format === 'hl7') {
+      const hl7Payload = items.map((i) => i.hl7_orm_o01).join('\r\n\r\n');
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      if (download) {
+        res.setHeader('Content-Disposition', `attachment; filename="worklist-${stamp}.hl7"`);
+      }
+      return res.send(hl7Payload || '# No scheduled studies in worklist');
+    }
+
+    const payload = {
+      standard: 'DICOM-MWL-JSON + HL7v2.5-ORM',
+      generated_at: new Date().toISOString(),
+      station_count: items.length,
+      worklist: items
+    };
+
+    if (download) {
+      const suffix = studyId ? `study-${studyId}` : stamp;
+      res.setHeader('Content-Disposition', `attachment; filename="dicom-worklist-${suffix}.json"`);
+    }
+    res.json(payload);
+  } catch (err) {
+    console.error('GET /api/dicom/worklist-export error:', err);
+    res.status(500).json({ error: 'تعذر تصدير قائمة عمل الأجهزة (DICOM Worklist).' });
+  }
+});
+
+// ─── Backup & Restore ───────────────────────────────────────────────────────
+
+function removeTemporaryFile(filePath) {
+  try {
+    fs.rmSync(filePath, { force: true });
+  } catch (err) {
+    console.warn('Temporary file cleanup failed:', err.message);
+  }
+}
+
+async function createBackupSnapshot() {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-backup-'));
+  const filePath = path.join(directory, 'radiology.db');
+  const cleanup = () => {
+    removeTemporaryFile(filePath);
+    try {
+      fs.rmdirSync(directory);
+    } catch (err) {
+      if (err.code !== 'ENOENT') console.warn('Backup directory cleanup failed:', err.message);
+    }
+  };
+  try {
+    await db.createSnapshot(filePath);
+    return { filePath, cleanup };
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+}
+
+app.get('/api/backup', requireRoles('admin'), async (req, res) => {
+  let snapshot;
+  try {
+    snapshot = await createBackupSnapshot();
+    if (res.destroyed) return snapshot.cleanup();
+    const filename = `radiology-backup-${getTodayDateString()}.db`;
+    res.setHeader('Cache-Control', 'no-store');
+    res.download(snapshot.filePath, filename, (err) => {
+      snapshot.cleanup();
+      if (err && !res.headersSent) {
+        console.error('Backup download error:', err);
+        res.status(500).json({ error: 'تعذر تحميل النسخة الاحتياطية.' });
+      }
+    });
+  } catch (err) {
+    snapshot?.cleanup();
+    console.error('GET /api/backup error:', err);
+    res.status(500).json({ error: 'حدث خطأ أثناء تجهيز النسخة الاحتياطية.' });
+  }
+});
+
+// Full System Backup Archive (SQLite Database + Study Images Folder + Custom Branding)
+app.get('/api/backup/full', requireRoles('admin'), async (req, res) => {
+  let snapshot;
+  const cleanupSnapshot = () => {
+    snapshot?.cleanup();
+  };
+
+  try {
+    snapshot = await createBackupSnapshot();
+
+    const settings = await db.getCenterSettings().catch(() => db.DEFAULT_CENTER_SETTINGS);
+    if (res.destroyed) return cleanupSnapshot();
+    const filename = `ris-full-backup-${getTodayDateString()}.zip`;
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Cache-Control', 'no-store');
+
+    const archive = typeof archiver === 'function'
+      ? archiver('zip', { zlib: { level: 6 } })
+      : new archiver.ZipArchive({ zlib: { level: 6 } });
+
+    res.on('close', () => {
+      if (!res.writableFinished) archive.abort();
+      cleanupSnapshot();
+    });
+    archive.on('end', cleanupSnapshot);
+    archive.on('error', (archErr) => {
+      console.error('Full backup archiver error:', archErr);
+      cleanupSnapshot();
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'تعذر ضغط ملفات النسخة الاحتياطية الشاملة.' });
+      } else {
+        res.end();
+      }
+    });
+
+    archive.pipe(res);
+
+    // 1. Database snapshot
+    archive.file(snapshot.filePath, { name: 'radiology.db' });
+
+    // 2. All patient study folders & WebP images
+    if (fs.existsSync(UPLOADS_DIR)) {
+      archive.directory(UPLOADS_DIR, 'uploads');
+    }
+
+    // 3. Custom uploaded center logos & A4 letterheads
+    if (fs.existsSync(BRANDING_DIR)) {
+      archive.directory(BRANDING_DIR, 'public/uploads/branding');
+    }
+
+    // 4. Backup manifest metadata
+    const manifest = {
+      center_name_ar: settings.center_name_ar,
+      center_name_en: settings.center_name_en,
+      created_at: new Date().toISOString(),
+      includes: ['radiology.db', 'uploads/', 'public/uploads/branding/']
+    };
+    archive.append(JSON.stringify(manifest, null, 2), { name: 'backup-manifest.json' });
+
+    await archive.finalize();
+  } catch (err) {
+    console.error('GET /api/backup/full error:', err);
+    cleanupSnapshot();
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'حدث خطأ أثناء تجهيز النسخة الاحتياطية الشاملة.' });
+    }
+  }
+});
+
+app.post(
+  '/api/restore',
+  requireRoles('admin'),
+  (req, res, next) => {
+    const contentType = req.headers['content-type'] || '';
+    if (contentType.includes('multipart/form-data')) {
+      return upload.single('database')(req, res, (err) => {
+        if (err) {
+          return res.status(400).json({ error: 'فشل رفع الملف: تأكد أن الحجم لا يتجاوز 50 ميجابايت.' });
+        }
+        next();
+      });
+    }
+    return express.raw({ type: '*/*', limit: '50mb' })(req, res, next);
+  },
+  async (req, res) => {
+    const fileBuffer = req.file ? req.file.buffer : (Buffer.isBuffer(req.body) ? req.body : null);
+    const validationError = validateSqliteBuffer(fileBuffer);
+    if (validationError) {
+      return res.status(400).json({ error: validationError });
+    }
+    if (restoreInProgress) {
+      return res.status(503).json({ error: 'قاعدة البيانات قيد الاستعادة؛ أعد المحاولة بعد اكتمالها.' });
+    }
+    restoreInProgress = true;
+
+    const tempPath = path.join(path.dirname(db.DB_PATH), `.restore-${crypto.randomUUID()}.db`);
+    const safetyBackupPath = `${db.DB_PATH}.pre-restore.bak`;
+    const stagedBackupPath = `${tempPath}.bak`;
+    let replaced = false;
+
+    try {
+      fs.writeFileSync(tempPath, fileBuffer, { flag: 'wx' });
+      await verifySqliteFileIntegrity(tempPath);
+
+      await db.closeConnection();
+
+      // The last SQLite connection checkpoints and removes the WAL on close.
+      if (fs.existsSync(`${db.DB_PATH}-wal`) || fs.existsSync(`${db.DB_PATH}-shm`)) {
+        throw financeError(409, 'قاعدة البيانات ما زالت مفتوحة في عملية أخرى؛ أغلقها ثم أعد المحاولة.');
+      }
+
+      fs.copyFileSync(db.DB_PATH, stagedBackupPath);
+      fs.renameSync(stagedBackupPath, safetyBackupPath);
+      fs.renameSync(tempPath, db.DB_PATH);
+      replaced = true;
+      await db.initDatabase();
+      reportVerifySecretPromise = null; // restored DB carries its own QR verification secret
+      appIconCache.clear();
+
+      res.json({
+        message: 'تمت استعادة قاعدة البيانات بنجاح وإعادة الاتصال تلقائياً.'
+      });
+    } catch (err) {
+      console.error('POST /api/restore error:', err);
+      try {
+        if (replaced) {
+          await db.closeConnection();
+          fs.copyFileSync(safetyBackupPath, stagedBackupPath);
+          fs.renameSync(stagedBackupPath, db.DB_PATH);
+        }
+        if (!db.getDb()) {
+          await db.initDatabase();
+        }
+      } catch (reopenErr) {
+        console.error('Failed to recover DB after restore error:', reopenErr);
+        return res.status(500).json({ error: 'تعذرت إعادة فتح قاعدة البيانات؛ راجع النسخة الاحتياطية التلقائية.' });
+      }
+      res.status(err.status || 400).json({ error: err.status ? err.message : 'تعذر استعادة قاعدة البيانات المرفوعة.' });
+    } finally {
+      for (const file of [tempPath, `${tempPath}-wal`, `${tempPath}-shm`, stagedBackupPath]) {
+        removeTemporaryFile(file);
+      }
+      restoreInProgress = false;
+    }
+  }
+);
+
+// ─── Global Error Fallback ──────────────────────────────────────────────────
+
+app.use('/api', (req, res) => {
+  res.status(404).json({ error: 'المسار المطلوب غير موجود.' });
+});
+
+app.use((err, req, res, _next) => {
+  console.error('Unhandled server error:', err);
+  res.status(500).json({ error: 'حدث خطأ داخلي في الخادم.' });
+});
+
+// ─── Startup ────────────────────────────────────────────────────────────────
+
+async function startServer() {
+  try {
+    await db.initDatabase();
+    app.listen(PORT, '0.0.0.0', () => {
+      const ips = getLocalNetworkIPs();
+      console.log('\n============================================================');
+      console.log('  نظام إدارة مركز الأشعة التشخيصي (RIS Local Server)');
+      console.log('============================================================');
+      console.log(`  الجهاز المحلي (Localhost):`);
+      console.log(`    - الريسبشن : http://localhost:${PORT}/`);
+      console.log(`    - الطبيب   : http://localhost:${PORT}/doctor.html`);
+      console.log(`    - الإدارة  : http://localhost:${PORT}/admin.html`);
+      if (ips.length > 0) {
+        console.log('\n  الشبكة المحلية (Local Wi-Fi / LAN):');
+        for (const item of ips) {
+          console.log(`    [${item.interface}] IP: ${item.address}`);
+          console.log(`      • الريسبشن : http://${item.address}:${PORT}/`);
+          console.log(`      • الطبيب   : http://${item.address}:${PORT}/doctor.html`);
+          console.log(`      • الإدارة  : http://${item.address}:${PORT}/admin.html`);
+        }
+      } else {
+        console.log('\n  ملاحظة: لم يتم اكتشاف واجهة شبكة خارجية حالياً.');
+      }
+      console.log('============================================================\n');
+    });
+  } catch (err) {
+    console.error('Fatal startup error:', err);
+    process.exit(1);
+  }
+}
+
+startServer();

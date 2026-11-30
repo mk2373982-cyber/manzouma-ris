@@ -1,0 +1,953 @@
+const sqlite3 = require('sqlite3').verbose();
+const path = require('path');
+const crypto = require('crypto');
+
+const DB_PATH = path.resolve(process.env.RIS_DB_PATH || path.join(__dirname, 'radiology.db'));
+
+let db = null;
+let closingConnection = false;
+const activeTransactions = new Set();
+
+const DEFAULT_CENTER_SETTINGS = Object.freeze({
+  id: 1,
+  center_name_ar: '',
+  center_name_en: '',
+  tagline: '',
+  address: '',
+  phones: '',
+  logo_path: '',
+  letterhead_path: '',
+  use_custom_letterhead: 0,
+  top_margin_mm: 42,
+  bottom_margin_mm: 28,
+  default_doctor_name: '',
+  default_doctor_title: '',
+  receipt_footer_note: '',
+  facility_type: 'radiology',
+  receipt_paper_size: 'a4_split',
+  report_paper_size: 'A4',
+  print_mode: 'digital_letterhead',
+  manager_pin: ''
+});
+
+function openConnection() {
+  return new Promise((resolve, reject) => {
+    const conn = new sqlite3.Database(DB_PATH, (err) => {
+      if (err) {
+        return reject(err);
+      }
+      conn.configure('busyTimeout', 5000);
+      db = conn;
+      closingConnection = false;
+      resolve(conn);
+    });
+  });
+}
+
+function run(sql, params = []) {
+  return new Promise((resolve, reject) => {
+    if (!db) return reject(new Error('Database connection is not initialized'));
+    db.run(sql, params, function (err) {
+      if (err) return reject(err);
+      resolve({ lastID: this.lastID, changes: this.changes });
+    });
+  });
+}
+
+function get(sql, params = []) {
+  return new Promise((resolve, reject) => {
+    if (!db) return reject(new Error('Database connection is not initialized'));
+    db.get(sql, params, (err, row) => {
+      if (err) return reject(err);
+      resolve(row);
+    });
+  });
+}
+
+function all(sql, params = []) {
+  return new Promise((resolve, reject) => {
+    if (!db) return reject(new Error('Database connection is not initialized'));
+    db.all(sql, params, (err, rows) => {
+      if (err) return reject(err);
+      resolve(rows);
+    });
+  });
+}
+
+async function migrateLegacyStudiesIfNeeded() {
+  const tableInfo = await all(`PRAGMA table_info(studies)`);
+  if (!tableInfo || tableInfo.length === 0) return;
+
+  const hasPatientId = tableInfo.some((col) => col.name === 'patient_id');
+  if (hasPatientId) return;
+
+  console.log('Migrating legacy studies table to full RIS schema...');
+  const legacyRows = await all(`SELECT * FROM studies ORDER BY id ASC`);
+
+  await run('PRAGMA foreign_keys = OFF');
+  await run('PRAGMA legacy_alter_table = ON');
+  try {
+  await run('BEGIN TRANSACTION');
+  await run(`ALTER TABLE studies RENAME TO studies_legacy_backup`);
+  await createSchemaTables();
+
+  const year = new Date().getFullYear();
+  let patCounter = 1;
+  let accCounter = 1;
+
+  for (const row of legacyRows) {
+    const patCode = `PAT-${year}-${String(patCounter++).padStart(4, '0')}`;
+    const fullName = row.patient_name || 'مريض غير مسمى';
+    const age = row.patient_age || null;
+    const gender = row.patient_gender || 'ذكر';
+    const phone = row.phone || '';
+    const createdAt = row.created_at || new Date().toISOString();
+
+    const patRes = await run(
+      `INSERT INTO patients (patient_code, full_name, age, gender, phone, referring_doctor, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [patCode, fullName, age, gender, phone, '', createdAt]
+    );
+
+    const dateStamp = createdAt.slice(0, 10).replace(/-/g, '') || new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const accNum = `ACC-${dateStamp}-${String(accCounter++).padStart(3, '0')}`;
+    const modality = ['X-Ray', 'CT', 'MRI', 'US'].includes(row.modality) ? row.modality : 'X-Ray';
+    const price = Number(row.price) || 0;
+    const status = ['waiting', 'in_progress', 'completed'].includes(row.status) ? row.status : 'waiting';
+
+    await run(
+      `INSERT INTO studies (
+        accession_number, patient_id, modality, study_name, price, paid_amount,
+        remaining_amount, payment_method, status, report_text, technician_notes, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        accNum,
+        patRes.lastID,
+        modality,
+        row.study_name || 'فحص أشعة',
+        price,
+        price,
+        0,
+        'Cash',
+        status,
+        row.report_text || '',
+        '',
+        createdAt
+      ]
+    );
+  }
+
+  await run(`DROP TABLE IF EXISTS studies_legacy_backup`);
+  await run('COMMIT');
+  console.log(`Migrated ${legacyRows.length} legacy studies successfully.`);
+  } catch (err) {
+    await run('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    await run('PRAGMA legacy_alter_table = OFF');
+    await run('PRAGMA foreign_keys = ON');
+  }
+}
+
+async function createSchemaTables() {
+  await run(`
+    CREATE TABLE IF NOT EXISTS patients (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      patient_code TEXT UNIQUE NOT NULL,
+      full_name TEXT NOT NULL,
+      age INTEGER,
+      gender TEXT DEFAULT 'ذكر',
+      phone TEXT DEFAULT '',
+      referring_doctor TEXT DEFAULT '',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
+  await run(`
+    CREATE TABLE IF NOT EXISTS studies (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      accession_number TEXT UNIQUE NOT NULL,
+      patient_id INTEGER NOT NULL,
+      modality TEXT NOT NULL CHECK(modality IN ('X-Ray', 'CT', 'MRI', 'US')),
+      study_name TEXT NOT NULL,
+      price REAL NOT NULL DEFAULT 0,
+      paid_amount REAL NOT NULL DEFAULT 0,
+      remaining_amount REAL NOT NULL DEFAULT 0,
+      payment_method TEXT NOT NULL DEFAULT 'Cash' CHECK(payment_method IN ('Cash', 'InstaPay', 'Vodafone Cash', 'Insurance')),
+      status TEXT NOT NULL DEFAULT 'waiting' CHECK(status IN ('waiting', 'in_progress', 'in_review', 'ready_for_review', 'completed', 'cancelled', 'rescheduled')),
+      report_text TEXT DEFAULT '',
+      technician_notes TEXT DEFAULT '',
+      collected_by INTEGER REFERENCES users(id) ON DELETE RESTRICT,
+      assigned_doctor_id INTEGER DEFAULT NULL,
+      sent_to_doctor_at DATETIME DEFAULT NULL,
+      cancel_reason TEXT DEFAULT '',
+      cancelled_at DATETIME DEFAULT NULL,
+      refund_amount REAL NOT NULL DEFAULT 0,
+      scheduled_date DATE DEFAULT NULL,
+      signed_by_name TEXT NOT NULL DEFAULT '',
+      signed_at DATETIME DEFAULT NULL,
+      whatsapp_sent_at DATETIME DEFAULT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (patient_id) REFERENCES patients(id) ON DELETE CASCADE,
+      FOREIGN KEY (assigned_doctor_id) REFERENCES users(id) ON DELETE SET NULL
+    )
+  `);
+
+  await run(`
+    CREATE TABLE IF NOT EXISTS report_templates (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      modality TEXT NOT NULL CHECK(modality IN ('X-Ray', 'CT', 'MRI', 'US')),
+      title TEXT NOT NULL,
+      template_body TEXT NOT NULL
+    )
+  `);
+
+  await run(`
+    CREATE TABLE IF NOT EXISTS expenses (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      amount REAL NOT NULL DEFAULT 0,
+      category TEXT NOT NULL DEFAULT 'عام',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
+  await run(`
+    CREATE TABLE IF NOT EXISTS center_settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      center_name_ar TEXT NOT NULL DEFAULT '',
+      center_name_en TEXT NOT NULL DEFAULT '',
+      tagline TEXT NOT NULL DEFAULT '',
+      address TEXT NOT NULL DEFAULT '',
+      phones TEXT NOT NULL DEFAULT '',
+      logo_path TEXT NOT NULL DEFAULT '',
+      letterhead_path TEXT NOT NULL DEFAULT '',
+      use_custom_letterhead INTEGER NOT NULL DEFAULT 0 CHECK (use_custom_letterhead IN (0, 1)),
+      top_margin_mm REAL NOT NULL DEFAULT 42,
+      bottom_margin_mm REAL NOT NULL DEFAULT 28,
+      default_doctor_name TEXT NOT NULL DEFAULT '',
+      default_doctor_title TEXT NOT NULL DEFAULT '',
+      receipt_footer_note TEXT NOT NULL DEFAULT '',
+      facility_type TEXT NOT NULL DEFAULT 'radiology' CHECK (facility_type IN ('radiology', 'clinic', 'lab')),
+      receipt_paper_size TEXT NOT NULL DEFAULT 'a4_split' CHECK (receipt_paper_size IN ('a4_split', 'a5_half', 'thermal_80mm', 'thermal_58mm')),
+      report_paper_size TEXT NOT NULL DEFAULT 'A4' CHECK (report_paper_size IN ('A4', 'A5')),
+      print_mode TEXT NOT NULL DEFAULT 'digital_letterhead' CHECK (print_mode IN ('digital_letterhead', 'preprinted_paper')),
+      manager_pin TEXT NOT NULL DEFAULT '',
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
+  await run(`
+    CREATE TABLE IF NOT EXISTS exam_presets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      preset_name TEXT NOT NULL,
+      modality TEXT NOT NULL CHECK(modality IN ('X-Ray', 'CT', 'MRI', 'US')),
+      study_name TEXT NOT NULL,
+      default_price REAL NOT NULL DEFAULT 0,
+      default_notes TEXT DEFAULT '',
+      default_template_id INTEGER DEFAULT NULL,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (default_template_id) REFERENCES report_templates(id) ON DELETE SET NULL
+    )
+  `);
+
+  await run(`
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      commission_type TEXT NOT NULL DEFAULT 'percentage' CHECK(commission_type IN ('percentage','fixed')),
+      commission_value REAL NOT NULL DEFAULT 0 CHECK(commission_value >= 0 AND commission_value <= 1000000 AND (commission_type != 'percentage' OR commission_value <= 100)),
+      username TEXT UNIQUE NOT NULL COLLATE NOCASE,
+      password_hash TEXT NOT NULL,
+      full_name TEXT NOT NULL,
+      role TEXT NOT NULL CHECK(role IN ('admin', 'reception', 'doctor')),
+      is_active INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0, 1)),
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
+  await run(`
+    CREATE TABLE IF NOT EXISTS user_sessions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      token_hash TEXT UNIQUE NOT NULL,
+      user_id INTEGER NOT NULL,
+      expires_at DATETIME NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+  `);
+
+  await run(`
+    CREATE TABLE IF NOT EXISTS approval_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      study_id INTEGER NOT NULL,
+      request_type TEXT NOT NULL CHECK(request_type IN ('edit', 'cancel', 'reschedule')),
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      reason TEXT DEFAULT '',
+      requested_by INTEGER,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'rejected')),
+      reviewed_by INTEGER,
+      reviewed_at DATETIME DEFAULT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (study_id) REFERENCES studies(id) ON DELETE CASCADE
+    )
+  `);
+
+  await run(`
+    CREATE TABLE IF NOT EXISTS study_audit_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      study_id INTEGER,
+      action_type TEXT NOT NULL CHECK(action_type IN ('edit', 'cancel', 'reschedule', 'delete')),
+      old_values TEXT DEFAULT '{}',
+      new_values TEXT DEFAULT '{}',
+      reason TEXT DEFAULT '',
+      changed_by INTEGER,
+      approved_by INTEGER,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (study_id) REFERENCES studies(id) ON DELETE SET NULL
+    )
+  `);
+
+  await run(`
+    CREATE TABLE IF NOT EXISTS daily_expenses (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      amount REAL NOT NULL,
+      category TEXT NOT NULL,
+      description TEXT DEFAULT '',
+      recorded_by TEXT DEFAULT '',
+      expense_date TEXT NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+}
+
+// Additive-only extension tables/columns. Every statement is idempotent
+// (CREATE TABLE IF NOT EXISTS / guarded ADD COLUMN) and never drops or
+// rewrites existing rows, so upgrading an existing radiology.db is safe.
+async function createExtensionTablesIfNeeded() {
+  await run(`
+    CREATE TABLE IF NOT EXISTS app_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  await run(`
+    CREATE TABLE IF NOT EXISTS referring_doctor_contacts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      doctor_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      whatsapp_phone TEXT NOT NULL DEFAULT '',
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  await run(`
+    CREATE TABLE IF NOT EXISTS whatsapp_outbox (
+      id TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      phone TEXT NOT NULL,
+      message TEXT NOT NULL,
+      study_ids TEXT NOT NULL,
+      pdf_name TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  await run('CREATE INDEX IF NOT EXISTS idx_whatsapp_outbox_owner ON whatsapp_outbox(user_id, created_at)');
+
+  const studyCols = new Set((await all(`PRAGMA table_info(studies)`)).map((c) => c.name));
+  if (!studyCols.has('signed_by_name')) {
+    console.log('Migrating studies table to add signed_by_name...');
+    await run(`ALTER TABLE studies ADD COLUMN signed_by_name TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!studyCols.has('signed_at')) {
+    console.log('Migrating studies table to add signed_at...');
+    await run(`ALTER TABLE studies ADD COLUMN signed_at DATETIME DEFAULT NULL`);
+  }
+  if (!studyCols.has('whatsapp_sent_at')) {
+    console.log('Migrating studies table to add whatsapp_sent_at...');
+    await run(`ALTER TABLE studies ADD COLUMN whatsapp_sent_at DATETIME DEFAULT NULL`);
+  }
+  if (!studyCols.has('approved_pdf_revision')) {
+    await run('ALTER TABLE studies ADD COLUMN approved_pdf_revision TEXT');
+  }
+}
+
+// Persistent per-installation secret (e.g. for report QR verification tokens).
+// Stored in the DB so it survives restarts and travels with backups/restores.
+async function getOrCreateAppSecret(key) {
+  const existing = await get(`SELECT value FROM app_meta WHERE key = ?`, [key]);
+  if (existing && existing.value) return existing.value;
+  const value = crypto.randomBytes(32).toString('hex');
+  await run(`INSERT OR IGNORE INTO app_meta (key, value) VALUES (?, ?)`, [key, value]);
+  const row = await get(`SELECT value FROM app_meta WHERE key = ?`, [key]);
+  return (row && row.value) || value;
+}
+
+async function migrateCenterSettingsFacilityTypeIfNeeded() {
+  const cols = await all(`PRAGMA table_info(center_settings)`);
+  if (!cols || cols.length === 0) return;
+  const colNames = new Set(cols.map((c) => c.name));
+  if (!colNames.has('facility_type')) {
+    console.log('Migrating center_settings table to add facility_type...');
+    await run(`ALTER TABLE center_settings ADD COLUMN facility_type TEXT NOT NULL DEFAULT 'radiology'`);
+  }
+  if (!colNames.has('receipt_paper_size')) {
+    console.log('Migrating center_settings table to add receipt_paper_size...');
+    await run(`ALTER TABLE center_settings ADD COLUMN receipt_paper_size TEXT NOT NULL DEFAULT 'a4_split'`);
+  }
+  if (!colNames.has('report_paper_size')) {
+    console.log('Migrating center_settings table to add report_paper_size...');
+    await run(`ALTER TABLE center_settings ADD COLUMN report_paper_size TEXT NOT NULL DEFAULT 'A4'`);
+  }
+  if (!colNames.has('print_mode')) {
+    console.log('Migrating center_settings table to add print_mode...');
+    await run(`ALTER TABLE center_settings ADD COLUMN print_mode TEXT NOT NULL DEFAULT 'digital_letterhead'`);
+  }
+}
+
+// Rebuild once for any old status constraint or missing columns. Legacy alter mode
+// keeps foreign keys in dependent tables pointing at studies, not the temporary table.
+async function migrateStudiesStatusConstraintIfNeeded() {
+  const meta = await get(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'studies'`);
+  if (!meta || !meta.sql) return;
+  const oldCols = new Set((await all(`PRAGMA table_info(studies)`)).map(c => c.name));
+  const columns = [
+    'id', 'accession_number', 'patient_id', 'modality', 'study_name', 'price',
+    'paid_amount', 'remaining_amount', 'payment_method', 'status', 'report_text',
+    'technician_notes', 'collected_by', 'assigned_doctor_id', 'sent_to_doctor_at',
+    'cancel_reason', 'cancelled_at', 'refund_amount', 'scheduled_date',
+    'signed_by_name', 'signed_at', 'whatsapp_sent_at', 'created_at'
+  ];
+  const statuses = ['in_review', 'ready_for_review', 'cancelled', 'rescheduled'];
+  if (statuses.every(status => meta.sql.includes("'" + status + "'")) && columns.every(c => oldCols.has(c))) return;
+  const defaults = {cancel_reason: "''", signed_by_name: "''", refund_amount: '0'};
+  await run('PRAGMA foreign_keys = OFF');
+  await run('PRAGMA legacy_alter_table = ON');
+  try {
+    await run('BEGIN TRANSACTION');
+    await run('ALTER TABLE studies RENAME TO studies_migrate_old');
+    await createSchemaTables();
+    const select = columns.map(c => oldCols.has(c) ? `"${c}"` : (defaults[c] || 'NULL'));
+    await run(`INSERT INTO studies (${columns.join(', ')}) SELECT ${select.join(', ')} FROM studies_migrate_old`);
+    await run('DROP TABLE studies_migrate_old');
+    await run('COMMIT');
+  } catch (err) {
+    await run('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    await run('PRAGMA legacy_alter_table = OFF');
+    await run('PRAGMA foreign_keys = ON');
+  }
+}
+
+// Keep audit records when a study is deleted; expense audits do not have a study.
+async function migrateAuditLogsIfNeeded() {
+  const columns = await all('PRAGMA table_info(study_audit_logs)');
+  const fk = await all('PRAGMA foreign_key_list(study_audit_logs)');
+  if (!columns.find(c => c.name === 'study_id')?.notnull && fk.some(f => f.from === 'study_id' && f.on_delete === 'SET NULL')) return;
+  await run('PRAGMA foreign_keys = OFF');
+  try {
+    await run('BEGIN TRANSACTION');
+    await run('ALTER TABLE study_audit_logs RENAME TO study_audit_logs_old');
+    await createSchemaTables();
+    await run(`INSERT INTO study_audit_logs (id, study_id, action_type, old_values, new_values, reason, changed_by, approved_by, created_at)
+      SELECT id, study_id, action_type, old_values, new_values, reason, changed_by, approved_by, created_at FROM study_audit_logs_old`);
+    await run('DROP TABLE study_audit_logs_old');
+    await run('COMMIT');
+  } catch (err) {
+    await run('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    await run('PRAGMA foreign_keys = ON');
+  }
+}
+
+// Ensures the center_settings table has the manager_pin column.
+async function migrateCenterSettingsManagerPinIfNeeded() {
+  const cols = await all(`PRAGMA table_info(center_settings)`);
+  if (!cols || cols.length === 0) return;
+  if (cols.some((c) => c.name === 'manager_pin')) return;
+  console.log('Migrating center_settings table to add manager_pin...');
+  await run(`ALTER TABLE center_settings ADD COLUMN manager_pin TEXT NOT NULL DEFAULT ''`);
+}
+
+async function createIndexes() {
+  await run(`CREATE INDEX IF NOT EXISTS idx_patients_code ON patients(patient_code)`);
+  await run(`CREATE INDEX IF NOT EXISTS idx_patients_phone ON patients(phone)`);
+  await run(`CREATE INDEX IF NOT EXISTS idx_patients_name ON patients(full_name)`);
+  await run(`CREATE INDEX IF NOT EXISTS idx_studies_patient ON studies(patient_id)`);
+  await run(`CREATE INDEX IF NOT EXISTS idx_studies_accession ON studies(accession_number)`);
+  await run(`CREATE INDEX IF NOT EXISTS idx_studies_status ON studies(status)`);
+  await run(`CREATE INDEX IF NOT EXISTS idx_studies_assigned_doctor ON studies(assigned_doctor_id)`);
+  await run(`CREATE INDEX IF NOT EXISTS idx_studies_modality ON studies(modality)`);
+  await run(`CREATE INDEX IF NOT EXISTS idx_studies_created ON studies(created_at)`);
+  await run(`CREATE INDEX IF NOT EXISTS idx_expenses_created ON expenses(created_at)`);
+  await run(`CREATE INDEX IF NOT EXISTS idx_exam_presets_modality ON exam_presets(modality)`);
+  await run(`CREATE INDEX IF NOT EXISTS idx_users_username ON users(username)`);
+  await run(`CREATE INDEX IF NOT EXISTS idx_users_role ON users(role)`);
+  await run(`CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON user_sessions(token_hash)`);
+  await run(`CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON user_sessions(user_id)`);
+}
+
+async function seedCenterSettingsIfEmpty() {
+  const row = await get(`SELECT id FROM center_settings WHERE id = 1`);
+  if (!row) {
+    const d = DEFAULT_CENTER_SETTINGS;
+    await run(
+      `INSERT INTO center_settings (
+        id, center_name_ar, center_name_en, tagline, address, phones,
+        logo_path, letterhead_path, use_custom_letterhead,
+        top_margin_mm, bottom_margin_mm,
+        default_doctor_name, default_doctor_title, receipt_footer_note, facility_type,
+        receipt_paper_size, report_paper_size, print_mode, manager_pin
+      ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        d.center_name_ar,
+        d.center_name_en,
+        d.tagline,
+        d.address,
+        d.phones,
+        d.logo_path,
+        d.letterhead_path,
+        d.use_custom_letterhead,
+        d.top_margin_mm,
+        d.bottom_margin_mm,
+        d.default_doctor_name,
+        d.default_doctor_title,
+        d.receipt_footer_note,
+        d.facility_type,
+        d.receipt_paper_size,
+        d.report_paper_size,
+        d.print_mode,
+        d.manager_pin
+      ]
+    );
+    console.log('Created blank center settings.');
+  }
+}
+
+async function getCenterSettings() {
+  const row = await get(`SELECT * FROM center_settings WHERE id = 1`);
+  if (!row) {
+    await seedCenterSettingsIfEmpty();
+    const seeded = await get(`SELECT * FROM center_settings WHERE id = 1`);
+    const { manager_pin, ...safe } = { ...DEFAULT_CENTER_SETTINGS, ...(seeded || {}) };
+    return { ...safe, manager_pin_set: Boolean(manager_pin) };
+  }
+  const { manager_pin, ...safe } = { ...DEFAULT_CENTER_SETTINGS, ...row };
+  return { ...safe, manager_pin_set: Boolean(manager_pin) };
+}
+
+function hashPassword(plainPassword) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derivedKey = crypto.scryptSync(String(plainPassword), salt, 64).toString('hex');
+  return `scrypt$${salt}$${derivedKey}`;
+}
+
+function verifyPassword(plainPassword, storedHash) {
+  if (typeof plainPassword !== 'string' || typeof storedHash !== 'string') return false;
+  const parts = storedHash.split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const [, salt, keyHex] = parts;
+  if (!salt || !keyHex || keyHex.length !== 128) return false;
+  try {
+    const expected = Buffer.from(keyHex, 'hex');
+    const actual = crypto.scryptSync(plainPassword, salt, 64);
+    if (expected.length !== actual.length) return false;
+    return crypto.timingSafeEqual(expected, actual);
+  } catch (_err) {
+    return false;
+  }
+}
+
+function hashSessionToken(rawToken) {
+  return crypto.createHash('sha256').update(String(rawToken || '')).digest('hex');
+}
+
+// Bootstrap only when there are no users at all; never recreate accounts on an
+// existing installation or restore. Staff accounts must be created by an admin.
+async function seedDefaultAdminIfEmpty() {
+  const row = await get(`SELECT COUNT(*) AS count FROM users`);
+  if (row && row.count === 0) {
+    await run(
+      `INSERT INTO users (username, password_hash, full_name, role, is_active)
+       VALUES ('admin', ?, 'مدير النظام', 'admin', 1)`,
+      [hashPassword(process.env.DEFAULT_ADMIN_PASSWORD || 'admin123')]
+    );
+    console.log('Created the initial administrator account.');
+  }
+}
+
+// A dedicated connection keeps multi-statement finance transactions isolated from
+// unrelated awaits on the application's shared connection. BEGIN IMMEDIATE also
+// serializes payouts, collection and shift closure across concurrent requests.
+function withTransaction(work) {
+  if (closingConnection || !db) return Promise.reject(Object.assign(new Error('قاعدة البيانات قيد الاستعادة؛ أعد المحاولة بعد اكتمالها.'), {status:503}));
+  const pending = runTransaction(work);
+  activeTransactions.add(pending);
+  pending.finally(() => activeTransactions.delete(pending)).catch(() => {});
+  return pending;
+}
+
+async function runTransaction(work) {
+  if (!db) throw new Error('Database connection is not initialized');
+  const conn = await new Promise((resolve, reject) => {
+    const connection = new sqlite3.Database(DB_PATH, err => err ? reject(err) : resolve(connection));
+  });
+  conn.configure('busyTimeout', 5000);
+  const tx = {
+    run: (sql, params = []) => new Promise((resolve, reject) => conn.run(sql, params, function (err) {
+      if (err) reject(err); else resolve({ lastID: this.lastID, changes: this.changes });
+    })),
+    get: (sql, params = []) => new Promise((resolve, reject) => conn.get(sql, params, (err, row) => err ? reject(err) : resolve(row))),
+    all: (sql, params = []) => new Promise((resolve, reject) => conn.all(sql, params, (err, rows) => err ? reject(err) : resolve(rows)))
+  };
+  let began = false;
+  try {
+    await tx.run('PRAGMA foreign_keys = ON');
+    await tx.run('BEGIN IMMEDIATE'); began = true;
+    const result = await work(tx);
+    await tx.run('COMMIT'); began = false;
+    return result;
+  } catch (err) {
+    if (began) await tx.run('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    await new Promise(resolve => conn.close(resolve));
+  }
+}
+
+async function migrateFinance() {
+  // Called after the legacy studies rebuild, so a restore of an older database
+  // receives the same idempotent migration as an ordinary startup.
+  await withTransaction(async tx => {
+    const userCols = new Set((await tx.all('PRAGMA table_info(users)')).map(col => col.name));
+    if (!userCols.has('commission_type')) await tx.run("ALTER TABLE users ADD COLUMN commission_type TEXT NOT NULL DEFAULT 'percentage' CHECK(commission_type IN ('percentage','fixed'))");
+    if (!userCols.has('commission_value')) await tx.run("ALTER TABLE users ADD COLUMN commission_value REAL NOT NULL DEFAULT 0 CHECK(commission_value >= 0 AND commission_value <= 1000000 AND (commission_type != 'percentage' OR commission_value <= 100))");
+    const studyCols = new Set((await tx.all('PRAGMA table_info(studies)')).map(col => col.name));
+    if (!studyCols.has('collected_by')) await tx.run('ALTER TABLE studies ADD COLUMN collected_by INTEGER REFERENCES users(id) ON DELETE RESTRICT');
+    await tx.run(`CREATE TABLE IF NOT EXISTS finance_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`);
+    await tx.run(`CREATE TABLE IF NOT EXISTS finance_shifts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      employee_id INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+      opened_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      closed_at TEXT,
+      closed_by INTEGER REFERENCES users(id) ON DELETE RESTRICT,
+      expected_cash REAL,
+      handed_amount REAL,
+      difference REAL,
+      close_note TEXT NOT NULL DEFAULT '',
+      CHECK ((closed_at IS NULL AND closed_by IS NULL AND handed_amount IS NULL)
+        OR (closed_at IS NOT NULL AND closed_by IS NOT NULL AND handed_amount >= 0))
+    )`);
+    await tx.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_one_open_shift ON finance_shifts(employee_id) WHERE closed_at IS NULL`);
+    await tx.run(`CREATE TABLE IF NOT EXISTS study_payments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      study_id INTEGER NOT NULL REFERENCES studies(id) ON DELETE RESTRICT,
+      collected_by INTEGER REFERENCES users(id) ON DELETE RESTRICT,
+      shift_id INTEGER REFERENCES finance_shifts(id) ON DELETE RESTRICT,
+      amount REAL NOT NULL CHECK(amount != 0),
+      payment_method TEXT NOT NULL CHECK(payment_method IN ('Cash','InstaPay','Vodafone Cash','Insurance')),
+      kind TEXT NOT NULL DEFAULT 'collection' CHECK(kind IN ('collection','correction','legacy')),
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )`);
+    await tx.run(`CREATE INDEX IF NOT EXISTS idx_payments_shift ON study_payments(shift_id)`);
+    await tx.run(`CREATE INDEX IF NOT EXISTS idx_payments_created ON study_payments(created_at)`);
+    await tx.run(`CREATE INDEX IF NOT EXISTS idx_payments_study ON study_payments(study_id)`);
+    await tx.run(`CREATE TABLE IF NOT EXISTS doctor_payouts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      doctor_id INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+      amount REAL NOT NULL CHECK(amount > 0),
+      cases_count INTEGER NOT NULL CHECK(cases_count > 0),
+      period_note TEXT NOT NULL DEFAULT '',
+      paid_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      paid_by INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+      expense_id INTEGER NOT NULL UNIQUE REFERENCES expenses(id) ON DELETE RESTRICT,
+      request_key TEXT NOT NULL UNIQUE,
+      period_from TEXT,
+      period_to TEXT
+    )`);
+    await tx.run(`CREATE INDEX IF NOT EXISTS idx_payouts_doctor ON doctor_payouts(doctor_id)`);
+    await tx.run(`CREATE TABLE IF NOT EXISTS doctor_payout_cases (
+      study_id INTEGER PRIMARY KEY REFERENCES studies(id) ON DELETE RESTRICT,
+      payout_id INTEGER NOT NULL REFERENCES doctor_payouts(id) ON DELETE RESTRICT,
+      commission_type TEXT NOT NULL CHECK(commission_type IN ('percentage','fixed')),
+      commission_value REAL NOT NULL CHECK(commission_value >= 0),
+      study_price REAL NOT NULL,
+      amount REAL NOT NULL CHECK(amount >= 0)
+    )`);
+    await tx.run(`CREATE INDEX IF NOT EXISTS idx_payout_cases_payout ON doctor_payout_cases(payout_id)`);
+    const migrated = await tx.get("SELECT name FROM finance_migrations WHERE name = 'payment-ledger-v1'");
+    if (!migrated) {
+      // Historical balances have no trustworthy collector or payment timestamp.
+      // Preserve them as explicitly unknown, never attribute them to today's staff.
+      await tx.run(`INSERT INTO study_payments(study_id,amount,payment_method,kind,created_at)
+        SELECT id, ROUND(paid_amount,2), payment_method, 'legacy', created_at FROM studies WHERE ROUND(paid_amount,2) != 0`);
+      await tx.run("INSERT INTO finance_migrations(name) VALUES ('payment-ledger-v1')");
+    }
+    // Triggers make the study balance and its delta ledger a single atomic SQLite
+    // statement, including calls through existing registration/update endpoints.
+    await tx.run(`CREATE TRIGGER IF NOT EXISTS finance_payment_insert AFTER INSERT ON studies
+      WHEN ROUND(NEW.paid_amount,2) != 0
+      BEGIN
+        SELECT CASE WHEN NEW.collected_by IS NULL THEN RAISE(ABORT,'finance_collector_required') END;
+        INSERT INTO finance_shifts(employee_id)
+          SELECT NEW.collected_by WHERE NOT EXISTS(SELECT 1 FROM finance_shifts WHERE employee_id=NEW.collected_by AND closed_at IS NULL);
+        INSERT INTO study_payments(study_id,collected_by,shift_id,amount,payment_method)
+          VALUES(NEW.id,NEW.collected_by,(SELECT id FROM finance_shifts WHERE employee_id=NEW.collected_by AND closed_at IS NULL),ROUND(NEW.paid_amount,2),NEW.payment_method);
+      END`);
+    await tx.run(`CREATE TRIGGER IF NOT EXISTS finance_payment_update AFTER UPDATE OF paid_amount ON studies
+      WHEN ROUND(NEW.paid_amount,2) != ROUND(OLD.paid_amount,2)
+      BEGIN
+        SELECT CASE WHEN NEW.collected_by IS NULL THEN RAISE(ABORT,'finance_collector_required') END;
+        INSERT INTO finance_shifts(employee_id)
+          SELECT NEW.collected_by WHERE NOT EXISTS(SELECT 1 FROM finance_shifts WHERE employee_id=NEW.collected_by AND closed_at IS NULL);
+        INSERT INTO study_payments(study_id,collected_by,shift_id,amount,payment_method,kind)
+          VALUES(NEW.id,NEW.collected_by,(SELECT id FROM finance_shifts WHERE employee_id=NEW.collected_by AND closed_at IS NULL),ROUND(NEW.paid_amount-OLD.paid_amount,2),NEW.payment_method,
+          CASE WHEN NEW.paid_amount < OLD.paid_amount THEN 'correction' ELSE 'collection' END);
+      END`);
+    await tx.run(`CREATE TRIGGER IF NOT EXISTS finance_settled_study BEFORE UPDATE ON studies
+      WHEN EXISTS(SELECT 1 FROM doctor_payout_cases WHERE study_id=OLD.id)
+        AND (NEW.price != OLD.price OR NEW.assigned_doctor_id IS NOT OLD.assigned_doctor_id OR NEW.status != 'completed')
+      BEGIN SELECT RAISE(ABORT,'finance_settled_study'); END`);
+    for (const action of ['UPDATE','DELETE']) {
+      await tx.run(`CREATE TRIGGER IF NOT EXISTS finance_payout_expense_${action.toLowerCase()} BEFORE ${action} ON expenses
+        WHEN EXISTS(SELECT 1 FROM doctor_payouts WHERE expense_id=OLD.id)
+        BEGIN SELECT RAISE(ABORT,'finance_payout_expense_locked'); END`);
+      for (const table of ['study_payments','doctor_payouts','doctor_payout_cases']) {
+        await tx.run(`CREATE TRIGGER IF NOT EXISTS finance_immutable_${table}_${action.toLowerCase()} BEFORE ${action} ON ${table}
+          BEGIN SELECT RAISE(ABORT,'finance_immutable_record'); END`);
+      }
+    }
+    await tx.run(`CREATE TRIGGER IF NOT EXISTS finance_closed_shift BEFORE UPDATE ON finance_shifts
+      WHEN OLD.closed_at IS NOT NULL BEGIN SELECT RAISE(ABORT,'finance_closed_shift'); END`);
+    await tx.run(`CREATE TRIGGER IF NOT EXISTS finance_shift_no_delete BEFORE DELETE ON finance_shifts
+      BEGIN SELECT RAISE(ABORT,'finance_immutable_record'); END`);
+    await tx.run(`CREATE TRIGGER IF NOT EXISTS finance_payments_open_shift BEFORE INSERT ON study_payments
+      WHEN NEW.kind != 'legacy' AND NOT EXISTS(SELECT 1 FROM finance_shifts WHERE id=NEW.shift_id AND employee_id=NEW.collected_by AND closed_at IS NULL)
+      BEGIN SELECT RAISE(ABORT,'finance_closed_shift'); END`);
+  });
+}
+
+async function initDatabase() {
+  if (!db) {
+    await openConnection();
+  }
+  await run(`PRAGMA foreign_keys = ON`);
+  await run(`PRAGMA journal_mode = WAL`);
+  await migrateLegacyStudiesIfNeeded();
+  await createSchemaTables();
+  await migrateCenterSettingsFacilityTypeIfNeeded();
+  await migrateStudiesStatusConstraintIfNeeded();
+  await migrateAuditLogsIfNeeded();
+  await migrateCenterSettingsManagerPinIfNeeded();
+  await migrateFinance();
+  await createExtensionTablesIfNeeded();
+  await createIndexes();
+  await seedCenterSettingsIfEmpty();
+  await seedDefaultAdminIfEmpty();
+  return db;
+}
+
+async function closeConnection() {
+  closingConnection = true;
+  await Promise.allSettled([...activeTransactions]);
+  return new Promise((resolve, reject) => {
+    if (!db) return resolve();
+    db.close((err) => {
+      if (err) {
+        closingConnection = false;
+        return reject(err);
+      }
+      db = null;
+      resolve();
+    });
+  });
+}
+
+async function createSnapshot(destination) {
+  await run('VACUUM INTO ?', [destination]);
+}
+
+async function generatePatientCode(connection = { get }) {
+  const row = await connection.get(
+    `SELECT MAX(CAST(patient_code AS INTEGER)) AS max_code
+     FROM patients
+     WHERE patient_code GLOB '[0-9]*' AND CAST(patient_code AS INTEGER) >= 1000`
+  );
+  let nextNum = row && Number(row.max_code) >= 1000 ? Number(row.max_code) + 1 : 1001;
+  let candidate = String(nextNum);
+  while (await connection.get(`SELECT id FROM patients WHERE patient_code = ?`, [candidate])) {
+    nextNum += 1;
+    candidate = String(nextNum);
+  }
+  return candidate;
+}
+
+async function generateAccessionNumber(connection = { get }) {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  const prefix = `ACC-${y}${m}${d}-`;
+  const row = await connection.get(
+    `SELECT accession_number FROM studies WHERE accession_number LIKE ? ORDER BY id DESC LIMIT 1`,
+    [`${prefix}%`]
+  );
+  let nextNum = 1;
+  if (row && row.accession_number) {
+    const parts = row.accession_number.split('-');
+    const parsed = parseInt(parts[2], 10);
+    if (!Number.isNaN(parsed)) {
+      nextNum = parsed + 1;
+    }
+  }
+  let candidate = `${prefix}${String(nextNum).padStart(3, '0')}`;
+  while (await connection.get(`SELECT id FROM studies WHERE accession_number = ?`, [candidate])) {
+    nextNum += 1;
+    candidate = `${prefix}${String(nextNum).padStart(3, '0')}`;
+  }
+  return candidate;
+}
+
+async function createApprovalRequest({ study_id, request_type, payload_json, reason, requested_by }) {
+  const result = await run(
+    `INSERT INTO approval_requests (study_id, request_type, payload_json, reason, requested_by, status)
+     VALUES (?, ?, ?, ?, ?, 'pending')`,
+    [study_id, request_type, payload_json || '{}', reason || '', requested_by || null]
+  );
+  return get(`SELECT * FROM approval_requests WHERE id = ?`, [result.lastID]);
+}
+
+async function getApprovalRequest(id) {
+  return get(`SELECT * FROM approval_requests WHERE id = ?`, [id]);
+}
+
+async function listApprovalRequests({ status, study_id } = {}) {
+  const join = `
+    LEFT JOIN users u_req ON u_req.id = approval_requests.requested_by
+    LEFT JOIN users u_rev ON u_rev.id = approval_requests.reviewed_by
+    LEFT JOIN studies st ON st.id = approval_requests.study_id
+    LEFT JOIN patients p ON p.id = st.patient_id`;
+  const cols = `approval_requests.*, u_req.full_name AS requested_by_name, u_rev.full_name AS reviewed_by_name,
+    st.accession_number AS study_accession_number, st.study_name AS study_study_name,
+    st.modality AS study_modality, st.status AS study_status,
+    p.full_name AS patient_name, p.patient_code AS patient_code`;
+  if (status) {
+    return all(`SELECT ${cols} FROM approval_requests ${join} WHERE approval_requests.status = ? ORDER BY approval_requests.created_at DESC`, [status]);
+  }
+  if (study_id) {
+    return all(`SELECT ${cols} FROM approval_requests ${join} WHERE approval_requests.study_id = ? ORDER BY approval_requests.created_at DESC`, [study_id]);
+  }
+  return all(`SELECT ${cols} FROM approval_requests ${join} ORDER BY approval_requests.created_at DESC`);
+}
+
+async function updateApprovalStatus(id, status, reviewed_by, executor = { run }) {
+  await executor.run(
+    `UPDATE approval_requests SET status = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP WHERE id = ?`,
+    [status, reviewed_by || null, id]
+  );
+}
+
+async function createAuditLog({ study_id, action_type, old_values, new_values, reason, changed_by, approved_by }, executor = { run }) {
+  await executor.run(
+    `INSERT INTO study_audit_logs (study_id, action_type, old_values, new_values, reason, changed_by, approved_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [
+      study_id,
+      action_type,
+      old_values || '{}',
+      new_values || '{}',
+      reason || '',
+      changed_by || null,
+      approved_by || null
+    ]
+  );
+}
+
+async function listAuditLogs({ study_id, limit = 200 } = {}) {
+  const join = `
+    LEFT JOIN users u_ch ON u_ch.id = study_audit_logs.changed_by
+    LEFT JOIN users u_ap ON u_ap.id = study_audit_logs.approved_by`;
+  if (study_id) {
+    return all(`SELECT study_audit_logs.*, u_ch.full_name AS changed_by_name, u_ap.full_name AS approved_by_name
+      FROM study_audit_logs ${join} WHERE study_audit_logs.study_id = ? ORDER BY study_audit_logs.created_at DESC LIMIT ?`, [study_id, limit]);
+  }
+  return all(`SELECT study_audit_logs.*, u_ch.full_name AS changed_by_name, u_ap.full_name AS approved_by_name
+    FROM study_audit_logs ${join} ORDER BY study_audit_logs.created_at DESC LIMIT ?`, [limit]);
+}
+
+async function getManagerPin() {
+  const row = await get(`SELECT manager_pin FROM center_settings WHERE id = 1`);
+  return (row && row.manager_pin) ? row.manager_pin : '';
+}
+
+async function setManagerPin(pin) {
+  await run(`UPDATE center_settings SET manager_pin = ?, updated_at = CURRENT_TIMESTAMP WHERE id = 1`, [pin || '']);
+}
+
+async function createExpense({ amount, category, description, recorded_by, expense_date }) {
+  const result = await run(
+    `INSERT INTO daily_expenses (amount, category, description, recorded_by, expense_date)
+     VALUES (?, ?, ?, ?, ?)`,
+    [amount, category, description || '', recorded_by || '', expense_date]
+  );
+  return get(`SELECT * FROM daily_expenses WHERE id = ?`, [result.lastID]);
+}
+
+async function listExpenses(expense_date) {
+  if (expense_date) {
+    return all(`SELECT * FROM daily_expenses WHERE expense_date = ? ORDER BY created_at DESC`, [expense_date]);
+  }
+  return all(`SELECT * FROM daily_expenses ORDER BY created_at DESC`);
+}
+
+async function getDailyExpensesTotal(expense_date) {
+  const row = await get(
+    `SELECT COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count FROM daily_expenses WHERE expense_date = ?`,
+    [expense_date]
+  );
+  return { total: row ? row.total : 0, count: row ? row.count : 0 };
+}
+
+async function getExpense(id) {
+  return get(`SELECT * FROM daily_expenses WHERE id = ?`, [id]);
+}
+
+async function deleteExpense(id) {
+  await run(`DELETE FROM daily_expenses WHERE id = ?`, [id]);
+}
+
+module.exports = {
+  DB_PATH,
+  withTransaction,
+  DEFAULT_CENTER_SETTINGS,
+  initDatabase,
+  openConnection,
+  closeConnection,
+  createSnapshot,
+  run,
+  get,
+  all,
+  getCenterSettings,
+  getOrCreateAppSecret,
+  generatePatientCode,
+  generateAccessionNumber,
+  hashPassword,
+  verifyPassword,
+  hashSessionToken,
+  createApprovalRequest,
+  getApprovalRequest,
+  listApprovalRequests,
+  updateApprovalStatus,
+  createAuditLog,
+  listAuditLogs,
+  getManagerPin,
+  setManagerPin,
+  createExpense,
+  listExpenses,
+  getDailyExpensesTotal,
+  getExpense,
+  deleteExpense,
+  getDb: () => db
+};

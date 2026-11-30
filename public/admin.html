@@ -1,0 +1,3183 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>لوحة الإدارة والحسابات — نظام إدارة المركز</title>
+  <meta name="description" content="لوحة الإدارة والحسابات: الإيرادات، المصروفات، صافي الربح، قوالب التقارير، والنسخ الاحتياطي والاستعادة">
+  <link rel="stylesheet" href="/fonts.css">
+  <link rel="stylesheet" href="/tailwind.css">
+  <script src="/vendor/html2canvas.js"></script>
+  <script src="/vendor/jspdf.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+  <!-- Installable PWA: dynamic manifest + icons generated from the center logo -->
+  <link rel="manifest" href="/manifest.json">
+  <meta name="theme-color" content="#0F766E">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <link rel="icon" type="image/png" sizes="32x32" href="/app-icon-32.png" data-pwa-icon="32">
+  <link rel="icon" type="image/png" sizes="192x192" href="/app-icon-192.png" data-pwa-icon="192">
+  <link rel="apple-touch-icon" sizes="180x180" href="/app-icon-180.png" data-pwa-icon="180">
+  <script>
+    (function () {
+      if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+        window.addEventListener('load', function () { navigator.serviceWorker.register('/sw.js').catch(function () {}); });
+      }
+      // Point icon links at the versioned (logo-updated) URLs from the dynamic manifest.
+      fetch('/manifest.json', { cache: 'no-store' }).then(function (r) { return r.ok ? r.json() : null; }).then(function (m) {
+        if (!m || !m.icons || !m.icons[0]) return;
+        var v = (m.icons[0].src.split('?')[1] || '');
+        if (!v) return;
+        document.querySelectorAll('link[data-pwa-icon]').forEach(function (l) { l.href = '/app-icon-' + l.getAttribute('data-pwa-icon') + '.png?' + v; });
+        if (m.short_name) document.querySelectorAll('meta[name="apple-mobile-web-app-title"]').forEach(function (x) { x.content = m.short_name; });
+      }).catch(function () {});
+    })();
+  </script>
+  <meta name="apple-mobile-web-app-title" content="RIS">
+</head>
+<body class="min-h-screen flex flex-col theme-hc">
+
+  <!-- Top Navigation Bar (Strict 3-Zone Contract) -->
+  <header class="bg-white/85 backdrop-blur-md border-b border-slate-200/80 sticky top-0 z-30">
+    <div class="max-w-[1440px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
+      <a href="index.html" data-brand-link class="flex items-center gap-2.5 font-display text-lg font-extrabold tracking-tight text-[#0f3b68] whitespace-nowrap shrink-0">
+        نظام إدارة المركز
+      </a>
+
+      <nav class="flex items-center gap-6 sm:gap-8 text-sm font-semibold">
+        <a href="index.html" class="text-slate-600 hover:text-[#0B1F3A] py-5 transition-colors whitespace-nowrap shrink-0">الريسبشن</a>
+        <a href="doctor.html" class="text-slate-600 hover:text-[#0B1F3A] py-5 transition-colors whitespace-nowrap shrink-0">بوابة الطبيب</a>
+        <a href="admin.html" class="text-teal-700 border-b-2 border-teal-600 py-5 whitespace-nowrap shrink-0">الإدارة والحسابات</a>
+      </nav>
+
+      <div class="flex items-center gap-3 shrink-0">
+        <a href="/api/backup/full" class="btn-atelier-primary px-3.5 py-2 text-xs font-bold whitespace-nowrap shrink-0 hidden lg:inline-flex">
+          نسخة احتياطية شاملة
+        </a>
+        <div id="risAuthBar" class="flex items-center gap-2.5 shrink-0"></div>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-6 flex-1 space-y-6">
+
+    <!-- Executive Financial Hero Stage -->
+
+
+    <!-- Admin Workspace Section Tabs -->
+    <div class="admin-tabs-bar flex flex-wrap items-center justify-between gap-3 bg-white rounded-2xl p-2 shadow-sm">
+      <div class="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="أقسام لوحة الإدارة">
+<button type="button" role="tab" aria-selected="false" data-admin-tab="daily" aria-controls="adminTabDashboard" class="admin-tab-btn px-4 py-2.5 text-sm rounded-xl">اليومية والخزينة</button>
+<button type="button" role="tab" aria-selected="false" data-admin-tab="approvals" aria-controls="adminTabChanges" class="admin-tab-btn px-4 py-2.5 text-sm rounded-xl">الموافقات والرقابة</button>
+<button type="button" role="tab" aria-selected="false" data-admin-tab="studies" aria-controls="adminTabPresets" class="admin-tab-btn px-4 py-2.5 text-sm rounded-xl">الفحوصات والأسعار</button>
+<button type="button" role="tab" aria-selected="false" data-admin-tab="settings" aria-controls="adminTabBranding" class="admin-tab-btn px-4 py-2.5 text-sm rounded-xl">الإعدادات والأمان</button>
+      </div>
+    </div>
+
+    <!-- TAB 1: Financial Analytics, Expenses, Templates & Backup -->
+    <div id="adminTabDashboard" class="space-y-6">
+    <section class="hero-stage p-6 sm:p-8 text-white">
+      <img
+        src="/mri_light_wave_1795942008846.jpg"
+        alt="خلفية ضوئية للوحة القيادة المالية"
+        referrerPolicy="no-referrer"
+        onerror="this.style.display='none'"
+        class="hero-stage-img opacity-50"
+      >
+      <div class="hero-stage-scrim"></div>
+
+      <div class="relative z-10 space-y-6">
+        <div class="flex flex-col md:flex-row md:items-end justify-between gap-4">
+          <div>
+            <div class="text-xs font-semibold text-teal-300 mb-1">لوحة القيادة المالية والتشغيلية</div>
+            <h1 class="font-display text-2xl sm:text-3xl font-extrabold tracking-tight text-white">
+              الأداء المالي وتوزيع أجهزة الأشعة
+            </h1>
+          </div>
+
+          <div class="inline-flex items-center p-1 bg-white/10 backdrop-blur-md rounded-xl border border-white/15 self-start md:self-auto" role="group" aria-label="الفترة الزمنية">
+            <button type="button" data-period="today" class="period-btn px-4 py-1.5 text-xs font-bold rounded-lg bg-white text-[#0B1F3A] shadow-sm whitespace-nowrap">اليوم</button>
+            <button type="button" data-period="week" class="period-btn px-4 py-1.5 text-xs rounded-lg">هذا الأسبوع</button>
+            <button type="button" data-period="month" class="period-btn px-4 py-1.5 text-xs font-semibold rounded-lg text-slate-200 hover:text-white whitespace-nowrap">هذا الشهر</button>
+            <button type="button" data-period="custom" class="period-btn px-4 py-1.5 text-xs font-semibold rounded-lg text-slate-200 hover:text-white whitespace-nowrap">تاريخ مخصص</button>
+          </div>
+        </div>
+
+        <form id="customDateForm" class="hidden flex flex-wrap gap-3 items-end">
+          <label>من <input id="financeFrom" type="date" required class="atelier-input text-slate-900"></label>
+          <label>إلى <input id="financeTo" type="date" required class="atelier-input text-slate-900"></label>
+          <button class="btn-atelier-primary px-4 py-2">تطبيق الفترة</button>
+        </form>
+        <button id="refreshFinanceBtn" type="button" class="btn-atelier-primary px-4 py-2">تحديث البيانات المالية</button>
+        <p id="financeScope" class="text-xs" role="status" aria-live="polite">جاري تحميل البيانات…</p>
+        <!-- Financial Metrics -->
+        <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3.5 sm:gap-4">
+          <div class="hero-metric p-4 sm:p-5">
+            <div class="text-xs text-slate-300 mb-1.5">المحصّل النقدي</div>
+            <div class="font-display text-2xl sm:text-3xl font-extrabold text-emerald-300 tabular-nums" id="statCollected">0 ج.م</div>
+            <div class="text-[11px] text-slate-300 mt-1.5">Cash حسب طريقة السداد الحالية · بعد المستردات</div>
+          </div>
+
+          <div class="hero-metric p-4 sm:p-5">
+            <div class="text-xs text-slate-300 mb-1.5">إجمالي الفواتير</div>
+            <div class="font-display text-2xl sm:text-3xl font-extrabold text-white tabular-nums" id="statTotalRevenue">0 ج.م</div>
+            <div class="text-[11px] text-amber-300 mt-1.5 tabular-nums" id="statRemaining">متبقي: 0 ج.م</div>
+          </div>
+
+          <div class="hero-metric p-4 sm:p-5">
+            <div class="text-xs text-slate-300 mb-1.5">إجمالي المصروفات</div>
+            <div class="font-display text-2xl sm:text-3xl font-extrabold text-rose-300 tabular-nums" id="statExpenses">0 ج.م</div>
+            <div class="text-[11px] text-slate-300 mt-1.5 tabular-nums" id="statExpensesCount">0 بند</div>
+          </div>
+
+          <div class="hero-metric p-4 sm:p-5">
+            <div class="text-xs text-slate-300 mb-1.5">صافي الخزينة في الدرج</div>
+            <div class="font-display text-2xl sm:text-3xl font-extrabold text-white tabular-nums" id="statNetCash">0 ج.م</div>
+            <div class="text-[11px] text-slate-300 mt-1.5 tabular-nums">تحصيل نقدي − مصروفات الفترة</div>
+          </div>
+
+          <div class="hero-metric p-4 sm:p-5">
+            <div class="text-xs text-slate-300 mb-1.5">المبالغ المستردة</div>
+            <div class="font-display text-2xl sm:text-3xl font-extrabold text-amber-300 tabular-nums" id="statRefunds">0 ج.م</div>
+            <div class="text-[11px] text-slate-300 mt-1.5 tabular-nums">مدفوعات خرجت مع الإلغاءات</div>
+          </div>
+
+          <div class="hero-metric p-4 sm:p-5">
+            <div class="text-xs text-slate-300 mb-1.5">صافي الربح</div>
+            <div class="font-display text-2xl sm:text-3xl font-extrabold text-teal-300 tabular-nums" id="statNetProfit">0 ج.م</div>
+            <div class="text-[11px] text-slate-300 mt-1.5 tabular-nums">تحصيل − مصروفات (قبل استحقاقات)</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="atelier-card p-6 space-y-4">
+      <div class="flex flex-wrap justify-between gap-3"><h2 class="font-bold">المديونيات والمتبقي لدى المرضى</h2>
+        <form id="debtSearchForm" class="flex gap-2"><input id="debtSearch" aria-label="بحث المديونيات" placeholder="اسم / هاتف / كود" class="atelier-input"><button class="btn-atelier-primary px-4">بحث / تحديث</button></form></div>
+      <p id="debtScope" class="text-xs text-slate-500" role="status"></p>
+      <div class="overflow-x-auto"><table class="w-full text-right text-sm"><thead><tr><th>المريض / الملف</th><th>الفحص / التاريخ</th><th>الإجمالي</th><th>المدفوع</th><th>المتبقي</th><th>الإجراء</th></tr></thead><tbody id="debtBody"></tbody></table></div>
+    </section>
+    <section class="atelier-card p-6 space-y-3"><div class="flex justify-between gap-3"><h2 class="font-bold">تقفيل الورديات لكل موظف</h2><button id="reloadShifts" class="text-teal-800 font-bold">تحديث الورديات</button></div>
+      <p id="shiftScope" class="text-xs text-slate-600" role="status"></p>
+      <div class="overflow-x-auto"><table class="w-full text-right text-sm"><thead><tr><th>الموظف</th><th>الوردية</th><th>كل الوسائل</th><th>نقدي</th><th>إلكتروني / تأمين</th><th>المسلّم</th><th>الفرق</th><th>الحالة / ملاحظة</th><th>الإجراء</th></tr></thead><tbody id="shiftsBody"></tbody></table></div>
+    </section>
+    <!-- Visual Analytics: Bespoke SVG Donut Chart + Modality Bars + Payment & Wi-Fi Hub -->
+    <section class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+      <!-- Modality Visual Chart Card (7 cols) -->
+      <div class="lg:col-span-7 atelier-card p-6">
+        <div class="flex items-center justify-between pb-4 mb-5 border-b border-slate-200/80">
+          <div>
+            <h2 class="font-display text-base font-bold text-[#0B1F3A]">توزيع الحالات والإيرادات حسب الجهاز</h2>
+            <p class="text-xs text-slate-500 mt-0.5">نسبة التشغيل والعائد لكل جهاز أشعة</p>
+          </div>
+          <span class="text-xs font-mono text-slate-400">X-Ray · CT · MRI · US</span>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-12 gap-6 items-center">
+          <!-- Custom SVG Donut Ring -->
+          <div class="sm:col-span-5 flex items-center justify-center">
+            <div class="relative w-44 h-44 flex items-center justify-center">
+              <svg id="modalityDonutSvg" viewBox="0 0 180 180" class="w-full h-full -rotate-90"></svg>
+              <div class="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none">
+                <div class="font-display text-3xl font-extrabold text-[#0B1F3A] tabular-nums" id="donutCenterCount">0</div>
+                <div class="text-[11px] text-slate-500 font-medium">إجمالي الفحوصات</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Gradient Bars Breakdown -->
+          <div class="sm:col-span-7 space-y-4" id="modalityBreakdown"></div>
+        </div>
+      </div>
+
+      <!-- Payment Channels + Local Wi-Fi Sharing (5 cols) -->
+      <div class="lg:col-span-5 atelier-card p-6 flex flex-col justify-between gap-6">
+        <div>
+          <h2 class="font-display text-base font-bold text-[#0B1F3A] pb-3 mb-4 border-b border-slate-200/80">تحليل طرق التحصيل</h2>
+          <div id="paymentBreakdown" class="grid grid-cols-2 gap-3"></div>
+        </div>
+
+        <div class="pt-4 border-t border-slate-200/80">
+          <div class="flex items-center justify-between mb-2">
+            <h3 class="text-xs font-bold text-[#0B1F3A]">روابط الشبكة المحلية (Local Wi-Fi)</h3>
+            <span class="text-[11px] text-slate-400">لأجهزة الأطباء والتابلت</span>
+          </div>
+          <div id="networkAddressesList" class="text-xs text-slate-600 space-y-2 font-mono" dir="ltr">
+            جاري فحص عناوين الشبكة...
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Daily Expenses (secretary-recorded) Management -->
+    <section class="atelier-card p-6 space-y-4">
+      <div class="flex flex-wrap justify-between items-center gap-3">
+        <div>
+          <h2 class="font-display text-base font-bold text-[#0B1F3A]">المصروفات اليومية المسجلة</h2>
+          <p class="text-xs text-slate-500 mt-0.5">المصروفات التي سجلتها السكرتارية اليوم. الحذف محجوز للمدیر (رمز المدير أو جلسة مدير).</p>
+        </div>
+        <div class="flex items-center gap-2">
+          <span class="px-3 py-1.5 text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-full tabular-nums" id="adminDailyExpenseTotal">الإجمالي: 0 ج.م</span>
+          <button type="button" id="reloadDailyExpensesBtn" class="px-3.5 py-1.5 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl whitespace-nowrap">تحديث</button>
+        </div>
+      </div>
+      <div class="overflow-x-auto"><table class="w-full text-right text-sm">
+        <thead><tr><th>التاريخ</th><th>البند</th><th>البيان</th><th>المسجل</th><th>المبلغ</th><th>الإجراء</th></tr></thead>
+        <tbody id="adminDailyExpenseBody" class="divide-y divide-slate-100 bg-white">
+          <tr><td colspan="6" class="py-8 text-center text-xs text-slate-400">لا توجد مصروفات اليوم</td></tr>
+        </tbody>
+      </table></div>
+    </section>
+
+    <!-- Expenses Management Section -->
+    <section id="expenseSection" class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      <div class="lg:col-span-4 atelier-card p-6">
+        <h2 class="font-display text-base font-bold text-[#0B1F3A] pb-3 mb-4 border-b border-slate-200/80">تسجيل مصروف يومي</h2>
+        <form id="expenseForm" class="space-y-4">
+          <div>
+            <label for="exp_title" class="block text-xs font-semibold text-slate-700 mb-1">بيان المصروف *</label>
+            <input type="text" id="exp_title" maxlength="90" required placeholder="مثال: أفلام أشعة / صيانة / مستلزمات سونار" class="atelier-input">
+          </div>
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label for="exp_amount" class="block text-xs font-semibold text-slate-700 mb-1">المبلغ (ج.م) *</label>
+              <input type="number" id="exp_amount" min="0.01" step="0.01" required placeholder="0" class="atelier-input font-mono tabular-nums font-bold">
+            </div>
+            <div>
+              <label for="exp_category" class="block text-xs font-semibold text-slate-700 mb-1">التصنيف</label>
+              <select id="exp_category" class="atelier-input bg-[#f8fafc]">
+                <option value="مستلزمات طبية وأفلام">مستلزمات طبية وأفلام</option>
+                <option value="صيانة أجهزة">صيانة أجهزة</option>
+                <option value="رواتب وأجور">رواتب وأجور</option>
+                <option value="كهرباء ومرافق">كهرباء ومرافق</option>
+                <option value="ضيافة ونظافة">ضيافة ونظافة</option>
+                <option value="نثريات عامة">نثريات عامة</option>
+              </select>
+            </div>
+          </div>
+          <label class="block text-xs">ملاحظة (تُحفظ ضمن البيان لعدم وجود حقل مستقل)
+            <input id="exp_note" maxlength="100" class="atelier-input" placeholder="اختياري"></label>
+          <button type="submit" class="btn-atelier-sapphire w-full text-sm font-bold py-2.5 px-4">
+            إضافة المصروف
+          </button>
+        </form>
+      </div>
+
+      <div class="lg:col-span-8 atelier-card p-6">
+        <div class="flex flex-wrap items-center justify-between gap-3 pb-3 mb-4 border-b border-slate-200/80">
+          <h2 class="font-display text-base font-bold text-[#0B1F3A]">سجل المصروفات</h2>
+          <div class="text-xs font-mono font-bold text-rose-700 tabular-nums" id="expensesTableTotal">الإجمالي: 0 ج.م</div>
+        </div>
+        <div class="overflow-x-auto border border-slate-200/80 rounded-xl">
+          <table class="w-full text-right border-collapse text-sm">
+            <thead>
+              <tr class="bg-slate-50/90 border-b border-slate-200/80 text-xs font-bold text-slate-500">
+                <th class="py-3 px-3.5">التاريخ</th>
+                <th class="py-3 px-3.5">البيان</th>
+                <th class="py-3 px-3.5">التصنيف</th>
+                <th class="py-3 px-3.5">المبلغ</th>
+                <th class="py-3 px-3.5 text-left">إجراء</th>
+              </tr>
+            </thead>
+            <tbody id="expensesTableBody" class="divide-y divide-slate-100 bg-white">
+              <tr>
+                <td colspan="5" class="py-8 text-center text-xs text-slate-400">جاري تحميل المصروفات...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Report Templates Management Studio -->
+    <section id="templateSection" class="atelier-card p-6 space-y-5">
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-200/80">
+        <div>
+          <h2 class="font-display text-lg font-bold text-[#0B1F3A]">إدارة قوالب التقارير الطبية للأطباء</h2>
+          <p class="text-xs text-slate-500 mt-0.5">إضافة وتعديل وحذف القوالب الجاهزة التي تظهر مباشرة في بوابة الطبيب</p>
+        </div>
+        <button type="button" id="openNewTemplateBtn" class="btn-atelier-primary px-4 py-2 text-xs font-bold whitespace-nowrap self-start sm:self-auto">
+          + إضافة قالب جديد
+        </button>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <div class="lg:col-span-7 space-y-3">
+          <div class="flex items-center justify-between gap-2">
+            <select id="adminTplModFilter" aria-label="فلترة القوالب حسب الجهاز" class="border border-slate-200 rounded-xl px-3 py-1.5 text-xs bg-slate-50 font-semibold text-slate-700 focus:bg-white focus:border-teal-600 focus:outline-none">
+              <option value="">كل الأجهزة</option>
+              <option value="X-Ray">X-Ray</option>
+              <option value="CT">CT</option>
+              <option value="MRI">MRI</option>
+              <option value="US">US</option>
+            </select>
+            <span class="text-xs text-slate-500 font-mono tabular-nums" id="adminTplCount">0 قالب</span>
+          </div>
+
+          <div class="overflow-x-auto border border-slate-200/80 rounded-xl max-h-[430px] overflow-y-auto ris-scroll">
+            <table class="w-full text-right border-collapse text-sm">
+              <thead class="sticky top-0 bg-slate-50 border-b border-slate-200/80 text-xs font-bold text-slate-500">
+                <tr>
+                  <th class="py-3 px-3.5">الجهاز</th>
+                  <th class="py-3 px-3.5">عنوان القالب</th>
+                  <th class="py-3 px-3.5 text-left">إجراءات</th>
+                </tr>
+              </thead>
+              <tbody id="adminTemplatesBody" class="divide-y divide-slate-100 bg-white"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="lg:col-span-5 bg-slate-50/70 border border-slate-200/80 rounded-xl p-5">
+          <div class="flex items-center justify-between mb-3">
+            <h3 class="font-display text-sm font-bold text-[#0B1F3A]" id="tplFormHeading">إضافة قالب جديد</h3>
+            <button type="button" id="cancelTplEditBtn" class="hidden text-xs font-semibold text-slate-500 hover:text-slate-900 underline">إلغاء التعديل</button>
+          </div>
+          <form id="templateForm" class="space-y-3">
+            <input type="hidden" id="tpl_id" value="">
+            <div class="grid grid-cols-3 gap-2.5">
+              <div class="col-span-1">
+                <label for="tpl_modality" class="block text-xs font-semibold text-slate-700 mb-1">الجهاز</label>
+                <select id="tpl_modality" required class="atelier-input bg-white text-xs">
+                  <option value="X-Ray">X-Ray</option>
+                  <option value="CT">CT</option>
+                  <option value="MRI">MRI</option>
+                  <option value="US">US</option>
+                </select>
+              </div>
+              <div class="col-span-2">
+                <label for="tpl_title" class="block text-xs font-semibold text-slate-700 mb-1">عنوان القالب *</label>
+                <input type="text" id="tpl_title" dir="ltr" required placeholder="e.g. CT Abdomen — Normal" class="atelier-input bg-white text-xs">
+              </div>
+            </div>
+            <div>
+              <label for="tpl_body" class="block text-xs font-semibold text-slate-700 mb-1">نص القالب الطبي (HTML مبسط: h3, ul, li, b, p) *</label>
+              <textarea id="tpl_body" rows="9" dir="ltr" required placeholder="<h3>TECHNIQUE</h3><p>...</p><h3>FINDINGS</h3><ul><li>...</li></ul><h3>IMPRESSION</h3><p><b>...</b></p>" class="atelier-input bg-white text-xs font-mono leading-relaxed"></textarea>
+            </div>
+            <button type="submit" id="saveTplBtn" class="btn-atelier-primary w-full text-xs font-bold py-2.5 px-4">
+              حفظ القالب
+            </button>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- Backup, Restore & DICOM Worklist Hub -->
+    <section id="backupSection" class="atelier-card p-6">
+      <div class="pb-4 mb-5 border-b border-slate-200/80">
+        <h2 class="font-display text-lg font-bold text-[#0B1F3A]">النسخ الاحتياطي، الاستعادة، وربط الأجهزة (DICOM / HL7)</h2>
+        <p class="text-xs text-slate-500 mt-0.5">حماية كاملة لقاعدة البيانات وتجهيز فوري للربط مع سيرفرات الأشعة</p>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-6 divide-y md:divide-y-0 md:divide-x md:divide-x-reverse divide-slate-200/80">
+        <div class="pt-4 md:pt-0 space-y-3">
+          <h3 class="font-display text-sm font-bold text-[#0B1F3A]">1. تحميل نسخة احتياطية شاملة</h3>
+          <p class="text-xs text-slate-600 leading-relaxed">
+            تحميل أرشيف <span class="font-mono font-semibold">ZIP</span> كامل يضم قاعدة البيانات (<span class="font-mono font-semibold">radiology.db</span>) وجميع صور الفحوصات (<span class="font-mono font-semibold">uploads/</span>) والهوية لحفظه خارج الجهاز بضغطة واحدة.
+          </p>
+          <div class="flex flex-col sm:flex-row sm:flex-wrap gap-2">
+            <a href="/api/backup/full" class="btn-atelier-primary inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-bold text-center">
+              تحميل نسخة احتياطية شاملة (قاعدة البيانات + الصور)
+            </a>
+            <a href="/api/backup" class="inline-flex items-center justify-center px-3.5 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors text-center">
+              قاعدة البيانات فقط (.db)
+            </a>
+          </div>
+        </div>
+
+        <div class="pt-4 md:pt-0 md:pr-6 space-y-3">
+          <h3 class="font-display text-sm font-bold text-[#0B1F3A]">2. استعادة قاعدة البيانات</h3>
+          <p class="text-xs text-slate-600 leading-relaxed">
+            ارفع نسخة <span class="font-mono font-semibold">.db</span> محفوظة مسبقاً. يتحقق النظام من سلامة الملف ويحتفظ بنسخة أمان قبل الاستبدال.
+          </p>
+          <form id="restoreForm" class="space-y-3">
+            <input type="file" id="restoreFileInput" accept=".db,.sqlite,.sqlite3" required class="block w-full text-xs text-slate-600 file:ml-3 file:py-2 file:px-3.5 file:rounded-lg file:border file:border-slate-300 file:text-xs file:font-bold file:bg-slate-50 file:text-slate-700 hover:file:bg-slate-100">
+            <button type="submit" id="restoreBtn" class="px-4 py-2.5 text-xs font-bold bg-rose-700 hover:bg-rose-800 text-white rounded-xl transition-colors">
+              استعادة النسخة المحددة
+            </button>
+          </form>
+        </div>
+
+        <div class="pt-4 md:pt-0 md:pr-6 space-y-3">
+          <h3 class="font-display text-sm font-bold text-[#0B1F3A]">3. تصدير قائمة الأجهزة (DICOM MWL)</h3>
+          <p class="text-xs text-slate-600 leading-relaxed">
+            توليد ملف قياسي للحالات المنتظرة بصيغة DICOM JSON أو رسائل HL7 ORM للربط مع Orthanc أو أجهزة الأشعة.
+          </p>
+          <div class="flex flex-wrap gap-2">
+            <a href="/api/dicom/worklist-export?format=json&download=1" class="btn-atelier-sapphire px-4 py-2.5 text-xs font-bold">
+              تصدير DICOM JSON
+            </a>
+            <a href="/api/dicom/worklist-export?format=hl7&download=1" class="px-4 py-2.5 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors">
+              تصدير HL7 ORM
+            </a>
+          </div>
+        </div>
+      </div>
+    </section>
+    </div>
+
+    <section id="adminTabChanges" class="hidden space-y-6" role="tabpanel">
+      <!-- Pending Approvals -->
+      <div class="atelier-card p-6 space-y-4">
+        <div class="flex flex-wrap justify-between items-center gap-3">
+          <div>
+            <h2 class="font-display text-lg font-bold text-[#0B1F3A]">طلبات التعديل والإلغاء المعلقة</h2>
+            <p class="text-xs text-slate-500 mt-0.5">استعرض طلبات السكرتارية وامنح الموافقة أو ارفضها. يتم تنفيذ التغيير فور الموافقة وتسجيله في سجل المراقبة.</p>
+          </div>
+          <div class="flex items-center gap-2">
+            <span id="pendingApprovalsCount" class="px-3 py-1.5 text-xs font-bold text-amber-900 bg-amber-100 border border-amber-300 rounded-full tabular-nums">0 طلبات معلقة</span>
+            <button type="button" id="reloadApprovalsBtn" class="px-3.5 py-2 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors whitespace-nowrap">تحديث</button>
+          </div>
+        </div>
+        <div id="approvalsAlert" class="hidden rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-sm font-bold text-amber-900 flex items-center gap-2"></div>
+        <div class="overflow-x-auto"><table class="w-full text-right text-sm">
+          <thead><tr>
+            <th>الفحص / المريض</th><th>النوع</th><th>السبب</th><th>المقدم</th><th>التفاصيل</th><th>التاريخ</th><th>الإجراء</th>
+          </tr></thead>
+          <tbody id="approvalsBody" class="divide-y divide-slate-100 bg-white">
+            <tr><td colspan="7" class="py-10 text-center text-xs text-slate-400">لا توجد طلبات معلقة</td></tr>
+          </tbody>
+        </table></div>
+      </div>
+
+      <!-- Audit Log -->
+      <div class="atelier-card p-6 space-y-4">
+        <div class="flex flex-wrap justify-between items-center gap-3">
+          <div>
+            <h2 class="font-display text-lg font-bold text-[#0B1F3A]">سجل مراقبة التعديلات والإلغاءات (Audit Log)</h2>
+            <p class="text-xs text-slate-500 mt-0.5">سجل شامل لقبل/بعد كل تعديل وإلغاء وتأجيل، مع السبب واسم السكرتارية والمدقق المدير.</p>
+          </div>
+          <button type="button" id="reloadAuditBtn" class="px-3.5 py-2 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors whitespace-nowrap">تحديث</button>
+        </div>
+        <div class="overflow-x-auto"><table class="w-full text-right text-sm">
+          <thead><tr>
+            <th>التاريخ</th><th>الفحص</th><th>الإجراء</th><th>قبل → بعد</th><th>السبب</th><th>السكرتارية</th><th>المدقق</th>
+          </tr></thead>
+          <tbody id="auditBody" class="divide-y divide-slate-100 bg-white">
+            <tr><td colspan="7" class="py-10 text-center text-xs text-slate-400">لا توجد سجلات</td></tr>
+          </tbody>
+        </table></div>
+      </div>
+    </section>
+
+    <section id="adminTabLedger" class="hidden space-y-6" role="tabpanel">
+      <div id="expenseMount"></div>
+      <div class="atelier-card p-6 space-y-4">
+        <div class="flex flex-wrap justify-between gap-3"><h2 class="font-bold">سجل المصروفات والواردات</h2>
+          <button id="exportLedgerBtn" type="button" class="btn-atelier-primary px-4 py-2">تصدير CSV (Excel)</button></div>
+        <p class="text-xs text-slate-500">الفترة المحددة في المالية والخزينة. الوارد هو رصيد المدفوع على فحوصات أُنشئت بالفترة، وليس دفتر حركات تحصيل مؤرخاً؛ هذا الجدول يعرض أرصدة الفحوصات؛ ملخص الورديات يعرض الحركات الفعلية بتاريخ التحصيل وباسم الموظف.</p>
+        <p id="ledgerScope" role="status" class="text-xs"></p>
+        <div class="overflow-x-auto"><table class="w-full text-sm text-right"><thead><tr><th>التاريخ</th><th>البيان / المرجع</th><th>التصنيف / الوسيلة</th><th>وارد</th><th>منصرف</th></tr></thead><tbody id="ledgerBody"></tbody></table></div>
+      </div>
+    </section>
+    <section id="adminTabCommissions" class="hidden space-y-6" role="tabpanel">
+      <div class="atelier-card p-6 space-y-4"><h2 class="font-bold">حسابات ونسب الأطباء / الأخصائيين</h2>
+        <p class="text-sm text-slate-600 bg-slate-50 p-4 rounded-xl">احفظ نسبة أو مبلغ كل طبيب، ثم اصرف المستحقات للحالات المعتمدة غير المسوّاة ضمن الفترة المحددة في المالية. يتم إنشاء مصروف خزينة تلقائياً لكل صرف، مع حفظ الحالات والنسبة وقت التسوية ومنع الصرف المكرر. النسبة على قيمة الفحص لا المدفوع؛ التقريب لأقرب قرش لكل حالة.</p>
+        <button id="reloadDurableFinance" class="btn-atelier-primary px-4 py-2">تحديث المستحقات وسجل الصرف</button>
+        <div class="overflow-x-auto"><table class="w-full text-right text-sm"><thead><tr><th>الطبيب</th><th>نوع الحساب</th><th>النسبة / مبلغ للحالة</th><th>المعتمد / غير المسوّى</th><th>قيمة الفحوصات المعتمدة</th><th>المتبقي للصرف</th><th>مصروف سابقاً (كل الفترات)</th><th>التسوية</th></tr></thead><tbody id="commissionsBody"></tbody></table></div>
+        <p id="commissionScope" class="text-xs" role="status"></p>
+        <h3 class="font-bold">سجل صرف المستحقات</h3><p id="payoutHistoryScope" class="text-xs"></p>
+        <div class="overflow-x-auto"><table class="w-full text-right text-sm"><thead><tr><th>رقم</th><th>الطبيب</th><th>المبلغ</th><th>الحالات</th><th>بيان الفترة</th><th>تاريخ الصرف</th><th>صرف بواسطة</th><th>مصروف الخزينة</th></tr></thead><tbody id="payoutHistoryBody"></tbody></table></div>
+      </div>
+    </section>
+    <!-- TAB 2: Quick Registration Ready Forms (Exam Presets Manager) -->
+    <section id="adminTabPresets" class="hidden space-y-6" aria-label="إدارة فورمات التسجيل السريع">
+      <div class="atelier-card p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h2 class="font-display text-lg sm:text-xl font-extrabold text-[#0B1F3A]">إدارة الخدمات والأسعار وقوالب التسجيل السريع</h2>
+          <p class="text-xs text-slate-500 mt-1">
+            أضف خدمة بالسعر الافتراضي والملاحظات لتظهر في شاشة الريسبشن. يمكن تسمية الخدمة كشفاً أو تحليلاً، لكن تصنيف الجهاز يُحفظ ضمن القيم الحالية فقط (X-Ray / CT / MRI / US)؛ لا يدعم الخادم تصنيفات أخرى.
+          </p>
+        </div>
+        <button type="button" id="openNewPresetBtn" class="btn-atelier-primary px-4 py-2 text-xs font-bold whitespace-nowrap self-start sm:self-auto">
+          + إضافة فورمة جاهزة جديدة
+        </button>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <!-- Presets List Table (7 cols) -->
+        <div class="lg:col-span-7 atelier-card p-5 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200/80">
+            <div class="flex items-center gap-2">
+              <select id="adminPresetModFilter" aria-label="فلترة الفورمات حسب الجهاز" class="border border-slate-200 rounded-xl px-3 py-1.5 text-xs bg-slate-50 font-semibold text-slate-700 focus:bg-white focus:border-teal-600 focus:outline-none">
+                <option value="">كل الأجهزة</option>
+                <option value="X-Ray">X-Ray</option>
+                <option value="CT">CT</option>
+                <option value="MRI">MRI</option>
+                <option value="US">US</option>
+              </select>
+              <span class="text-xs text-slate-500 font-mono tabular-nums" id="adminPresetCount">0 فورمة</span>
+            </div>
+            <span class="text-[11px] text-slate-400">تظهر تلقائياً في الريسبشن فور الحفظ</span>
+          </div>
+
+          <div class="overflow-x-auto border border-slate-200/80 rounded-xl max-h-[520px] overflow-y-auto ris-scroll">
+            <table class="w-full text-right border-collapse text-sm">
+              <thead class="sticky top-0 bg-slate-50 border-b border-slate-200/80 text-xs font-bold text-slate-500">
+                <tr>
+                  <th class="py-3 px-3">الجهاز</th>
+                  <th class="py-3 px-3">اسم الفورمة والفحص</th>
+                  <th class="py-3 px-3">السعر</th>
+                  <th class="py-3 px-3 text-left">إجراءات</th>
+                </tr>
+              </thead>
+              <tbody id="adminPresetsBody" class="divide-y divide-slate-100 bg-white">
+                <tr>
+                  <td colspan="4" class="py-10 text-center text-xs text-slate-400">جاري تحميل الفورمات الجاهزة...</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Add / Edit Preset Form (5 cols) -->
+        <div class="lg:col-span-5 atelier-card p-5 space-y-4">
+          <div class="flex items-center justify-between pb-3 border-b border-slate-200/80">
+            <h3 class="font-display text-sm font-bold text-[#0B1F3A]" id="presetFormHeading">إضافة فورمة تسجيل سريعة</h3>
+            <button type="button" id="cancelPresetEditBtn" class="hidden text-xs font-semibold text-slate-500 hover:text-slate-900 underline">إلغاء التعديل</button>
+          </div>
+
+          <form id="examPresetForm" class="space-y-3.5">
+            <input type="hidden" id="preset_id" value="">
+
+            <div>
+              <label for="preset_name" class="block text-xs font-semibold text-slate-700 mb-1">الاسم المختصر للفورمة (يظهر على الزر في الريسبشن) *</label>
+              <input type="text" id="preset_name" required placeholder="مثال: مقطعية مخ بدون صبغة / سونار بطن وحوض" class="atelier-input">
+            </div>
+
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label for="preset_modality" class="block text-xs font-semibold text-slate-700 mb-1">الجهاز (Modality) *</label>
+                <select id="preset_modality" required class="atelier-input bg-[#f8fafc]">
+                  <option value="X-Ray">X-Ray — أشعة عادية</option>
+                  <option value="CT">CT — أشعة مقطعية</option>
+                  <option value="MRI">MRI — رنين مغناطيسي</option>
+                  <option value="US">US — سونار ودوبلر</option>
+                </select>
+              </div>
+              <div>
+                <label for="preset_price" class="block text-xs font-semibold text-slate-700 mb-1">السعر الافتراضي (ج.م) *</label>
+                <input type="number" id="preset_price" min="0" step="0.01" required placeholder="350" class="atelier-input font-mono tabular-nums font-bold">
+              </div>
+            </div>
+
+            <div>
+              <label for="preset_study_name" class="block text-xs font-semibold text-slate-700 mb-1">اسم الفحص الرسمي (يظهر في التقرير والإيصال) *</label>
+              <input type="text" id="preset_study_name" dir="ltr" required placeholder="e.g. CT Brain (Non-Contrast)" class="atelier-input text-left">
+            </div>
+
+            <div>
+              <label for="preset_notes" class="block text-xs font-semibold text-slate-700 mb-1">ملاحظات افتراضية للفني / الطبيب (اختياري)</label>
+              <input type="text" id="preset_notes" placeholder="مثال: صيام 6 ساعات / بدون صبغة / التأكد من خلو المعادن" class="atelier-input">
+            </div>
+
+            <div class="grid grid-cols-3 gap-3">
+              <div class="col-span-2">
+                <label for="preset_template_id" class="block text-xs font-semibold text-slate-700 mb-1">قالب تقرير مقترح (اختياري)</label>
+                <select id="preset_template_id" class="atelier-input bg-[#f8fafc] text-xs">
+                  <option value="">-- بدون ربط قالب --</option>
+                </select>
+              </div>
+              <div>
+                <label for="preset_sort_order" class="block text-xs font-semibold text-slate-700 mb-1">الترتيب</label>
+                <input type="number" id="preset_sort_order" min="0" max="9999" value="10" class="atelier-input font-mono tabular-nums">
+              </div>
+            </div>
+
+            <button type="submit" id="savePresetBtn" class="btn-atelier-primary w-full py-2.5 px-4 text-xs sm:text-sm font-bold">
+              حفظ الفورمة الجاهزة
+            </button>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: Center Identity, Logo & Stationery Settings Studio -->
+    <section id="adminTabBranding" class="hidden space-y-6" aria-label="إعدادات الهوية والفورمة">
+      <div class="atelier-card p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h2 class="font-display text-lg sm:text-xl font-extrabold text-[#0B1F3A]">إعدادات الهوية والفورمة الرسمية للنظام</h2>
+          <p class="text-xs text-slate-500 mt-1">
+            خصص اسم المركز، الشعار، بيانات التواصل، ومقاسات التقارير والإيصالات مباشرة من هنا بدون تعديل الكود
+          </p>
+        </div>
+        <button type="button" id="reloadBrandingBtn" class="px-3.5 py-2 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors whitespace-nowrap self-start sm:self-auto">
+          إعادة تحميل المحفوظ
+        </button>
+      </div>
+
+      <div class="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+        <!-- Form Controls Column (6 cols) -->
+        <form id="brandingSettingsForm" class="xl:col-span-6 space-y-5">
+
+          <!-- 1. Clinic Identity & Contact Details -->
+          <div class="atelier-card p-5 sm:p-6 space-y-4">
+            <div class="pb-3 border-b border-slate-200/80">
+              <h3 class="font-display text-base font-bold text-[#0B1F3A]">1. بيانات المركز والتواصل</h3>
+              <p class="text-xs text-slate-500 mt-0.5">تظهر في الشريط العلوي، الترويسة، التذييل، والإيصال الحراري</p>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label for="set_center_name_ar" class="block text-xs font-semibold text-slate-700 mb-1">اسم المركز بالعربي *</label>
+                <input type="text" id="set_center_name_ar" required placeholder="مثال: مركز الأمل سكان للأشعة" class="atelier-input">
+              </div>
+              <div>
+                <label for="set_center_name_en" class="block text-xs font-semibold text-slate-700 mb-1">اسم المركز بالإنجليزي</label>
+                <input type="text" id="set_center_name_en" dir="ltr" placeholder="e.g. ALAMAL SCAN" class="atelier-input text-left font-mono">
+              </div>
+            </div>
+
+            <div>
+              <label for="set_facility_type" class="block text-xs font-semibold text-slate-700 mb-1">وضع التشغيل / نوع المنشأة الطبية</label>
+              <select id="set_facility_type" class="atelier-input bg-[#f8fafc] font-semibold text-[#0B1F3A]">
+                <option value="radiology">مركز أشعة (Radiology Center) — إرسال للطبيب · تقارير الأشعة</option>
+                <option value="clinic">عيادة طبية (Medical Clinic) — إرسال للطبيب · الروشتة والتقارير</option>
+                <option value="lab">معمل تحاليل (Medical Lab) — إرسال للأخصائي / المعمل · نتائج التحاليل</option>
+              </select>
+              <p class="text-[11px] text-slate-500 mt-1">يُعدّل مسميات أزرار الإرسال للطبيب/الأخصائي ورسائل واتساب وترويسة التقارير تلقائياً عبر النظام</p>
+            </div>
+
+            <div>
+              <label for="set_tagline" class="block text-xs font-semibold text-slate-700 mb-1">التخصص / الوصف المختصر</label>
+              <input type="text" id="set_tagline" placeholder="مثال: للأشعة التشخيصية والتحاليل الطبية المتكاملة" class="atelier-input">
+            </div>
+
+            <div>
+              <label for="set_address" class="block text-xs font-semibold text-slate-700 mb-1">العنوان</label>
+              <input type="text" id="set_address" placeholder="مثال: العنوان الرئيسي — بجوار المستشفى العام" class="atelier-input">
+            </div>
+
+            <div>
+              <label for="set_phones" class="block text-xs font-semibold text-slate-700 mb-1">أرقام الهواتف والتواصل</label>
+              <input type="text" id="set_phones" dir="ltr" placeholder="010xxxxxxxx - 011xxxxxxxx" class="atelier-input text-right font-mono">
+            </div>
+          </div>
+
+          <!-- 2. Consultant Doctor & 80mm Receipt Note -->
+          <div class="atelier-card p-5 sm:p-6 space-y-4">
+            <div class="pb-3 border-b border-slate-200/80">
+              <h3 class="font-display text-base font-bold text-[#0B1F3A]">2. بيانات الطبيب الاستشاري وإيصال الاستقبال</h3>
+              <p class="text-xs text-slate-500 mt-0.5">التوقيع الافتراضي أسفل التقارير والملاحظة السفلية في إيصال الاستقبال</p>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label for="set_doctor_name" class="block text-xs font-semibold text-slate-700 mb-1">اسم الطبيب الاستشاري (التذييل)</label>
+                <input type="text" id="set_doctor_name" dir="ltr" placeholder="Dr. Consultant Radiologist" class="atelier-input text-left">
+              </div>
+              <div>
+                <label for="set_doctor_title" class="block text-xs font-semibold text-slate-700 mb-1">لقب الطبيب أسفل التوقيع</label>
+                <input type="text" id="set_doctor_title" dir="ltr" placeholder="Consultant Radiologist · Signature & Stamp" class="atelier-input text-left">
+              </div>
+            </div>
+
+            <div>
+              <label for="set_receipt_footer_note" class="block text-xs font-semibold text-slate-700 mb-1">ملاحظة أسفل إيصال الاستقبال</label>
+              <input type="text" id="set_receipt_footer_note" placeholder="مثال: يرجى إحضار هذا الإيصال عند استلام التقرير والأشعة" class="atelier-input">
+            </div>
+          </div>
+
+          <!-- 3. Center Logo Upload -->
+          <div class="atelier-card p-5 sm:p-6 space-y-4">
+            <div class="pb-3 border-b border-slate-200/80">
+              <h3 class="font-display text-base font-bold text-[#0B1F3A]">3. شعار المركز (Logo)</h3>
+              <p class="text-xs text-slate-500 mt-0.5">يُعرض في الشريط العلوي، الإيصال الحراري، والترويسة والعلامة المائية للتقارير</p>
+            </div>
+
+            <div class="flex flex-col sm:flex-row items-start sm:items-center gap-4">
+              <div class="w-24 h-24 rounded-2xl border border-slate-200 bg-slate-50 flex items-center justify-center p-2 shrink-0 overflow-hidden">
+                <img id="brandingLogoPreview" src="/alamal-emblem.png" alt="معاينة شعار المركز" class="max-w-full max-h-full object-contain">
+              </div>
+
+              <div class="flex-1 min-w-0 space-y-2.5">
+                <input type="file" id="brandingLogoInput" accept="image/png,image/jpeg,image/webp" class="hidden">
+                <div class="flex flex-wrap items-center gap-2">
+                  <button type="button" id="pickLogoBtn" class="btn-atelier-sapphire px-4 py-2 text-xs font-bold whitespace-nowrap">
+                    رفع لوجو جديد (PNG / JPG)
+                  </button>
+                  <button type="button" id="resetLogoBtn" class="px-3 py-2 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors whitespace-nowrap">
+                    استعادة الافتراضي
+                  </button>
+                </div>
+                <div id="brandingLogoStatus" class="text-[11px] text-slate-500 font-mono truncate" dir="ltr">/alamal-emblem.png</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 4. A4 Stationery Mode & Custom Letterhead Sliders -->
+          <div class="atelier-card p-5 sm:p-6 space-y-4">
+            <div class="pb-3 border-b border-slate-200/80">
+              <h3 class="font-display text-base font-bold text-[#0B1F3A]">4. وضع الفورمة الرقمية للتقرير</h3>
+              <p class="text-xs text-slate-500 mt-0.5">اختر بين الفورمة المولّدة تلقائياً أو رفع صورة فورمة جاهزة مطبوعة للمركز</p>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3" role="radiogroup" aria-label="وضع فورمة التقرير">
+              <label id="modeCardAuto" class="cursor-pointer rounded-xl border-2 border-teal-600 bg-teal-50/50 p-3.5 transition-all block">
+                <div class="flex items-start gap-2.5">
+                  <input type="radio" name="use_custom_letterhead" value="0" checked class="mt-0.5 accent-teal-700">
+                  <div>
+                    <div class="font-display text-sm font-bold text-[#0B1F3A]">الوضع التلقائي</div>
+                    <p class="text-[11px] text-slate-600 mt-1 leading-relaxed">
+                      يبني الترويسة والفوتر والعلامة المائية تلقائياً من الاسم واللوجو وأرقام التواصل.
+                    </p>
+                  </div>
+                </div>
+              </label>
+
+              <label id="modeCardCustom" class="cursor-pointer rounded-xl border-2 border-slate-200 bg-white hover:border-slate-300 p-3.5 transition-all block">
+                <div class="flex items-start gap-2.5">
+                  <input type="radio" name="use_custom_letterhead" value="1" class="mt-0.5 accent-teal-700">
+                  <div>
+                    <div class="font-display text-sm font-bold text-[#0B1F3A]">الوضع المخصص (صورة فورمة رقمية)</div>
+                    <p class="text-[11px] text-slate-600 mt-1 leading-relaxed">
+                      رفع صورة فورمة كاملة كخلفية حسب مقاس التقرير المختار مع ضبط الهامش العلوي والسفلي لبداية ونهاية الكتابة.
+                    </p>
+                  </div>
+                </div>
+              </label>
+            </div>
+
+            <!-- Custom Letterhead Upload & Margin Sliders -->
+            <div id="customLetterheadControls" class="rounded-xl border border-slate-200/90 bg-slate-50/80 p-4 space-y-4">
+              <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-200/80">
+                <div class="min-w-0">
+                  <div class="text-xs font-bold text-[#0B1F3A]">صورة الفورمة الرقمية — اختر صورة بنفس أبعاد مقاس التقرير</div>
+                  <div id="brandingLetterheadStatus" class="text-[11px] text-slate-500 mt-0.5 truncate" dir="ltr">لم يتم رفع صورة فورمة بعد</div>
+                </div>
+                <div class="flex items-center gap-2 shrink-0">
+                  <input type="file" id="brandingLetterheadInput" accept="image/png,image/jpeg,image/webp" class="hidden">
+                  <button type="button" id="pickLetterheadBtn" class="btn-atelier-sapphire px-3.5 py-2 text-xs font-bold whitespace-nowrap">
+                    رفع صورة الفورمة
+                  </button>
+                  <button type="button" id="clearLetterheadBtn" class="hidden px-3 py-2 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-xl transition-colors whitespace-nowrap">
+                    حذف
+                  </button>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div class="space-y-1.5">
+                  <div class="flex items-center justify-between text-xs">
+                    <label for="set_top_margin_mm" class="font-semibold text-slate-700">الهامش العلوي (بداية الكتابة)</label>
+                    <span id="topMarginValue" class="font-mono font-bold text-teal-800 tabular-nums" dir="ltr">42 mm</span>
+                  </div>
+                  <input type="range" id="set_top_margin_mm" min="0" max="110" step="1" value="42" class="w-full accent-teal-700 cursor-pointer">
+                  <div class="flex justify-between text-[10px] font-mono text-slate-400" dir="ltr">
+                    <span>0mm</span>
+                    <span>55mm</span>
+                    <span>110mm</span>
+                  </div>
+                </div>
+
+                <div class="space-y-1.5">
+                  <div class="flex items-center justify-between text-xs">
+                    <label for="set_bottom_margin_mm" class="font-semibold text-slate-700">الهامش السفلي (نهاية الكتابة)</label>
+                    <span id="bottomMarginValue" class="font-mono font-bold text-indigo-800 tabular-nums" dir="ltr">28 mm</span>
+                  </div>
+                  <input type="range" id="set_bottom_margin_mm" min="0" max="100" step="1" value="28" class="w-full accent-indigo-700 cursor-pointer">
+                  <div class="flex justify-between text-[10px] font-mono text-slate-400" dir="ltr">
+                    <span>0mm</span>
+                    <span>50mm</span>
+                    <span>100mm</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="text-[11px] text-slate-600 leading-relaxed bg-white border border-slate-200/80 rounded-lg px-3 py-2">
+                تُظهر الخطوط الإرشادية المتقطعة في المعاينة الحية مكان بداية ونهاية الكتابة فوق صورتك بدقة، ولا تظهر عند الطباعة الفعلية أو تصدير PDF.
+              </div>
+            </div>
+          </div>
+
+          <div class="atelier-card p-6 space-y-4">
+            <h3 class="font-bold">إعدادات الطابعات ومقاسات الورق</h3>
+            <label class="block text-sm">مقاس إيصال الريسبشن
+              <select id="set_receipt_paper_size" class="atelier-input">
+                <option value="a4_split">A4 مقسومة نسختين: للمريض وللمركز</option><option value="a5_half">A5 نصف ورقة — نسخة واحدة</option>
+                <option value="thermal_80mm">حراري 80mm</option><option value="thermal_58mm">حراري 58mm</option>
+              </select></label>
+            <label class="block text-sm">ورق التقرير / الروشتة / التحاليل
+              <select id="set_report_paper_size" class="atelier-input"><option>A4</option><option>A5</option></select></label>
+            <label class="block text-sm">نوع الورق
+              <select id="set_print_mode" class="atelier-input"><option value="digital_letterhead">طباعة الفورمة الرقمية</option><option value="preprinted_paper">ورق المطبعة الجاهز — النص فقط بالهوامش</option></select></label>
+            <p class="text-xs text-slate-500">هوامش الورق الجاهز تستخدم القيم العلوية والسفلية أدناه. اختر نفس المقاس في تعريف الطابعة وأوقف ترويسات المتصفح واضبط المقياس على 100%. لا يستطيع المتصفح اختيار طابعة النظام تلقائياً.</p>
+            <div class="flex gap-3"><button id="testReportPrint" type="button" class="btn-atelier-primary px-4 py-2">طباعة ورقة اختبار</button><button id="testReceiptPrint" type="button" class="btn-atelier-sapphire px-4 py-2">اختبار الإيصال</button></div>
+          </div>
+          <!-- Manager PIN (Zero-Trust gate) -->
+          <div class="atelier-card p-5 sm:p-6 space-y-4">
+            <div class="pb-3 border-b border-slate-200/80">
+              <h3 class="font-display text-base font-bold text-[#0B1F3A]">رمز المدير (للموافقة على التعديلات والإلغاءات)</h3>
+              <p class="text-xs text-slate-500 mt-0.5">
+                يُستخدم رمز المدير لتنفيذ التعديلات والإلغاءات والتأجيلات فوراً، أو الموافقة على طلبات السكرتارية. اتركه فارغاً لعدم التغيير.
+              </p>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label for="set_manager_pin" class="block text-xs font-semibold text-slate-700 mb-1">رمز المدير الجديد</label>
+                <input type="password" id="set_manager_pin" dir="ltr" placeholder="4 أحرف أو أكثر" class="atelier-input font-mono" autocomplete="new-password">
+              </div>
+              <div>
+                <label for="set_manager_pin_confirm" class="block text-xs font-semibold text-slate-700 mb-1">تأكيد رمز المدير</label>
+                <input type="password" id="set_manager_pin_confirm" dir="ltr" placeholder="أعد إدخال الرمز" class="atelier-input font-mono" autocomplete="new-password">
+              </div>
+            </div>
+            <p class="text-[11px] text-slate-500">لا يمكن تعديل أو إلغاء أو تأجيل أي فحص بعد الحفظ دون رمز المدير أو تسجيل دخول كمدير.</p>
+          </div>
+
+          <!-- Primary Submit Button -->
+          <div class="atelier-card p-4 flex flex-col sm:flex-row items-center justify-between gap-3">
+            <div class="text-xs text-slate-600">
+              سيتم حفظ الإعدادات في قاعدة البيانات وتطبيقها فوراً على كل الشاشات المتصلة.
+            </div>
+            <button type="submit" id="saveBrandingBtn" class="btn-atelier-primary w-full sm:w-auto px-6 py-3 text-sm font-extrabold whitespace-nowrap">
+              حفظ وتطبيق الإعدادات على النظام
+            </button>
+          </div>
+        </form>
+
+        <!-- Live Interactive Preview Column (6 cols, Sticky on XL) -->
+        <div class="xl:col-span-6 xl:sticky xl:top-20 atelier-card overflow-hidden">
+          <div class="px-5 py-3.5 border-b border-slate-200/80 bg-slate-50/90 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 class="font-display text-sm font-bold text-[#0B1F3A]">المعاينة الحية للمطبوعات</h3>
+              <div id="previewModeSummary" class="text-[11px] text-slate-500 mt-0.5">الوضع التلقائي · معاينة فورية قبل الحفظ</div>
+            </div>
+
+            <div class="inline-flex items-center p-1 bg-slate-200/75 rounded-xl" role="group" aria-label="نوع المعاينة">
+              <button type="button" data-preview-type="a4" class="branding-preview-btn px-3 py-1 text-xs font-bold rounded-lg bg-white text-[#0B1F3A] shadow-sm whitespace-nowrap">
+                ورقة التقرير (A4)
+              </button>
+              <button type="button" data-preview-type="receipt" class="branding-preview-btn px-3 py-1 text-xs font-semibold rounded-lg text-slate-600 hover:text-[#0B1F3A] whitespace-nowrap">
+                الإيصال الحراري (80mm)
+              </button>
+            </div>
+          </div>
+
+          <div id="brandingPreviewViewport" class="bg-slate-200/75 p-4 sm:p-5 overflow-auto max-h-[820px] flex justify-center ris-scroll">
+            <div id="brandingPreviewScaleOuter" class="mx-auto" dir="ltr" style="overflow:hidden;flex-shrink:0;">
+              <div id="brandingPreviewScaleInner" style="transform-origin: top left;"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: Staff Accounts & Role-Based Access Control -->
+    <section id="adminTabUsers" class="hidden space-y-6" aria-label="إدارة المستخدمين والصلاحيات">
+      <div class="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+
+        <!-- Staff Accounts Directory Table (7 cols) -->
+        <div class="xl:col-span-7 atelier-card p-6 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
+            <div>
+              <h2 class="font-display text-base font-bold text-[#0B1F3A]">حسابات الموظفين والصلاحيات</h2>
+              <p class="text-xs text-slate-500 mt-0.5">تحكم فوري في حسابات الإدارة والأطباء والاستقبال وتغيير كلمات المرور</p>
+            </div>
+            <div class="flex items-center gap-3 text-xs text-slate-500 tabular-nums">
+              <span id="adminUsersCount" class="font-mono font-bold text-[#0B1F3A]">0 مستخدم</span>
+              <button type="button" id="reloadUsersBtn" class="text-xs font-bold text-teal-700 hover:underline whitespace-nowrap">
+                تحديث القائمة
+              </button>
+            </div>
+          </div>
+
+          <div class="overflow-x-auto">
+            <table class="w-full text-right border-collapse">
+              <thead>
+                <tr class="border-b border-slate-200 text-xs text-slate-500 font-semibold">
+                  <th class="py-2.5 px-3">الموظف واسم المستخدم</th>
+                  <th class="py-2.5 px-3">الصلاحية</th>
+                  <th class="py-2.5 px-3">الحالة</th>
+                  <th class="py-2.5 px-3 text-left">إجراءات</th>
+                </tr>
+              </thead>
+              <tbody id="adminUsersBody" class="divide-y divide-slate-100 text-sm">
+                <tr>
+                  <td colspan="4" class="py-8 text-center text-xs text-slate-400">جاري تحميل قائمة المستخدمين...</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Create New Staff Account Form (5 cols) -->
+        <div class="xl:col-span-5 atelier-card p-6 space-y-5">
+          <div class="border-b border-slate-100 pb-3.5">
+            <h2 class="font-display text-base font-bold text-[#0B1F3A]">إضافة موظف جديد</h2>
+            <p class="text-xs text-slate-500 mt-0.5">أنشئ حساباً جديداً بصلاحية محددة مع تشفير كلمة المرور تلقائياً</p>
+          </div>
+
+          <form id="createUserForm" class="space-y-4">
+            <div>
+              <label for="new_user_full_name" class="block text-xs font-bold text-slate-700 mb-1.5">الاسم الكامل للموظف *</label>
+              <input type="text" id="new_user_full_name" required maxlength="120" placeholder="مثال: د. أحمد محمود / أ. سارة علي" class="atelier-input w-full text-sm">
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label for="new_user_username" class="block text-xs font-bold text-slate-700 mb-1.5">اسم المستخدم (إنجليزي) *</label>
+                <input type="text" id="new_user_username" required minlength="3" maxlength="40" dir="ltr" placeholder="dr_ahmed" class="atelier-input w-full text-sm text-left font-mono">
+              </div>
+
+              <div>
+                <label for="new_user_role" class="block text-xs font-bold text-slate-700 mb-1.5">الدور والصلاحية *</label>
+                <select id="new_user_role" required class="atelier-input w-full text-sm bg-white">
+                  <option value="reception">الريسبشن (index.html فقط)</option>
+                  <option value="doctor">طبيب الأشعة (doctor.html فقط)</option>
+                  <option value="admin">مدير النظام (جميع الشاشات)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label for="new_user_password" class="block text-xs font-bold text-slate-700 mb-1.5">كلمة المرور *</label>
+                <input type="password" id="new_user_password" required minlength="6" maxlength="128" dir="ltr" placeholder="6 أحرف على الأقل" class="atelier-input w-full text-sm text-left font-mono">
+              </div>
+
+              <div>
+                <label for="new_user_password_confirm" class="block text-xs font-bold text-slate-700 mb-1.5">تأكيد كلمة المرور *</label>
+                <input type="password" id="new_user_password_confirm" required minlength="6" maxlength="128" dir="ltr" placeholder="أعد كتابة كلمة المرور" class="atelier-input w-full text-sm text-left font-mono">
+              </div>
+            </div>
+
+            <button type="submit" id="createUserBtn" class="btn-atelier-primary w-full py-2.5 text-sm font-bold">
+              إنشاء حساب الموظف
+            </button>
+          </form>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Change Password Modal -->
+  <div id="changePasswordModal" class="hidden fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="changePasswordModalTitle">
+    <div class="bg-white border border-slate-200 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-5">
+      <div class="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
+        <div>
+          <h3 id="changePasswordModalTitle" class="font-display text-base font-bold text-[#0B1F3A]">تغيير كلمة المرور</h3>
+          <p id="changePasswordTargetLabel" class="text-xs text-slate-500 mt-0.5">—</p>
+        </div>
+        <button type="button" id="closeChangePasswordModalBtn" aria-label="إغلاق" class="text-slate-400 hover:text-slate-700 text-xl leading-none px-1">&times;</button>
+      </div>
+
+      <form id="changePasswordForm" class="space-y-4">
+        <input type="hidden" id="change_pwd_user_id">
+        <div>
+          <label for="change_pwd_input" class="block text-xs font-bold text-slate-700 mb-1.5">كلمة المرور الجديدة *</label>
+          <input type="password" id="change_pwd_input" required minlength="6" maxlength="128" dir="ltr" placeholder="6 أحرف على الأقل" class="atelier-input w-full text-sm text-left font-mono">
+        </div>
+        <div>
+          <label for="change_pwd_confirm" class="block text-xs font-bold text-slate-700 mb-1.5">تأكيد كلمة المرور الجديدة *</label>
+          <input type="password" id="change_pwd_confirm" required minlength="6" maxlength="128" dir="ltr" placeholder="أعد إدخال كلمة المرور" class="atelier-input w-full text-sm text-left font-mono">
+        </div>
+        <div class="flex items-center justify-end gap-2.5 pt-2">
+          <button type="button" id="cancelChangePasswordBtn" class="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors">
+            إلغاء
+          </button>
+          <button type="submit" id="saveChangePasswordBtn" class="btn-atelier-primary px-5 py-2 text-xs font-bold">
+            حفظ كلمة المرور
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="common.js"></script>
+  <script>
+    /* Page-local printing adapter. Deliberately embedded in each requested HTML file:
+       common.js, server.js and database.js remain unchanged. */
+    (() => {
+      'use strict';
+      const legacyReport = RIS.buildA4ReportHtml;
+      const legacyReceipt = RIS.buildThermalReceiptHtml;
+      const escape = RIS.escapeHtml;
+      const mm = 96 / 25.4;
+      function settings(override) {
+        const cfg = {...RIS.getCenterSettings(), ...(override || {})};
+        cfg.receipt_paper_size = ['a4_split','a5_half','thermal_80mm','thermal_58mm'].includes(cfg.receipt_paper_size) ? cfg.receipt_paper_size : 'a4_split';
+        cfg.report_paper_size = cfg.report_paper_size === 'A5' ? 'A5' : 'A4';
+        cfg.print_mode = cfg.print_mode === 'preprinted_paper' ? 'preprinted_paper' : 'digital_letterhead';
+        for (const key of ['top_margin_mm','bottom_margin_mm']) cfg[key] = Math.max(0, Math.min(120, Number(cfg[key]) || 0));
+        return cfg;
+      }
+      const style = document.createElement('style');
+      style.textContent = `
+        .configured-sheet.alamal-a4-sheet {width:var(--paper-w);height:var(--paper-h);min-height:var(--paper-h);max-height:var(--paper-h);border:0;box-shadow:none;box-sizing:border-box;flex:none;}
+        .configured-sheet .alamal-a4-inner {height:100%;min-height:0;flex:none;padding:10mm 12mm 23mm;overflow:hidden;}
+        .configured-sheet .alamal-a4-inner > * {flex-shrink:0;}
+        .configured-sheet .report-rendered {flex:1 1 0!important;min-height:0!important;overflow:hidden;overflow-wrap:anywhere;box-sizing:border-box;}
+        .configured-sheet .report-rendered > :first-child {margin-top:0;}
+        .configured-sheet .report-rendered > :last-child {margin-bottom:0;}
+        .configured-sheet .configured-signature {flex-shrink:0;margin-top:8px!important;}
+        .configured-sheet .configured-signature > div:last-child {min-width:0!important;max-width:60%;}
+        .configured-sheet.is-paper-a5 .configured-signature {gap:8px!important;}
+        .configured-sheet.is-paper-a5 .alamal-a4-inner > table {font-size:10px!important;}
+        .configured-sheet.is-paper-a5 .alamal-a4-inner > table td {padding:4px!important;overflow-wrap:anywhere;}
+        .configured-sheet.is-paper-a5 .configured-signature > div {font-size:9px!important;}
+        .configured-sheet .alamal-dual-footer {position:absolute;bottom:0;left:0;right:0;}
+        .configured-sheet.is-preprinted .alamal-custom-letterhead-bg,
+        .configured-sheet.is-preprinted .alamal-watermark,
+        .configured-sheet.is-preprinted .alamal-dual-footer {display:none!important;}
+        .configured-page-number {position:absolute;bottom:var(--number-bottom,20mm);left:12mm;right:12mm;text-align:right;font:9px Arial;color:#475569;z-index:4;}
+        .configured-receipt {direction:rtl;background:white;color:#111;font-family:'IBM Plex Sans Arabic',Tahoma,Arial,sans-serif;box-sizing:border-box;}
+        .configured-wide {width:210mm;height:297mm;padding:7mm 10mm;display:grid;grid-template-rows:1fr 10mm 1fr;}
+        .configured-wide.is-single {width:210mm;height:148mm;display:block;}
+        .configured-copy {height:100%;min-height:0;border:1px solid #334155;border-radius:6px;padding:5mm;box-sizing:border-box;overflow-wrap:anywhere;display:flex;flex-direction:column;justify-content:space-between;gap:3mm;}
+        .configured-copy header {display:flex;justify-content:space-between;align-items:center;gap:4mm;}
+        .configured-copy table {width:100%;border-collapse:collapse;font-size:12px;table-layout:fixed;}
+        .configured-copy td {border:1px solid #cbd5e1;padding:2mm;overflow-wrap:anywhere;}
+        .configured-copy footer {text-align:center;font-size:10px;}
+        .configured-cut {display:flex;align-items:center;justify-content:center;position:relative;font-size:10px;}
+        .configured-cut:before {content:'';position:absolute;left:0;right:0;border-top:1px dashed #475569;}
+        .configured-cut span {background:white;z-index:1;padding:0 4mm;}
+        .configured-thermal {width:80mm;padding:2mm;}
+        .configured-thermal.is-narrow {width:58mm;}
+        .configured-thermal .thermal-receipt-sheet {width:100%!important;max-width:none;padding:0!important;box-sizing:border-box;overflow-wrap:anywhere;}
+        .configured-thermal.is-narrow .thermal-receipt-sheet {font-size:10px;}
+        .configured-thermal.is-narrow table {font-size:10px!important;}
+        .configured-preview {position:fixed;inset:0;z-index:100;background:#0f172abf;display:flex;align-items:center;justify-content:center;padding:16px;}
+        .configured-preview > section {background:white;border-radius:12px;width:min(100%,1000px);max-height:94vh;display:flex;flex-direction:column;overflow:hidden;}
+        .configured-preview nav {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px;flex-wrap:wrap;}
+        .configured-preview main {overflow:auto;background:#e2e8f0;padding:16px;direction:ltr;}
+        .configured-preview .configured-receipt {margin:auto;}
+        @media print {
+          #printHost .configured-sheet {width:var(--paper-w)!important;height:var(--paper-h)!important;min-height:var(--paper-h)!important;max-height:var(--paper-h)!important;break-after:page!important;page-break-after:always!important;}
+          #printHost .configured-sheet:last-child {break-after:auto!important;page-break-after:auto!important;}
+          #printHost .alamal-a4-document {gap:0!important;display:block!important;}
+          #printHost .configured-receipt {margin:0!important;max-width:none!important;}
+          #printHost .configured-thermal .thermal-receipt-sheet {width:100%!important;padding:0!important;}
+        }
+      `;
+      document.head.appendChild(style);
+      function receipt(study, queue, override) {
+        const cfg = settings(override), size = cfg.receipt_paper_size;
+        if (size.startsWith('thermal')) return `<div class="configured-receipt configured-thermal ${size==='thermal_58mm'?'is-narrow':''}" data-receipt-size="${size}">${legacyReceipt(study,queue,cfg)}</div>`;
+        const cell = value => `<td>${escape(value ?? '—')}</td>`;
+        const copy = title => `<article class="configured-copy"><header><div><strong style="font-size:18px">${escape(cfg.center_name_ar)}</strong><div>${escape(cfg.center_name_en)}</div></div><div>${escape(title)}<br><strong>دور #${escape(queue || study.queue_number || study.id || '—')}</strong></div>${cfg.logo_path?`<img src="${escape(cfg.logo_path)}" style="width:17mm;height:17mm;object-fit:contain" alt="">`:''}</header>
+          <table><tbody><tr>${cell('اسم المريض')}${cell(study.full_name)}${cell('رقم الملف')}${cell(study.patient_code || study.patient_id)}</tr>
+          <tr>${cell('الفحص / الخدمة')}${cell(study.study_name)}${cell('الرقم المرجعي')}${cell(study.accession_number)}</tr>
+          <tr>${cell('التاريخ')}${cell(RIS.formatDateTime(study.created_at))}${cell('وسيلة السداد')}${cell(RIS.paymentMethodLabel(study.payment_method))}</tr>
+          <tr>${cell('إجمالي التكلفة')}${cell(RIS.formatCurrency(study.price))}${cell('المدفوع')}${cell(RIS.formatCurrency(study.paid_amount))}</tr>
+          <tr>${cell('المتبقي')}${cell(RIS.formatCurrency(study.remaining_amount ?? Math.max(0,Number(study.price)-Number(study.paid_amount))))}${cell('الهاتف')}${cell(study.phone || '—')}</tr></tbody></table>
+          <footer><div>${escape(cfg.receipt_footer_note)}</div><div>${escape(cfg.address)} · ${escape(cfg.phones)}</div></footer></article>`;
+        return `<div class="configured-receipt configured-wide ${size==='a5_half'?'is-single':''}" data-receipt-size="${size}">${copy('نسخة المريض')}${size==='a4_split'?'<div class="configured-cut"><span>✂ خط القص — نسخة المركز بالأسفل</span></div>'+copy('نسخة المركز'):''}</div>`;
+      }
+      function reportShell(study, doctor, override) {
+        const cfg = settings(override), a5 = cfg.report_paper_size === 'A5';
+        const wrap = document.createElement('div');
+        wrap.innerHTML = legacyReport(study, doctor, cfg);
+        const sheet = wrap.firstElementChild, inner = sheet.querySelector('.alamal-a4-inner');
+        sheet.classList.add('configured-sheet','alamal-a4-page');
+        sheet.classList.toggle('is-paper-a5', a5);
+        sheet.style.setProperty('--paper-w', a5?'148mm':'210mm');
+        sheet.style.setProperty('--paper-h', a5?'210mm':'297mm');
+        sheet.dataset.reportSize = cfg.report_paper_size;
+        const preprinted = cfg.print_mode === 'preprinted_paper';
+        sheet.classList.toggle('is-preprinted', preprinted);
+        if (preprinted) {
+          sheet.querySelectorAll('.alamal-custom-letterhead-bg,.alamal-watermark,.alamal-dual-footer').forEach(node => node.remove());
+          // Legacy header consists of a grid and its SVG divider, immediately before metadata.
+          while (inner.firstElementChild && inner.firstElementChild.tagName !== 'TABLE') inner.firstElementChild.remove();
+        }
+        if (preprinted || (cfg.use_custom_letterhead && cfg.letterhead_path)) {
+          inner.style.padding = `${cfg.top_margin_mm}mm ${a5?10:15}mm ${cfg.bottom_margin_mm}mm`;
+          sheet.style.setProperty('--number-bottom', `${Math.max(1,cfg.bottom_margin_mm-4)}mm`);
+        } else {
+          inner.style.padding = '';
+        }
+        inner.lastElementChild.classList.add('configured-signature');
+        const number = document.createElement('div'); number.className = 'configured-page-number'; sheet.appendChild(number);
+        return sheet;
+      }
+      function stage() {
+        const element = document.createElement('div');
+        element.setAttribute('aria-hidden','true');
+        element.style.cssText = 'position:absolute;left:-15000px;top:0;width:max-content;pointer-events:none;background:white;';
+        document.body.appendChild(element); return element;
+      }
+      async function ready(element) {
+        if (document.fonts?.ready) await document.fonts.ready;
+        await Promise.all([...element.querySelectorAll('img')].map(image => new Promise(resolve => {
+          if (image.complete) return resolve();
+          image.addEventListener('load',resolve,{once:true}); image.addEventListener('error',resolve,{once:true});
+        })));
+        await new Promise(resolve => requestAnimationFrame(resolve));
+      }
+      // Range-based splitting retains inline styles, RTL text, list/table ancestors and
+      // every character. Page boundaries are measured on DOM before rasterizing to PDF.
+      function prefixRange(root, length) {
+        const range = document.createRange(); range.selectNodeContents(root);
+        if (length >= root.textContent.length) return range;
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        let node, remaining = length;
+        while ((node = walker.nextNode())) {
+          if (remaining <= node.length) { range.setEnd(node,remaining); return range; }
+          remaining -= node.length;
+        }
+        return range;
+      }
+      async function paginate(study, doctor, override) {
+        const cfg = settings(override), host = stage();
+        try {
+          const template = reportShell(study,doctor,cfg);
+          const source = document.createElement('div');
+          source.innerHTML = RIS.sanitizeReportHtml(study.report_text || '<p>No report findings recorded.</p>');
+          host.appendChild(template);
+          await ready(host);
+          const pages = [];
+          while (source.childNodes.length) {
+            const page = template.cloneNode(true), body = page.querySelector('.report-rendered');
+            body.innerHTML = ''; host.appendChild(page);
+            // Always reserve room for the signature; show it on the final page only.
+            page.querySelector('.configured-signature').style.visibility = 'hidden';
+            const fits = () => body.scrollHeight <= body.clientHeight + 1 && body.scrollWidth <= body.clientWidth + 1;
+            if (body.clientHeight < 24) throw new Error('هوامش الورق لا تترك مساحة كافية للتقرير. قلّل الهوامش في إعدادات المنشأة.');
+            body.innerHTML = source.innerHTML;
+            if (fits()) { source.replaceChildren(); }
+            else {
+              const length = source.textContent.length;
+              let low = 0, high = length;
+              while (low < high) {
+                const mid = Math.ceil((low+high)/2);
+                body.replaceChildren(prefixRange(source,mid).cloneContents());
+                if (fits()) low = mid; else high = mid-1;
+              }
+              if (low === 0) throw new Error('يوجد عنصر أو تنسيق أعرض من مساحة الصفحة؛ قلّل حجم الخط أو عرض الجدول أو الهوامش.');
+              // Prefer the last paragraph/list item boundary if it uses >= half a page;
+              // otherwise split on a word boundary, including very long paragraphs.
+              const text = source.textContent;
+              let cut = low;
+              const blockWalker = document.createTreeWalker(source,NodeFilter.SHOW_TEXT);
+              let textNode, offset = 0, blockEnd = 0;
+              while ((textNode = blockWalker.nextNode())) {
+                offset += textNode.length;
+                if (offset > low) break;
+                if (textNode.parentElement?.matches('p,li,h1,h2,h3,h4,td,div') && textNode === textNode.parentElement.lastChild) blockEnd = offset;
+              }
+              if (blockEnd > low*0.55) cut = blockEnd;
+              else {
+                const before = text.slice(0,low), lastSpace = Math.max(before.lastIndexOf(' '),before.lastIndexOf('\n'));
+                if (lastSpace > low*0.7) cut = lastSpace+1;
+              }
+              const range = prefixRange(source,cut);
+              body.replaceChildren(range.cloneContents()); range.deleteContents();
+              // Remove empty ancestors left at the range boundary, not visible content.
+              while (source.firstChild && !source.firstChild.textContent && source.firstChild.nodeType !== Node.TEXT_NODE && !source.firstChild.querySelector?.('br,hr')) source.firstChild.remove();
+            }
+            pages.push(page);
+            if (pages.length > 300) throw new Error('التقرير يتجاوز 300 صفحة؛ قسّمه إلى تقارير أصغر.');
+          }
+          if (!pages.length) { const page = template.cloneNode(true); page.querySelector('.report-rendered').innerHTML=''; pages.push(page); }
+          pages[pages.length-1].querySelector('.configured-signature').style.visibility = 'visible';
+          pages.forEach((page,index) => page.querySelector('.configured-page-number').textContent = `${index+1} / ${pages.length}`);
+          return pages;
+        } finally {host.remove();}
+      }
+      async function execute(html, mode) {
+        const host = document.getElementById('printHost') || Object.assign(document.createElement('div'),{id:'printHost'});
+        if (!host.isConnected) document.body.appendChild(host);
+        host.innerHTML = html;
+        const receiptEl = host.querySelector('[data-receipt-size]'), sheet = host.querySelector('[data-report-size]');
+        let pageRule, className;
+        document.body.classList.remove('print-mode-receipt','print-mode-receipt-58','print-mode-receipt-a4','print-mode-receipt-a5','print-mode-report','print-mode-report-a5');
+        if (mode === 'receipt') {
+          const size = receiptEl?.dataset.receiptSize || settings().receipt_paper_size;
+          // printHost is display:none on screen, so measure on a visible off-screen stage.
+          const measure = stage(); measure.innerHTML = html;
+          let height;
+          try { await ready(measure); height = Math.ceil(measure.firstElementChild.scrollHeight/mm) + 2; }
+          finally { measure.remove(); }
+          pageRule = size === 'a4_split' ? '210mm 297mm' : size === 'a5_half' ? '210mm 148mm' : `${size==='thermal_58mm'?58:80}mm ${height}mm`;
+          className = {'a4_split':'print-mode-receipt-a4','a5_half':'print-mode-receipt-a5','thermal_58mm':'print-mode-receipt-58','thermal_80mm':'print-mode-receipt'}[size];
+        } else {
+          const size = sheet?.dataset.reportSize || settings().report_paper_size;
+          pageRule = size + ' portrait'; className = size === 'A5' ? 'print-mode-report-a5' : 'print-mode-report';
+        }
+        document.body.classList.add(className);
+        let pageStyle = document.getElementById('dynamicPrintPageStyle');
+        if (!pageStyle) {pageStyle = document.createElement('style');pageStyle.id='dynamicPrintPageStyle';document.head.appendChild(pageStyle);}
+        pageStyle.textContent = `@page {size:${pageRule};margin:0;}`;
+        await ready(host);
+        window.print();
+      }
+      let previewRevision = 0, closeCurrentPreview = null;
+      async function preview(html, title, mode) {
+        if (closeCurrentPreview) closeCurrentPreview();
+        const overlay = document.createElement('div'); overlay.className='configured-preview';overlay.id='configuredPrintPreview';
+        overlay.setAttribute('role','dialog'); overlay.setAttribute('aria-modal','true');overlay.setAttribute('aria-label', title);
+        overlay.innerHTML=`<section><nav><strong>${escape(title)}</strong><span><button type="button" data-print class="btn-atelier-primary px-4 py-2">طباعة</button> <button type="button" data-close class="px-4 py-2">إغلاق</button></span><small>طباعة 100% دون ترويسات المتصفح — اختر المقاس نفسه في الطابعة.</small></nav><main>${html}</main></section>`;
+        const previous = document.activeElement;
+        const keydown = event => {
+          if (event.key==='Escape') close();
+          if (event.key==='Tab') {
+            const buttons=[...overlay.querySelectorAll('button')];
+            if(event.shiftKey && document.activeElement===buttons[0]) {event.preventDefault();buttons.at(-1).focus();}
+            else if(!event.shiftKey && document.activeElement===buttons.at(-1)) {event.preventDefault();buttons[0].focus();}
+          }
+        };
+        const close = () => {overlay.remove();document.removeEventListener('keydown',keydown);previous?.focus();closeCurrentPreview=null;};
+        closeCurrentPreview = close;
+        overlay.querySelector('[data-close]').onclick=close;
+        overlay.onclick=event=>{if(event.target===overlay) close();};
+        overlay.querySelector('[data-print]').onclick=()=>execute(html,mode).catch(error=>RIS.showToast(error.message,'error'));
+        document.addEventListener('keydown',keydown);document.body.appendChild(overlay);overlay.querySelector('button').focus();
+      }
+      const documentHtml = pages => `<div class="alamal-a4-document">${pages.map(page=>page.outerHTML).join('')}</div>`;
+      async function printReport(study,doctor='',override) {
+        const cfg = override ? settings(override) : settings(await RIS.loadCenterSettings(true));
+        const pages = await paginate(study,doctor,cfg); await execute(documentHtml(pages),'report');
+      }
+      async function previewReceipt(study,queue,override) {
+        try {
+          const cfg = override ? settings(override) : settings(await RIS.loadCenterSettings(true));
+          await preview(receipt(study,queue,cfg), `معاينة الإيصال — ${cfg.receipt_paper_size}`, 'receipt');
+        } catch(error) {RIS.showToast(error.message,'error');}
+      }
+      async function previewReport(study,doctor='') {
+        try {
+          const revision = ++previewRevision, cfg = settings(await RIS.loadCenterSettings(true));
+          const pages = await paginate(study,doctor,cfg);
+          if (revision===previewRevision) await preview(documentHtml(pages),`معاينة التقرير — ${cfg.report_paper_size} — ${pages.length} صفحة`,'report');
+        } catch(error) {RIS.showToast(error.message,'error');}
+      }
+      async function pdf(studies, options={}) {
+        if (!Array.isArray(studies) || !studies.length || studies.some(study=>!study?.id)) throw new Error('بيانات الحالة غير مكتملة.');
+        if (typeof window.html2canvas !== 'function' || !window.jspdf?.jsPDF) throw new Error('تعذر تحميل مكتبات PDF من خادم المركز. حدّث الصفحة ثم أعد المحاولة.');
+        const progress = options.onProgress || (()=>{}), cfg = settings(await RIS.loadCenterSettings(true));
+        const width = cfg.report_paper_size==='A5'?148:210, height = cfg.report_paper_size==='A5'?210:297;
+        const output = new window.jspdf.jsPDF({unit:'mm',format:cfg.report_paper_size.toLowerCase(),orientation:'portrait',compress:true});
+        const host = stage(); let pageCount=0, imageCount=0;
+        async function add(page) {
+          host.replaceChildren(page); await ready(host);
+          const canvas = await window.html2canvas(page,{scale:2,useCORS:true,backgroundColor:'#ffffff',logging:false,windowWidth:Math.ceil(width*mm)});
+          if(pageCount++) output.addPage([width,height],'portrait');
+          output.addImage(canvas.toDataURL('image/jpeg',0.95),'JPEG',0,0,width,height,undefined,'FAST');
+          canvas.width=canvas.height=1;
+        }
+        try {
+          for (const study of studies) {
+            progress('جاري تقسيم التقرير إلى صفحات…');
+            const pages = await paginate(study,options.doctorName || study.assigned_doctor_name || '',cfg);
+            for(const page of pages) await add(page);
+            const images = Array.isArray(study.images) ? study.images : studies.length===1 && Array.isArray(options.images) ? options.images : (await RIS.apiFetch(`/api/studies/${study.id}/images`)).images || [];
+            for(let index=0;index<images.length;index++) {
+              progress(`جاري إضافة الصورة ${index+1} من ${images.length}…`);
+              const image=images[index], page=reportShell({...study,report_text:''},options.doctorName,cfg);
+              page.querySelector('.configured-signature').remove();
+              const body=page.querySelector('.report-rendered');
+              body.style.cssText='flex:1;min-height:0;display:flex;align-items:center;justify-content:center;';
+              const img = document.createElement('img');
+              const rawUrl=image.url || image.path || '';
+              const url=new URL(rawUrl,location.origin);
+              if (!rawUrl || url.origin!==location.origin || !['http:','https:'].includes(url.protocol)) throw new Error('رابط مرفق غير صالح.');
+              img.src=url.href;img.style.cssText='width:100%;height:100%;object-fit:contain;';body.replaceChildren(img);
+              host.replaceChildren(page);await ready(host);
+              if(!img.naturalWidth) throw new Error('تعذر تحميل إحدى صور الفحص؛ لم يتم حفظ PDF ناقص.');
+              page.querySelector('.configured-page-number').textContent=`Image ${index+1} / ${images.length}`;
+              await add(page);imageCount++;
+            }
+          }
+          const filename=String(options.filename || `${studies[0].full_name || 'Patient'}_${studies.length>1?'ملف_طبي':studies[0].study_name || 'Report'}`).replace(/[\\/:*?"<>|\x00-\x1f]/g,'_').slice(0,150).replace(/\.pdf$/i,'')+'.pdf';
+          progress('جاري تجهيز الملف…');
+          if (options.download !== false) output.save(filename);
+          return {filename,pageCount,imageCount,studyCount:studies.length,blob:output.output('blob')};
+        } finally {host.remove();}
+      }
+      const priorReportModal = RIS.openPriorReportModal;
+      RIS.openPriorReportModal = (study,options) => {
+        priorReportModal(study,options);
+        const button=document.querySelector('#risPriorReportModal [data-prior-action="print"]');
+        if(button) {
+          button.textContent='طباعة حسب إعدادات المنشأة';
+          button.addEventListener('click',event=>{event.stopImmediatePropagation();printReport(study).catch(error=>RIS.showToast(error.message,'error'));},true);
+        }
+      };
+      const selectiveModal = RIS.openSelectiveWhatsAppModal;
+      RIS.openSelectiveWhatsAppModal = async (options={}) => {
+        await selectiveModal(options);
+        const overlay=document.getElementById('risSelectiveWaModal') || document.querySelector('#risWaSendBtn')?.closest('[role="dialog"]');
+        const button=overlay?.querySelector('#risWaSendBtn');
+        if(!button) return;
+        button.addEventListener('click',async event=>{
+          event.stopImmediatePropagation();
+          if(button.dataset.busy) return;
+          const selected=[...overlay.querySelectorAll('.ris-wa-study-cb:checked')].map(input=>input.value);
+          const rawPhone=overlay.querySelector('#risWaPhoneInput')?.value.trim() || '';
+          const phone=RIS.formatWhatsAppPhone(rawPhone);
+          if(!selected.length || !phone) {RIS.showToast('اختر خدمة وأدخل رقم هاتف صحيحاً','warning');return;}
+          button.dataset.busy='1';button.disabled=true;
+          const status=overlay.querySelector('#risWaStatusText');
+          try {
+            const chosen=await Promise.all(selected.map(id=>RIS.apiFetch('/api/studies/'+encodeURIComponent(id))));
+            const first=chosen[0];
+            if(first.patient_id && rawPhone!==String(first.phone || '')) {
+              const patient=await RIS.apiFetch('/api/patients/'+first.patient_id);
+              await RIS.apiFetch('/api/patients/'+first.patient_id,{method:'PUT',body:{full_name:patient.full_name,age:patient.age,gender:patient.gender,referring_doctor:patient.referring_doctor || '',phone:rawPhone}});
+              if(options.onPhoneUpdated) await options.onPhoneUpdated(rawPhone);
+            }
+            const result=await pdf(chosen,{download:false,onProgress:message=>{if(status) status.textContent=message;}});
+            const message=overlay.querySelector('#risWaMessageInput')?.value.trim() || '';
+            await RIS.queueWhatsAppDraft(phone, message, chosen, result);
+            overlay.querySelector('#risWaDoneBanner')?.classList.remove('hidden');
+            const detail=overlay.querySelector('#risWaDoneDetail');
+            if(detail) detail.textContent=`تم حفظ ${result.filename} مع رسالة واتساب المؤجلة.`;
+            if(status) status.textContent='تم حفظ الرسالة والمرفق على خادم المركز.';
+          } catch(error) {RIS.showToast(error.message,'error');if(status) status.textContent=error.message;}
+          finally {delete button.dataset.busy;button.disabled=false;}
+        },true);
+      };
+      RIS.buildThermalReceiptHtml = receipt;
+      RIS.previewThermalReceipt = previewReceipt;
+      RIS.previewConfiguredReceipt = previewReceipt;
+      RIS.buildA4ReportHtml = (study,doctor='',override) => reportShell(study,doctor,override).outerHTML;
+      RIS.previewA4Report = previewReport;
+      RIS.executePrint = execute;
+      RIS.printConfiguredReport = printReport;
+      RIS.generateUnifiedCasePdf = (study,options) => pdf([study],options);
+      RIS.generateMultiStudyCasePdf = pdf;
+      RIS.paginateConfiguredReport = paginate;
+    })();
+  </script>
+
+  <script>
+    (function () {
+      'use strict';
+
+      // Reorganize into 4 clean tabs: daily / approvals / studies / settings.
+      // Move the daily-expenses section, ledger card and commissions card into the daily tab.
+      const dailyPanel = document.getElementById('adminTabDashboard');
+      dailyPanel.appendChild(document.getElementById('expenseSection'));
+      const ledgerPanel = document.getElementById('adminTabLedger');
+      if (ledgerPanel) {
+        [...ledgerPanel.children].forEach((child) => {
+          if (child.id !== 'expenseMount') dailyPanel.appendChild(child);
+        });
+      }
+      const commPanel = document.getElementById('adminTabCommissions');
+      if (commPanel) {
+        [...commPanel.children].forEach((child) => dailyPanel.appendChild(child));
+      }
+      // Studies & prices tab.
+      document.getElementById('adminTabPresets').appendChild(document.getElementById('templateSection'));
+      // Settings & security tab.
+      const usersPanel = document.getElementById('adminTabUsers');
+      usersPanel.classList.remove('hidden');
+      document.getElementById('adminTabBranding').append(usersPanel, document.getElementById('backupSection'));
+      document.querySelectorAll('[data-admin-tab]').forEach(button => {
+        const panel = document.getElementById(button.getAttribute('aria-controls'));
+        button.id = 'tab-' + button.dataset.adminTab;
+        if (panel) { panel.setAttribute('role', 'tabpanel'); panel.setAttribute('aria-labelledby', button.id); }
+        button.addEventListener('keydown', event => {
+          const tabs = [...document.querySelectorAll('[data-admin-tab]')];
+          let index = tabs.indexOf(button);
+          if (event.key === 'ArrowLeft') index = (index + 1) % tabs.length;
+          else if (event.key === 'ArrowRight') index = (index + tabs.length - 1) % tabs.length;
+          else if (event.key === 'Home') index = 0;
+          else if (event.key === 'End') index = tabs.length - 1;
+          else return;
+          event.preventDefault(); tabs[index].click(); tabs[index].focus();
+        });
+      });
+
+      const MODALITY_COLORS = {
+        'X-Ray': '#0d9488',
+        'CT': '#0284c7',
+        'MRI': '#4f46e5',
+        'US': '#d97706'
+      };
+
+      const state = {
+        period: 'today',
+        templates: [],
+        templatesMap: new Map(),
+        expenses: []
+      };
+
+      const els = {
+        statStudiesCount: document.getElementById('statStudiesCount'),
+        statPatientsCount: document.getElementById('statPatientsCount'),
+        statTotalRevenue: document.getElementById('statTotalRevenue'),
+        statRemaining: document.getElementById('statRemaining'),
+        statCollected: document.getElementById('statCollected'),
+        statExpenses: document.getElementById('statExpenses'),
+        statExpensesCount: document.getElementById('statExpensesCount'),
+        statNetProfit: document.getElementById('statNetProfit'),
+        statNetCash: document.getElementById('statNetCash'),
+        statRefunds: document.getElementById('statRefunds'),
+        modalityDonutSvg: document.getElementById('modalityDonutSvg'),
+        donutCenterCount: document.getElementById('donutCenterCount'),
+        modalityBreakdown: document.getElementById('modalityBreakdown'),
+        paymentBreakdown: document.getElementById('paymentBreakdown'),
+        networkAddressesList: document.getElementById('networkAddressesList'),
+
+        expenseForm: document.getElementById('expenseForm'),
+        expTitle: document.getElementById('exp_title'),
+        expAmount: document.getElementById('exp_amount'),
+        expCategory: document.getElementById('exp_category'),
+        expensesTableBody: document.getElementById('expensesTableBody'),
+        expensesTableTotal: document.getElementById('expensesTableTotal'),
+
+        adminTplModFilter: document.getElementById('adminTplModFilter'),
+        adminTplCount: document.getElementById('adminTplCount'),
+        adminTemplatesBody: document.getElementById('adminTemplatesBody'),
+        openNewTemplateBtn: document.getElementById('openNewTemplateBtn'),
+        tplFormHeading: document.getElementById('tplFormHeading'),
+        cancelTplEditBtn: document.getElementById('cancelTplEditBtn'),
+        templateForm: document.getElementById('templateForm'),
+        tplId: document.getElementById('tpl_id'),
+        tplModality: document.getElementById('tpl_modality'),
+        tplTitle: document.getElementById('tpl_title'),
+        tplBody: document.getElementById('tpl_body'),
+        saveTplBtn: document.getElementById('saveTplBtn'),
+
+        restoreForm: document.getElementById('restoreForm'),
+        restoreFileInput: document.getElementById('restoreFileInput'),
+        restoreBtn: document.getElementById('restoreBtn')
+      };
+
+      async function loadStats() { return refreshFinancial(); }
+
+      function renderModalityCharts(byModality, totalStudies) {
+        const order = ['X-Ray', 'CT', 'MRI', 'US'];
+        els.donutCenterCount.textContent = totalStudies;
+
+        // Render SVG Donut
+        const radius = 66;
+        const circumference = 2 * Math.PI * radius;
+        let svgContent = `<circle cx="90" cy="90" r="${radius}" fill="none" stroke="#e2e8f0" stroke-width="18" />`;
+
+        if (totalStudies > 0) {
+          let offset = 0;
+          for (const mod of order) {
+            const count = (byModality[mod] && byModality[mod].count) || 0;
+            if (count <= 0) continue;
+            const fraction = count / totalStudies;
+            const dash = fraction * circumference;
+            const gap = circumference - dash;
+            svgContent += `<circle cx="90" cy="90" r="${radius}" fill="none" stroke="${MODALITY_COLORS[mod]}" stroke-width="18" stroke-dasharray="${dash.toFixed(2)} ${gap.toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" stroke-linecap="butt" />`;
+            offset += dash;
+          }
+        }
+        els.modalityDonutSvg.innerHTML = svgContent;
+
+        // Render Bars
+        els.modalityBreakdown.innerHTML = order.map((mod) => {
+          const item = byModality[mod] || { count: 0, revenue: 0 };
+          const pct = totalStudies > 0 ? Math.round((item.count / totalStudies) * 100) : 0;
+          const color = MODALITY_COLORS[mod];
+          return `
+            <div>
+              <div class="flex items-center justify-between text-xs mb-1.5">
+                <div class="font-bold text-[#0B1F3A] flex items-center gap-2">
+                  <span class="w-2.5 h-2.5 rounded-sm inline-block shrink-0" style="background:${color}"></span>
+                  <span class="font-mono">${RIS.escapeHtml(mod)}</span>
+                  <span class="text-slate-400 font-normal">·</span>
+                  <span class="font-medium text-slate-600">${RIS.escapeHtml(RIS.modalityTitle(mod))}</span>
+                </div>
+                <div class="font-mono tabular-nums text-slate-700">
+                  <span class="font-bold text-[#0B1F3A]">${item.count}</span> (${pct}%)
+                  <span class="text-slate-300 mx-1">·</span>
+                  <span>${RIS.escapeHtml(RIS.formatCurrency(item.revenue))}</span>
+                </div>
+              </div>
+              <div class="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden">
+                <div class="h-full rounded-full transition-all duration-500" style="width:${pct}%; background:${color}"></div>
+              </div>
+            </div>
+          `;
+        }).join('');
+      }
+
+      function renderPaymentBreakdown(byPayment) {
+        const methods = ['Cash', 'InstaPay', 'Vodafone Cash', 'Insurance'];
+        els.paymentBreakdown.innerHTML = methods.map((m) => {
+          const item = byPayment[m] || { count: 0, collected: 0 };
+          return `
+            <div class="border border-slate-200/80 rounded-xl p-3.5 bg-slate-50/70">
+              <div class="text-xs text-slate-500 font-medium">${RIS.escapeHtml(RIS.paymentMethodLabel(m))}</div>
+              <div class="font-display text-lg font-extrabold text-[#0B1F3A] font-mono tabular-nums mt-1">${RIS.escapeHtml(RIS.formatCurrency(item.collected))}</div>
+              <div class="text-[11px] text-slate-500 mt-0.5 tabular-nums">${item.count} فحص</div>
+            </div>
+          `;
+        }).join('');
+      }
+
+      async function loadNetworkInfo() {
+        try {
+          const info = await RIS.apiFetch('/api/network-info');
+          if (!info.lan_addresses || !info.lan_addresses.length) {
+            els.networkAddressesList.innerHTML = `
+              <div class="flex items-center justify-between bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+                <span>${RIS.escapeHtml(info.localhost)}</span>
+                <button type="button" data-copy-url="${RIS.escapeHtml(info.localhost)}" class="text-teal-700 font-sans font-bold text-[11px] hover:underline">نسخ</button>
+              </div>
+            `;
+            return;
+          }
+          els.networkAddressesList.innerHTML = info.lan_addresses.map((net) => `
+            <div class="bg-slate-50 border border-slate-200/80 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+              <div class="min-w-0">
+                <div class="text-[#0B1F3A] font-bold truncate">${RIS.escapeHtml(net.doctor_url)}</div>
+                <div class="text-[10px] text-slate-500 truncate">${RIS.escapeHtml(net.interface)} · Admin: ${RIS.escapeHtml(net.admin_url)}</div>
+              </div>
+              <button type="button" data-copy-url="${RIS.escapeHtml(net.doctor_url)}" class="px-2.5 py-1 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg text-teal-700 font-sans font-bold text-[11px] shrink-0">
+                نسخ رابط الطبيب
+              </button>
+            </div>
+          `).join('');
+        } catch (_err) {
+          els.networkAddressesList.textContent = window.location.origin;
+        }
+      }
+
+      els.networkAddressesList?.addEventListener('click', async (e) => {
+        const btn = e.target.closest('button[data-copy-url]');
+        if (!btn) return;
+        try {
+          await navigator.clipboard.writeText(btn.dataset.copyUrl);
+          RIS.showToast('تم نسخ رابط الشبكة المحلية بنجاح', 'success', 2200);
+        } catch (_err) {
+          RIS.showToast(btn.dataset.copyUrl, 'info', 3500);
+        }
+      });
+
+      // ─── Expenses CRUD ──────────────────────────────────────────────────────
+
+      async function loadExpenses() {
+        try {
+          await refreshFinancial();
+          const rows = finance.expenses;
+          state.expenses = rows;
+          const total = rows.reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
+          els.expensesTableTotal.textContent = `إجمالي المعروض: ${RIS.formatCurrency(total)}`;
+
+          if (!rows.length) {
+            els.expensesTableBody.innerHTML = `<tr><td colspan="5" class="py-10 text-center text-xs text-slate-400">لا توجد مصروفات مسجلة في هذه الفترة.</td></tr>`;
+            return;
+          }
+
+          els.expensesTableBody.innerHTML = rows.map((ex) => `
+            <tr class="hover:bg-slate-50/80 transition-colors">
+              <td class="py-3 px-3.5 text-xs text-slate-500 whitespace-nowrap tabular-nums">${RIS.escapeHtml(RIS.formatDateTime(ex.created_at))}</td>
+              <td class="py-3 px-3.5 font-semibold text-[#0B1F3A]">${RIS.escapeHtml(ex.title)}</td>
+              <td class="py-3 px-3.5 text-xs text-slate-600 whitespace-nowrap">${RIS.escapeHtml(ex.category)}</td>
+              <td class="py-3 px-3.5 font-mono font-bold text-rose-700 whitespace-nowrap tabular-nums">${RIS.escapeHtml(RIS.formatCurrency(ex.amount))}</td>
+              <td class="py-3 px-3.5 text-left whitespace-nowrap">
+                ${ex.doctor_payout_id ? `<span class="text-xs text-slate-500">صرف طبيب #${ex.doctor_payout_id} — محفوظ نهائياً</span>` : `<button type="button" data-exp-del="${ex.id}" class="text-xs font-semibold text-rose-600 hover:text-rose-800 hover:underline">حذف</button>`}
+              </td>
+            </tr>
+          `).join('');
+        } catch (err) {
+          RIS.showToast(err.message, 'error');
+        }
+      }
+
+      els.expenseForm?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          await RIS.apiFetch('/api/expenses', {
+            method: 'POST',
+            body: {
+              title: [els.expTitle.value.trim(), document.getElementById('exp_note').value.trim()].filter(Boolean).join(' — '),
+              amount: Number(els.expAmount.value),
+              category: els.expCategory.value
+            }
+          });
+          els.expenseForm.reset();
+          RIS.showToast('تم تسجيل المصروف بنجاح', 'success');
+          await Promise.all([loadExpenses(), loadStats()]);
+        } catch (err) {
+          RIS.showToast(err.message, 'error');
+        }
+      });
+
+      els.expensesTableBody?.addEventListener('click', async (e) => {
+        const btn = e.target.closest('button[data-exp-del]');
+        if (!btn) return;
+        const ok = await RIS.showConfirmModal({
+          title: 'حذف المصروف',
+          message: 'هل تريد حذف هذا المصروف من السجل المالي؟',
+          confirmLabel: 'حذف',
+          dangerous: true
+        });
+        if (!ok) return;
+        try {
+          await RIS.apiFetch(`/api/expenses/${btn.dataset.expDel}`, { method: 'DELETE' });
+          RIS.showToast('تم حذف المصروف', 'success');
+          await Promise.all([loadExpenses(), loadStats()]);
+        } catch (err) {
+          RIS.showToast(err.message, 'error');
+        }
+      });
+
+      // ─── Templates CRUD ─────────────────────────────────────────────────────
+
+      async function loadTemplates() {
+        try {
+          const rows = await RIS.apiFetch('/api/templates');
+          state.templates = rows;
+          state.templatesMap = new Map(rows.map((t) => [String(t.id), t]));
+          renderTemplatesTable();
+          syncPresetTemplateSelect();
+        } catch (err) {
+          RIS.showToast(err.message, 'error');
+        }
+      }
+
+      function renderTemplatesTable() {
+        const modFilter = els.adminTplModFilter.value;
+        const filtered = modFilter
+          ? state.templates.filter((t) => t.modality === modFilter)
+          : state.templates;
+        els.adminTplCount.textContent = `${filtered.length} قالب`;
+
+        if (!filtered.length) {
+          els.adminTemplatesBody.innerHTML = `<tr><td colspan="3" class="py-10 text-center text-xs text-slate-400">لا توجد قوالب لهذا الجهاز.</td></tr>`;
+          return;
+        }
+
+        els.adminTemplatesBody.innerHTML = filtered.map((t) => `
+          <tr class="hover:bg-teal-50/35 transition-colors">
+            <td class="py-3 px-3.5 font-mono text-xs font-bold text-teal-700 whitespace-nowrap">${RIS.escapeHtml(t.modality)}</td>
+            <td class="py-3 px-3.5 text-xs font-semibold text-[#0B1F3A]" dir="ltr">${RIS.escapeHtml(t.title)}</td>
+            <td class="py-3 px-3.5 text-left whitespace-nowrap">
+              <div class="flex items-center justify-end gap-3">
+                <button type="button" data-tpl-edit="${t.id}" class="text-xs font-bold text-teal-700 hover:underline">تعديل</button>
+                <button type="button" data-tpl-del="${t.id}" class="text-xs font-semibold text-rose-600 hover:underline">حذف</button>
+              </div>
+            </td>
+          </tr>
+        `).join('');
+      }
+
+      function resetTemplateForm() {
+        els.tplId.value = '';
+        els.templateForm.reset();
+        els.tplFormHeading.textContent = 'إضافة قالب جديد';
+        els.saveTplBtn.textContent = 'حفظ القالب';
+        els.cancelTplEditBtn.classList.add('hidden');
+      }
+
+      els.openNewTemplateBtn?.addEventListener('click', () => {
+        resetTemplateForm();
+        els.tplTitle.focus();
+      });
+      els.cancelTplEditBtn?.addEventListener('click', resetTemplateForm);
+      els.adminTplModFilter?.addEventListener('change', renderTemplatesTable);
+
+      els.adminTemplatesBody?.addEventListener('click', async (e) => {
+        const editBtn = e.target.closest('button[data-tpl-edit]');
+        if (editBtn) {
+          const tpl = state.templatesMap.get(editBtn.dataset.tplEdit);
+          if (!tpl) return;
+          els.tplId.value = tpl.id;
+          els.tplModality.value = tpl.modality;
+          els.tplTitle.value = tpl.title;
+          els.tplBody.value = tpl.template_body;
+          els.tplFormHeading.textContent = `تعديل القالب (#${tpl.id})`;
+          els.saveTplBtn.textContent = 'تحديث القالب';
+          els.cancelTplEditBtn.classList.remove('hidden');
+          els.tplTitle.focus();
+          return;
+        }
+
+        const delBtn = e.target.closest('button[data-tpl-del]');
+        if (delBtn) {
+          const tpl = state.templatesMap.get(delBtn.dataset.tplDel);
+          if (!tpl) return;
+          const ok = await RIS.showConfirmModal({
+            title: 'حذف قالب التقرير',
+            message: `هل تريد حذف القالب "${tpl.title}"؟`,
+            confirmLabel: 'حذف القالب',
+            dangerous: true
+          });
+          if (!ok) return;
+          try {
+            await RIS.apiFetch(`/api/templates/${tpl.id}`, { method: 'DELETE' });
+            RIS.showToast('تم حذف القالب بنجاح', 'success');
+            if (String(els.tplId.value) === String(tpl.id)) resetTemplateForm();
+            await loadTemplates();
+          } catch (err) {
+            RIS.showToast(err.message, 'error');
+          }
+        }
+      });
+
+      els.templateForm?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const editId = els.tplId.value;
+        const payload = {
+          modality: els.tplModality.value,
+          title: els.tplTitle.value.trim(),
+          template_body: els.tplBody.value.trim()
+        };
+
+        try {
+          if (editId) {
+            await RIS.apiFetch(`/api/templates/${editId}`, { method: 'PUT', body: payload });
+            RIS.showToast('تم تحديث قالب التقرير بنجاح', 'success');
+          } else {
+            await RIS.apiFetch('/api/templates', { method: 'POST', body: payload });
+            RIS.showToast('تمت إضافة القالب الجديد بنجاح', 'success');
+          }
+          resetTemplateForm();
+          await loadTemplates();
+        } catch (err) {
+          RIS.showToast(err.message, 'error');
+        }
+      });
+
+      // ─── Database Restore ───────────────────────────────────────────────────
+
+      els.restoreForm?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const file = els.restoreFileInput.files && els.restoreFileInput.files[0];
+        if (!file) {
+          RIS.showToast('اختر ملف قاعدة بيانات (.db) أولاً', 'warning');
+          return;
+        }
+
+        const ok = await RIS.showConfirmModal({
+          title: 'تأكيد استعادة قاعدة البيانات',
+          message: `سيتم استبدال قاعدة البيانات الحالية بالملف "${file.name}". يحتفظ النظام بنسخة أمان تلقائية قبل الاستبدال. هل تريد المتابعة؟`,
+          confirmLabel: 'نعم، استعادة الآن',
+          dangerous: true
+        });
+        if (!ok) return;
+
+        els.restoreBtn.disabled = true;
+        els.restoreBtn.textContent = 'جاري الاستعادة...';
+        try {
+          const formData = new FormData();
+          formData.append('database', file);
+          const result = await RIS.apiFetch('/api/restore', {
+            method: 'POST',
+            body: formData
+          });
+          els.restoreForm.reset();
+          RIS.showToast(result.message || 'تمت استعادة قاعدة البيانات بنجاح', 'success');
+          await Promise.all([loadStats(), loadExpenses(), loadTemplates(), loadBrandingSettings(true)]);
+        } catch (err) {
+          RIS.showToast(err.message, 'error');
+        } finally {
+          els.restoreBtn.disabled = false;
+          els.restoreBtn.textContent = 'استعادة النسخة المحددة';
+        }
+      });
+
+      // ─── Period Switching ───────────────────────────────────────────────────
+
+      document.querySelectorAll('.period-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          if (btn.dataset.period === 'custom') {
+            document.getElementById('customDateForm').classList.remove('hidden');
+            document.getElementById('financeFrom').focus();
+            return;
+          }
+          document.getElementById('customDateForm').classList.add('hidden');
+          state.period = btn.dataset.period;
+          loadExpenses();
+          loadDurableFinance();
+
+        });
+      });
+
+      // ─── Admin Tabs & Branding Settings Studio ──────────────────────────────
+
+      const SAMPLE_PREVIEW_STUDY = {
+        include_signature: true,
+        full_name: 'أحمد محمد عبد الله',
+        age: 42,
+        gender: 'ذكر',
+        phone: '01012345678',
+        patient_code: '1001',
+        accession_number: 'ACC-2026-0891',
+        modality: 'CT',
+        study_name: 'CT Brain (Non-Contrast)',
+        referring_doctor: 'د. خالد عبد العزيز',
+        price: 650,
+        paid_amount: 650,
+        remaining_amount: 0,
+        payment_method: 'Cash',
+        created_at: new Date().toISOString(),
+        report_text:
+          '<h3>TECHNIQUE</h3><p>Non-contrast axial helical CT images of the brain were obtained from skull base to vertex.</p>' +
+          '<h3>FINDINGS</h3><ul><li>Normal gray-white matter differentiation with no acute intracranial hemorrhage or mass effect.</li>' +
+          '<li>Ventricular system and basal cisterns are normal in size and configuration.</li>' +
+          '<li>Visualized paranasal sinuses and mastoid air cells are clear.</li></ul>' +
+          '<h3>IMPRESSION</h3><p><b>Normal non-contrast CT study of the brain.</b></p>'
+      };
+
+      const brandingEls = {
+        tabDashboard: document.getElementById('adminTabDashboard'),
+        tabPresets: document.getElementById('adminTabPresets'),
+        tabBranding: document.getElementById('adminTabBranding'),
+        tabUsers: document.getElementById('adminTabUsers'),
+        tabChanges: document.getElementById('adminTabChanges'),
+        managerPinInput: document.getElementById('set_manager_pin'),
+        managerPinConfirm: document.getElementById('set_manager_pin_confirm'),
+        pendingApprovalsCount: document.getElementById('pendingApprovalsCount'),
+        reloadApprovalsBtn: document.getElementById('reloadApprovalsBtn'),
+        approvalsAlert: document.getElementById('approvalsAlert'),
+        approvalsBody: document.getElementById('approvalsBody'),
+        reloadAuditBtn: document.getElementById('reloadAuditBtn'),
+        auditBody: document.getElementById('auditBody'),
+        adminDailyExpenseTotal: document.getElementById('adminDailyExpenseTotal'),
+        adminDailyExpenseBody: document.getElementById('adminDailyExpenseBody'),
+        reloadDailyExpensesBtn: document.getElementById('reloadDailyExpensesBtn'),
+        form: document.getElementById('brandingSettingsForm'),
+        reloadBtn: document.getElementById('reloadBrandingBtn'),
+        saveBtn: document.getElementById('saveBrandingBtn'),
+        centerNameAr: document.getElementById('set_center_name_ar'),
+        centerNameEn: document.getElementById('set_center_name_en'),
+        facilityType: document.getElementById('set_facility_type'),
+        tagline: document.getElementById('set_tagline'),
+        address: document.getElementById('set_address'),
+        phones: document.getElementById('set_phones'),
+        doctorName: document.getElementById('set_doctor_name'),
+        doctorTitle: document.getElementById('set_doctor_title'),
+        receiptFooterNote: document.getElementById('set_receipt_footer_note'),
+        logoPreview: document.getElementById('brandingLogoPreview'),
+        logoInput: document.getElementById('brandingLogoInput'),
+        pickLogoBtn: document.getElementById('pickLogoBtn'),
+        resetLogoBtn: document.getElementById('resetLogoBtn'),
+        logoStatus: document.getElementById('brandingLogoStatus'),
+        modeRadios: document.querySelectorAll('input[name="use_custom_letterhead"]'),
+        modeCardAuto: document.getElementById('modeCardAuto'),
+        modeCardCustom: document.getElementById('modeCardCustom'),
+        customControls: document.getElementById('customLetterheadControls'),
+        letterheadInput: document.getElementById('brandingLetterheadInput'),
+        pickLetterheadBtn: document.getElementById('pickLetterheadBtn'),
+        clearLetterheadBtn: document.getElementById('clearLetterheadBtn'),
+        letterheadStatus: document.getElementById('brandingLetterheadStatus'),
+        topMargin: document.getElementById('set_top_margin_mm'),
+        topMarginValue: document.getElementById('topMarginValue'),
+        bottomMargin: document.getElementById('set_bottom_margin_mm'),
+        bottomMarginValue: document.getElementById('bottomMarginValue'),
+        previewSummary: document.getElementById('previewModeSummary'),
+        previewViewport: document.getElementById('brandingPreviewViewport'),
+        previewScaleOuter: document.getElementById('brandingPreviewScaleOuter'),
+        previewScaleInner: document.getElementById('brandingPreviewScaleInner')
+      };
+
+      const brandingState = {
+        activeTab: ({users:'settings'}[location.hash.slice(1)] || (['daily','approvals','studies','settings'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'daily')),
+        previewType: 'a4',
+        saved: RIS.getCenterSettings(),
+        logoFile: null,
+        logoObjectUrl: '',
+        removeLogo: false,
+        letterheadFile: null,
+        letterheadObjectUrl: '',
+        removeLetterhead: false
+      };
+
+      function switchAdminTab(tabName) {
+        brandingState.activeTab = ['daily', 'approvals', 'studies', 'settings'].includes(tabName) ? tabName : 'daily';
+        for (const [key, id] of Object.entries({daily:'adminTabDashboard', approvals:'adminTabChanges', studies:'adminTabPresets', settings:'adminTabBranding'})) {
+          document.getElementById(id).classList.toggle('hidden', key !== brandingState.activeTab);
+        }
+        document.querySelectorAll('.admin-tab-btn').forEach((btn) => {
+          const isActive = btn.dataset.adminTab === brandingState.activeTab;
+          btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+          btn.tabIndex = isActive ? 0 : -1;
+          btn.className = isActive
+            ? 'admin-tab-btn is-active px-4 py-2.5 text-sm font-extrabold rounded-xl bg-[#0F766E] text-white border-[1.5px] border-[#0F766E] shadow-md transition-colors whitespace-nowrap'
+            : 'admin-tab-btn px-4 py-2.5 text-sm font-bold rounded-xl bg-[#F8FAFC] text-[#1E293B] border-[1.5px] border-[#94A3B8] hover:bg-white hover:border-[#0F766E] hover:text-[#0F766E] transition-colors whitespace-nowrap';
+        });
+
+        history.replaceState(null, '', '#' + brandingState.activeTab);
+        if (brandingState.activeTab === 'settings') requestAnimationFrame(renderBrandingPreview);
+      }
+      window.addEventListener('hashchange', () => switchAdminTab(location.hash.slice(1)));
+
+      document.querySelectorAll('.admin-tab-btn').forEach((btn) => {
+        btn.addEventListener('click', () => switchAdminTab(btn.dataset.adminTab));
+      });
+
+      function revokeObjectUrl(key) {
+        if (brandingState[key]) {
+          try {
+            URL.revokeObjectURL(brandingState[key]);
+          } catch (_) {}
+          brandingState[key] = '';
+        }
+      }
+
+      function getSelectedLetterheadMode() {
+        const checked = document.querySelector('input[name="use_custom_letterhead"]:checked');
+        return checked && checked.value === '1' ? 1 : 0;
+      }
+
+      function syncModeCardsUi() {
+        const isCustom = getSelectedLetterheadMode() === 1;
+        brandingEls.modeCardAuto.className = !isCustom
+          ? 'cursor-pointer rounded-xl border-2 border-teal-600 bg-teal-50/50 p-3.5 transition-all block'
+          : 'cursor-pointer rounded-xl border-2 border-slate-200 bg-white hover:border-slate-300 p-3.5 transition-all block';
+        brandingEls.modeCardCustom.className = isCustom
+          ? 'cursor-pointer rounded-xl border-2 border-teal-600 bg-teal-50/50 p-3.5 transition-all block'
+          : 'cursor-pointer rounded-xl border-2 border-slate-200 bg-white hover:border-slate-300 p-3.5 transition-all block';
+        brandingEls.customControls.classList.remove('hidden');
+      }
+
+      function buildDraftSettings() {
+        const activeLogoPath = brandingState.logoObjectUrl
+          ? brandingState.logoObjectUrl
+          : brandingState.removeLogo
+            ? RIS.DEFAULT_CENTER_SETTINGS.logo_path
+            : brandingState.saved.logo_path || RIS.DEFAULT_CENTER_SETTINGS.logo_path;
+
+        const activeLetterheadPath = brandingState.letterheadObjectUrl
+          ? brandingState.letterheadObjectUrl
+          : brandingState.removeLetterhead
+            ? ''
+            : brandingState.saved.letterhead_path || '';
+
+        return {
+          receipt_paper_size: document.getElementById('set_receipt_paper_size').value,
+          report_paper_size: document.getElementById('set_report_paper_size').value,
+          print_mode: document.getElementById('set_print_mode').value,
+          center_name_ar: brandingEls.centerNameAr.value.trim() || RIS.DEFAULT_CENTER_SETTINGS.center_name_ar,
+          center_name_en: brandingEls.centerNameEn.value.trim() || RIS.DEFAULT_CENTER_SETTINGS.center_name_en,
+          facility_type: brandingEls.facilityType ? brandingEls.facilityType.value : 'radiology',
+          tagline: brandingEls.tagline.value.trim(),
+          address: brandingEls.address.value.trim(),
+          phones: brandingEls.phones.value.trim(),
+          logo_path: activeLogoPath,
+          letterhead_path: activeLetterheadPath,
+          use_custom_letterhead: getSelectedLetterheadMode(),
+          top_margin_mm: Number(brandingEls.topMargin.value) || 0,
+          bottom_margin_mm: Number(brandingEls.bottomMargin.value) || 0,
+          default_doctor_name: brandingEls.doctorName.value.trim() || RIS.DEFAULT_CENTER_SETTINGS.default_doctor_name,
+          default_doctor_title: brandingEls.doctorTitle.value.trim() || RIS.DEFAULT_CENTER_SETTINGS.default_doctor_title,
+          receipt_footer_note: brandingEls.receiptFooterNote.value.trim()
+        };
+      }
+
+      function populateBrandingForm(settings) {
+        const s = RIS.getCenterSettings(settings);
+        brandingState.saved = s;
+        for (const key of ['receipt_paper_size','report_paper_size','print_mode']) document.getElementById('set_' + key).value = s[key] || ({receipt_paper_size:'a4_split', report_paper_size:'A4', print_mode:'digital_letterhead'}[key]);
+        brandingState.logoFile = null;
+        brandingState.removeLogo = false;
+        brandingState.letterheadFile = null;
+        brandingState.removeLetterhead = false;
+        revokeObjectUrl('logoObjectUrl');
+        revokeObjectUrl('letterheadObjectUrl');
+        brandingEls.logoInput.value = '';
+        brandingEls.letterheadInput.value = '';
+
+        brandingEls.centerNameAr.value = s.center_name_ar;
+        brandingEls.centerNameEn.value = s.center_name_en;
+        if (brandingEls.facilityType) {
+          brandingEls.facilityType.value = s.facility_type || 'radiology';
+        }
+        brandingEls.tagline.value = s.tagline;
+        brandingEls.address.value = s.address;
+        brandingEls.phones.value = s.phones;
+        brandingEls.doctorName.value = s.default_doctor_name;
+        brandingEls.doctorTitle.value = s.default_doctor_title;
+        brandingEls.receiptFooterNote.value = s.receipt_footer_note;
+
+        brandingEls.logoPreview.src = s.logo_path || '/app-icon-192.png';
+        brandingEls.logoStatus.textContent = s.logo_path || 'لم يتم رفع شعار بعد';
+
+        const hasLetterhead = Boolean(s.letterhead_path);
+        brandingEls.letterheadStatus.textContent = hasLetterhead ? s.letterhead_path : 'لم يتم رفع صورة فورمة بعد';
+        brandingEls.clearLetterheadBtn.classList.toggle('hidden', !hasLetterhead);
+
+        brandingEls.topMargin.value = String(Math.round(Number(s.top_margin_mm) || 0));
+        brandingEls.bottomMargin.value = String(Math.round(Number(s.bottom_margin_mm) || 0));
+        brandingEls.topMarginValue.textContent = `${brandingEls.topMargin.value} mm`;
+        brandingEls.bottomMarginValue.textContent = `${brandingEls.bottomMargin.value} mm`;
+
+        // Manager PIN: never echo the stored value; only indicate whether it is set.
+        brandingEls.managerPinInput.value = '';
+        brandingEls.managerPinConfirm.value = '';
+        brandingEls.managerPinInput.title = s.manager_pin_set
+          ? 'رمز المدير مُعيَّن حالياً. أدخل رمزاً جديداً لتغييره، أو اتركه فارغاً للإبقاء عليه.'
+          : 'لم يتم تعيين رمز المدير بعد.';
+
+        brandingEls.modeRadios.forEach((r) => {
+          r.checked = String(s.use_custom_letterhead ? 1 : 0) === r.value;
+        });
+        syncModeCardsUi();
+        renderBrandingPreview();
+      }
+
+      function updateBrandingPreviewScale() {
+        if (brandingState.activeTab !== 'settings') return;
+        const inner = brandingEls.previewScaleInner;
+        const outer = brandingEls.previewScaleOuter;
+        const viewport = brandingEls.previewViewport;
+
+        const first = inner.firstElementChild;
+        if (!first) return;
+        inner.style.transform = 'none';
+        inner.style.width = 'max-content';
+        const paperW = first.scrollWidth || 794;
+        const paperH = first.scrollHeight || 1123;
+        const scale = Math.min(1, Math.max(200, viewport.clientWidth - 40) / paperW);
+        inner.style.width = `${paperW}px`;
+        inner.style.transform = `scale(${scale})`;
+        outer.style.width = `${paperW * scale}px`;
+        outer.style.height = `${paperH * scale}px`;
+      }
+
+      function renderBrandingPreview() {
+        const draft = buildDraftSettings();
+        document.querySelector('[data-preview-type="a4"]').textContent = `ورقة التقرير (${draft.report_paper_size})`;
+        document.querySelector('[data-preview-type="receipt"]').textContent = `الإيصال (${draft.receipt_paper_size})`;
+        brandingEls.topMarginValue.textContent = `${draft.top_margin_mm} mm`;
+        brandingEls.bottomMarginValue.textContent = `${draft.bottom_margin_mm} mm`;
+
+        if (brandingState.previewType === 'receipt') {
+          brandingEls.previewSummary.textContent = 'معاينة الإيصال الحراري (80mm) — جاهز للطباعة من شاشة الريسبشن';
+          brandingEls.previewScaleInner.innerHTML = `<div class="bg-white rounded-xl shadow-lg border border-slate-200 overflow-hidden">${RIS.buildThermalReceiptHtml(SAMPLE_PREVIEW_STUDY, 14, draft)}</div>`;
+        } else {
+          const isCustomActive = draft.use_custom_letterhead === 1 && Boolean(draft.letterhead_path);
+          if (draft.print_mode !== 'preprinted_paper' && draft.use_custom_letterhead === 1 && !draft.letterhead_path) {
+            brandingEls.previewSummary.textContent = 'الوضع المخصص محدد — ارفع صورة فورمة A4 لتطبيق الخلفية المخصصة (يُعرض الوضع التلقائي مؤقتاً)';
+          } else if (isCustomActive) {
+            brandingEls.previewSummary.textContent = `فورمة A4 مخصصة · الهامش العلوي ${draft.top_margin_mm}mm · الهامش السفلي ${draft.bottom_margin_mm}mm`;
+          } else {
+            brandingEls.previewSummary.textContent = 'الوضع التلقائي · ترويسة وعلامة مائية وتذييل مولّد تلقائياً من بيانات المركز';
+          }
+          brandingEls.previewScaleInner.innerHTML = RIS.buildA4ReportHtml(
+            SAMPLE_PREVIEW_STUDY,
+            draft.default_doctor_name,
+            draft,
+            { showMarginGuides: true }
+          );
+        }
+
+        brandingEls.previewSummary.textContent = `${draft.report_paper_size} · ${draft.receipt_paper_size} · ${draft.print_mode === 'preprinted_paper' ? 'ورق مطبوع مسبقاً — نص فقط' : 'فورمة رقمية'}`;
+        requestAnimationFrame(updateBrandingPreviewScale);
+      }
+
+      async function loadBrandingSettings(force = true) {
+        try {
+          const settings = await RIS.loadCenterSettings(force);
+          populateBrandingForm(settings);
+        } catch (err) {
+          RIS.showToast(err.message || 'تعذر تحميل إعدادات الهوية', 'error');
+        }
+      }
+
+      // Bind live preview updates on every text input and slider
+      [
+        brandingEls.centerNameAr,
+        brandingEls.centerNameEn,
+        brandingEls.tagline,
+        brandingEls.address,
+        brandingEls.phones,
+        brandingEls.doctorName,
+        brandingEls.doctorTitle,
+        brandingEls.receiptFooterNote,
+        brandingEls.topMargin,
+        brandingEls.bottomMargin
+      ].forEach((inputEl) => {
+        inputEl.addEventListener('input', renderBrandingPreview);
+      });
+      if (brandingEls.facilityType) {
+        brandingEls.facilityType?.addEventListener('change', renderBrandingPreview);
+      }
+
+      brandingEls.modeRadios.forEach((radio) => {
+        radio.addEventListener('change', () => {
+          syncModeCardsUi();
+          renderBrandingPreview();
+        });
+      });
+
+      document.querySelectorAll('.branding-preview-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          brandingState.previewType = btn.dataset.previewType === 'receipt' ? 'receipt' : 'a4';
+          document.querySelectorAll('.branding-preview-btn').forEach((b) => {
+            const active = b.dataset.previewType === brandingState.previewType;
+            b.className = active
+              ? 'branding-preview-btn px-3 py-1 text-xs font-bold rounded-lg bg-white text-[#0B1F3A] shadow-sm whitespace-nowrap'
+              : 'branding-preview-btn px-3 py-1 text-xs font-semibold rounded-lg text-slate-600 hover:text-[#0B1F3A] whitespace-nowrap';
+          });
+          renderBrandingPreview();
+        });
+      });
+
+      // Logo file picker & reset
+      brandingEls.pickLogoBtn?.addEventListener('click', () => brandingEls.logoInput.click());
+      brandingEls.logoInput?.addEventListener('change', (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+        revokeObjectUrl('logoObjectUrl');
+        brandingState.logoFile = file;
+        brandingState.removeLogo = false;
+        brandingState.logoObjectUrl = URL.createObjectURL(file);
+        brandingEls.logoPreview.src = brandingState.logoObjectUrl;
+        brandingEls.logoStatus.textContent = `${file.name} (جاهز للحفظ)`;
+        renderBrandingPreview();
+      });
+
+      brandingEls.resetLogoBtn?.addEventListener('click', () => {
+        revokeObjectUrl('logoObjectUrl');
+        brandingState.logoFile = null;
+        brandingState.removeLogo = true;
+        brandingEls.logoInput.value = '';
+        brandingEls.logoPreview.src = '/app-icon-192.png';
+        brandingEls.logoStatus.textContent = 'إزالة الشعار — اضغط حفظ';
+        renderBrandingPreview();
+      });
+
+      // Custom A4 Letterhead file picker & clear
+      brandingEls.pickLetterheadBtn?.addEventListener('click', () => brandingEls.letterheadInput.click());
+      brandingEls.letterheadInput?.addEventListener('change', (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+        revokeObjectUrl('letterheadObjectUrl');
+        brandingState.letterheadFile = file;
+        brandingState.removeLetterhead = false;
+        brandingState.letterheadObjectUrl = URL.createObjectURL(file);
+        brandingEls.letterheadStatus.textContent = `${file.name} (جاهز للحفظ)`;
+        brandingEls.clearLetterheadBtn.classList.remove('hidden');
+        renderBrandingPreview();
+      });
+
+      brandingEls.clearLetterheadBtn?.addEventListener('click', () => {
+        revokeObjectUrl('letterheadObjectUrl');
+        brandingState.letterheadFile = null;
+        brandingState.removeLetterhead = true;
+        brandingEls.letterheadInput.value = '';
+        brandingEls.letterheadStatus.textContent = 'تم تحديد الحذف (اضغط حفظ لتأكيد إزالة الفورمة)';
+        brandingEls.clearLetterheadBtn.classList.add('hidden');
+        renderBrandingPreview();
+      });
+
+      brandingEls.reloadBtn?.addEventListener('click', async () => {
+        await loadBrandingSettings(true);
+        RIS.showToast('تم تحميل الإعدادات المحفوظة من قاعدة البيانات', 'info', 2200);
+      });
+
+      // Save Branding & Stationery Settings to SQLite
+      brandingEls.form?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const centerNameAr = brandingEls.centerNameAr.value.trim();
+        if (!centerNameAr) {
+          RIS.showToast('يرجى إدخال اسم المركز بالعربي أولاً', 'warning');
+          brandingEls.centerNameAr.focus();
+          return;
+        }
+
+        const useCustom = getSelectedLetterheadMode();
+        const hasLetterheadAfterSave =
+          Boolean(brandingState.letterheadFile) ||
+          (!brandingState.removeLetterhead && Boolean(brandingState.saved.letterhead_path));
+
+        if (document.getElementById('set_print_mode').value !== 'preprinted_paper' && useCustom === 1 && !hasLetterheadAfterSave) {
+          RIS.showToast('يرجى رفع صورة فورمة A4 أولاً عند اختيار الوضع المخصص', 'warning');
+          return;
+        }
+
+        const originalText = brandingEls.saveBtn.textContent;
+        brandingEls.saveBtn.disabled = true;
+        brandingEls.saveBtn.textContent = 'جاري الحفظ والتطبيق...';
+
+        try {
+          const formData = new FormData();
+          for (const key of ['receipt_paper_size','report_paper_size','print_mode']) formData.append(key, document.getElementById('set_' + key).value);
+          formData.append('center_name_ar', centerNameAr);
+          formData.append('center_name_en', brandingEls.centerNameEn.value.trim());
+          formData.append('facility_type', brandingEls.facilityType ? brandingEls.facilityType.value : 'radiology');
+          formData.append('tagline', brandingEls.tagline.value.trim());
+          formData.append('address', brandingEls.address.value.trim());
+          formData.append('phones', brandingEls.phones.value.trim());
+          formData.append('default_doctor_name', brandingEls.doctorName.value.trim());
+          formData.append('default_doctor_title', brandingEls.doctorTitle.value.trim());
+          formData.append('receipt_footer_note', brandingEls.receiptFooterNote.value.trim());
+          formData.append('use_custom_letterhead', String(useCustom));
+          formData.append('top_margin_mm', String(Number(brandingEls.topMargin.value) || 0));
+          formData.append('bottom_margin_mm', String(Number(brandingEls.bottomMargin.value) || 0));
+
+          const mpNew = brandingEls.managerPinInput.value.trim();
+          const mpConfirm = brandingEls.managerPinConfirm.value.trim();
+          if (mpNew || mpConfirm) {
+            if (!mpNew) {
+              RIS.showToast('أدخل رمز المدير الجديد', 'warning');
+              brandingEls.saveBtn.disabled = false;
+              brandingEls.saveBtn.textContent = originalText;
+              return;
+            }
+            if (mpNew.length < 4) {
+              RIS.showToast('رمز المدير يجب أن يتكون من 4 أحرف أو أكثر', 'warning');
+              brandingEls.saveBtn.disabled = false;
+              brandingEls.saveBtn.textContent = originalText;
+              return;
+            }
+            if (mpNew !== mpConfirm) {
+              RIS.showToast('رمز المدير وتأكيده غير متطابقين', 'warning');
+              brandingEls.saveBtn.disabled = false;
+              brandingEls.saveBtn.textContent = originalText;
+              return;
+            }
+            formData.append('manager_pin', mpNew);
+          }
+
+          if (brandingState.removeLogo) formData.append('remove_logo', '1');
+          if (brandingState.removeLetterhead) formData.append('remove_letterhead', '1');
+          if (brandingState.logoFile) formData.append('logo', brandingState.logoFile);
+          if (brandingState.letterheadFile) formData.append('letterhead', brandingState.letterheadFile);
+
+          const updated = await RIS.apiFetch('/api/settings', {
+            method: 'POST',
+            body: formData
+          });
+
+          RIS.setCenterSettings(updated, true);
+          populateBrandingForm(updated);
+          RIS.showToast('تم حفظ الإعدادات وتطبيقها تلقائياً على جميع شاشات النظام والمطبوعات', 'success', 4200);
+        } catch (err) {
+          RIS.showToast(err.message || 'فشل حفظ الإعدادات', 'error');
+        } finally {
+          brandingEls.saveBtn.disabled = false;
+          brandingEls.saveBtn.textContent = originalText;
+        }
+      });
+
+      window.addEventListener('resize', updateBrandingPreviewScale);
+      if (typeof ResizeObserver !== 'undefined') {
+        const previewRo = new ResizeObserver(updateBrandingPreviewScale);
+        previewRo.observe(brandingEls.previewViewport);
+      }
+
+      // ─── Quick Registration Exam Presets CRUD ───────────────────────────────
+
+      const presetState = {
+        presets: [],
+        presetsMap: new Map()
+      };
+
+      const presetEls = {
+        modFilter: document.getElementById('adminPresetModFilter'),
+        count: document.getElementById('adminPresetCount'),
+        tbody: document.getElementById('adminPresetsBody'),
+        openNewBtn: document.getElementById('openNewPresetBtn'),
+        heading: document.getElementById('presetFormHeading'),
+        cancelBtn: document.getElementById('cancelPresetEditBtn'),
+        form: document.getElementById('examPresetForm'),
+        id: document.getElementById('preset_id'),
+        name: document.getElementById('preset_name'),
+        modality: document.getElementById('preset_modality'),
+        price: document.getElementById('preset_price'),
+        studyName: document.getElementById('preset_study_name'),
+        notes: document.getElementById('preset_notes'),
+        templateId: document.getElementById('preset_template_id'),
+        sortOrder: document.getElementById('preset_sort_order'),
+        saveBtn: document.getElementById('savePresetBtn')
+      };
+
+      function syncPresetTemplateSelect() {
+        if (!presetEls.templateId) return;
+        const current = presetEls.templateId.value;
+        presetEls.templateId.innerHTML =
+          '<option value="">-- بدون ربط قالب --</option>' +
+          state.templates.map((t) => `<option value="${t.id}">[${RIS.escapeHtml(t.modality)}] ${RIS.escapeHtml(t.title)}</option>`).join('');
+        presetEls.templateId.value = current;
+      }
+
+      async function loadExamPresets() {
+        try {
+          const rows = await RIS.apiFetch('/api/presets');
+          presetState.presets = rows;
+          presetState.presetsMap = new Map(rows.map((p) => [String(p.id), p]));
+          renderExamPresetsTable();
+        } catch (err) {
+          RIS.showToast(err.message || 'تعذر تحميل الفورمات الجاهزة', 'error');
+        }
+      }
+
+      function renderExamPresetsTable() {
+        const modFilter = presetEls.modFilter.value;
+        const filtered = modFilter
+          ? presetState.presets.filter((p) => p.modality === modFilter)
+          : presetState.presets;
+        presetEls.count.textContent = `${filtered.length} فورمة`;
+
+        if (!filtered.length) {
+          presetEls.tbody.innerHTML = `<tr><td colspan="4" class="py-10 text-center text-xs text-slate-400">لا توجد فورمات جاهزة لهذا الجهاز بعد — أضف أول فورمة من النموذج المجاور.</td></tr>`;
+          return;
+        }
+
+        presetEls.tbody.innerHTML = filtered.map((p) => `
+          <tr class="hover:bg-teal-50/35 transition-colors align-top">
+            <td class="py-3 px-3 font-mono text-xs font-bold text-teal-700 whitespace-nowrap">${RIS.escapeHtml(p.modality)}</td>
+            <td class="py-3 px-3">
+              <div class="text-xs font-bold text-[#0B1F3A]">${RIS.escapeHtml(p.preset_name)}</div>
+              <div class="text-[11px] text-slate-500 font-mono mt-0.5" dir="ltr">${RIS.escapeHtml(p.study_name)}</div>
+              ${p.default_notes ? `<div class="text-[11px] text-slate-500 mt-0.5">${RIS.escapeHtml(p.default_notes)}</div>` : ''}
+            </td>
+            <td class="py-3 px-3 font-mono text-xs font-bold text-[#0B1F3A] whitespace-nowrap tabular-nums">${RIS.escapeHtml(RIS.formatCurrency(p.default_price))}</td>
+            <td class="py-3 px-3 text-left whitespace-nowrap">
+              <div class="flex items-center justify-end gap-3">
+                <button type="button" data-preset-edit="${p.id}" class="text-xs font-bold text-teal-700 hover:underline">تعديل</button>
+                <button type="button" data-preset-del="${p.id}" class="text-xs font-semibold text-rose-600 hover:underline">حذف</button>
+              </div>
+            </td>
+          </tr>
+        `).join('');
+      }
+
+      function resetPresetForm() {
+        presetEls.id.value = '';
+        presetEls.form.reset();
+        presetEls.sortOrder.value = String((presetState.presets.length || 0) + 1);
+        presetEls.heading.textContent = 'إضافة فورمة تسجيل سريعة';
+        presetEls.saveBtn.textContent = 'حفظ الفورمة الجاهزة';
+        presetEls.cancelBtn.classList.add('hidden');
+      }
+
+      presetEls.openNewBtn?.addEventListener('click', () => {
+        resetPresetForm();
+        presetEls.name.focus();
+      });
+      presetEls.cancelBtn?.addEventListener('click', resetPresetForm);
+      presetEls.modFilter?.addEventListener('change', renderExamPresetsTable);
+
+      presetEls.tbody?.addEventListener('click', async (e) => {
+        const editBtn = e.target.closest('button[data-preset-edit]');
+        if (editBtn) {
+          const item = presetState.presetsMap.get(editBtn.dataset.presetEdit);
+          if (!item) return;
+          presetEls.id.value = item.id;
+          presetEls.name.value = item.preset_name;
+          presetEls.modality.value = item.modality;
+          presetEls.price.value = item.default_price;
+          presetEls.studyName.value = item.study_name;
+          presetEls.notes.value = item.default_notes || '';
+          presetEls.templateId.value = item.default_template_id ? String(item.default_template_id) : '';
+          presetEls.sortOrder.value = String(item.sort_order ?? 0);
+          presetEls.heading.textContent = `تعديل الفورمة (#${item.id})`;
+          presetEls.saveBtn.textContent = 'تحديث الفورمة';
+          presetEls.cancelBtn.classList.remove('hidden');
+          presetEls.name.focus();
+          return;
+        }
+
+        const delBtn = e.target.closest('button[data-preset-del]');
+        if (delBtn) {
+          const item = presetState.presetsMap.get(delBtn.dataset.presetDel);
+          if (!item) return;
+          const ok = await RIS.showConfirmModal({
+            title: 'حذف الفورمة الجاهزة',
+            message: `هل تريد حذف الفورمة "${item.preset_name}" من أزرار التسجيل السريع؟`,
+            confirmLabel: 'حذف الفورمة',
+            dangerous: true
+          });
+          if (!ok) return;
+          try {
+            await RIS.apiFetch(`/api/presets/${item.id}`, { method: 'DELETE' });
+            RIS.showToast('تم حذف الفورمة الجاهزة بنجاح', 'success');
+            if (String(presetEls.id.value) === String(item.id)) resetPresetForm();
+            await loadExamPresets();
+          } catch (err) {
+            RIS.showToast(err.message, 'error');
+          }
+        }
+      });
+
+      presetEls.form?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const editId = presetEls.id.value;
+        const payload = {
+          preset_name: presetEls.name.value.trim(),
+          modality: presetEls.modality.value,
+          study_name: presetEls.studyName.value.trim(),
+          default_price: Number(presetEls.price.value),
+          default_notes: presetEls.notes.value.trim(),
+          default_template_id: presetEls.templateId.value ? Number(presetEls.templateId.value) : null,
+          sort_order: Number(presetEls.sortOrder.value) || 0
+        };
+
+        try {
+          if (editId) {
+            await RIS.apiFetch(`/api/presets/${editId}`, { method: 'PUT', body: payload });
+            RIS.showToast('تم تحديث الفورمة الجاهزة وظهرت فوراً في الريسبشن', 'success');
+          } else {
+            await RIS.apiFetch('/api/presets', { method: 'POST', body: payload });
+            RIS.showToast('تمت إضافة الفورمة الجاهزة وظهرت فوراً في شاشة الريسبشن', 'success');
+          }
+          resetPresetForm();
+          await loadExamPresets();
+        } catch (err) {
+          RIS.showToast(err.message, 'error');
+        }
+      });
+
+      // ─── Staff Accounts & Permissions Management (RBAC) ────────────────────
+
+      const userState = {
+        currentAdminId: null,
+        users: [],
+        usersMap: new Map()
+      };
+
+      const userEls = {
+        tbody: document.getElementById('adminUsersBody'),
+        count: document.getElementById('adminUsersCount'),
+        reloadBtn: document.getElementById('reloadUsersBtn'),
+        createForm: document.getElementById('createUserForm'),
+        fullName: document.getElementById('new_user_full_name'),
+        username: document.getElementById('new_user_username'),
+        role: document.getElementById('new_user_role'),
+        password: document.getElementById('new_user_password'),
+        passwordConfirm: document.getElementById('new_user_password_confirm'),
+        createBtn: document.getElementById('createUserBtn'),
+        pwdModal: document.getElementById('changePasswordModal'),
+        pwdTargetLabel: document.getElementById('changePasswordTargetLabel'),
+        pwdCloseBtn: document.getElementById('closeChangePasswordModalBtn'),
+        pwdCancelBtn: document.getElementById('cancelChangePasswordBtn'),
+        pwdForm: document.getElementById('changePasswordForm'),
+        pwdUserId: document.getElementById('change_pwd_user_id'),
+        pwdInput: document.getElementById('change_pwd_input'),
+        pwdConfirm: document.getElementById('change_pwd_confirm'),
+        pwdSaveBtn: document.getElementById('saveChangePasswordBtn')
+      };
+
+      async function loadUsers() {
+        try {
+          const rows = await RIS.apiFetch('/api/users');
+          userState.users = rows;
+          userState.usersMap = new Map(rows.map((u) => [String(u.id), u]));
+          renderUsersTable();
+        } catch (err) {
+          RIS.showToast(err.message || 'تعذر تحميل قائمة المستخدمين', 'error');
+        }
+      }
+
+      function renderUsersTable() {
+        userEls.count.textContent = `${userState.users.length} مستخدم`;
+        if (!userState.users.length) {
+          userEls.tbody.innerHTML = `<tr><td colspan="4" class="py-8 text-center text-xs text-slate-400">لا توجد حسابات مسجلة.</td></tr>`;
+          return;
+        }
+
+        userEls.tbody.innerHTML = userState.users.map((u) => {
+          const isActive = Number(u.is_active) === 1;
+          const isSelf = Number(u.id) === Number(userState.currentAdminId);
+          const roleColor = u.role === 'admin'
+            ? 'text-[#0B1F3A] font-bold'
+            : u.role === 'doctor'
+              ? 'text-indigo-700 font-bold'
+              : 'text-teal-700 font-bold';
+          const statusClass = isActive ? 'text-emerald-700 font-bold' : 'text-rose-600 font-bold';
+          const statusText = isActive ? 'نشط' : 'معطّل';
+
+          return `
+            <tr class="hover:bg-slate-50/80 transition-colors">
+              <td class="py-3 px-3">
+                <div class="text-sm font-bold text-[#0B1F3A]">
+                  ${RIS.escapeHtml(u.full_name)}
+                  ${isSelf ? '<span class="text-[11px] font-medium text-teal-700 mr-1">(حسابك الحالي)</span>' : ''}
+                </div>
+                <div class="text-xs font-mono text-slate-500 mt-0.5" dir="ltr">@${RIS.escapeHtml(u.username)}</div>
+              </td>
+              <td class="py-3 px-3 text-xs ${roleColor} whitespace-nowrap">
+                ${RIS.escapeHtml(RIS.roleLabel(u.role))}
+              </td>
+              <td class="py-3 px-3 text-xs ${statusClass} whitespace-nowrap">
+                ${statusText}
+              </td>
+              <td class="py-3 px-3 text-left whitespace-nowrap">
+                <div class="flex items-center justify-end gap-3">
+                  <button type="button" data-user-pwd="${u.id}" class="text-xs font-bold text-teal-700 hover:underline">
+                    تغيير كلمة المرور
+                  </button>
+                  ${!isSelf ? `
+                    <button type="button" data-user-toggle="${u.id}" class="text-xs font-bold ${isActive ? 'text-rose-600' : 'text-emerald-700'} hover:underline">
+                      ${isActive ? 'تعطيل الحساب' : 'تفعيل الحساب'}
+                    </button>
+                  ` : ''}
+                </div>
+              </td>
+            </tr>
+          `;
+        }).join('');
+      }
+
+      function openChangePasswordModal(user) {
+        userEls.pwdUserId.value = String(user.id);
+        userEls.pwdTargetLabel.textContent = `${user.full_name} (@${user.username}) · ${RIS.roleLabel(user.role)}`;
+        userEls.pwdInput.value = '';
+        userEls.pwdConfirm.value = '';
+        userEls.pwdModal.classList.remove('hidden');
+        userEls.pwdInput.focus();
+      }
+
+      function closeChangePasswordModal() {
+        userEls.pwdModal.classList.add('hidden');
+        userEls.pwdForm.reset();
+      }
+
+      userEls.reloadBtn?.addEventListener('click', loadUsers);
+      userEls.pwdCloseBtn?.addEventListener('click', closeChangePasswordModal);
+      userEls.pwdCancelBtn?.addEventListener('click', closeChangePasswordModal);
+      userEls.pwdModal?.addEventListener('click', (e) => {
+        if (e.target === userEls.pwdModal) closeChangePasswordModal();
+      });
+
+      userEls.tbody?.addEventListener('click', async (e) => {
+        const pwdBtn = e.target.closest('button[data-user-pwd]');
+        if (pwdBtn) {
+          const target = userState.usersMap.get(pwdBtn.dataset.userPwd);
+          if (target) openChangePasswordModal(target);
+          return;
+        }
+
+        const toggleBtn = e.target.closest('button[data-user-toggle]');
+        if (toggleBtn) {
+          const target = userState.usersMap.get(toggleBtn.dataset.userToggle);
+          if (!target) return;
+          const currentlyActive = Number(target.is_active) === 1;
+          const ok = await RIS.showConfirmModal({
+            title: currentlyActive ? 'تعطيل حساب موظف' : 'تفعيل حساب موظف',
+            message: currentlyActive
+              ? `هل تريد تعطيل حساب "${target.full_name}" (@${target.username})؟ سيتم إنهاء جلساته النشطة فوراً.`
+              : `هل تريد إعادة تفعيل حساب "${target.full_name}" (@${target.username})؟`,
+            confirmLabel: currentlyActive ? 'تعطيل الحساب' : 'تفعيل الحساب',
+            dangerous: currentlyActive
+          });
+          if (!ok) return;
+
+          try {
+            const res = await RIS.apiFetch(`/api/users/${target.id}/toggle`, {
+              method: 'PUT',
+              body: { is_active: currentlyActive ? 0 : 1 }
+            });
+            RIS.showToast(res.message || 'تم تحديث حالة الحساب', 'success');
+            await loadUsers();
+          } catch (err) {
+            RIS.showToast(err.message, 'error');
+          }
+        }
+      });
+
+      userEls.createForm?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const full_name = userEls.fullName.value.trim();
+        const username = userEls.username.value.trim().toLowerCase();
+        const role = userEls.role.value;
+        const password = userEls.password.value;
+        const confirm = userEls.passwordConfirm.value;
+
+        if (password !== confirm) {
+          RIS.showToast('كلمتا المرور غير متطابقتين.', 'warning');
+          userEls.passwordConfirm.focus();
+          return;
+        }
+
+        const origText = userEls.createBtn.textContent;
+        userEls.createBtn.disabled = true;
+        userEls.createBtn.textContent = 'جاري إنشاء الحساب...';
+
+        try {
+          const created = await RIS.apiFetch('/api/users', {
+            method: 'POST',
+            body: { full_name, username, role, password }
+          });
+          RIS.showToast(created.message || 'تم إنشاء الحساب بنجاح', 'success');
+          userEls.createForm.reset();
+          await loadUsers();
+        } catch (err) {
+          RIS.showToast(err.message, 'error');
+        } finally {
+          userEls.createBtn.disabled = false;
+          userEls.createBtn.textContent = origText;
+        }
+      });
+
+      userEls.pwdForm?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const userId = userEls.pwdUserId.value;
+        const password = userEls.pwdInput.value;
+        const confirm = userEls.pwdConfirm.value;
+
+        if (password !== confirm) {
+          RIS.showToast('كلمتا المرور غير متطابقتين.', 'warning');
+          userEls.pwdConfirm.focus();
+          return;
+        }
+
+        const origText = userEls.pwdSaveBtn.textContent;
+        userEls.pwdSaveBtn.disabled = true;
+        userEls.pwdSaveBtn.textContent = 'جاري الحفظ...';
+
+        try {
+          const res = await RIS.apiFetch(`/api/users/${encodeURIComponent(userId)}/password`, {
+            method: 'PUT',
+            body: { password }
+          });
+          RIS.showToast(res.message || 'تم تحديث كلمة المرور بنجاح', 'success');
+          closeChangePasswordModal();
+        } catch (err) {
+          RIS.showToast(err.message, 'error');
+        } finally {
+          userEls.pwdSaveBtn.disabled = false;
+          userEls.pwdSaveBtn.textContent = origText;
+        }
+      });
+
+      // All calculations below use fields exposed by the existing API only.
+      const finance = { durableReady:false, shiftRows:new Map(), studies: [], expenses: [], pending: null, revision: 0, doctors: [], debts: new Map(), complete: false };
+      const byId = id => document.getElementById(id);
+      const esc = RIS.escapeHtml;
+      const money = value => esc(RIS.formatCurrency(value));
+      const sum = (rows, key) => rows.reduce((total, row) => total + (Number(row[key]) || 0), 0);
+      const localDay = date => `${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')}`;
+      const sqlDate = value => new Date(/^\d{4}-\d\d-\d\d \d\d:/.test(value || '') ? value.replace(' ', 'T') + 'Z' : value);
+      function dateBounds() {
+        const end = new Date(), start = new Date();
+        if (state.period === 'week') start.setDate(start.getDate() - (start.getDay() + 1) % 7); // Saturday, local calendar
+        if (state.period === 'month') start.setDate(1);
+        return state.period === 'custom' ? [byId('financeFrom').value, byId('financeTo').value] : [localDay(start), localDay(end)];
+      }
+      async function fetchDays(url, days) {
+        const results = new Array(days.length);
+        let cursor = 0;
+        await Promise.all(Array.from({length: Math.min(4, days.length)}, async () => {
+          while (cursor < days.length) {
+            const index = cursor++;
+            results[index] = await RIS.apiFetch(`${url}?date=${days[index]}`);
+          }
+        }));
+        return { rows: results.flat(), complete: results.every(rows => rows.length < 500) };
+      }
+      function refreshFinancial() {
+        const [from, to] = dateBounds();
+        const key = `${from}:${to}`;
+        if (finance.pending && finance.key === key) return finance.pending;
+        const revision = ++finance.revision;
+        finance.key = key;
+        const task = (async () => {
+          try {
+            const start = new Date(from + 'T12:00:00'), end = new Date(to + 'T12:00:00');
+            if (!/^\d{4}-\d\d-\d\d$/.test(from || '') || !/^\d{4}-\d\d-\d\d$/.test(to || '') || !Number.isFinite(+start) || !Number.isFinite(+end) || start > end || (end-start)/86400000 > 365) throw new Error('اختر فترة صحيحة بحد أقصى 366 يوماً.');
+            byId('financeScope').textContent = 'جاري تحميل الفترة…';
+            const days = [];
+            for (let date = new Date(start); date <= end; date.setDate(date.getDate()+1)) days.push(localDay(date));
+            const [studies, expenses] = await Promise.all([fetchDays('/api/studies', days), fetchDays('/api/expenses', days)]);
+            if (revision !== finance.revision) return;
+            finance.studies = studies.rows;
+            finance.expenses = expenses.rows;
+            finance.complete = studies.complete && expenses.complete;
+            const rows = finance.studies, exp = finance.expenses;
+            const collected = sum(rows, 'paid_amount'), revenue = sum(rows, 'price'), totalExpenses = sum(exp,'amount');
+            // For supported aggregate periods, totals stay authoritative even if a daily list is capped.
+            let totals = {total_revenue: revenue, collected_amount: collected, total_expenses: totalExpenses, remaining_amount: sum(rows,'remaining_amount'), net_profit: collected-totalExpenses, studies_count: rows.length, expenses_count: exp.length, cash: sum(rows.filter(row => row.payment_method === 'Cash'),'paid_amount')};
+            if (state.period === 'today' || state.period === 'month') {
+              const stats = await RIS.apiFetch('/api/stats?period=' + state.period);
+              if (revision !== finance.revision) return;
+              totals = {...stats, cash: stats.by_payment_method?.Cash?.collected || 0};
+              renderModalityCharts(stats.by_modality || {}, stats.studies_count || 0);
+              renderPaymentBreakdown(stats.by_payment_method || {});
+            } else {
+              const byModality = {}, byPayment = {};
+              rows.forEach(row => {
+                const mod = byModality[row.modality] ||= { count:0, revenue:0 };
+                mod.count++; mod.revenue += Number(row.price) || 0;
+                const pay = byPayment[row.payment_method] ||= {count:0, collected:0};
+                pay.count++; pay.collected += Number(row.paid_amount) || 0;
+              });
+              renderModalityCharts(byModality, rows.length); renderPaymentBreakdown(byPayment);
+            }
+            const authoritative = finance.complete || ['today','month'].includes(state.period);
+            for (const [id, value] of Object.entries({
+              statTotalRevenue: totals.total_revenue,
+              statCollected: totals.cash_collection ?? totals.cash,
+              statExpenses: totals.total_expenses,
+              statNetProfit: totals.net_profit,
+              statNetCash: totals.net_cash,
+              statRefunds: totals.refunds
+            })) byId(id).textContent = !authoritative ? 'غير مكتمل' : value == null ? 'غير متاح لهذه الفترة' : RIS.formatCurrency(value);
+            els.statRemaining.textContent = 'متبقي: ' + (authoritative ? RIS.formatCurrency(totals.remaining_amount) : 'غير مكتمل');
+            if (els.statStudiesCount) els.statStudiesCount.textContent = totals.studies_count;
+            els.statExpensesCount.textContent = (totals.expenses_count || 0) + ' بند';
+            if (els.statPatientsCount) els.statPatientsCount.textContent = `الفحوصات المعروضة: ${rows.length}`;
+            const scope = `${from} ← ${to} · الأسبوع يبدأ السبت. الأرصدة حسب تاريخ إنشاء الفحص، وليست تاريخ التحصيل.`;
+            byId('financeScope').textContent = scope + (finance.complete ? '' : ' تنبيه: أحد الأيام بلغ حد API (500 سجل)؛ التفاصيل والعمولات غير مكتملة. إجماليات اليوم والشهر فقط من مسار الإحصائيات الشامل.');
+            byId('ledgerScope').textContent = scope + (finance.complete ? '' : ' السجل جزئي — التصدير معطّل لمنع تصدير إجماليات ناقصة.');
+            byId('exportLedgerBtn').disabled = !finance.complete;
+            byId('exportLedgerBtn').classList.toggle('opacity-40', !finance.complete);
+            document.querySelectorAll('.period-btn').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.period === state.period)));
+            renderLedger();
+          } catch (error) {
+            if (revision !== finance.revision) return;
+            finance.complete = false; finance.studies = []; finance.expenses = [];
+            ['statTotalRevenue','statCollected','statExpenses','statNetProfit','statNetCash','statRefunds'].forEach(id => byId(id).textContent = 'غير متاح');
+            els.statRemaining.textContent = '';
+            byId('financeScope').textContent = error.message;
+            byId('ledgerScope').textContent = 'تعذر تحميل البيانات؛ لا توجد نتائج موثوقة.';
+            byId('exportLedgerBtn').disabled = true;
+            renderLedger();
+            throw error;
+          }
+        })();
+        finance.pending = task;
+        task.finally(() => { if (finance.pending === task) finance.pending = null; }).catch(() => {});
+        return task;
+      }
+      function ledgerRows() {
+        return [...finance.studies.filter(row => Number(row.paid_amount) > 0).map(row => ({date:row.created_at, title:`${row.full_name} — ${row.study_name} (${row.accession_number})`, category:RIS.paymentMethodLabel(row.payment_method), incoming:Number(row.paid_amount), outgoing:0})), ...finance.expenses.map(row => ({date:row.created_at, title:row.title, category:row.category, incoming:0, outgoing:Number(row.amount)}))].sort((a,b) => sqlDate(b.date) - sqlDate(a.date));
+      }
+      function renderLedger() {
+        byId('ledgerBody').innerHTML = ledgerRows().map(row => `<tr class="border-b"><td class="p-3">${esc(RIS.formatDateTime(row.date))}</td><td class="p-3">${esc(row.title)}</td><td>${esc(row.category)}</td><td>${money(row.incoming)}</td><td>${money(row.outgoing)}</td></tr>`).join('') || '<tr><td colspan="5" class="p-5">لا توجد بيانات معروضة.</td></tr>';
+      }
+      byId('refreshFinanceBtn')?.addEventListener('click', () => {loadExpenses(); loadDebts(); loadDurableFinance();});
+      byId('customDateForm')?.addEventListener('submit', event => {
+        event.preventDefault(); state.period = 'custom'; loadExpenses(); loadDurableFinance();
+      });
+      byId('exportLedgerBtn')?.addEventListener('click', () => {
+        if (!finance.complete) return;
+        // Formula injection protection for spreadsheet programs; quoting alone is insufficient.
+        const csvCell = value => '"' + String(value ?? '').replace(/^[\s]*[=+@\-]/, match => "'" + match).replace(/"/g, '""') + '"';
+        const rows = [['التاريخ','البيان','التصنيف / الوسيلة','وارد (رصيد)','منصرف'], ...ledgerRows().map(row => [row.date,row.title,row.category,row.incoming,row.outgoing])];
+        const blob = new Blob(['\uFEFF', rows.map(row => row.map(csvCell).join(',')).join('\r\n')], {type:'text/csv;charset=utf-8'});
+        const url = URL.createObjectURL(blob), link = document.createElement('a');
+        link.href = url; link.download = `ledger_${finance.key.replace(':','_')}.csv`; link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      });
+      async function loadDebts() {
+        byId('debtScope').textContent = 'جاري تحميل المديونيات…';
+        try {
+          const rows = await RIS.apiFetch('/api/studies?q=' + encodeURIComponent(byId('debtSearch').value.trim()));
+          finance.debts = new Map(rows.filter(row => Number(row.remaining_amount) > 0).map(row => [String(row.id), row]));
+          byId('debtScope').textContent = `جميع التواريخ، مستقلة عن فلتر الفترة. أحدث ${rows.length} فحص مطابق (حد API: 500 فحص، ثم تُستخرج المديونيات منها). ${rows.length === 500 ? 'النتائج قد لا تشمل كل المديونيات؛ ضيّق البحث بالاسم أو رقم الملف.' : ''}`;
+          byId('debtBody').innerHTML = [...finance.debts.values()].map(row => `<tr class="border-b"><td class="p-3">${esc(row.full_name)}<br><small>${esc(row.patient_code)}</small></td><td>${esc(row.study_name)}<br><small>${esc(RIS.formatDateTime(row.created_at))}</small></td><td>${money(row.price)}</td><td>${money(row.paid_amount)}</td><td>${money(row.remaining_amount)}</td><td><button data-collect="${row.id}" class="btn-atelier-primary px-3 py-2">تحصيل المتبقي</button></td></tr>`).join('') || '<tr><td colspan="6" class="p-5">لا توجد مديونيات ضمن النتائج المسترجعة.</td></tr>';
+        } catch (error) {
+          byId('debtScope').textContent = error.message; byId('debtBody').innerHTML = ''; RIS.showToast(error.message,'error');
+        }
+      }
+      byId('debtSearchForm')?.addEventListener('submit', event => {event.preventDefault(); loadDebts();});
+      byId('debtBody')?.addEventListener('click', async event => {
+        const button = event.target.closest('[data-collect]'); if (!button || button.disabled) return;
+        button.disabled = true;
+        try {
+          const current = await RIS.apiFetch('/api/studies/' + button.dataset.collect);
+          const remaining = Math.max(0, Math.round((Number(current.price)-Number(current.paid_amount))*100)/100);
+          if (!remaining) { await loadDebts(); return; }
+          const ok = await RIS.showConfirmModal({title:'تحصيل كامل المتبقي', message:`تأكيد استلام ${RIS.formatCurrency(remaining)} من ${current.full_name}؟ سيتم تحديث رصيد الفحص بنفس وسيلة السداد (${RIS.paymentMethodLabel(current.payment_method)}). تُسجل الدفعة باسم المستخدم الحالي وورديته تلقائياً، ويمنع الخادم تعارض تعديل الرصيد.`, confirmLabel:'تأكيد الاستلام والتحصيل'});
+          if (!ok) return;
+          const fresh = await RIS.apiFetch('/api/studies/' + button.dataset.collect);
+          if (Number(fresh.paid_amount) !== Number(current.paid_amount) || Number(fresh.price) !== Number(current.price)) throw new Error('تغير رصيد الفحص أثناء التأكيد، أعد تحميل البيانات وحاول مجدداً.');
+          await RIS.apiFetch('/api/studies/' + current.id, {method:'PUT', body:{paid_amount:Number(current.price),expected_paid_amount:Number(current.paid_amount)}});
+          RIS.showToast('تم تحديث المدفوع وتحصيل المتبقي','success');
+          await Promise.all([loadDebts(), loadExpenses(), loadDurableFinance()]);
+        } catch (error) { RIS.showToast(error.message,'error'); }
+        finally { button.disabled = false; }
+      });
+      let financeViewRevision = 0;
+      const payoutKeys = new Map();
+      async function loadDurableFinance() {
+        const revision = ++financeViewRevision;
+        finance.durableReady = false;
+        document.querySelectorAll('[data-save-commission],[data-payout],[data-close-shift]').forEach(button => button.disabled = true);
+        const [from,to] = dateBounds(), query = new URLSearchParams({from,to}).toString();
+        byId('commissionScope').textContent = 'جاري تحميل المستحقات المحفوظة…';
+        byId('shiftScope').textContent = 'جاري تحميل الورديات…';
+        try {
+          const [summary,shiftData,history] = await Promise.all([
+            RIS.apiFetch('/api/finance/doctors?' + query), RIS.apiFetch('/api/finance/shifts?' + query), RIS.apiFetch('/api/doctor-payouts?' + query)
+          ]);
+          if (revision !== financeViewRevision) return;
+          finance.doctors = summary.doctors;
+          finance.shiftRows = new Map(shiftData.shifts.map(shift => [String(shift.id),shift]));
+          finance.durablePeriod = {from,to};
+          finance.durableReady = true;
+          renderCommissions(); renderShifts();
+          byId('commissionScope').textContent = `${from} ← ${to} · تاريخ إنشاء الفحص. المستحقات للحالات المعتمدة غير المسوّاة فقط؛ النسبة الحالية تطبق عليها، ولا تغير الصرف السابق. إجمالي المصروف السابق لكل طبيب يشمل كل التواريخ.`;
+          byId('shiftScope').textContent = `${shiftData.message} · كل الورديات المفتوحة + الورديات المقفلة خلال ${from} ← ${to}. أرصدة قبل الترحيل غير منسوبة: ${RIS.formatCurrency(shiftData.legacy.amount)} (${shiftData.legacy.payments_count} رصيد). المصروفات العامة مستقلة ولا تُنسب لهذه الورديات.`;
+          byId('payoutHistoryBody').innerHTML = history.payouts.map(payout => `<tr class="border-b"><td class="p-3">#${payout.id}</td><td>${esc(payout.doctor_name)}</td><td>${money(payout.amount)}</td><td>${payout.cases_count}</td><td>${esc(payout.period_note || '—')}</td><td>${esc(RIS.formatDateTime(payout.paid_at))}</td><td>${esc(payout.paid_by_name)}</td><td>#${payout.expense_id}</td></tr>`).join('') || '<tr><td colspan="8" class="p-4">لا يوجد صرف في الفترة المحددة.</td></tr>';
+          byId('payoutHistoryScope').textContent = `أحدث ${history.limit} عملية كحد أقصى، حسب تاريخ الصرف الفعلي وليس تاريخ الحالات.`;
+        } catch (error) {
+          if (revision !== financeViewRevision) return;
+          finance.durableReady = false;
+          byId('commissionScope').textContent = error.message;
+          byId('shiftScope').textContent = error.message;
+          byId('payoutHistoryBody').innerHTML = '';
+          byId('commissionsBody').innerHTML = '<tr><td colspan="8" class="p-4">تعذر تحميل المستحقات؛ الصرف غير متاح حتى التحديث.</td></tr>';
+          byId('shiftsBody').innerHTML = '<tr><td colspan="9" class="p-4">تعذر تحميل الورديات.</td></tr>';
+          RIS.showToast(error.message,'error');
+        }
+      }
+      function renderCommissions() {
+        if (!finance.durableReady) return;
+        byId('commissionsBody').innerHTML = finance.doctors.map(doctor => `<tr data-doctor="${doctor.id}" class="border-b">
+          <td class="p-3">${esc(doctor.full_name)}${doctor.is_active ? '' : ' (موقوف)'}</td>
+          <td><select data-rate-type aria-label="نوع حساب ${esc(doctor.full_name)}" class="atelier-input"><option value="percentage" ${doctor.commission_type==='percentage'?'selected':''}>نسبة من قيمة الفحص %</option><option value="fixed" ${doctor.commission_type==='fixed'?'selected':''}>مبلغ لكل حالة</option></select></td>
+          <td><input data-rate-value aria-label="قيمة عمولة ${esc(doctor.full_name)}" class="atelier-input" style="width:100px" type="number" min="0" max="${doctor.commission_type==='percentage'?100:1000000}" step="0.01" required value="${doctor.commission_value}"><button data-save-commission class="text-teal-800 px-3 py-2 font-bold">حفظ النسبة / المبلغ</button><small data-rate-state class="block text-slate-500">محفوظ</small></td>
+          <td>${doctor.approved_cases}<small class="block">غير مسوّاة: ${doctor.unpaid_cases}</small></td><td>${money(doctor.approved_revenue)}</td>
+          <td>${money(doctor.due_amount)}</td><td>${money(doctor.paid_total)}</td>
+          <td><button data-payout ${doctor.due_amount > 0 ? '' : 'disabled'} class="btn-atelier-primary px-3 py-2 disabled:opacity-40">تسوية وصرف المستحقات</button></td></tr>`).join('') || '<tr><td colspan="8" class="p-5">لا توجد حسابات أطباء.</td></tr>';
+      }
+      function renderShifts() {
+        byId('shiftsBody').innerHTML = [...finance.shiftRows.values()].map(shift => `<tr class="border-b">
+          <td class="p-3">${esc(shift.employee_name)}<small class="block">${esc(shift.username)}</small></td>
+          <td>#${shift.id}<small class="block">${esc(RIS.formatDateTime(shift.opened_at))}${shift.closed_at ? '<br>إغلاق: ' + esc(RIS.formatDateTime(shift.closed_at)) : ''}</small></td>
+          <td>${money(shift.collected_total)}<small class="block">${shift.payments_count} حركة</small></td><td>${money(shift.cash_total)}</td><td>${money(shift.electronic_total)}</td>
+          <td>${shift.closed_at ? money(shift.handed_amount) : '—'}</td><td>${shift.closed_at ? money(shift.difference) : '—'}</td>
+          <td>${shift.closed_at ? 'مقفلة بواسطة ' + esc(shift.closed_by_name) : 'مفتوحة'}<small class="block">${esc(shift.close_note || '')}</small></td>
+          <td>${shift.closed_at ? 'مقفلة نهائياً' : `<button data-close-shift="${shift.id}" class="btn-atelier-primary px-3 py-2">تقفيل وتسليم النقدية</button>`}</td></tr>`).join('') || '<tr><td colspan="9" class="p-4">لم تُسجّل ورديات بعد؛ تبدأ تلقائياً مع أول تحصيل بعد التحديث.</td></tr>';
+      }
+      // A real form rather than prompt(): numeric validation, explicit confirmation,
+      // and no mutation until the authenticated API accepts the operation.
+      function financialDialog({title,details,amount,label,readonly=false,confirmLabel}) {
+        return new Promise(resolve => {
+          const overlay = document.createElement('div');
+          overlay.className='fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4';
+          overlay.setAttribute('role','dialog');overlay.setAttribute('aria-modal','true');overlay.setAttribute('aria-label',title);
+          overlay.innerHTML=`<form class="bg-white p-6 rounded-2xl max-w-lg w-full space-y-4"><h3 class="font-bold">${esc(title)}</h3><p class="text-sm whitespace-pre-line">${esc(details)}</p><label class="block text-sm">${esc(label)}<input data-amount type="number" min="0" max="1000000000" step="0.01" required ${readonly?'readonly':''} value="${amount}" class="atelier-input"></label><label class="block text-sm">ملاحظة / بيان الفترة<input data-note maxlength="300" class="atelier-input"></label><div class="flex gap-3"><button type="submit" class="btn-atelier-primary px-4 py-2">${esc(confirmLabel)}</button><button type="button" data-cancel class="px-4 py-2 bg-slate-100 rounded-xl">إلغاء</button></div></form>`;
+          const previous=document.activeElement;
+          const close=value=>{overlay.remove();document.removeEventListener('keydown',keydown);previous?.focus();resolve(value);};
+          const keydown=event=>{
+            if(event.key==='Escape') close(null);
+            if(event.key==='Tab') {
+              const items=[...overlay.querySelectorAll('input,button')],first=items[0],last=items.at(-1);
+              if(event.shiftKey && document.activeElement===first){event.preventDefault();last.focus();}
+              if(!event.shiftKey && document.activeElement===last){event.preventDefault();first.focus();}
+            }
+          };
+          overlay.querySelector('form').onsubmit=event=>{event.preventDefault();close({amount:Number(overlay.querySelector('[data-amount]').value),note:overlay.querySelector('[data-note]').value.trim()});};
+          overlay.querySelector('[data-cancel]').onclick=()=>close(null);
+          document.addEventListener('keydown',keydown);document.body.appendChild(overlay);overlay.querySelector('[data-amount]').focus();
+        });
+      }
+      byId('commissionsBody')?.addEventListener('input', event => {
+        const row=event.target.closest('[data-doctor]');if(!row)return;
+        const input=row.querySelector('[data-rate-value]');input.max=row.querySelector('[data-rate-type]').value==='percentage'?'100':'1000000';
+        row.dataset.dirty='1';row.querySelector('[data-payout]').disabled=true;
+        row.querySelector('[data-rate-state]').textContent='تعديل غير محفوظ — احفظ قبل الصرف';
+      });
+      byId('commissionsBody')?.addEventListener('click',async event => {
+        const row=event.target.closest('[data-doctor]');if(!row || !finance.durableReady)return;
+        const save=event.target.closest('[data-save-commission]'),payout=event.target.closest('[data-payout]');
+        if(!save && !payout)return;
+        const button=save || payout;if(button.disabled)return;
+        button.disabled=true;
+        try {
+          if(save) {
+            const input=row.querySelector('[data-rate-value]');
+            if(!input.reportValidity())return;
+            await RIS.apiFetch(`/api/users/${row.dataset.doctor}/commission`,{method:'PUT',body:{commission_type:row.querySelector('[data-rate-type]').value,commission_value:Number(input.value)}});
+            RIS.showToast('تم حفظ العمولة في قاعدة البيانات','success');
+          } else {
+            if(row.dataset.dirty)return;
+            const doctor=finance.doctors.find(item=>String(item.id)===row.dataset.doctor),period={...finance.durablePeriod};
+            const answer=await financialDialog({title:'تأكيد صرف مستحقات الطبيب',details:`${doctor.full_name}\nعدد الحالات غير المسوّاة: ${doctor.unpaid_cases}\nالفترة حسب إنشاء الحالات: ${period.from} ← ${period.to}\nسيُسجّل الصرف ومصروف الخزينة معاً، ولن تُصرف الحالات نفسها مرتين.`,amount:doctor.due_amount,label:'مبلغ الصرف المحسوب من الخادم',readonly:true,confirmLabel:'تأكيد الصرف الفعلي'});
+            if(!answer)return;
+            const fingerprint=JSON.stringify([doctor.id,period,doctor.due_amount,doctor.unpaid_cases,answer.note]);
+            if(!payoutKeys.has(fingerprint)) payoutKeys.set(fingerprint,crypto.randomUUID ? crypto.randomUUID() : 'payout_'+Date.now()+'_'+Math.random().toString(36).slice(2));
+            await RIS.apiFetch('/api/doctor-payouts',{method:'POST',body:{doctor_id:doctor.id,amount:doctor.due_amount,cases_count:doctor.unpaid_cases,period_note:answer.note,request_key:payoutKeys.get(fingerprint),...period}});
+            payoutKeys.delete(fingerprint);
+            RIS.showToast('تم صرف المستحقات وتسجيل المصروف بالخزينة','success');
+            await loadExpenses();
+          }
+          await loadDurableFinance();
+        } catch(error) {RIS.showToast(error.message,'error');await loadDurableFinance();}
+        finally {button.disabled=false;}
+      });
+      byId('shiftsBody')?.addEventListener('click',async event=>{
+        const button=event.target.closest('[data-close-shift]');if(!button || button.disabled)return;
+        const shift=finance.shiftRows.get(button.dataset.closeShift);if(!shift || !finance.durableReady)return;
+        button.disabled=true;
+        try {
+          const answer=await financialDialog({title:'تقفيل الوردية وتسليم النقدية',details:`${shift.employee_name} — وردية #${shift.id}\nالنقدية المتوقعة: ${RIS.formatCurrency(shift.cash_total)}\nالتحويلات لا تدخل في التسليم النقدي. يسجل الفرق ولا يسجل التسليم إيراداً أو مصروفاً جديداً. لا يمكن تعديل الوردية بعد التقفيل.`,amount:Math.max(0,shift.cash_total),label:'النقدية المستلمة فعلياً من الموظف',confirmLabel:'تأكيد التقفيل النهائي'});
+          if(!answer)return;
+          await RIS.apiFetch(`/api/finance/shifts/${shift.id}/close`,{method:'POST',body:{handed_amount:answer.amount,expected_cash:shift.cash_total,payments_count:shift.payments_count,note:answer.note}});
+          RIS.showToast('تم تقفيل الوردية وحفظ التسليم والفرق','success');await loadDurableFinance();
+        } catch(error){RIS.showToast(error.message,'error');await loadDurableFinance();}
+        finally{button.disabled=false;}
+      });
+      byId('reloadDurableFinance')?.addEventListener('click',loadDurableFinance);
+      byId('reloadShifts')?.addEventListener('click',loadDurableFinance);
+
+      for (const key of ['receipt_paper_size','report_paper_size','print_mode']) byId('set_' + key)?.addEventListener('change', renderBrandingPreview);
+      byId('testReportPrint')?.addEventListener('click', () => RIS.printConfiguredReport({...SAMPLE_PREVIEW_STUDY, report_text:'<h3>PRINT TEST — اختبار الطباعة</h3><p>هذه ورقة اختبار فقط. تحقق من المقاس والهوامش ووضوح النص وعدم ظهور الترويسة على الورق المطبوع مسبقاً.</p>'}, '', buildDraftSettings()).catch(error => RIS.showToast(error.message,'error')));
+      byId('testReceiptPrint')?.addEventListener('click', () => RIS.previewConfiguredReceipt({...SAMPLE_PREVIEW_STUDY, full_name:'نسخة اختبار — ليست إيصال سداد'},14,buildDraftSettings()));
+
+      // ─── Pending Approvals & Audit Log (Manager console) ─────────────────────
+
+      let approvalsAudioCtx = null;
+      function playApprovalAlert() {
+        try {
+          const Ctx = window.AudioContext || window.webkitAudioContext;
+          if (!Ctx) return;
+          approvalsAudioCtx = approvalsAudioCtx || new Ctx();
+          const ctx = approvalsAudioCtx;
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.connect(gain); gain.connect(ctx.destination);
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(880, ctx.currentTime);
+          osc.frequency.setValueAtTime(1175, ctx.currentTime + 0.12);
+          gain.gain.setValueAtTime(0.0001, ctx.currentTime);
+          gain.gain.exponentialRampToValueAtTime(0.25, ctx.currentTime + 0.02);
+          gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.5);
+          osc.start();
+          osc.stop(ctx.currentTime + 0.5);
+        } catch (_) {}
+      }
+
+      function approvalTypeLabel(t) {
+        if (t === 'edit') return { label: 'تعديل', cls: 'text-teal-800 bg-teal-50 border border-teal-200' };
+        if (t === 'cancel') return { label: 'إلغاء', cls: 'text-rose-800 bg-rose-50 border border-rose-200' };
+        if (t === 'reschedule') return { label: 'تأجيل', cls: 'text-amber-800 bg-amber-50 border border-amber-200' };
+        return { label: t, cls: 'text-slate-700 bg-slate-100' };
+      }
+
+      function fmtAuditValues(obj) {
+        let parsed = obj;
+        if (typeof obj === 'string') { try { parsed = JSON.parse(obj); } catch (_) { parsed = {}; } }
+        const parts = [];
+        for (const [k, v] of Object.entries(parsed || {})) {
+          if (v === undefined || v === null || v === '') continue;
+          if (k === 'patient' && typeof v === 'object') {
+            parts.push(`${k}: ${Object.entries(v).filter(([kk, vv]) => vv !== undefined).map(([kk, vv]) => `${kk}=${vv}`).join('، ')}`);
+          } else {
+            parts.push(`${k}: ${v}`);
+          }
+        }
+        return parts.join(' · ') || '—';
+      }
+
+      async function loadApprovals() {
+        try {
+          const data = await RIS.apiFetch('/api/admin/approvals?status=pending');
+          const rows = (data && data.approvals) ? data.approvals : [];
+          const count = rows.length;
+          brandingEls.pendingApprovalsCount.textContent = `${count} طلب${count === 1 ? '' : 'ات'} معلقة`;
+          if (!count) {
+            brandingEls.approvalsBody.innerHTML = `<tr><td colspan="7" class="py-10 text-center text-xs text-slate-400">لا توجد طلبات معلقة</td></tr>`;
+            return;
+          }
+          brandingEls.approvalsBody.innerHTML = rows.map((r) => {
+            const meta = approvalTypeLabel(r.request_type);
+            let detail = '';
+            try {
+              const p = JSON.parse(r.payload_json || '{}');
+              if (r.request_type === 'edit') {
+                const changes = [];
+                if (p.modality) changes.push(`جهاز: ${p.modality}`);
+                if (p.study_name) changes.push(`فحص: ${p.study_name}`);
+                if (p.price !== undefined) changes.push(`تكلفة: ${p.price}`);
+                if (p.paid_amount !== undefined) changes.push(`مدفوع: ${p.paid_amount}`);
+                if (p.payment_method) changes.push(`سداد: ${p.payment_method}`);
+                if (p.patient && typeof p.patient === 'object') {
+                  const pch = Object.entries(p.patient).filter(([k, v]) => v !== undefined).map(([k, v]) => `${k}: ${v}`).join('، ');
+                  changes.push(`مريض: ${pch}`);
+                }
+                detail = changes.join(' · ') || 'تعديل البيانات';
+              } else if (r.request_type === 'cancel') {
+                detail = `استرداد: ${p.refund_amount || 0} ج.م`;
+              } else if (r.request_type === 'reschedule') {
+                detail = `التاريخ الجديد: ${p.scheduled_date || '—'}`;
+              }
+            } catch (_) { detail = ''; }
+            return `
+              <tr class="align-top">
+                <td class="py-3 px-2">
+                  <div class="font-semibold text-[#0B1F3A] text-xs">${RIS.escapeHtml(r.patient_name || `فحص #${r.study_id}`)}</div>
+                  <div class="text-[11px] text-slate-500">${RIS.escapeHtml(r.study_study_name || '')} · ${RIS.escapeHtml(r.study_accession_number || '')}</div>
+                </td>
+                <td class="py-3 px-2"><span class="inline-flex px-2 py-0.5 text-[11px] font-bold rounded-lg ${meta.cls}">${meta.label}</span></td>
+                <td class="py-3 px-2 text-xs text-slate-700 max-w-[220px]">${RIS.escapeHtml(r.reason || '—')}</td>
+                <td class="py-3 px-2 text-xs text-slate-600">${RIS.escapeHtml(r.requested_by_name || '—')}</td>
+                <td class="py-3 px-2 text-[11px] text-slate-500 max-w-[200px]">${RIS.escapeHtml(detail)}</td>
+                <td class="py-3 px-2 text-[11px] text-slate-500 whitespace-nowrap">${RIS.escapeHtml(RIS.formatDateTime(r.created_at))}</td>
+                <td class="py-3 px-2 whitespace-nowrap">
+                  <button type="button" data-approve="${r.id}" class="btn-atelier-primary px-3 py-1.5 text-[11px] font-bold whitespace-nowrap">موافقة</button>
+                  <button type="button" data-reject="${r.id}" class="px-3 py-1.5 text-[11px] font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 rounded-lg whitespace-nowrap">رفض</button>
+                </td>
+              </tr>`;
+          }).join('');
+        } catch (err) {
+          RIS.showToast(err.message || 'تعذر تحميل طلبات الموافقة', 'error');
+        }
+      }
+
+      async function loadAuditLogs() {
+        try {
+          const data = await RIS.apiFetch('/api/admin/audit-logs');
+          const rows = (data && data.logs) ? data.logs : [];
+          if (!rows.length) {
+            brandingEls.auditBody.innerHTML = `<tr><td colspan="7" class="py-10 text-center text-xs text-slate-400">لا توجد سجلات</td></tr>`;
+            return;
+          }
+          const actionMeta = {
+            edit: { label: 'تعديل', cls: 'text-teal-800 bg-teal-50' },
+            cancel: { label: 'إلغاء', cls: 'text-rose-800 bg-rose-50' },
+            reschedule: { label: 'تأجيل', cls: 'text-amber-800 bg-amber-50' },
+            delete: { label: 'حذف', cls: 'text-slate-800 bg-slate-100' }
+          };
+          brandingEls.auditBody.innerHTML = rows.map((r) => {
+            const a = actionMeta[r.action_type] || { label: r.action_type, cls: 'text-slate-700 bg-slate-100' };
+            return `
+              <tr class="align-top">
+                <td class="py-3 px-2 text-[11px] text-slate-500 whitespace-nowrap">${RIS.escapeHtml(RIS.formatDateTime(r.created_at))}</td>
+                <td class="py-3 px-2 text-xs font-semibold text-[#0B1F3A]">فحص #${RIS.escapeHtml(r.study_id)}</td>
+                <td class="py-3 px-2"><span class="inline-flex px-2 py-0.5 text-[11px] font-bold rounded-lg ${a.cls}">${a.label}</span></td>
+                <td class="py-3 px-2 text-[11px] text-slate-600 max-w-[260px]">
+                  <span class="text-slate-400">قبل:</span> ${RIS.escapeHtml(fmtAuditValues(r.old_values))}<br>
+                  <span class="text-slate-400">بعد:</span> ${RIS.escapeHtml(fmtAuditValues(r.new_values))}
+                </td>
+                <td class="py-3 px-2 text-xs text-slate-700 max-w-[180px]">${RIS.escapeHtml(r.reason || '—')}</td>
+                <td class="py-3 px-2 text-[11px] text-slate-600">${RIS.escapeHtml(r.changed_by_name || '—')}</td>
+                <td class="py-3 px-2 text-[11px] text-slate-600">${RIS.escapeHtml(r.approved_by_name || '—')}</td>
+              </tr>`;
+          }).join('');
+        } catch (err) {
+          RIS.showToast(err.message || 'تعذر تحميل سجل المراقبة', 'error');
+        }
+      }
+
+      brandingEls.reloadApprovalsBtn?.addEventListener('click', () => { loadApprovals(); loadAuditLogs(); });
+      brandingEls.reloadAuditBtn?.addEventListener('click', () => { loadAuditLogs(); });
+
+      // ─── Daily Expenses management (admin) ─────────────────────────────────
+
+      async function loadAdminDailyExpenses() {
+        try {
+          const today = new Date().toISOString().slice(0, 10);
+          const data = await RIS.apiFetch(`/api/daily-expenses?date=${today}`);
+          const rows = (data && data.expenses) ? data.expenses : [];
+          const total = (data && data.total) || 0;
+          brandingEls.adminDailyExpenseTotal.textContent = `الإجمالي: ${RIS.formatCurrency(total)}`;
+          if (!rows.length) {
+            brandingEls.adminDailyExpenseBody.innerHTML = `<tr><td colspan="6" class="py-8 text-center text-xs text-slate-400">لا توجد مصروفات اليوم</td></tr>`;
+            return;
+          }
+          brandingEls.adminDailyExpenseBody.innerHTML = rows.map((e) => `
+            <tr class="align-top">
+              <td class="py-2.5 px-2 text-[11px] text-slate-500 whitespace-nowrap">${RIS.escapeHtml(e.expense_date)}</td>
+              <td class="py-2.5 px-2 text-xs font-semibold text-[#0B1F3A]">${RIS.escapeHtml(e.category)}</td>
+              <td class="py-2.5 px-2 text-xs text-slate-600 max-w-[240px]">${RIS.escapeHtml(e.description || '—')}</td>
+              <td class="py-2.5 px-2 text-[11px] text-slate-600">${RIS.escapeHtml(e.recorded_by || '—')}</td>
+              <td class="py-2.5 px-2 text-xs font-mono font-bold text-rose-700 tabular-nums">${RIS.formatCurrency(e.amount)}</td>
+              <td class="py-2.5 px-2 whitespace-nowrap">
+                <button type="button" data-delete-expense="${e.id}" class="px-2.5 py-1 text-[11px] font-bold text-red-600 bg-red-50 hover:bg-red-100 rounded-lg">حذف</button>
+              </td>
+            </tr>`).join('');
+        } catch (err) {
+          RIS.showToast(err.message || 'تعذر تحميل المصروفات اليومية', 'error');
+        }
+      }
+
+      brandingEls.reloadDailyExpensesBtn?.addEventListener('click', () => { loadAdminDailyExpenses(); });
+
+      brandingEls.adminDailyExpenseBody?.addEventListener('click', async (event) => {
+        const btn = event.target.closest('[data-delete-expense]');
+        if (!btn) return;
+        const id = btn.dataset.deleteExpense;
+        try {
+          const confirmed = await RIS.showConfirmModal({
+            title: 'حذف المصروف',
+            message: 'هل أنت متأكد من حذف هذا المصروف؟ سيتم تسجيل الحذف في سجل الرقابة.',
+            confirmLabel: 'حذف نهائي',
+            dangerous: true
+          });
+          if (!confirmed) return;
+          await RIS.apiFetch(`/api/daily-expenses/${id}`, { method: 'DELETE', body: { reason: 'حذف مصروف' } });
+          RIS.showToast('تم حذف المصروف بنجاح', 'success');
+          await Promise.all([loadAdminDailyExpenses(), loadDurableFinance()]);
+        } catch (err) {
+          RIS.showToast(err.message, 'error');
+        }
+      });
+
+      brandingEls.approvalsBody?.addEventListener('click', async (event) => {
+        const approveBtn = event.target.closest('[data-approve]');
+        const rejectBtn = event.target.closest('[data-reject]');
+        if (!approveBtn && !rejectBtn) return;
+        const id = approveBtn ? approveBtn.dataset.approve : rejectBtn.dataset.reject;
+        try {
+          if (approveBtn) {
+            const confirmed = await RIS.showConfirmModal({
+              title: 'تأكيد الموافقة',
+              message: 'سيتم تنفيذ الطلب فوراً وتسجيله في سجل المراقبة. هل تريد المتابعة؟',
+              confirmLabel: 'تأكيد الموافقة',
+              dangerous: false
+            });
+            if (!confirmed) return;
+            await RIS.apiFetch(`/api/admin/approvals/${id}/approve`, { method: 'POST' });
+            RIS.showToast('تمت الموافقة وتنفيذ الطلب بنجاح', 'success');
+          } else {
+            await RIS.apiFetch(`/api/admin/approvals/${id}/reject`, { method: 'POST' });
+            RIS.showToast('تم رفض الطلب', 'success');
+          }
+          await Promise.all([loadApprovals(), loadAuditLogs()]);
+        } catch (err) {
+          RIS.showToast(err.message, 'error');
+        }
+      });
+
+      async function bootAdminPage() {
+        const user = await RIS.initAuthGuard({ allowedRoles: ['admin'] });
+        if (!user) return;
+        userState.currentAdminId = user.id;
+
+        const realtime = RIS.subscribeRealtime({
+          onSettingsUpdated: (freshSettings) => {
+            if (!brandingState.logoFile && !brandingState.letterheadFile) {
+              populateBrandingForm(freshSettings);
+            }
+          },
+          onPresetsUpdated: () => {
+            loadExamPresets();
+          },
+          onApprovalNew: (data) => {
+            playApprovalAlert();
+            brandingEls.approvalsAlert.classList.remove('hidden');
+            brandingEls.approvalsAlert.innerHTML = `⏳ تلقى النظام طلب تعديل/إلغاء جديد${data && data.requested_by ? ` من ${RIS.escapeHtml(data.requested_by)}` : ''} — استعرضه في قسم الطلبات المعلقة.`;
+            loadApprovals();
+          },
+          onApprovalResolved: () => {
+            loadApprovals();
+            loadAuditLogs();
+          },
+          onStudyCreated: () => { refreshFinancial(); loadDurableFinance(); },
+          onStudyUpdated: () => { refreshFinancial(); loadDurableFinance(); },
+          onStudyDeleted: () => { refreshFinancial(); loadDurableFinance(); },
+          onExpenseCreated: () => {
+            loadAdminDailyExpenses();
+            loadDurableFinance();
+            refreshFinancial();
+          },
+          onExpenseDeleted: () => {
+            loadAdminDailyExpenses();
+            loadDurableFinance();
+            refreshFinancial();
+          }
+        });
+
+        if (realtime) realtime.addEventListener('finance:updated', () => {
+          byId('commissionScope').textContent = 'تغيرت بيانات مالية؛ اضغط تحديث المستحقات لجلب أحدث الأرصدة قبل الصرف.';
+          byId('shiftScope').textContent = 'تغيرت بيانات مالية؛ حدّث الورديات قبل التقفيل.';
+        });
+
+        switchAdminTab(brandingState.activeTab);
+        loadBrandingSettings(true);
+        loadExamPresets();
+        loadUsers();
+        loadExpenses();
+        loadDebts();
+        loadDurableFinance();
+        loadTemplates();
+        loadNetworkInfo();
+        loadApprovals();
+        loadAuditLogs();
+        loadAdminDailyExpenses();
+      }
+
+      bootAdminPage();
+    })();
+  </script>
+</body>
+</html>

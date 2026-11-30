@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>تسجيل الدخول — نظام إدارة مركز الأشعة</title>
+  <meta name="description" content="شاشة تسجيل الدخول الموحدة لنظام إدارة مركز الأشعة التشخيصي وصلاحيات المستخدمين">
+  <link rel="stylesheet" href="/fonts.css">
+  <link rel="stylesheet" href="/tailwind.css">
+  <link rel="stylesheet" href="/styles.css">
+  <!-- Installable PWA: dynamic manifest + icons generated from the center logo -->
+  <link rel="manifest" href="/manifest.json">
+  <meta name="theme-color" content="#0F766E">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <link rel="icon" type="image/png" sizes="32x32" href="/app-icon-32.png" data-pwa-icon="32">
+  <link rel="icon" type="image/png" sizes="192x192" href="/app-icon-192.png" data-pwa-icon="192">
+  <link rel="apple-touch-icon" sizes="180x180" href="/app-icon-180.png" data-pwa-icon="180">
+  <script>
+    (function () {
+      if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+        window.addEventListener('load', function () { navigator.serviceWorker.register('/sw.js').catch(function () {}); });
+      }
+      // Point icon links at the versioned (logo-updated) URLs from the dynamic manifest.
+      fetch('/manifest.json', { cache: 'no-store' }).then(function (r) { return r.ok ? r.json() : null; }).then(function (m) {
+        if (!m || !m.icons || !m.icons[0]) return;
+        var v = (m.icons[0].src.split('?')[1] || '');
+        if (!v) return;
+        document.querySelectorAll('link[data-pwa-icon]').forEach(function (l) { l.href = '/app-icon-' + l.getAttribute('data-pwa-icon') + '.png?' + v; });
+        if (m.short_name) document.querySelectorAll('meta[name="apple-mobile-web-app-title"]').forEach(function (x) { x.content = m.short_name; });
+      }).catch(function () {});
+    })();
+  </script>
+  <meta name="apple-mobile-web-app-title" content="RIS">
+</head>
+<body class="min-h-screen bg-[#f4f7fb] text-slate-900">
+
+  <main class="min-h-screen grid grid-cols-1 lg:grid-cols-12 items-stretch">
+
+    <!-- Identity & Clinical Brand Stage (5 cols) -->
+    <section aria-label="هوية المركز" class="lg:col-span-5 relative overflow-hidden bg-[#0B1F3A] text-white flex flex-col justify-between p-8 sm:p-10 lg:p-12">
+      <img
+        src="/radiology_suite_banner_1795942008584.jpg"
+        alt="مركز الأشعة التشخيصي"
+        referrerPolicy="no-referrer"
+        onerror="this.style.display='none'"
+        class="absolute inset-0 w-full h-full object-cover opacity-30"
+      >
+      <div class="absolute inset-0 bg-gradient-to-b from-[#071529]/85 via-[#0B1F3A]/90 to-[#061224]/95"></div>
+
+      <!-- Top Center Emblem & Official Name -->
+      <div class="relative z-10 space-y-6">
+        <div class="flex items-center gap-4">
+          <div id="loginLogoFrame" class="w-16 h-16 rounded-2xl bg-white/95 border border-white/25 p-2 flex items-center justify-center shadow-lg shrink-0">
+            <img
+              id="loginCenterLogo"
+              src="/app-icon-192.png"
+              alt="شعار المركز"
+              referrerPolicy="no-referrer"
+              class="w-full h-full object-contain"
+            >
+          </div>
+          <div class="min-w-0">
+            <h1 id="loginCenterNameAr" class="font-display text-2xl sm:text-3xl font-extrabold tracking-tight text-white leading-snug" style="text-wrap: balance;">
+              مركز الأشعة التشخيصي
+            </h1>
+            <div id="loginCenterNameEn" class="font-mono text-xs sm:text-sm font-semibold text-teal-300 tracking-wide mt-0.5" dir="ltr">
+            </div>
+          </div>
+        </div>
+
+        <p id="loginCenterTagline" class="text-sm text-slate-200/90 leading-relaxed max-w-md">
+        </p>
+      </div>
+
+      <!-- Middle Role Overview (Clean Hairline Divided List) -->
+      <div class="relative z-10 my-10 border-t border-b border-white/15 py-6 space-y-4">
+        <div class="text-xs font-semibold text-teal-300">بوابة الدخول الموحدة حسب الصلاحية</div>
+        <div class="space-y-3 text-sm text-slate-200/90">
+          <div class="flex items-baseline justify-between gap-4">
+            <span class="font-bold text-white">الريسبشن والاستقبال</span>
+            <span class="text-xs text-slate-300">تسجيل الحالات · الإيصالات · ملفات المرضى</span>
+          </div>
+          <div class="flex items-baseline justify-between gap-4 border-t border-white/10 pt-3">
+            <span class="font-bold text-white">بوابة الطبيب</span>
+            <span class="text-xs text-slate-300">محرر تقارير A4 · مراجعة الصور · المقارنة</span>
+          </div>
+          <div class="flex items-baseline justify-between gap-4 border-t border-white/10 pt-3">
+            <span class="font-bold text-white">الإدارة والحسابات</span>
+            <span class="text-xs text-slate-300">المالية · الهوية والفورمة · النسخ الاحتياطي · الموظفون</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Footer Center Contact Details (Loaded from /api/settings) -->
+      <div class="relative z-10 space-y-1.5 text-xs text-slate-300">
+        <div id="loginCenterAddress" class="leading-relaxed"></div>
+        <div id="loginCenterPhones" class="font-mono text-teal-200/95 tabular-nums" dir="ltr"></div>
+      </div>
+    </section>
+
+    <!-- Sign-In Form Workspace (7 cols) -->
+    <section aria-label="نموذج تسجيل الدخول" class="lg:col-span-7 flex items-center justify-center p-6 sm:p-10 lg:p-14">
+      <div class="w-full max-w-md space-y-7">
+        <div class="space-y-2">
+          <h2 class="font-display text-2xl sm:text-3xl font-extrabold text-[#0B1F3A] tracking-tight" style="text-wrap: balance;">
+            تسجيل الدخول إلى النظام
+          </h2>
+          <p class="text-sm text-slate-500 leading-relaxed">
+            أدخل بيانات حسابك الوظيفي ليتم توجيهك تلقائياً إلى الشاشة المخصصة لصلاحيتك.
+          </p>
+        </div>
+
+        <div class="bg-white border border-slate-200/90 rounded-2xl p-6 sm:p-8 shadow-sm">
+          <!-- Error Feedback Banner -->
+          <div
+            id="loginErrorBox"
+            role="alert"
+            class="hidden mb-5 rounded-xl bg-rose-50 border border-rose-200 px-4 py-3 text-xs sm:text-sm font-semibold text-rose-800 leading-relaxed"
+          ></div>
+
+          <form id="loginForm" class="space-y-5" novalidate>
+            <div class="space-y-1.5">
+              <label for="username" class="block text-xs font-bold text-[#0B1F3A]">
+                اسم المستخدم
+              </label>
+              <input
+                type="text"
+                id="username"
+                name="username"
+                dir="ltr"
+                autocomplete="username"
+                required
+                placeholder="admin / reception / doctor"
+                class="atelier-input w-full text-sm text-left font-mono"
+              >
+            </div>
+
+            <div class="space-y-1.5">
+              <div class="flex items-center justify-between">
+                <label for="password" class="block text-xs font-bold text-[#0B1F3A]">
+                  كلمة المرور
+                </label>
+                <button
+                  type="button"
+                  id="togglePasswordBtn"
+                  class="text-xs font-semibold text-teal-700 hover:text-teal-900 transition-colors"
+                >
+                  إظهار
+                </button>
+              </div>
+              <input
+                type="password"
+                id="password"
+                name="password"
+                dir="ltr"
+                autocomplete="current-password"
+                required
+                placeholder="••••••••"
+                class="atelier-input w-full text-sm text-left font-mono"
+              >
+            </div>
+
+            <button
+              type="submit"
+              id="loginSubmitBtn"
+              class="btn-atelier-primary w-full py-3 px-5 text-sm font-extrabold tracking-wide disabled:opacity-60 disabled:cursor-not-allowed"
+            >
+              تسجيل الدخول
+            </button>
+          </form>
+        </div>
+
+        <div class="text-xs text-slate-500 flex items-center justify-between gap-4 border-t border-slate-200/80 pt-4">
+          <span>اتصال آمن ومشفّر داخل النظام</span>
+          <span class="font-mono text-slate-400">RIS Access Control</span>
+        </div>
+
+        <!-- Developer Promo & Support Banner -->
+        <div class="mk-promo-wrap" role="complementary" aria-label="مصمم المنظومة والدعم الفني">
+          <div class="mk-promo">
+            <span class="mk-promo-icon" aria-hidden="true">&lt;/&gt;</span>
+            <span class="mk-promo-text">
+              <span class="mk-promo-eyebrow">مصمم المنظومة • <bdi>MK Media</bdi></span>
+              <strong class="mk-promo-title">خدمات رقمية متكاملة</strong>
+              <span class="mk-promo-sub">تصميم، برمجة أنظمة، وحلول ذكية...</span>
+            </span>
+            <a class="mk-promo-btn" href="https://wajha-mk2373982.pages.dev/" target="_blank" rel="noopener noreferrer" title="صفحة البورتفوليو والدعم الفني — MK Media">تصفح الآن <svg class="mk-promo-btn-arrow" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17L17 7M9 7h8v8"/></svg></a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="common.js"></script>
+  <script>
+    (function () {
+      'use strict';
+
+      const els = {
+        logoImg: document.getElementById('loginCenterLogo'),
+        logoFrame: document.getElementById('loginLogoFrame'),
+        nameAr: document.getElementById('loginCenterNameAr'),
+        nameEn: document.getElementById('loginCenterNameEn'),
+        tagline: document.getElementById('loginCenterTagline'),
+        address: document.getElementById('loginCenterAddress'),
+        phones: document.getElementById('loginCenterPhones'),
+        form: document.getElementById('loginForm'),
+        username: document.getElementById('username'),
+        password: document.getElementById('password'),
+        togglePasswordBtn: document.getElementById('togglePasswordBtn'),
+        submitBtn: document.getElementById('loginSubmitBtn'),
+        errorBox: document.getElementById('loginErrorBox')
+      };
+
+      function showError(msg) {
+        els.errorBox.textContent = msg;
+        els.errorBox.classList.remove('hidden');
+      }
+
+      function clearError() {
+        els.errorBox.textContent = '';
+        els.errorBox.classList.add('hidden');
+      }
+
+      function applyCenterBranding(settings) {
+        const s = RIS.getCenterSettings(settings);
+        els.nameAr.textContent = s.center_name_ar || 'مركز الأشعة التشخيصي';
+        els.nameEn.textContent = s.center_name_en || '';
+        els.tagline.textContent = s.tagline || '';
+        els.tagline.classList.toggle('hidden', !s.tagline);
+        els.address.textContent = s.address || '';
+        els.address.classList.toggle('hidden', !s.address);
+        els.phones.textContent = s.phones || '';
+        els.phones.classList.toggle('hidden', !s.phones);
+
+        document.title = `تسجيل الدخول — ${s.center_name_ar || 'مركز الأشعة'}`;
+
+        els.logoImg.onerror = () => {
+          els.logoImg.onerror = null;
+          els.logoImg.src = '/app-icon-192.png';
+        };
+        els.logoImg.src = s.logo_path || '/app-icon-192.png';
+        els.logoImg.alt = s.center_name_ar || 'شعار المركز';
+        els.logoImg.classList.remove('hidden');
+      }
+
+      function resolveSafeRedirect(user, defaultTarget) {
+        try {
+          const params = new URLSearchParams(window.location.search);
+          const next = params.get('next') || '';
+          // Only allow local root-relative HTML paths matching user's permitted role
+          if (next === '/admin.html' && user.role === 'admin') return '/admin.html';
+          if (next === '/doctor.html' && (user.role === 'doctor' || user.role === 'admin')) return '/doctor.html';
+          if ((next === '/' || next === '/index.html') && (user.role === 'reception' || user.role === 'admin')) return '/index.html';
+        } catch (_) {}
+        return defaultTarget || RIS.getHomeRouteForRole(user.role);
+      }
+
+      els.togglePasswordBtn.addEventListener('click', () => {
+        const isHidden = els.password.type === 'password';
+        els.password.type = isHidden ? 'text' : 'password';
+        els.togglePasswordBtn.textContent = isHidden ? 'إخفاء' : 'إظهار';
+        els.password.focus();
+      });
+
+      els.form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        clearError();
+
+        const username = els.username.value.trim();
+        const password = els.password.value;
+
+        if (!username || !password) {
+          showError('يرجى إدخال اسم المستخدم وكلمة المرور.');
+          if (!username) els.username.focus();
+          else els.password.focus();
+          return;
+        }
+
+        const originalLabel = els.submitBtn.textContent;
+        els.submitBtn.disabled = true;
+        els.submitBtn.textContent = 'جاري التحقق من البيانات...';
+
+        try {
+          const res = await RIS.apiFetch('/api/login', {
+            method: 'POST',
+            skipAuthRedirect: true,
+            body: { username, password }
+          });
+
+          const target = resolveSafeRedirect(res.user, res.redirect_to);
+          window.location.replace(target);
+        } catch (err) {
+          showError(err.message || 'تعذر تسجيل الدخول. تأكد من اسم المستخدم وكلمة المرور.');
+          els.submitBtn.disabled = false;
+          els.submitBtn.textContent = originalLabel;
+          els.password.select();
+        }
+      });
+
+      // Load public center branding immediately from /api/settings
+      applyCenterBranding(RIS.getCenterSettings());
+      RIS.loadCenterSettings(true).then(applyCenterBranding).catch(() => {});
+
+      // If user already has an active session, redirect straight to their role dashboard
+      RIS.getCurrentUser(true).then((user) => {
+        if (user) {
+          window.location.replace(resolveSafeRedirect(user, RIS.getHomeRouteForRole(user.role)));
+        } else {
+          els.username.focus();
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
