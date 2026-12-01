@@ -771,6 +771,10 @@ for (const [url, specifier] of [
   const assetPath = require.resolve(specifier);
   app.get(url, (_req, res) => res.sendFile(assetPath, { maxAge: '1h' }));
 }
+// fflate's UMD bundle is not in the package "exports" map, so resolve it by path
+// (served locally for the offline Word (.docx) importer in print-engine.js).
+const fflateUmdPath = path.join(path.dirname(require.resolve('fflate/package.json')), 'umd', 'index.js');
+app.get('/vendor/fflate.js', (_req, res) => res.sendFile(fflateUmdPath, { maxAge: '1h' }));
 const pdfjsRoot = path.dirname(require.resolve('pdfjs-dist/package.json'));
 for (const directory of ['cmaps', 'standard_fonts']) {
   app.use(`/vendor/pdfjs/${directory}`, express.static(path.join(pdfjsRoot, directory), { index: false, maxAge: '1h' }));

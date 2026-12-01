@@ -467,14 +467,47 @@
     if (!/\.docx$/i.test(file.name) && file.type !== 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
       throw new Error('الرجاء اختيار ملف Word بصيغة .docx');
     }
-    if (typeof DecompressionStream === 'undefined') {
-      throw new Error('المتصفح لا يدعم فك ضغط ملفات Word؛ استخدم متصفحاً حديثاً.');
-    }
     var buf = await file.arrayBuffer();
-    var entries = await readZipEntries(buf);
-    var docEntry = entries.filter(function (e) { return /word\/document\.xml$/i.test(e.name); })[0];
-    if (!docEntry) throw new Error('لم يُعثر على محتوى المستند داخل ملف Word.');
-    var xml = new TextDecoder('utf-8').decode(docEntry.method === 0 ? docEntry.compressed : await inflateRaw(docEntry.compressed));
+    var u8 = new Uint8Array(buf);
+    // A genuine .docx always starts with the ZIP magic "PK\x03\x04" (or an empty-zip
+    // marker). Anything else — e.g. the old binary .doc format (D0 CF 11 E0) saved
+    // with a .docx extension — gets a clear, actionable message instead of a cryptic one.
+    var isZip = u8.length > 4 && u8[0] === 0x50 && u8[1] === 0x4b &&
+      ((u8[2] === 3 && u8[3] === 4) || (u8[2] === 5 && u8[3] === 6) || (u8[2] === 7 && u8[3] === 8));
+    if (!isZip) {
+      throw new Error('الملف ليس بصيغة Word الحديثة (.docx) — افتحه في Word ثم «حفظ باسم» واختر النوع «مستند Word (*.docx)» وأعد المحاولة.');
+    }
+    var xml = null;
+    // Primary reader: fflate (served locally from /vendor/fflate.js) — a pure-JS zip
+    // reader that works on every browser (no DecompressionStream needed) and handles
+    // real Word files: deflate-compressed entries, data descriptors, extra fields.
+    try {
+      if (typeof window !== 'undefined' && window.fflate && typeof window.fflate.unzipSync === 'function') {
+        var files = window.fflate.unzipSync(u8);
+        for (var key in files) {
+          if (Object.prototype.hasOwnProperty.call(files, key) && /word\/document\.xml$/i.test(key)) {
+            xml = new TextDecoder('utf-8').decode(files[key]);
+            break;
+          }
+        }
+      }
+    } catch (fflateError) {
+      console.warn('fflate unzip failed, falling back to DecompressionStream:', fflateError && fflateError.message);
+    }
+    // Fallback reader: built-in central-directory parser + DecompressionStream
+    // (kept for resilience if the fflate script failed to load).
+    if (xml === null) {
+      if (typeof DecompressionStream === 'undefined') {
+        throw new Error('تعذر فك ضغط ملف Word — أعد تحميل الصفحة (لضمان تحميل مكتبة الضغط) ثم أعد المحاولة.');
+      }
+      var entries = await readZipEntries(buf);
+      var docEntry = entries.filter(function (e) { return /word\/document\.xml$/i.test(e.name); })[0];
+      if (!docEntry) throw new Error('لم يُعثر على محتوى المستند داخل ملف Word.');
+      xml = new TextDecoder('utf-8').decode(docEntry.method === 0 ? docEntry.compressed : await inflateRaw(docEntry.compressed));
+    }
+    if (!xml) {
+      throw new Error('لم يُعثر على محتوى المستند داخل ملف Word — تأكد من حفظ الملف من Word بصيغة «مستند Word (*.docx)».');
+    }
     var html = parseDocxDocumentXml(xml);
     if (!html.trim()) throw new Error('ملف Word لا يحتوي على نص قابل للاستيراد.');
     return html;

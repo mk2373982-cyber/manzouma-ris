@@ -80,7 +80,7 @@ test('API, permissions, audit, approvals, expenses and realtime', { timeout: 600
     const study = (await call('/api/studies', {cookie:rec, method:'POST', expected:201, body:{full_name:'مريض اختبار',modality:'CT',study_name:'CT',price:100,paid_amount:50}})).data;
     assert.ok(study.id);
     for (const asset of ['/tailwind.css', '/fonts.css', '/vendor/fonts/cairo/index.css',
-      '/vendor/html2canvas.js', '/vendor/jspdf.js', '/vendor/pdfjs/pdf.worker.min.mjs']) {
+      '/vendor/html2canvas.js', '/vendor/jspdf.js', '/vendor/pdf-lib.js', '/vendor/fflate.js', '/vendor/pdfjs/pdf.worker.min.mjs']) {
       const assetResponse = await fetch(base + asset);
       assert.equal(assetResponse.status, 200, asset);
       await assetResponse.body.cancel();
