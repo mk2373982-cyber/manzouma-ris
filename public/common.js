@@ -2058,22 +2058,6 @@
     }
   }
 
-  function openExternalUrlSafe(url) {
-    try {
-      const anchor = document.createElement('a');
-      anchor.href = url;
-      anchor.target = '_blank';
-      anchor.rel = 'noopener noreferrer';
-      anchor.style.display = 'none';
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
-
   // ─── Smart WhatsApp PDF Delivery (Mobile Share / Desktop Download+Open) ───
   // Unified entry point used by reception, doctor and patient-archive screens:
   //   • Mobile/tablet → navigator.share({ files: [pdfFile], ... }) in one step.

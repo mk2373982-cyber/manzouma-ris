@@ -3311,7 +3311,7 @@ app.put('/api/studies/:id/edit-details', requireAuth, authorizeStudyEdit('protec
     if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
     const reason = cleanText(req.body.reason, 500) || 'تعديل مباشر';
 
-    const updated = await db.withTransaction(async (tx) => {
+    await db.withTransaction(async (tx) => {
       const existing = await tx.get(`SELECT * FROM studies WHERE id = ?`, [id]);
       if (!existing) { const e = new Error('الفحص غير موجود.'); e.status = 404; throw e; }
       const is_admin = req.user && req.user.role === 'admin';
@@ -3425,7 +3425,7 @@ app.post('/api/studies/:id/cancel', requireAuth, requireStudyWorkflowRole('cance
     const refund_amount = financeMoney(req.body.refund_amount, 'مبلغ الاسترداد');
     const is_admin = req.user && req.user.role === 'admin';
 
-    const updated = await db.withTransaction(async (tx) => {
+    await db.withTransaction(async (tx) => {
       const existing = await tx.get(`SELECT * FROM studies WHERE id = ?`, [id]);
       if (!existing) { const e = new Error('الفحص غير موجود.'); e.status = 404; throw e; }
       const denied = checkStudyTransition(existing, req.user, 'cancel', 'cancelled');
@@ -3474,7 +3474,7 @@ app.post('/api/studies/:id/reschedule', requireAuth, requireStudyWorkflowRole('r
     const reason = cleanText(req.body.reason, 500) || 'تأجيل إلى يوم آخر';
     const is_admin = req.user && req.user.role === 'admin';
 
-    const updated = await db.withTransaction(async (tx) => {
+    await db.withTransaction(async (tx) => {
       const existing = await tx.get(`SELECT * FROM studies WHERE id = ?`, [id]);
       if (!existing) { const e = new Error('الفحص غير موجود.'); e.status = 404; throw e; }
       const denied = checkStudyTransition(existing, req.user, 'reschedule', 'rescheduled');
