@@ -10,6 +10,8 @@ const QRCode = require('qrcode');
 const sqlite3 = require('sqlite3').verbose();
 const db = require('./database');
 const registerWhatsAppOutbox = require('./whatsapp-outbox');
+const fullBackup = require('./full-backup');
+const fullRestore = require('./full-restore');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -17,7 +19,7 @@ const PORT = parseInt(process.env.PORT, 10) || 3000;
 
 const UPLOADS_DIR = path.resolve(process.env.RIS_UPLOADS_DIR || path.join(__dirname, 'uploads'));
 const PUBLIC_DIR = path.resolve(__dirname, 'public');
-const BRANDING_DIR = path.resolve(PUBLIC_DIR, 'uploads', 'branding');
+const BRANDING_DIR = path.resolve(process.env.RIS_BRANDING_DIR || path.join(PUBLIC_DIR, 'uploads', 'branding'));
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 fs.mkdirSync(BRANDING_DIR, { recursive: true });
 
@@ -470,13 +472,52 @@ function verifySameOriginMutation(req, res, next) {
   return next();
 }
 
-let restoreInProgress = false;
-app.use('/api', (_req, res, next) => {
-  if (restoreInProgress) {
-    return res.status(503).json({ error: 'قاعدة البيانات قيد الاستعادة؛ أعد المحاولة بعد اكتمالها.' });
+// Maintenance barrier: freeze new operations and drain all requests which could
+// touch DB or managed files. A disconnected operation that never completes is
+// deliberately not assumed safe; maintenance times out rather than guessing.
+let maintenanceInProgress = false;
+const activeRequests = new Set();
+const drainListeners = new Set();
+function releaseRequest(req) {
+  if (!req.maintenanceToken) return;
+  activeRequests.delete(req.maintenanceToken);
+  req.maintenanceToken = null;
+  for (const listener of drainListeners) listener();
+}
+app.use((req, res, next) => {
+  if (maintenanceInProgress) return res.status(503).json({ error: 'النظام قيد النسخ أو الاستعادة؛ أعد المحاولة بعد اكتمال العملية.' });
+  const p = req.path;
+  const dynamic = p.startsWith('/api/') || p === '/' || ['/index.html', '/doctor.html', '/admin.html', '/login.html',
+    '/manifest.json', '/manifest.webmanifest', '/favicon.ico'].includes(p) || p.startsWith('/verify/') || p.startsWith('/app-icon-');
+  if (dynamic) {
+    req.maintenanceToken = {};
+    activeRequests.add(req.maintenanceToken);
+    res.once('finish', () => releaseRequest(req));
+    // If a client disconnects, the handler may still be writing. Release only
+    // when it eventually ends its response, not merely on socket close.
+    const end = res.end;
+    res.end = function (...args) {
+      const result = end.apply(this, args);
+      if (this.destroyed) releaseRequest(req);
+      return result;
+    };
   }
   next();
 });
+async function beginMaintenance(req) {
+  if (maintenanceInProgress) throw Object.assign(new Error('عملية نسخ أو استعادة أخرى جارية.'), { status: 503 });
+  maintenanceInProgress = true;
+  releaseRequest(req);
+  try {
+    await new Promise((resolve, reject) => {
+      if (!activeRequests.size) return resolve();
+      const onDrain = () => { if (!activeRequests.size) { clearTimeout(timer); drainListeners.delete(onDrain); resolve(); } };
+      const timer = setTimeout(() => { drainListeners.delete(onDrain); reject(Object.assign(new Error('تعذر انتظار الطلبات الجارية؛ أعد المحاولة أو أعد تشغيل الخادم إذا انقطع أحد الطلبات.'), { status: 503 })); }, 15000);
+      drainListeners.add(onDrain);
+    });
+  } catch (err) { maintenanceInProgress = false; throw err; }
+}
+function endMaintenance() { maintenanceInProgress = false; }
 app.use(express.json({ limit: '5mb' }));
 app.use('/api', verifySameOriginMutation);
 
@@ -523,8 +564,10 @@ function resolvePublicAssetFile(assetUrl) {
   } catch (_) {
     return null;
   }
-  const fullPath = path.resolve(PUBLIC_DIR, `.${clean}`);
-  if (!fullPath.startsWith(PUBLIC_DIR + path.sep)) return null;
+  const managed = clean.startsWith('/uploads/branding/');
+  const root = managed ? BRANDING_DIR : PUBLIC_DIR;
+  const fullPath = managed ? path.resolve(root, clean.slice('/uploads/branding/'.length)) : path.resolve(root, `.${clean}`);
+  if (!fullPath.startsWith(root + path.sep)) return null;
   try {
     return fs.statSync(fullPath).isFile() ? fullPath : null;
   } catch (_) {
@@ -842,6 +885,9 @@ for (const [name, css] of [
   app.use(`/vendor/fonts/${name}`, express.static(root, { index: false, maxAge: '1h' }));
 }
 
+const serveBranding = [express.static(BRANDING_DIR, { index: false }), (_req, res) => res.sendStatus(404)];
+app.use('/uploads/branding', serveBranding);
+app.use('/assets/uploads/branding', serveBranding);
 app.use(express.static(PUBLIC_DIR, { index: false }));
 app.use('/assets', express.static(PUBLIC_DIR, { index: false }));
 
@@ -1705,6 +1751,7 @@ app.get('/api/events', requireAuth, (req, res) => {
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders();
+  releaseRequest(req); // Long-lived event streams do not touch the DB after setup.
 
   sseClients.add(res);
   res.write(`event: connected\ndata: ${JSON.stringify({ status: 'ok', clients: sseClients.size })}\n\n`);
@@ -5113,74 +5160,140 @@ app.get('/api/backup', requireRoles('admin'), async (req, res) => {
   }
 });
 
-// Full System Backup Archive (SQLite Database + Study Images Folder + Custom Branding)
-app.get('/api/backup/full', requireRoles('admin'), async (req, res) => {
-  let snapshot;
-  const cleanupSnapshot = () => {
-    snapshot?.cleanup();
-  };
-
+// Hold SQLite's writer reservation while staging: other SQLite writers cannot
+// interleave with the snapshot. All managed filesystem writers must run through
+// this server and its maintenance barrier (see deployment documentation).
+async function withExternalWriterLock(work) {
+  const connection = await new Promise((resolve, reject) => {
+    const c = new sqlite3.Database(db.DB_PATH, err => err ? reject(err) : resolve(c));
+  });
+  connection.configure('busyTimeout', 5000);
+  const run = sql => new Promise((resolve, reject) => connection.run(sql, err => err ? reject(err) : resolve()));
+  let begun = false;
   try {
-    snapshot = await createBackupSnapshot();
+    await run('BEGIN IMMEDIATE'); begun = true;
+    return await work();
+  } finally {
+    if (begun) await run('ROLLBACK').catch(() => {});
+    await new Promise(resolve => connection.close(resolve));
+  }
+}
+async function stageFullBackup() {
+  fullRestore.validateTargets([db.DB_PATH, UPLOADS_DIR, BRANDING_DIR]);
+  return withExternalWriterLock(() => fullBackup.makeStage({ db, uploadsDir: UPLOADS_DIR, brandingDir: BRANDING_DIR }));
+}
 
-    const settings = await db.getCenterSettings().catch(() => db.DEFAULT_CENTER_SETTINGS);
-    if (res.destroyed) return cleanupSnapshot();
-    const filename = `ris-full-backup-${getTodayDateString()}.zip`;
-
+app.get('/api/backup/full', requireRoles('admin'), async (req, res) => {
+  let stage, locked = false;
+  try {
+    await beginMaintenance(req); locked = true;
+    stage = await stageFullBackup();
+    endMaintenance(); locked = false;
+    if (res.destroyed) return;
     res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Content-Disposition', `attachment; filename="ris-full-backup-${getTodayDateString()}.zip"`);
     res.setHeader('Cache-Control', 'no-store');
-
-    const archive = typeof archiver === 'function'
-      ? archiver('zip', { zlib: { level: 6 } })
-      : new archiver.ZipArchive({ zlib: { level: 6 } });
-
-    res.on('close', () => {
-      if (!res.writableFinished) archive.abort();
-      cleanupSnapshot();
-    });
-    archive.on('end', cleanupSnapshot);
-    archive.on('error', (archErr) => {
-      console.error('Full backup archiver error:', archErr);
-      cleanupSnapshot();
-      if (!res.headersSent) {
-        res.status(500).json({ error: 'تعذر ضغط ملفات النسخة الاحتياطية الشاملة.' });
-      } else {
-        res.end();
-      }
-    });
-
-    archive.pipe(res);
-
-    // 1. Database snapshot
-    archive.file(snapshot.filePath, { name: 'radiology.db' });
-
-    // 2. All patient study folders & WebP images
-    if (fs.existsSync(UPLOADS_DIR)) {
-      archive.directory(UPLOADS_DIR, 'uploads');
-    }
-
-    // 3. Custom uploaded center logos & A4 letterheads
-    if (fs.existsSync(BRANDING_DIR)) {
-      archive.directory(BRANDING_DIR, 'public/uploads/branding');
-    }
-
-    // 4. Backup manifest metadata
-    const manifest = {
-      center_name_ar: settings.center_name_ar,
-      center_name_en: settings.center_name_en,
-      created_at: new Date().toISOString(),
-      includes: ['radiology.db', 'uploads/', 'public/uploads/branding/']
-    };
-    archive.append(JSON.stringify(manifest, null, 2), { name: 'backup-manifest.json' });
-
-    await archive.finalize();
+    await fullBackup.writeArchive(stage, res);
   } catch (err) {
-    console.error('GET /api/backup/full error:', err);
-    cleanupSnapshot();
-    if (!res.headersSent) {
-      res.status(500).json({ error: 'حدث خطأ أثناء تجهيز النسخة الاحتياطية الشاملة.' });
+    console.error('Full backup error:', err);
+    if (!res.headersSent && !res.destroyed) res.status(err.status || 500).json({ error: err.status ? err.message : 'تعذر إنشاء النسخة الاحتياطية الشاملة.' });
+    else if (!res.destroyed) res.destroy();
+  } finally {
+    if (locked) endMaintenance();
+    if (stage) await stage.cleanup().catch(err => console.warn('Backup cleanup failed:', err.message));
+  }
+});
+
+const fullRestoreUpload = multer({
+  storage: multer.diskStorage({
+    destination: (req, _file, cb) => {
+      try { req.restoreUploadDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-upload-')); cb(null, req.restoreUploadDir); }
+      catch (err) { cb(err); }
+    },
+    filename: (_req, _file, cb) => cb(null, 'archive.zip')
+  }),
+  limits: { fileSize: 24 * 1024 ** 3, files: 1, fields: 0 }
+}).single('backup');
+
+async function readSchemaVersion(file) {
+  const connection = await new Promise((resolve, reject) => {
+    const c = new sqlite3.Database(file, sqlite3.OPEN_READONLY, err => err ? reject(err) : resolve(c));
+  });
+  try { return await new Promise((resolve, reject) => connection.get('PRAGMA user_version', (err, row) => err ? reject(err) : resolve(row.user_version))); }
+  finally { await new Promise(resolve => connection.close(resolve)); }
+}
+
+app.post('/api/restore/full', requireRoles('admin'), (req, res, next) => {
+  fullRestoreUpload(req, res, err => {
+    if (err || !req.file) {
+      if (req.restoreUploadDir) fs.rmSync(req.restoreUploadDir, { recursive: true, force: true });
+      return res.status(400).json({ error: 'تعذر رفع النسخة الشاملة (ZIP حتى 24 جيجابايت).' });
     }
+    next();
+  });
+}, async (req, res) => {
+  let extracted, plan, safetyStage, locked = false, journalStarted = false, committed = false, failedRecovery = false;
+  const targets = [db.DB_PATH, UPLOADS_DIR, BRANDING_DIR];
+  const safetyPath = `${db.DB_PATH}.pre-restore-full.zip`;
+  const safetyTemp = `${safetyPath}.${crypto.randomBytes(8).toString('hex')}.tmp`;
+  try {
+    extracted = await fullBackup.extractAndValidate(req.file.path);
+    const inputDb = path.join(extracted.dir, 'radiology.db');
+    const header = Buffer.alloc(100);
+    const fd = fs.openSync(inputDb, 'r');
+    try { fs.readSync(fd, header, 0, 100, 0); } finally { fs.closeSync(fd); }
+    if (validateSqliteBuffer(header)) throw new Error('Invalid SQLite header');
+    await verifySqliteFileIntegrity(inputDb);
+    if (await readSchemaVersion(inputDb) !== extracted.manifest.schema_version) throw new Error('Database schema version mismatch');
+    plan = await fullRestore.prepare(extracted.dir, targets);
+    await beginMaintenance(req); locked = true;
+    if (fs.existsSync(plan.journal)) throw new Error('Unresolved restore journal; restart the server first');
+    safetyStage = await stageFullBackup();
+    await fullBackup.writeArchive(safetyStage, fs.createWriteStream(safetyTemp, { flags: 'wx', mode: 0o600 }));
+    const safetyFd = fs.openSync(safetyTemp, 'r');
+    try { fs.fsyncSync(safetyFd); } finally { fs.closeSync(safetyFd); }
+    fs.renameSync(safetyTemp, safetyPath);
+    // Persist the safety archive name before touching the active system.
+    fullRestore.syncDir(path.dirname(safetyPath));
+    await db.closeConnection();
+    if (fs.existsSync(`${db.DB_PATH}-wal`) || fs.existsSync(`${db.DB_PATH}-shm`)) {
+      throw Object.assign(new Error('قاعدة البيانات ما زالت مفتوحة في عملية أخرى؛ أغلقها ثم أعد المحاولة.'), { status: 409 });
+    }
+    journalStarted = true;
+    fullRestore.begin(plan);
+    await db.initDatabase();
+    // A restored session table must not revive sessions revoked since the backup.
+    await db.run('DELETE FROM user_sessions');
+    fullRestore.commit(plan); committed = true;
+    reportVerifySecretPromise = null;
+    appIconCache.clear();
+    try { fullRestore.finish(plan); } catch (cleanupError) { console.warn('Restore cleanup deferred until restart:', cleanupError.message); }
+    endMaintenance(); locked = false;
+    res.json({ message: 'تمت الاستعادة الشاملة. يرجى تسجيل الدخول مجدداً.', safety_backup: path.basename(safetyPath) });
+    broadcastEvent('system:restored');
+    for (const client of sseClients) client.end();
+  } catch (err) {
+    console.error('Full restore error:', err);
+    try {
+      if (journalStarted && !committed) {
+        if (db.getDb()) await db.closeConnection();
+        fullRestore.rollback(plan);
+      }
+      if (!db.getDb()) await db.initDatabase();
+    } catch (recoverErr) {
+      failedRecovery = true;
+      console.error('Full restore recovery failed:', recoverErr);
+    }
+    if (locked && !failedRecovery) { endMaintenance(); locked = false; }
+    if (failedRecovery) res.status(500).json({ error: 'تعذرت استعادة الحالة السابقة؛ أوقف الخادم وراجع نسخة الأمان التلقائية.' });
+    else res.status(err.status || 400).json({ error: err.status ? err.message : 'النسخة الشاملة غير صالحة أو تعذرت استعادتها؛ لم يتم اعتماد التغييرات.' });
+  } finally {
+    if (plan && !journalStarted) fullRestore.cleanupStaging(plan);
+    removeTemporaryFile(safetyTemp);
+    if (safetyStage) await safetyStage.cleanup().catch(() => {});
+    if (extracted) await extracted.cleanup().catch(() => {});
+    if (req.restoreUploadDir) fs.rmSync(req.restoreUploadDir, { recursive: true, force: true });
+    if (locked && !failedRecovery) endMaintenance();
   }
 });
 
@@ -5205,10 +5318,7 @@ app.post(
     if (validationError) {
       return res.status(400).json({ error: validationError });
     }
-    if (restoreInProgress) {
-      return res.status(503).json({ error: 'قاعدة البيانات قيد الاستعادة؛ أعد المحاولة بعد اكتمالها.' });
-    }
-    restoreInProgress = true;
+    let locked = false;
 
     const tempPath = path.join(path.dirname(db.DB_PATH), `.restore-${crypto.randomUUID()}.db`);
     const safetyBackupPath = `${db.DB_PATH}.pre-restore.bak`;
@@ -5218,6 +5328,7 @@ app.post(
     try {
       fs.writeFileSync(tempPath, fileBuffer, { flag: 'wx' });
       await verifySqliteFileIntegrity(tempPath);
+      await beginMaintenance(req); locked = true;
 
       await db.closeConnection();
 
@@ -5257,7 +5368,7 @@ app.post(
       for (const file of [tempPath, `${tempPath}-wal`, `${tempPath}-shm`, stagedBackupPath]) {
         removeTemporaryFile(file);
       }
-      restoreInProgress = false;
+      if (locked) endMaintenance();
     }
   }
 );
@@ -5277,6 +5388,7 @@ app.use((err, req, res, _next) => {
 
 async function startServer() {
   try {
+    fullRestore.recover([db.DB_PATH, UPLOADS_DIR, BRANDING_DIR]);
     await db.initDatabase();
     app.listen(PORT, '0.0.0.0', () => {
       const ips = getLocalNetworkIPs();
