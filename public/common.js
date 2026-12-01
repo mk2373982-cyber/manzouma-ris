@@ -1033,6 +1033,8 @@
       });
     };
 
+    // A restore can reuse study IDs; discard every open screen's stale state.
+    source.addEventListener('system:restored', () => window.location.reload());
     bind('connected', handlers.onConnected);
     bind('study:created', handlers.onStudyCreated);
     bind('study:updated', handlers.onStudyUpdated);

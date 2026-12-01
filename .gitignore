@@ -12,3 +12,10 @@ node_modules/
 *.sqlite3-*
 *.pre-restore.bak
 .restore-*.db*
+
+# Full-restore staging, journal and automatic safety snapshots contain patient data.
+*.pre-restore-full.zip
+*.pre-restore-full.zip.*.tmp
+.ris-full-restore-journal.json*
+.ris-restore-*
+.ris-previous-*
