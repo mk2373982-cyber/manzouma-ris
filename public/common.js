@@ -145,8 +145,22 @@
     window.addEventListener('pageshow', () => { isPageUnloading = false; });
   }
 
+  // Keep the synchronizer token in memory; it is bound to the HttpOnly session.
+  let csrfToken = '';
+  let csrfLoading = null;
+  async function ensureCsrfToken() {
+    if (csrfToken) return csrfToken;
+    if (!csrfLoading) {
+      csrfLoading = fetch('/api/me', { credentials: 'same-origin', cache: 'no-store' })
+        .then(response => response.ok ? response.json() : null)
+        .then(data => { csrfToken = data?.csrf_token || ''; return csrfToken; })
+        .finally(() => { csrfLoading = null; });
+    }
+    return csrfLoading;
+  }
+
   async function apiFetch(url, options = {}) {
-    const { skipAuthRedirect = false, ...restOptions } = options || {};
+    const { skipAuthRedirect = false, csrfRetried = false, ...restOptions } = options || {};
     const config = {
       credentials: 'same-origin',
       ...restOptions,
@@ -156,6 +170,12 @@
       }
     };
     const method = (config.method || 'GET').toUpperCase();
+    const sameOrigin = new URL(url, window.location.href).origin === window.location.origin;
+    if (sameOrigin && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+      const token = await ensureCsrfToken();
+      if (token) config.headers['X-CSRF-Token'] = token;
+      config.redirect = 'error'; // Never forward a session-bound token across redirects.
+    }
     if (config.body && !(config.body instanceof FormData) && !(config.body instanceof Blob) && typeof config.body === 'object') {
       config.headers = {
         'Content-Type': 'application/json',
@@ -188,6 +208,16 @@
     const isJson = contentType.includes('application/json');
     const data = isJson ? await response.json().catch(() => ({})) : await response.text();
 
+    if (sameOrigin && isJson && data && data.csrf_token) csrfToken = data.csrf_token;
+    if (sameOrigin && response.status === 403 && data?.code === 'CSRF_TOKEN' && !csrfRetried) {
+      const previous = csrfToken;
+      csrfToken = '';
+      const refreshed = await ensureCsrfToken();
+      // The guard rejected the request before any route handler ran. A new
+      // session in another tab can safely be retried once with its new token.
+      if (refreshed && refreshed !== previous) return apiFetch(url, { ...options, csrfRetried: true });
+    }
+    if (response.status === 401) csrfToken = '';
     if (!response.ok) {
       if (
         response.status === 401 &&
@@ -1191,18 +1221,7 @@
       .replace(/[^a-zA-Z0-9_.-]/g, '_')
       .slice(0, 120) || 'case_archive.pdf';
     const url = `/api/studies/${encodeURIComponent(studyId)}/save-compiled?filename=${encodeURIComponent(safeName)}`;
-    return fetch(url, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/pdf', 'X-Requested-With': 'XMLHttpRequest' },
-      body: blob
-    }).then(async (resp) => {
-      const text = await resp.text();
-      let data = {};
-      try { data = JSON.parse(text || '{}'); } catch (_) {}
-      if (!resp.ok) throw new Error(data.error || 'تعذر حفظ الملف في مجلد المريض.');
-      return data;
-    });
+    return apiFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/pdf' }, body: blob });
   }
 
   function saveApprovedCasePdf(study, blob) {
@@ -1388,7 +1407,8 @@
 
   // ─── Multi-Image Upload with Real Progress Bar (XHR) ───────────────────────
 
-  function uploadStudyImagesWithProgress(studyId, fileList, onProgress) {
+  async function uploadStudyImagesWithProgress(studyId, fileList, onProgress) {
+    const token = await ensureCsrfToken();
     return new Promise((resolve, reject) => {
       const files = Array.from(fileList || []).filter((f) => f && f.size > 0);
       if (!files.length) {
@@ -1403,6 +1423,7 @@
       const xhr = new XMLHttpRequest();
       xhr.open('POST', `/api/studies/${encodeURIComponent(studyId)}/images`, true);
       xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+      if (token) xhr.setRequestHeader('X-CSRF-Token', token);
 
       xhr.upload.onprogress = (ev) => {
         if (ev.lengthComputable && typeof onProgress === 'function') {
@@ -3167,6 +3188,7 @@
       await apiFetch('/api/logout', { method: 'POST', skipAuthRedirect: true });
     } catch (_) {}
     cachedAuthUser = null;
+    csrfToken = '';
     try {
       sessionStorage.removeItem('ris_auth_user_v1');
     } catch (_) {}

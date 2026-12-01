@@ -1,3 +1,4 @@
+const fetch = require('./fetch');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -15,11 +16,12 @@ async function reservePort() {
   return port;
 }
 
-async function startTestServer(t) {
+async function startTestServer(t, overrides = {}) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-test-'));
   const port = await reservePort();
   const env = { ...process.env, PORT: String(port), RIS_DB_PATH: path.join(temp, 'db.sqlite'),
-    RIS_UPLOADS_DIR: path.join(temp, 'uploads'), RIS_BRANDING_DIR: path.join(temp, 'branding'), DEFAULT_ADMIN_PASSWORD: 'testadmin' };
+    RIS_UPLOADS_DIR: path.join(temp, 'uploads'), RIS_BRANDING_DIR: path.join(temp, 'branding'), DEFAULT_ADMIN_PASSWORD: 'testadmin',
+    RIS_TRUST_PROXY: 'false', RIS_PUBLIC_ORIGIN: '', ...overrides };
   const child = spawn(process.execPath, ['server.js'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const closed = new Promise(resolve => child.once('close', resolve));
   let output = '', raw;
