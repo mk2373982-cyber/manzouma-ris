@@ -5,7 +5,8 @@
 
   const ALLOWED_TAGS = new Set([
     'B', 'STRONG', 'I', 'EM', 'U', 'S', 'STRIKE', 'DEL', 'SUB', 'SUP',
-    'H1', 'H2', 'H3', 'H4', 'P', 'BR', 'UL', 'OL', 'LI', 'DIV', 'SPAN', 'FONT'
+    'H1', 'H2', 'H3', 'H4', 'P', 'BR', 'UL', 'OL', 'LI', 'DIV', 'SPAN', 'FONT',
+    'TABLE', 'THEAD', 'TBODY', 'TFOOT', 'TR', 'TD', 'TH', 'COLGROUP', 'COL'
   ]);
 
   const ALLOWED_ALIGN = new Set(['left', 'right', 'center', 'justify']);
@@ -40,6 +41,23 @@
         safeParts.push(`line-height:${val}`);
       } else if (prop === 'direction' && ALLOWED_DIR.has(val.toLowerCase())) {
         safeParts.push(`direction:${val.toLowerCase()}`);
+      } else if (prop === 'border-collapse' && /^(?:collapse|separate)$/i.test(val)) {
+        safeParts.push(`border-collapse:${val.toLowerCase()}`);
+      } else if (prop === 'table-layout' && /^(?:fixed|auto)$/i.test(val)) {
+        safeParts.push(`table-layout:${val.toLowerCase()}`);
+      } else if (prop === 'vertical-align' && /^(?:top|middle|bottom|baseline)$/i.test(val)) {
+        safeParts.push(`vertical-align:${val.toLowerCase()}`);
+      } else if (prop === 'overflow-wrap' && /^(?:anywhere|break-word|normal)$/i.test(val)) {
+        safeParts.push(`overflow-wrap:${val.toLowerCase()}`);
+      } else if (prop === 'white-space' && /^(?:normal|nowrap|pre-wrap)$/i.test(val)) {
+        safeParts.push(`white-space:${val.toLowerCase()}`);
+      } else if (prop === 'width' || prop === 'height' || prop === 'max-width' || prop === 'max-height') {
+        if (/^(?:auto|\d{1,4}(?:\.\d+)?(?:px|pt|em|rem|%|mm)?)$/i.test(val)) safeParts.push(`${prop}:${val}`);
+      } else if (prop === 'padding' || prop === 'padding-top' || prop === 'padding-right' || prop === 'padding-bottom' || prop === 'padding-left'
+        || prop === 'margin' || prop === 'margin-top' || prop === 'margin-right' || prop === 'margin-bottom' || prop === 'margin-left') {
+        if (/^(?:auto|\d{1,3}(?:\.\d+)?(?:px|pt|em|rem|%|mm)(?:\s+\d{1,3}(?:\.\d+)?(?:px|pt|em|rem|%|mm)){0,3})$/i.test(val)) safeParts.push(`${prop}:${val}`);
+      } else if (prop === 'border' || prop === 'border-top' || prop === 'border-right' || prop === 'border-bottom' || prop === 'border-left') {
+        if (/^(?:\d{1,2}(?:\.\d+)?(?:px|pt)\s+)?(?:solid|dashed|dotted|double|none|hidden)(?:\s+(?:#[0-9a-fA-F]{3,8}|[a-z]{3,12}))?$/i.test(val)) safeParts.push(`${prop}:${val}`);
       }
     }
     return safeParts.join(';');
@@ -1190,6 +1208,25 @@
     });
   }
 
+  // Saves the unified (report + images + attachments) PDF into the patient archive on the server.
+  async function saveComprehensivePdf(study, blob) {
+    if (!study || !study.id) throw new Error('معرّف الفحص مفقود.');
+    if (!blob) throw new Error('لا يوجد ملف موحّد للحفظ.');
+    const res = await apiFetch(`/api/studies/${encodeURIComponent(study.id)}/comprehensive-pdf`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/pdf' },
+      body: blob
+    });
+    const text = await res.text().catch(() => '');
+    let data = {};
+    try { data = JSON.parse(text || '{}'); } catch (_) {}
+    if (!res.ok) throw new Error(data.error || 'تعذر حفظ الملف الموحّد في أرشيف المريض.');
+    if (data && data.comprehensive_pdf_url && typeof study === 'object') {
+      try { study.comprehensive_pdf_url = data.comprehensive_pdf_url; } catch (_) {}
+    }
+    return data;
+  }
+
   function selectPriorStudies(studies) {
     return new Promise(resolve => {
       const dialog = document.createElement('dialog');
@@ -1809,16 +1846,22 @@
     return tpl.build(ctx);
   }
 
-  // Build the WhatsApp Web send URL (opens the chat pre-filled with a message).
-  function buildWhatsAppWebUrl(waPhone, message) {
+  // Build the WhatsApp send URL (opens the chat pre-filled with a message).
+  // Uses wa.me short links which work on mobile, tablet and desktop alike.
+  function buildWaMeUrl(waPhone, message) {
     const phone = formatWhatsAppPhone(waPhone);
     if (!phone) return null;
-    return `https://web.whatsapp.com/send?phone=${phone}&text=${encodeURIComponent(message || '')}`;
+    return `https://wa.me/${phone}?text=${encodeURIComponent(message || '')}`;
+  }
+
+  function buildWhatsAppWebUrl(waPhone, message) {
+    return buildWaMeUrl(waPhone, message);
   }
 
   const outboxUrl = '/api/whatsapp-outbox';
   let outboxDialog;
   let outboxCount = 0;
+  let outboxDrafts = [];
   let whatsAppReachable;
   let checkingWhatsApp = false;
 
@@ -1844,10 +1887,13 @@
 
     if (outboxDialog && outboxCount) {
       outboxDialog.querySelector('[role="status"]').textContent = whatsAppReachable
-        ? 'واتساب متاح. افتح المحادثة وأرسل الرسالة والمرفق.'
+        ? 'واتساب متاح. اضغط «إرسال عبر واتساب» لمشاركة الملف مباشرة.'
         : 'في انتظار الاتصال بواتساب. المسودات محفوظة على خادم المركز.';
       for (const link of outboxDialog.querySelectorAll('[data-whatsapp-link]')) {
         link.hidden = !whatsAppReachable;
+      }
+      for (const btn of outboxDialog.querySelectorAll('[data-outbox-action="send-smart"]')) {
+        btn.hidden = !whatsAppReachable;
       }
     }
     if (whatsAppReachable && wasWaiting && outboxCount && !outboxDialog?.open) {
@@ -1857,18 +1903,21 @@
 
   async function refreshWhatsAppOutbox() {
     const { drafts } = await apiFetch(outboxUrl);
-    outboxCount = drafts.length;
+    outboxDrafts = Array.isArray(drafts) ? drafts : [];
+    outboxCount = outboxDrafts.length;
     const button = document.getElementById('risWhatsAppOutboxBtn');
     if (button) button.textContent = outboxCount ? `واتساب مؤجل (${outboxCount})` : 'واتساب مؤجل';
     if (outboxDialog?.open) {
-      outboxDialog.querySelector('[data-drafts]').innerHTML = drafts.length ? drafts.map(draft => {
+      outboxDialog.querySelector('[data-drafts]').innerHTML = outboxDrafts.length ? outboxDrafts.map(draft => {
         const endpoint = `${outboxUrl}/${encodeURIComponent(draft.id)}`;
-        return `<li class="rounded-xl border border-slate-200 p-3" data-draft="${endpoint}">
+        return `<li class="rounded-xl border border-slate-200 p-3" data-draft="${endpoint}" data-draft-id="${escapeHtml(draft.id)}">
           <p class="font-bold" dir="ltr">${escapeHtml(draft.phone)}</p>
           <p class="mt-1 max-h-32 overflow-auto whitespace-pre-wrap break-words text-sm">${escapeHtml(draft.message)}</p>
+          ${draft.pdf_name ? `<p class="mt-1 text-xs font-mono text-slate-500" dir="ltr">${escapeHtml(draft.pdf_name)}</p>` : ''}
           <div class="mt-3 flex flex-wrap gap-3 text-sm">
             ${draft.pdf_name ? `<a class="font-bold text-blue-800 underline" href="${endpoint}/attachment"
               download="${escapeHtml(draft.pdf_name)}">تنزيل PDF</a>` : ''}
+            <button type="button" data-outbox-action="send-smart" hidden class="font-bold text-green-800 underline">إرسال عبر واتساب</button>
             <a data-whatsapp-link hidden class="font-bold text-green-800 underline"
               href="${escapeHtml(buildWhatsAppWebUrl(draft.phone, draft.message))}" target="ris_whatsapp" rel="noopener noreferrer">فتح المحادثة</a>
             <button type="button" data-outbox-action="sent" hidden class="font-bold text-green-800 underline">تأكيد الإرسال</button>
@@ -1902,6 +1951,30 @@
         }
         const button = event.target.closest('[data-outbox-action]');
         if (!button || button.disabled) return;
+        const statusEl = outboxDialog.querySelector('[role="status"]');
+        if (button.dataset.outboxAction === 'send-smart') {
+          button.disabled = true;
+          try {
+            const draftId = row.dataset.draftId || decodeURIComponent(String(row.dataset.draft || '').split('/').pop() || '');
+            const draft = outboxDrafts.find((d) => String(d.id) === String(draftId));
+            if (!draft) throw new Error('تعذر العثور على المسودة.');
+            const result = await sendOutboxDraftViaWhatsApp(draft);
+            if (result.mode === 'cancelled') {
+              if (statusEl) statusEl.textContent = 'تم إلغاء المشاركة.';
+            } else if (result.mode === 'shared') {
+              if (statusEl) statusEl.textContent = 'تم إرسال الملف عبر واتساب بنجاح.';
+            } else if (result.mode === 'desktop') {
+              if (statusEl) statusEl.textContent = `تم تحميل ${result.filename || 'الملف'} — اسحبه وأفلته داخل محادثة واتساب ثم اضغط «تأكيد الإرسال».`;
+              const confirmBtn = row.querySelector('[data-outbox-action="sent"]');
+              if (confirmBtn) confirmBtn.hidden = false;
+            }
+          } catch (error) {
+            if (statusEl) statusEl.textContent = error.message;
+          } finally {
+            button.disabled = false;
+          }
+          return;
+        }
         button.disabled = true;
         try {
           if (button.dataset.outboxAction === 'sent') {
@@ -1924,13 +1997,23 @@
     });
   }
 
-  async function queueWhatsAppDraft(phone, message, studies, pdf = null) {
+  async function queueWhatsAppDraft(phone, message, studies, pdf = null, options = {}) {
     const body = new FormData();
     body.set('phone', formatWhatsAppPhone(phone));
     body.set('message', message);
-    body.set('study_ids', JSON.stringify(studies.map(study => Number(study.id))));
+    body.set('study_ids', JSON.stringify((studies || []).map(study => Number(study.id))));
     if (pdf?.blob) body.set('pdf', pdf.blob, pdf.filename);
     await apiFetch(outboxUrl, { method: 'POST', body });
+    if (options && options.openOutbox === false) {
+      try {
+        const { drafts } = await apiFetch(outboxUrl);
+        outboxDrafts = Array.isArray(drafts) ? drafts : [];
+        outboxCount = outboxDrafts.length;
+        const btn = document.getElementById('risWhatsAppOutboxBtn');
+        if (btn) btn.textContent = outboxCount ? `واتساب مؤجل (${outboxCount})` : 'واتساب مؤجل';
+      } catch (_) {}
+      return;
+    }
     openWhatsAppOutbox();
   }
 
@@ -1939,10 +2022,8 @@
   function openWhatsAppWeb(phone, message) {
     const url = buildWhatsAppWebUrl(phone, message);
     if (!url) return false;
-    try {
-      const win = window.open(url, 'ris_whatsapp', 'noopener,noreferrer');
-      if (!win) {
-        // Pop-up blocked — fall back to a hidden anchor with the same named target.
+    const openViaAnchor = () => {
+      try {
         const anchor = document.createElement('a');
         anchor.href = url;
         anchor.target = 'ris_whatsapp';
@@ -1952,10 +2033,23 @@
         anchor.click();
         anchor.remove();
         return true;
+      } catch (_) {
+        return false;
       }
-      return true;
+    };
+    try {
+      // NOTE: passing 'noopener' in the features string makes window.open return
+      // null even when the tab opens, which used to trigger the anchor fallback
+      // and navigate the same tab twice. Open normally, then sever the opener.
+      const win = window.open(url, 'ris_whatsapp');
+      if (win) {
+        try { win.opener = null; } catch (_) {}
+        return true;
+      }
+      // Pop-up blocked — fall back to a hidden anchor with the same named target.
+      return openViaAnchor();
     } catch (_) {
-      return false;
+      return openViaAnchor();
     }
   }
 
@@ -1973,6 +2067,397 @@
     } catch (_) {
       return false;
     }
+  }
+
+  // ─── Smart WhatsApp PDF Delivery (Mobile Share / Desktop Download+Open) ───
+  // Unified entry point used by reception, doctor and patient-archive screens:
+  //   • Mobile/tablet → navigator.share({ files: [pdfFile], ... }) in one step.
+  //   • Desktop       → auto-download + wa.me chat + drag-and-drop hint.
+  //   • Offline       → keep the deferred queue (واتساب مؤجل) on the server.
+
+  function buildReportPdfFilename(study, patient) {
+    const patientName = (patient && patient.full_name) || (study && study.full_name) || 'Patient';
+    const accession = (study && study.accession_number) || (study && study.id ? String(study.id) : 'Report');
+    const safePatient = sanitizePdfFilename(patientName);
+    const safeAccession = sanitizePdfFilename(accession);
+    return `Report_${safePatient}_${safeAccession}.pdf`;
+  }
+
+  function blobToPdfFile(blob, filename) {
+    const rawName = String(filename || 'Report.pdf');
+    const safeName = rawName.toLowerCase().endsWith('.pdf') ? rawName : `${rawName}.pdf`;
+    if (typeof File !== 'undefined') {
+      try {
+        return new File([blob], safeName, { type: 'application/pdf', lastModified: Date.now() });
+      } catch (_) {}
+    }
+    const fallback = new Blob([blob], { type: 'application/pdf' });
+    try { Object.defineProperty(fallback, 'name', { value: safeName }); } catch (_) {}
+    return fallback;
+  }
+
+  function canSharePdfFile(pdfFile) {
+    try {
+      if (typeof navigator === 'undefined') return false;
+      if (typeof navigator.canShare !== 'function') return false;
+      return navigator.canShare({ files: [pdfFile] });
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function downloadPdfBlob(blob, filename) {
+    if (!blob) return false;
+    try {
+      if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return false;
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = filename || 'Report.pdf';
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_) {} }, 60000);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function tryCopyPdfToClipboard(blob) {
+    try {
+      if (typeof navigator === 'undefined' || !navigator.clipboard || typeof navigator.clipboard.write !== 'function') return false;
+      if (typeof ClipboardItem === 'undefined') return false;
+      await navigator.clipboard.write([new ClipboardItem({ 'application/pdf': blob })]);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function showWhatsAppDragHint({ filename, blob } = {}) {
+    const name = filename || 'Report.pdf';
+    const message = `تم تحميل ملف التقرير باسم ${name} — اسحبه وأفلته داخل محادثة واتساب المفتوحة`;
+    showToast(message, 'success', 9000);
+    try {
+      if (typeof document === 'undefined') return;
+      const existing = document.getElementById('risWhatsAppDragHint');
+      if (existing) existing.remove();
+      const overlay = document.createElement('div');
+      overlay.id = 'risWhatsAppDragHint';
+      overlay.className = 'fixed inset-0 z-[70] bg-slate-900/50 flex items-center justify-center p-4';
+      overlay.setAttribute('role', 'dialog');
+      overlay.setAttribute('aria-modal', 'true');
+      overlay.setAttribute('aria-label', 'تنبيه إرفاق ملف التقرير');
+      overlay.innerHTML = `
+        <div class="bg-white border border-slate-200 rounded-2xl max-w-md w-full p-5 shadow-2xl" dir="rtl">
+          <h3 class="text-sm font-extrabold text-slate-900">تم تحميل ملف التقرير</h3>
+          <p class="mt-2 text-sm text-slate-700 leading-relaxed">${escapeHtml(message)}</p>
+          <p class="mt-2 text-xs font-mono text-slate-500 break-all" dir="ltr">${escapeHtml(name)}</p>
+          <div class="mt-4 flex items-center justify-end gap-2">
+            <button type="button" data-drag-action="close" class="px-4 py-2 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors">إغلاق</button>
+            <button type="button" data-drag-action="redownload" class="px-4 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl transition-colors">إعادة تنزيل الملف</button>
+          </div>
+        </div>
+      `;
+      const close = () => overlay.remove();
+      overlay.querySelector('[data-drag-action="close"]')?.addEventListener('click', close);
+      overlay.querySelector('[data-drag-action="redownload"]')?.addEventListener('click', () => {
+        if (blob) downloadPdfBlob(blob, name);
+      });
+      overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
+      document.body.appendChild(overlay);
+    } catch (_) {}
+  }
+
+  async function fetchPdfBlobAt(url) {
+    if (!url) return null;
+    try {
+      const res = await fetch(url, {
+        credentials: 'same-origin',
+        headers: { 'X-Requested-With': 'XMLHttpRequest' }
+      });
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      if (!blob || !blob.size) return null;
+      return blob;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function fetchApprovedPdfBlob(study) {
+    if (!study) return null;
+    return fetchPdfBlobAt(study.approved_pdf_url);
+  }
+
+  async function fetchOutboxAttachmentBlob(draftId) {
+    if (!draftId) return null;
+    try {
+      const res = await fetch(`${outboxUrl}/${encodeURIComponent(draftId)}/attachment`, {
+        credentials: 'same-origin',
+        headers: { 'X-Requested-With': 'XMLHttpRequest' }
+      });
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      return blob && blob.size ? blob : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function resolvePdfForWhatsApp({ studies = [], patient = null, pdfBlob = null, pdfFilename = null, onProgress = null } = {}) {
+    const progress = typeof onProgress === 'function' ? onProgress : () => {};
+    const studyList = Array.isArray(studies) ? studies : [];
+    const firstStudy = studyList.length ? studyList[0] : null;
+    let blob = pdfBlob || null;
+    let filename = pdfFilename || null;
+    if (!filename && firstStudy) filename = buildReportPdfFilename(firstStudy, patient);
+    if (!filename) filename = 'Report.pdf';
+    if (!blob && firstStudy && firstStudy.comprehensive_pdf_url) {
+      progress('جاري جلب الملف الموحّد...');
+      blob = await fetchPdfBlobAt(firstStudy.comprehensive_pdf_url);
+    }
+    if (!blob && firstStudy && firstStudy.approved_pdf_url) {
+      progress('جاري جلب ملف PDF المعتمد...');
+      blob = await fetchPdfBlobAt(firstStudy.approved_pdf_url);
+    }
+    if (!blob && studyList.length) {
+      progress('جاري تجهيز ملف PDF...');
+      const generator = (global.RIS && typeof global.RIS.generateMultiStudyCasePdf === 'function')
+        ? global.RIS.generateMultiStudyCasePdf
+        : generateMultiStudyCasePdf;
+      const generated = await generator(studyList, { download: false, onProgress: progress });
+      blob = (generated && generated.blob) ? generated.blob : (generated instanceof Blob ? generated : null);
+      if (firstStudy) filename = buildReportPdfFilename(firstStudy, patient);
+      else if (generated && generated.filename) filename = generated.filename;
+    }
+    if (!blob) throw new Error('تعذر تجهيز ملف PDF للإرسال.');
+    const file = blobToPdfFile(blob, filename);
+    return { blob, filename, file };
+  }
+
+  async function markStudiesWhatsAppSent(studies) {
+    if (!Array.isArray(studies) || !studies.length) return;
+    await Promise.all(studies.map(async (study) => {
+      try {
+        await apiFetch(`/api/studies/${encodeURIComponent(study.id)}/whatsapp-sent`, { method: 'POST' });
+      } catch (_) {}
+    }));
+  }
+
+  // ─── Receipt (الإيصال) WhatsApp sharing ──────────────────────────────────────
+  // Rasterizes the configured receipt sheet into a real PDF File (offline, via
+  // html2canvas + jsPDF served locally) and delivers it through the unified
+  // smart sender: native share on mobile, download + wa.me chat on desktop.
+
+  function buildReceiptWhatsAppMessage(study, queue) {
+    const s = getCenterSettings();
+    const patientName = (study && study.full_name) || 'المريض';
+    const centerTitle = s.center_name_ar || s.center_name_en || 'المركز الطبي';
+    const queueNo = String(queue || (study && study.queue_number) || (study && study.id) || '—');
+    const lines = [
+      `أهلاً أ/ ${patientName}،`,
+      `تحية طيبة من ${centerTitle}.`,
+      '',
+      `كود الدور الخاص بحضرتك: #${queueNo}`,
+      `الفحص: ${(study && study.study_name) || '—'}`
+    ];
+    if (s.address) lines.push(`العنوان: ${s.address}`);
+    if (s.phones) lines.push(`للاستفسار: ${s.phones}`);
+    lines.push('الإيصال مرفق بصيغة PDF.');
+    return lines.join('\n');
+  }
+
+  async function renderReceiptPdfBlob({ html, paperWidthMm, onProgress } = {}) {
+    if (typeof window === 'undefined' || typeof window.html2canvas !== 'function' || !(window.jspdf && window.jspdf.jsPDF)) {
+      throw new Error('تعذر تحميل مكتبات PDF من خادم المركز. حدّث الصفحة ثم أعد المحاولة.');
+    }
+    const mm = 96 / 25.4;
+    const widthMm = Number(paperWidthMm) || 210;
+    const host = document.createElement('div');
+    host.setAttribute('aria-hidden', 'true');
+    host.style.cssText = 'position:absolute;left:-15000px;top:0;width:max-content;pointer-events:none;background:white;';
+    document.body.appendChild(host);
+    try {
+      host.innerHTML = String(html || '');
+      const sheet = host.firstElementChild;
+      if (!sheet) throw new Error('تعذر تجهيز الإيصال للتصدير.');
+      if (document.fonts && document.fonts.ready) await document.fonts.ready;
+      await Promise.all(Array.from(host.querySelectorAll('img')).map((img) => new Promise((resolve) => {
+        if (img.complete) return resolve();
+        img.addEventListener('load', resolve, { once: true });
+        img.addEventListener('error', resolve, { once: true });
+      })));
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      const heightMm = Math.ceil(sheet.scrollHeight / mm) + 2;
+      const canvas = await window.html2canvas(sheet, {
+        scale: 2, useCORS: true, backgroundColor: '#ffffff', logging: false,
+        windowWidth: Math.ceil(widthMm * mm)
+      });
+      const pdf = new window.jspdf.jsPDF({ unit: 'mm', format: [widthMm, heightMm], orientation: 'portrait', compress: true });
+      pdf.addImage(canvas.toDataURL('image/jpeg', 0.95), 'JPEG', 0, 0, widthMm, heightMm, undefined, 'FAST');
+      canvas.width = 1; canvas.height = 1;
+      return pdf.output('blob');
+    } finally {
+      host.remove();
+    }
+  }
+
+  async function shareReceiptPdfViaWhatsApp({ study, queue, html, paperWidthMm, onProgress } = {}) {
+    if (!study || !study.id) throw new Error('بيانات الحالة غير مكتملة.');
+    const progress = typeof onProgress === 'function' ? onProgress : (() => {});
+    progress('جاري تجهيز ملف الإيصال (PDF)…');
+    const blob = await renderReceiptPdfBlob({ html, paperWidthMm, onProgress: progress });
+    const baseName = `Receipt_${sanitizePdfFilename((study && study.full_name) || 'Patient')}_${sanitizePdfFilename(String(queue || (study && study.queue_number) || (study && study.id) || 'Receipt'))}`;
+    const filename = baseName.toLowerCase().endsWith('.pdf') ? baseName : `${baseName}.pdf`;
+    const message = buildReceiptWhatsAppMessage(study, queue);
+    return deliverReportViaWhatsApp({
+      phone: (study && study.phone) || '',
+      message,
+      studies: [study],
+      pdfBlob: blob,
+      pdfFilename: filename,
+      title: 'إيصال الدور',
+      onProgress: progress
+    });
+  }
+
+  async function deliverReportViaWhatsApp({ phone, message, studies = [], patient = null, pdfBlob = null, pdfFilename = null, pdf = null, title = 'تقرير طبي', onProgress = null, queueIfOffline = true } = {}) {
+    if (pdf && pdf.blob && !pdfBlob) {
+      pdfBlob = pdf.blob;
+      pdfFilename = pdfFilename || pdf.filename;
+    }
+    const waPhone = formatWhatsAppPhone(phone);
+    if (!waPhone) throw new Error('يرجى إدخال رقم هاتف مريض صالح لإرسال واتساب');
+    const finalMessage = String(message || '').trim();
+    const studyList = Array.isArray(studies) ? studies : [];
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+
+    // Offline → preserve the deferred queue (واتساب مؤجل) on the server.
+    if (isOffline && queueIfOffline) {
+      let queuePdf = null;
+      if (pdfBlob) {
+        queuePdf = { blob: pdfBlob, filename: pdfFilename || buildReportPdfFilename(studyList[0], patient) };
+      } else if (studyList.length) {
+        try {
+          const resolved = await resolvePdfForWhatsApp({ studies: studyList, patient, onProgress });
+          queuePdf = { blob: resolved.blob, filename: resolved.filename };
+        } catch (_) {
+          // Keep the message queued even if the PDF cannot be generated offline.
+          queuePdf = null;
+        }
+      }
+      await queueWhatsAppDraft(waPhone, finalMessage, studyList, queuePdf);
+      return { mode: 'queued', filename: queuePdf ? queuePdf.filename : null };
+    }
+
+    // Online → prepare the real PDF File (approved file first, else local generation).
+    // On any delivery failure ("فشل الوصول"), preserve the واتساب مؤجل queue
+    // instead of showing a red error and losing the message.
+    let resolved = null;
+    const hasPdf = Boolean(pdfBlob) || studyList.length > 0;
+    if (hasPdf) {
+      try {
+        resolved = await resolvePdfForWhatsApp({ studies: studyList, patient, pdfBlob, pdfFilename, onProgress });
+      } catch (resolveError) {
+        if (queueIfOffline && studyList.length) {
+          try {
+            await queueWhatsAppDraft(waPhone, finalMessage, studyList, pdfBlob ? { blob: pdfBlob, filename: pdfFilename || buildReportPdfFilename(studyList[0], patient) } : null);
+            return { mode: 'queued', filename: pdfFilename || null };
+          } catch (_) {}
+        }
+        throw resolveError;
+      }
+    }
+
+    // Mobile / tablet → Native Web Share API with the actual file.
+    if (resolved && canSharePdfFile(resolved.file)) {
+      try {
+        await navigator.share({ files: [resolved.file], title, text: finalMessage });
+        await markStudiesWhatsAppSent(studyList);
+        return { mode: 'shared', filename: resolved.filename };
+      } catch (err) {
+        if (err && err.name === 'AbortError') {
+          return { mode: 'cancelled', filename: resolved.filename };
+        }
+        // Any other share failure falls through to the desktop fallback.
+      }
+    } else if (!resolved && typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({ title, text: finalMessage });
+        await markStudiesWhatsAppSent(studyList);
+        return { mode: 'shared', filename: null };
+      } catch (err) {
+        if (err && err.name === 'AbortError') return { mode: 'cancelled', filename: null };
+      }
+    }
+
+    // Desktop → auto-download + open wa.me chat + drag-and-drop hint.
+    try {
+      if (resolved) {
+        downloadPdfBlob(resolved.blob, resolved.filename);
+        void tryCopyPdfToClipboard(resolved.blob);
+      }
+      openWhatsAppWeb(waPhone, finalMessage);
+      if (resolved) {
+        showWhatsAppDragHint({ filename: resolved.filename, blob: resolved.blob });
+        if (queueIfOffline && studyList.length) {
+          try {
+            await queueWhatsAppDraft(waPhone, finalMessage, studyList, { blob: resolved.blob, filename: resolved.filename }, { openOutbox: false });
+          } catch (_) {}
+        }
+        return { mode: 'desktop', filename: resolved.filename };
+      }
+      showToast('تم فتح محادثة واتساب.', 'success');
+      return { mode: 'desktop', filename: null };
+    } catch (desktopError) {
+      // Last-resort safety net: never lose the report — park it in the deferred queue.
+      if (queueIfOffline && studyList.length) {
+        try {
+          await queueWhatsAppDraft(waPhone, finalMessage, studyList, resolved ? { blob: resolved.blob, filename: resolved.filename } : null, { openOutbox: false });
+          return { mode: 'queued', filename: resolved ? resolved.filename : null };
+        } catch (_) {}
+      }
+      throw desktopError;
+    }
+  }
+
+  async function sendOutboxDraftViaWhatsApp(draft) {
+    if (!draft || !draft.id) throw new Error('مسودة واتساب غير صالحة.');
+    const waPhone = formatWhatsAppPhone(draft.phone);
+    if (!waPhone) throw new Error('رقم هاتف المسودة غير صالح.');
+    const message = String(draft.message || '');
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    if (isOffline) throw new Error('لا يوجد اتصال بالإنترنت — المسودة محفوظة في واتساب مؤجل.');
+    let blob = null;
+    let filename = draft.pdf_name || null;
+    if (draft.pdf_name) {
+      blob = await fetchOutboxAttachmentBlob(draft.id);
+      if (!blob) throw new Error('تعذر تحميل ملف PDF المرفق بالمسودة.');
+    }
+    if (!blob) {
+      openWhatsAppWeb(waPhone, message);
+      return { mode: 'desktop', filename: null };
+    }
+    if (!filename) filename = 'Report.pdf';
+    const file = blobToPdfFile(blob, filename);
+    if (canSharePdfFile(file)) {
+      try {
+        await navigator.share({ files: [file], title: 'تقرير طبي', text: message });
+        await apiFetch(`${outboxUrl}/${encodeURIComponent(draft.id)}/sent`, { method: 'POST' });
+        await refreshWhatsAppOutbox();
+        return { mode: 'shared', filename };
+      } catch (err) {
+        if (err && err.name === 'AbortError') return { mode: 'cancelled', filename };
+        throw err;
+      }
+    }
+    downloadPdfBlob(blob, filename);
+    void tryCopyPdfToClipboard(blob);
+    openWhatsAppWeb(waPhone, message);
+    showWhatsAppDragHint({ filename, blob });
+    return { mode: 'desktop', filename };
   }
 
   async function openSelectiveWhatsAppModal({ patientId, focusStudyId = null, fallbackStudy = null, onPhoneUpdated = null } = {}) {
@@ -2280,7 +2765,7 @@
       });
 
       if (waPhone) {
-        phoneHint.textContent = `web.whatsapp.com/send?phone=${waPhone}`;
+        phoneHint.textContent = `wa.me/${waPhone}`;
         phoneHint.className = 'text-[11px] font-mono font-bold text-emerald-700';
       } else {
         phoneHint.textContent = phoneInput.value.trim() ? 'رقم غير مكتمل' : 'أدخل رقم المريض';
@@ -2389,18 +2874,29 @@
           } catch (_) {}
         }
 
-        const pdfResult = await generateMultiStudyCasePdf(chosen, {
-          download: false,
-          onProgress: (msg) => {
-            statusTextEl.textContent = msg;
-          }
-        });
-
         const finalMessage = msgInput.value.trim() || buildSelectiveWhatsAppMessage(patient, chosen, activeSettings);
-        await queueWhatsAppDraft(waPhone, finalMessage, chosen, pdfResult);
-        doneDetail.textContent = `تم حفظ الملف "${pdfResult.filename}" مع رسالة واتساب المؤجلة.`;
-        doneBanner.classList.remove('hidden');
-        statusTextEl.textContent = 'تم حفظ الرسالة والمرفق على خادم المركز.';
+        const result = await deliverReportViaWhatsApp({
+          phone: waPhone,
+          message: finalMessage,
+          studies: chosen,
+          patient,
+          onProgress: (msg) => { statusTextEl.textContent = msg; }
+        });
+        if (result.mode === 'queued') {
+          doneDetail.textContent = `تم حفظ الملف "${result.filename || ''}" مع رسالة واتساب المؤجلة.`;
+          doneBanner.classList.remove('hidden');
+          statusTextEl.textContent = 'تم حفظ الرسالة والمرفق على خادم المركز (واتساب مؤجل).';
+        } else if (result.mode === 'shared') {
+          doneDetail.textContent = `تم إرسال الملف "${result.filename || ''}" عبر واتساب.`;
+          doneBanner.classList.remove('hidden');
+          statusTextEl.textContent = 'تم إرسال الملف عبر واتساب بنجاح.';
+        } else if (result.mode === 'desktop') {
+          doneDetail.textContent = `تم تحميل الملف "${result.filename || ''}" — اسحبه وأفلته داخل محادثة واتساب المفتوحة.`;
+          doneBanner.classList.remove('hidden');
+          statusTextEl.textContent = 'تم تحميل الملف وفتح محادثة واتساب.';
+        } else if (result.mode === 'cancelled') {
+          statusTextEl.textContent = 'تم إلغاء المشاركة.';
+        }
       } catch (err) {
         showToast(err.message || 'تعذر تجهيز ملف PDF للإرسال', 'error');
         statusTextEl.textContent = err.message || 'حدث خطأ أثناء تجهيز الملف';
@@ -2833,6 +3329,7 @@
     openPdfBlob,
     saveCompiledPdf,
     saveApprovedCasePdf,
+    saveComprehensivePdf,
     loadStudiesForMerge,
     getPatientArchiveCount,
     openPrintExportModal,
@@ -2840,10 +3337,25 @@
     formatWhatsAppPhone,
     buildWhatsAppUrl,
     buildWhatsAppWebUrl,
+    buildWaMeUrl,
+    buildReportPdfFilename,
+    blobToPdfFile,
+    canSharePdfFile,
+    downloadPdfBlob,
+    showWhatsAppDragHint,
+    fetchApprovedPdfBlob,
+    fetchOutboxAttachmentBlob,
+    resolvePdfForWhatsApp,
+    markStudiesWhatsAppSent,
+    deliverReportViaWhatsApp,
+    sendOutboxDraftViaWhatsApp,
     openWhatsAppWeb,
     queueWhatsAppDraft,
     getWhatsAppTemplates,
     buildWhatsAppTemplateMessage,
+    buildReceiptWhatsAppMessage,
+    renderReceiptPdfBlob,
+    shareReceiptPdfViaWhatsApp,
     openSelectiveWhatsAppModal,
     openImageLightbox,
     lookupCaseById,

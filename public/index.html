@@ -737,7 +737,7 @@
             <div class="text-xs text-slate-500 font-medium">حالة التقرير الطبي ومحتويات المجلد</div>
             <div class="flex flex-wrap items-center gap-3">
               <span id="folderReportStatusText" class="text-sm font-bold text-slate-800">—</span>
-              <a id="folderApprovedPdfLink" class="hidden mt-2 block font-bold text-teal-800 underline" download>تنزيل ملف الفحص المعتمد</a>
+              <a id="folderApprovedPdfLink" class="hidden mt-2 block font-bold text-teal-800 underline" download>تنزيل الملف الموحّد الجاهز (تقرير + صور + مرفقات)</a>
               <span class="text-slate-300">·</span>
               <span id="folderImageCountText" class="text-xs font-mono font-semibold text-teal-700 tabular-nums">0 صورة مرفوعة</span>
             </div>
@@ -1091,11 +1091,12 @@
         window.print();
       }
       let previewRevision = 0, closeCurrentPreview = null;
-      async function preview(html, title, mode) {
+      async function preview(html, title, mode, share = null) {
         if (closeCurrentPreview) closeCurrentPreview();
         const overlay = document.createElement('div'); overlay.className='configured-preview';overlay.id='configuredPrintPreview';
         overlay.setAttribute('role','dialog'); overlay.setAttribute('aria-modal','true');overlay.setAttribute('aria-label', title);
-        overlay.innerHTML=`<section><nav><strong>${escape(title)}</strong><span><button type="button" data-print class="btn-atelier-primary px-4 py-2">طباعة</button> <button type="button" data-close class="px-4 py-2">إغلاق</button></span><small>طباعة 100% دون ترويسات المتصفح — اختر المقاس نفسه في الطابعة.</small></nav><main>${html}</main></section>`;
+        const waButton = share ? `<button type="button" data-share-wa class="px-4 py-2 font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-md">مشاركة واتساب</button> ` : '';
+        overlay.innerHTML=`<section><nav><strong>${escape(title)}</strong><span>${waButton}<button type="button" data-print class="btn-atelier-primary px-4 py-2">طباعة</button> <button type="button" data-close class="px-4 py-2">إغلاق</button></span><small>طباعة 100% دون ترويسات المتصفح — اختر المقاس نفسه في الطابعة.</small></nav><main>${html}</main></section>`;
         const previous = document.activeElement;
         const keydown = event => {
           if (event.key==='Escape') close();
@@ -1110,6 +1111,23 @@
         overlay.querySelector('[data-close]').onclick=close;
         overlay.onclick=event=>{if(event.target===overlay) close();};
         overlay.querySelector('[data-print]').onclick=()=>execute(html,mode).catch(error=>RIS.showToast(error.message,'error'));
+        // Smart WhatsApp share for the receipt: real PDF File → native share on
+        // mobile / auto-download + wa.me chat on desktop (unified in common.js).
+        const waShareBtn = overlay.querySelector('[data-share-wa]');
+        if (waShareBtn && share) {
+          waShareBtn.onclick = async (event) => {
+            const button = event.currentTarget;
+            const label = button.textContent;
+            button.disabled = true; button.textContent = 'جاري التجهيز…';
+            try {
+              const result = await RIS.shareReceiptPdfViaWhatsApp({ ...share, html: share.html() });
+              if (result.mode === 'shared') RIS.showToast('تمت مشاركة الإيصال عبر واتساب بنجاح', 'success');
+              else if (result.mode === 'cancelled') RIS.showToast('تم إلغاء المشاركة', 'info', 2200);
+              else if (result.mode === 'queued') RIS.showToast('تم حفظ الإيصال في «واتساب مؤجل» — سيُرسل عند عودة الاتصال', 'success', 4500);
+            } catch (error) { RIS.showToast(error.message, 'error'); }
+            finally { button.disabled = false; button.textContent = label; }
+          };
+        }
         document.addEventListener('keydown',keydown);document.body.appendChild(overlay);overlay.querySelector('button').focus();
       }
       const documentHtml = pages => `<div class="alamal-a4-document">${pages.map(page=>page.outerHTML).join('')}</div>`;
@@ -1120,7 +1138,13 @@
       async function previewReceipt(study,queue,override) {
         try {
           const cfg = override ? settings(override) : settings(await RIS.loadCenterSettings(true));
-          await preview(receipt(study,queue,cfg), `معاينة الإيصال — ${cfg.receipt_paper_size}`, 'receipt');
+          const paperWidthMm = { a4_split: 210, a5_half: 210, thermal_80mm: 80, thermal_58mm: 58 }[cfg.receipt_paper_size] || 210;
+          await preview(
+            receipt(study,queue,cfg),
+            `معاينة الإيصال — ${cfg.receipt_paper_size}`,
+            'receipt',
+            { study, queue, paperWidthMm, html: () => receipt(study, queue, cfg) }
+          );
         } catch(error) {RIS.showToast(error.message,'error');}
       }
       async function previewReport(study,doctor='') {
@@ -1256,40 +1280,10 @@
           button.addEventListener('click',event=>{event.stopImmediatePropagation();printReport(study).catch(error=>RIS.showToast(error.message,'error'));},true);
         }
       };
-      const selectiveModal = RIS.openSelectiveWhatsAppModal;
-      RIS.openSelectiveWhatsAppModal = async (options={}) => {
-        await selectiveModal(options);
-        const overlay=document.getElementById('risSelectiveWaModal') || document.querySelector('#risWaSendBtn')?.closest('[role="dialog"]');
-        const button=overlay?.querySelector('#risWaSendBtn');
-        if(!button) return;
-        button.addEventListener('click',async event=>{
-          event.stopImmediatePropagation();
-          if(button.dataset.busy) return;
-          const selected=[...overlay.querySelectorAll('.ris-wa-study-cb:checked')].map(input=>input.value);
-          const rawPhone=overlay.querySelector('#risWaPhoneInput')?.value.trim() || '';
-          const phone=RIS.formatWhatsAppPhone(rawPhone);
-          if(!selected.length || !phone) {RIS.showToast('اختر خدمة وأدخل رقم هاتف صحيحاً','warning');return;}
-          button.dataset.busy='1';button.disabled=true;
-          const status=overlay.querySelector('#risWaStatusText');
-          try {
-            const chosen=await Promise.all(selected.map(id=>RIS.apiFetch('/api/studies/'+encodeURIComponent(id))));
-            const first=chosen[0];
-            if(first.patient_id && rawPhone!==String(first.phone || '')) {
-              const patient=await RIS.apiFetch('/api/patients/'+first.patient_id);
-              await RIS.apiFetch('/api/patients/'+first.patient_id,{method:'PUT',body:{full_name:patient.full_name,age:patient.age,gender:patient.gender,referring_doctor:patient.referring_doctor || '',phone:rawPhone}});
-              if(options.onPhoneUpdated) await options.onPhoneUpdated(rawPhone);
-            }
-            const result=await pdf(chosen,{download:false,onProgress:message=>{if(status) status.textContent=message;}});
-            const message=overlay.querySelector('#risWaMessageInput')?.value.trim() || '';
-            await RIS.queueWhatsAppDraft(phone, message, chosen, result);
-            overlay.querySelector('#risWaDoneBanner')?.classList.remove('hidden');
-            const detail=overlay.querySelector('#risWaDoneDetail');
-            if(detail) detail.textContent=`تم حفظ ${result.filename} مع رسالة واتساب المؤجلة.`;
-            if(status) status.textContent='تم حفظ الرسالة والمرفق على خادم المركز.';
-          } catch(error) {RIS.showToast(error.message,'error');if(status) status.textContent=error.message;}
-          finally {delete button.dataset.busy;button.disabled=false;}
-        },true);
-      };
+      // NOTE: the smart WhatsApp delivery lives entirely in RIS.openSelectiveWhatsAppModal
+      // (common.js). The page-local override that used to re-attach a second send handler
+      // (stopImmediatePropagation cannot cancel the base handler — at-target listeners run
+      // in registration order) caused DOUBLE sends, so it was removed.
       RIS.buildThermalReceiptHtml = receipt;
       RIS.previewThermalReceipt = previewReceipt;
       RIS.previewConfiguredReceipt = previewReceipt;
@@ -1911,12 +1905,13 @@
           renderStudiesTable(rows);
           const opened = state.studiesMap.get(String(state.activeFolderStudyId));
           const beforeOpened = previous.get(String(state.activeFolderStudyId));
-          if (opened && (opened.status !== beforeOpened?.status || opened.approved_pdf_url !== beforeOpened?.approved_pdf_url)) {
+          const readyPdfRef = (s) => (s && (s.comprehensive_pdf_url || s.approved_pdf_url)) || null;
+          if (opened && (opened.status !== beforeOpened?.status || readyPdfRef(opened) !== readyPdfRef(beforeOpened))) {
             syncFolderModalHeader(opened);
           }
           for (const study of rows) {
             const before = previous.get(String(study.id));
-            if (before && study.approved_pdf_url && before.approved_pdf_url !== study.approved_pdf_url) {
+            if (before && readyPdfRef(study) && readyPdfRef(study) !== readyPdfRef(before)) {
               showReportApprovedAlert(study);
             }
           }
@@ -1955,7 +1950,7 @@
           const pendingApprovals = Number(s.pending_approvals_count) || 0;
 
           const sendControlHtml = isCompleted
-            ? `<button type="button" data-action="folder" data-id="${s.id}" class="btn-atelier-primary px-3 py-1.5 text-xs font-bold whitespace-nowrap">${s.approved_pdf_url ? 'فتح الملف المعتمد' : 'فتح ملف الفحص'}</button>`
+            ? `<button type="button" data-action="folder" data-id="${s.id}" class="btn-atelier-primary px-3 py-1.5 text-xs font-bold whitespace-nowrap">${(s.comprehensive_pdf_url || s.approved_pdf_url) ? 'فتح الملف الموحّد الجاهز' : 'فتح ملف الفحص'}</button>`
             : isSent
               ? `<span class="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-indigo-800 bg-indigo-50 border border-indigo-200/80 rounded-lg whitespace-nowrap" title="${s.assigned_doctor_name ? `مرسل إلى: ${RIS.escapeHtml(s.assigned_doctor_name)}` : 'تم الإرسال للمراجعة'}">تم الإرسال ✓</span>${canPickMultipleDoctors ? `<button type="button" data-action="send-doctor" data-id="${s.id}" class="px-2 py-1.5 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-50 rounded-lg transition-colors whitespace-nowrap" title="تغيير المستلم">تغيير</button>` : ''}`
               : `<button type="button" data-action="send-doctor" data-id="${s.id}" class="px-3 py-1.5 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg transition-colors whitespace-nowrap">${RIS.escapeHtml(vocab.sendButtonLabel)}</button>`;
@@ -2695,8 +2690,9 @@
         els.folderDiskPath.textContent = study.folder_path || `uploads/patient_${study.patient_id}/study_${study.id}`;
 
         const vocab = RIS.getFacilityVocabulary();
+        const readyPdfUrl = study.comprehensive_pdf_url || study.approved_pdf_url || '';
         const reportLabel = study.status === 'completed'
-          ? study.approved_pdf_url ? 'الملف المعتمد جاهز للتسليم'
+          ? readyPdfUrl ? 'الملف الموحّد جاهز للتسليم'
             : study.approved_pdf_revision ? 'التقرير معتمد — الملف قيد التجهيز' : 'التقرير الطبي معتمد'
           : study.status === 'in_review'
             ? `تم الإرسال إلى ${study.assigned_doctor_name || vocab.specialistTitle} ✓ (قيد المراجعة)`
@@ -2707,13 +2703,13 @@
                 : `التقرير لم يُعتمد بعد — بانتظار ${vocab.specialistTitle}`;
         els.folderReportStatusText.textContent = reportLabel;
         els.folderReportStatusText.className = `text-sm ${st.textClass}`;
-        if (study.approved_pdf_url) {
-          els.folderApprovedPdfLink.href = study.approved_pdf_url;
-          els.folderApprovedPdfLink.download = `${study.accession_number || study.id}-approved.pdf`;
+        if (readyPdfUrl) {
+          els.folderApprovedPdfLink.href = readyPdfUrl;
+          els.folderApprovedPdfLink.download = `${study.accession_number || study.id}-unified.pdf`;
         } else {
           els.folderApprovedPdfLink.removeAttribute('href');
         }
-        els.folderApprovedPdfLink.classList.toggle('hidden', !study.approved_pdf_url);
+        els.folderApprovedPdfLink.classList.toggle('hidden', !readyPdfUrl);
 
         const imgCount = Number(study.image_count ?? state.activeFolderImages.length) || 0;
         els.folderImageCountText.textContent = `${imgCount} صورة مرفوعة`;
@@ -3477,7 +3473,7 @@
         }
         els.folderRefDocWaBtn.disabled = true;
         try {
-          await RIS.queueWhatsAppDraft(phone, buildReferringDoctorMessage(study), [study]);
+          await RIS.deliverReportViaWhatsApp({ phone, message: buildReferringDoctorMessage(study), studies: [study] });
         } catch (error) {
           RIS.showToast(error.message, 'error');
           return;
@@ -3546,7 +3542,7 @@
         phoneInput.addEventListener('input', () => {
           formatEgyptianPhoneLive(phoneInput);
           const wa = RIS.formatWhatsAppPhone(phoneInput.value);
-          hint.textContent = wa ? `سيتم الإرسال إلى: web.whatsapp.com/send?phone=${wa}` : 'أدخل رقماً صحيحاً (مثال: 01012345678)';
+          hint.textContent = wa ? `سيتم الإرسال إلى: wa.me/${wa}` : 'أدخل رقماً صحيحاً (مثال: 01012345678)';
         });
         let savedPhone = '';
         overlay.querySelector('#waRefSend')?.addEventListener('click', async (event) => {
@@ -3559,7 +3555,7 @@
           const button = event.currentTarget;
           button.disabled = true;
           try {
-            await RIS.queueWhatsAppDraft(phone, msg.value.trim() || buildReferringDoctorMessage(study), [study]);
+            await RIS.deliverReportViaWhatsApp({ phone, message: msg.value.trim() || buildReferringDoctorMessage(study), studies: [study] });
           } catch (error) {
             hint.textContent = error.message;
             return;

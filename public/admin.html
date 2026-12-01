@@ -1204,11 +1204,12 @@
         window.print();
       }
       let previewRevision = 0, closeCurrentPreview = null;
-      async function preview(html, title, mode) {
+      async function preview(html, title, mode, share = null) {
         if (closeCurrentPreview) closeCurrentPreview();
         const overlay = document.createElement('div'); overlay.className='configured-preview';overlay.id='configuredPrintPreview';
         overlay.setAttribute('role','dialog'); overlay.setAttribute('aria-modal','true');overlay.setAttribute('aria-label', title);
-        overlay.innerHTML=`<section><nav><strong>${escape(title)}</strong><span><button type="button" data-print class="btn-atelier-primary px-4 py-2">طباعة</button> <button type="button" data-close class="px-4 py-2">إغلاق</button></span><small>طباعة 100% دون ترويسات المتصفح — اختر المقاس نفسه في الطابعة.</small></nav><main>${html}</main></section>`;
+        const waButton = share ? `<button type="button" data-share-wa class="px-4 py-2 font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-md">مشاركة واتساب</button> ` : '';
+        overlay.innerHTML=`<section><nav><strong>${escape(title)}</strong><span>${waButton}<button type="button" data-print class="btn-atelier-primary px-4 py-2">طباعة</button> <button type="button" data-close class="px-4 py-2">إغلاق</button></span><small>طباعة 100% دون ترويسات المتصفح — اختر المقاس نفسه في الطابعة.</small></nav><main>${html}</main></section>`;
         const previous = document.activeElement;
         const keydown = event => {
           if (event.key==='Escape') close();
@@ -1223,6 +1224,23 @@
         overlay.querySelector('[data-close]').onclick=close;
         overlay.onclick=event=>{if(event.target===overlay) close();};
         overlay.querySelector('[data-print]').onclick=()=>execute(html,mode).catch(error=>RIS.showToast(error.message,'error'));
+        // Smart WhatsApp share for the receipt: real PDF File → native share on
+        // mobile / auto-download + wa.me chat on desktop (unified in common.js).
+        const waShareBtn = overlay.querySelector('[data-share-wa]');
+        if (waShareBtn && share) {
+          waShareBtn.onclick = async (event) => {
+            const button = event.currentTarget;
+            const label = button.textContent;
+            button.disabled = true; button.textContent = 'جاري التجهيز…';
+            try {
+              const result = await RIS.shareReceiptPdfViaWhatsApp({ ...share, html: share.html() });
+              if (result.mode === 'shared') RIS.showToast('تمت مشاركة الإيصال عبر واتساب بنجاح', 'success');
+              else if (result.mode === 'cancelled') RIS.showToast('تم إلغاء المشاركة', 'info', 2200);
+              else if (result.mode === 'queued') RIS.showToast('تم حفظ الإيصال في «واتساب مؤجل» — سيُرسل عند عودة الاتصال', 'success', 4500);
+            } catch (error) { RIS.showToast(error.message, 'error'); }
+            finally { button.disabled = false; button.textContent = label; }
+          };
+        }
         document.addEventListener('keydown',keydown);document.body.appendChild(overlay);overlay.querySelector('button').focus();
       }
       const documentHtml = pages => `<div class="alamal-a4-document">${pages.map(page=>page.outerHTML).join('')}</div>`;
@@ -1233,7 +1251,13 @@
       async function previewReceipt(study,queue,override) {
         try {
           const cfg = override ? settings(override) : settings(await RIS.loadCenterSettings(true));
-          await preview(receipt(study,queue,cfg), `معاينة الإيصال — ${cfg.receipt_paper_size}`, 'receipt');
+          const paperWidthMm = { a4_split: 210, a5_half: 210, thermal_80mm: 80, thermal_58mm: 58 }[cfg.receipt_paper_size] || 210;
+          await preview(
+            receipt(study,queue,cfg),
+            `معاينة الإيصال — ${cfg.receipt_paper_size}`,
+            'receipt',
+            { study, queue, paperWidthMm, html: () => receipt(study, queue, cfg) }
+          );
         } catch(error) {RIS.showToast(error.message,'error');}
       }
       async function previewReport(study,doctor='') {
@@ -1295,40 +1319,10 @@
           button.addEventListener('click',event=>{event.stopImmediatePropagation();printReport(study).catch(error=>RIS.showToast(error.message,'error'));},true);
         }
       };
-      const selectiveModal = RIS.openSelectiveWhatsAppModal;
-      RIS.openSelectiveWhatsAppModal = async (options={}) => {
-        await selectiveModal(options);
-        const overlay=document.getElementById('risSelectiveWaModal') || document.querySelector('#risWaSendBtn')?.closest('[role="dialog"]');
-        const button=overlay?.querySelector('#risWaSendBtn');
-        if(!button) return;
-        button.addEventListener('click',async event=>{
-          event.stopImmediatePropagation();
-          if(button.dataset.busy) return;
-          const selected=[...overlay.querySelectorAll('.ris-wa-study-cb:checked')].map(input=>input.value);
-          const rawPhone=overlay.querySelector('#risWaPhoneInput')?.value.trim() || '';
-          const phone=RIS.formatWhatsAppPhone(rawPhone);
-          if(!selected.length || !phone) {RIS.showToast('اختر خدمة وأدخل رقم هاتف صحيحاً','warning');return;}
-          button.dataset.busy='1';button.disabled=true;
-          const status=overlay.querySelector('#risWaStatusText');
-          try {
-            const chosen=await Promise.all(selected.map(id=>RIS.apiFetch('/api/studies/'+encodeURIComponent(id))));
-            const first=chosen[0];
-            if(first.patient_id && rawPhone!==String(first.phone || '')) {
-              const patient=await RIS.apiFetch('/api/patients/'+first.patient_id);
-              await RIS.apiFetch('/api/patients/'+first.patient_id,{method:'PUT',body:{full_name:patient.full_name,age:patient.age,gender:patient.gender,referring_doctor:patient.referring_doctor || '',phone:rawPhone}});
-              if(options.onPhoneUpdated) await options.onPhoneUpdated(rawPhone);
-            }
-            const result=await pdf(chosen,{download:false,onProgress:message=>{if(status) status.textContent=message;}});
-            const message=overlay.querySelector('#risWaMessageInput')?.value.trim() || '';
-            await RIS.queueWhatsAppDraft(phone, message, chosen, result);
-            overlay.querySelector('#risWaDoneBanner')?.classList.remove('hidden');
-            const detail=overlay.querySelector('#risWaDoneDetail');
-            if(detail) detail.textContent=`تم حفظ ${result.filename} مع رسالة واتساب المؤجلة.`;
-            if(status) status.textContent='تم حفظ الرسالة والمرفق على خادم المركز.';
-          } catch(error) {RIS.showToast(error.message,'error');if(status) status.textContent=error.message;}
-          finally {delete button.dataset.busy;button.disabled=false;}
-        },true);
-      };
+      // NOTE: the smart WhatsApp delivery lives entirely in RIS.openSelectiveWhatsAppModal
+      // (common.js). The page-local override that used to re-attach a second send handler
+      // (stopImmediatePropagation cannot cancel the base handler — at-target listeners run
+      // in registration order) caused DOUBLE sends, so it was removed.
       RIS.buildThermalReceiptHtml = receipt;
       RIS.previewThermalReceipt = previewReceipt;
       RIS.previewConfiguredReceipt = previewReceipt;
