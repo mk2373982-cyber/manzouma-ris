@@ -2762,7 +2762,7 @@
           if (!ok) return;
           const fresh = await RIS.apiFetch('/api/studies/' + button.dataset.collect);
           if (Number(fresh.paid_amount) !== Number(current.paid_amount) || Number(fresh.price) !== Number(current.price)) throw new Error('تغير رصيد الفحص أثناء التأكيد، أعد تحميل البيانات وحاول مجدداً.');
-          await RIS.apiFetch('/api/studies/' + current.id, {method:'PUT', body:{paid_amount:Number(current.price),expected_paid_amount:Number(current.paid_amount)}});
+          await RIS.apiFetch('/api/studies/' + current.id + '/edit-details', {method:'PUT', body:{paid_amount:Number(current.price),expected_paid_amount:Number(current.paid_amount),expected_price:Number(current.price),reason:'تحصيل المتبقي'}});
           RIS.showToast('تم تحديث المدفوع وتحصيل المتبقي','success');
           await Promise.all([loadDebts(), loadExpenses(), loadDurableFinance()]);
         } catch (error) { RIS.showToast(error.message,'error'); }

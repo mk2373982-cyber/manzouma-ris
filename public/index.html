@@ -2247,7 +2247,9 @@
 
       // ─── Payment Settlement Modal ───────────────────────────────────────────
 
+      let paymentSnapshot = null;
       function openPaymentModal(study) {
+        paymentSnapshot = { paid_amount: Number(study.paid_amount), price: Number(study.price) };
         els.payModalStudyId.value = study.id;
         els.paymentModalSubtitle.textContent = `${study.full_name} · ${study.accession_number} · ${study.study_name}`;
         els.payModalPrice.textContent = RIS.formatCurrency(study.price);
@@ -2269,17 +2271,22 @@
       els.paymentUpdateForm?.addEventListener('submit', async (e) => {
         e.preventDefault();
         const id = els.payModalStudyId.value;
-        try {
-          await RIS.apiFetch(`/api/studies/${id}`, {
-            method: 'PUT',
-            body: {
-              paid_amount: Number(els.payModalPaid.value),
-              payment_method: els.payModalMethod.value
-            }
+        if (!paymentSnapshot) return;
+        const body = { paid_amount: Number(els.payModalPaid.value), payment_method: els.payModalMethod.value,
+          expected_paid_amount: paymentSnapshot.paid_amount, expected_price: paymentSnapshot.price,
+          reason: 'تحديث بيانات السداد' };
+        const updatePayment = async (pin) => {
+          await RIS.apiFetch(`/api/studies/${id}/edit-details`, {
+            method: 'PUT', body: { ...body, ...(pin ? { manager_pin: pin } : {}) }
           });
           closePaymentModal();
           RIS.showToast('تم تحديث بيانات السداد بنجاح', 'success');
           await Promise.all([loadStudies(true), loadStats()]);
+        };
+        try {
+          const user = await RIS.getCurrentUser();
+          if (user?.role === 'admin') await updatePayment();
+          else openManagerPinPrompt('تحديث السداد يتطلب رمز المدير.', updatePayment);
         } catch (err) {
           RIS.showToast(err.message, 'error');
         }

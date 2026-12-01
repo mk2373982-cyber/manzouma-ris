@@ -337,6 +337,7 @@ async function requireManagerPin(req, res, next) {
     const user = await resolveSessionUser(req);
     if (user && user.role === 'admin') {
       req.manager = user;
+      req.managerAuthorization = { method: 'admin_session', manager_id: user.id };
       return next();
     }
     const raw = (req.body && req.body.manager_pin)
@@ -355,6 +356,8 @@ async function requireManagerPin(req, res, next) {
     if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
       return res.status(403).json({ error: 'رمز المدير غير صحيح.', code: 'MANAGER_PIN_INVALID' });
     }
+    // A shared center PIN is not linked to any individual manager account.
+    req.managerAuthorization = { method: 'shared_manager_pin', manager_id: null };
     return next();
   } catch (err) {
     console.error('requireManagerPin error:', err);
@@ -2188,6 +2191,48 @@ function requireStudyWorkflowRole(workflow, target, ...roles) {
   };
 }
 
+// Explicit allowlists ensure future financial fields cannot silently become
+// writable through the ordinary update route. Only the protected workflow may
+// change the exam/billing fields supported by the current schema.
+const GENERAL_STUDY_EDIT_FIELDS = new Set(['technician_notes']);
+const PROTECTED_STUDY_EDIT_FIELDS = new Set([
+  'manager_pin', 'reason', 'modality', 'study_name', 'price', 'paid_amount',
+  'payment_method', 'expected_paid_amount', 'expected_price', 'technician_notes',
+  'full_name', 'age', 'phone', 'gender', 'referring_doctor'
+]);
+function authorizeStudyEdit(mode) {
+  return async (req, res, next) => {
+    if (!['reception', 'admin'].includes(req.user.role)) {
+      return res.status(403).json({ error: 'ليس لديك صلاحية تعديل الفحص.' });
+    }
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      return res.status(400).json({ error: 'بيانات التعديل غير صالحة.' });
+    }
+    // Preserve the dedicated status-route rejection and its audit event.
+    if (mode === 'general' && Object.hasOwn(req.body, 'status')) return next();
+    if (mode === 'protected') {
+      return requireManagerPin(req, res, () => {
+        const unsupported = Object.keys(req.body).filter(key => !PROTECTED_STUDY_EDIT_FIELDS.has(key));
+        if (unsupported.length) return res.status(400).json({ error: 'يتضمن الطلب حقول تعديل غير مدعومة.' });
+        return next();
+      });
+    }
+    const unsupported = Object.keys(req.body).filter(key => !GENERAL_STUDY_EDIT_FIELDS.has(key));
+    if (unsupported.length) {
+      return res.status(403).json({ error: 'تعديل بيانات الفحص أو القيم المالية يتطلب إجراء تعديل معتمد من المدير.' });
+    }
+    return next();
+  };
+}
+
+async function logStudyEdit(tx, { studyId, oldValues, newValues, reason, actorId, actorRole, authorization }) {
+  await db.createAuditLog({
+    study_id: studyId, action_type: 'edit', old_values: JSON.stringify(oldValues),
+    new_values: JSON.stringify({ ...newValues, actor_role: actorRole, authorization }),
+    reason, changed_by: actorId, approved_by: authorization.manager_id
+  }, tx);
+}
+
 // ─── Studies CRUD ───────────────────────────────────────────────────────────
 
 app.get('/api/studies', requireAuth, async (req, res) => {
@@ -2764,7 +2809,7 @@ app.post('/api/studies', requireRoles('reception', 'admin'), async (req, res) =>
   }
 });
 
-app.put('/api/studies/:id', requireAuth, requireStudyWorkflowRole('update', req => req.body?.status, 'reception', 'admin'), async (req, res) => {
+async function updateStudyMetadata(req, res) {
   try {
     const id = parsePositiveId(req.params.id);
     if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
@@ -2779,39 +2824,15 @@ app.put('/api/studies/:id', requireAuth, requireStudyWorkflowRole('update', req 
         });
       }
 
-      const modality = req.body.modality !== undefined ? req.body.modality : existing.modality;
-      if (!ALLOWED_MODALITIES.includes(modality)) {
-        throw financeError(400,'نوع الجهاز غير صالح.');
+      const technicianNotes = req.body.technician_notes !== undefined
+        ? cleanText(req.body.technician_notes, 500) : existing.technician_notes;
+      if (technicianNotes !== existing.technician_notes) {
+        await tx.run('UPDATE studies SET technician_notes = ? WHERE id = ?', [technicianNotes, id]);
+        await logStudyEdit(tx, { studyId: id, oldValues: { technician_notes: existing.technician_notes },
+          newValues: { technician_notes: technicianNotes }, reason: 'تعديل ملاحظات الفني',
+          actorId: req.user.id, actorRole: req.user.role,
+          authorization: { method: 'ordinary_metadata', manager_id: null } });
       }
-      const study_name = req.body.study_name !== undefined ? cleanText(req.body.study_name, 200) : existing.study_name;
-      if (!study_name) throw financeError(400,'اسم الفحص مطلوب.');
-
-      const price = req.body.price !== undefined ? parseNonNegativeNumber(req.body.price, null) : existing.price;
-      const paid_amount = req.body.paid_amount !== undefined ? parseNonNegativeNumber(req.body.paid_amount, null) : existing.paid_amount;
-      if (price === null || paid_amount === null) {
-        throw financeError(400,'القيم المالية غير صالحة.');
-      }
-      financeMoney(price,'التكلفة'); financeMoney(paid_amount,'المدفوع');
-      if (paid_amount > price && (paid_amount !== existing.paid_amount || price !== existing.price)) throw financeError(400,'المدفوع لا يمكن أن يزيد عن التكلفة.');
-      if (req.body.expected_paid_amount !== undefined && financeMoney(req.body.expected_paid_amount) !== existing.paid_amount) throw financeError(409,'تغير رصيد الفحص؛ حدّث البيانات ثم أعد التحصيل.');
-      const paymentChanged = Math.round(paid_amount*100) !== Math.round(existing.paid_amount*100);
-      if (paymentChanged && paid_amount < existing.paid_amount && req.user.role !== 'admin') throw financeError(403,'تصحيح أو استرداد المدفوع متاح للإدارة فقط.');
-      if (req.body.payment_method !== undefined && req.body.payment_method !== existing.payment_method && existing.paid_amount > 0) throw financeError(409,'لا يمكن تغيير وسيلة السداد بعد تسجيل دفعة؛ تبقى الدفعات السابقة بوسيلتها الأصلية.');
-      const remaining_amount = Math.max(0, Math.round((price - paid_amount) * 100) / 100);
-      const payment_method = req.body.payment_method !== undefined
-        ? (ALLOWED_PAYMENT_METHODS.includes(req.body.payment_method) ? req.body.payment_method : existing.payment_method)
-        : existing.payment_method;
-      const technician_notes = req.body.technician_notes !== undefined
-        ? cleanText(req.body.technician_notes, 500)
-        : existing.technician_notes;
-
-      await tx.run(
-        `UPDATE studies
-         SET modality = ?, study_name = ?, price = ?, paid_amount = ?, remaining_amount = ?,
-             payment_method = ?, technician_notes = ?, collected_by = ?
-         WHERE id = ?`,
-        [modality, study_name, price, paid_amount, remaining_amount, payment_method, technician_notes, paymentChanged ? req.user.id : existing.collected_by, id]
-      );
 
     });
 
@@ -2839,7 +2860,13 @@ app.put('/api/studies/:id', requireAuth, requireStudyWorkflowRole('update', req 
     console.error('PUT /api/studies/:id error:', err);
     financeFail(res, err, 'تعذر تحديث بيانات الفحص.');
   }
-});
+}
+
+for (const method of ['put', 'patch']) {
+  app[method]('/api/studies/:id', requireAuth,
+    requireStudyWorkflowRole('update', req => req.body?.status, 'reception', 'admin'),
+    authorizeStudyEdit('general'), updateStudyMetadata);
+}
 
 app.put('/api/studies/:id/status', requireAuth, async (req, res) => {
   try {
@@ -3104,8 +3131,14 @@ function computeStudyFields(existing, body, isAdmin = false) {
   const study_name = body.study_name !== undefined ? cleanText(body.study_name, 200) : existing.study_name;
   if (!study_name) { const err = new Error('اسم الفحص مطلوب.'); err.status = 400; throw err; }
 
-  const price = body.price !== undefined ? parseNonNegativeNumber(body.price, null) : existing.price;
-  const paid_amount = body.paid_amount !== undefined ? parseNonNegativeNumber(body.paid_amount, null) : existing.paid_amount;
+  const price = body.price !== undefined ? financeMoney(body.price, 'التكلفة') : existing.price;
+  const paid_amount = body.paid_amount !== undefined ? financeMoney(body.paid_amount, 'المدفوع') : existing.paid_amount;
+  if (body.expected_paid_amount !== undefined && financeMoney(body.expected_paid_amount) !== existing.paid_amount) {
+    throw financeError(409, 'تغير رصيد الفحص؛ حدّث البيانات ثم أعد التحصيل.');
+  }
+  if (body.expected_price !== undefined && financeMoney(body.expected_price) !== existing.price) {
+    throw financeError(409, 'تغيرت تكلفة الفحص؛ حدّث البيانات ثم أعد التحصيل.');
+  }
   if (price === null || paid_amount === null) {
     const err = new Error('القيم المالية غير صالحة.'); err.status = 400; throw err;
   }
@@ -3117,9 +3150,13 @@ function computeStudyFields(existing, body, isAdmin = false) {
     const err = new Error('تصحيح أو استرداد المدفوع متاح للإدارة فقط.'); err.status = 403; throw err;
   }
   const remaining_amount = Math.max(0, Math.round((price - paid_amount) * 100) / 100);
-  const payment_method = body.payment_method !== undefined
-    ? (ALLOWED_PAYMENT_METHODS.includes(body.payment_method) ? body.payment_method : existing.payment_method)
-    : existing.payment_method;
+  if (body.payment_method !== undefined && !ALLOWED_PAYMENT_METHODS.includes(body.payment_method)) {
+    throw financeError(400, 'وسيلة السداد غير صالحة.');
+  }
+  const payment_method = body.payment_method !== undefined ? body.payment_method : existing.payment_method;
+  if (payment_method !== existing.payment_method && existing.paid_amount > 0) {
+    throw financeError(409, 'لا يمكن تغيير وسيلة السداد بعد تسجيل دفعة؛ تبقى الدفعات السابقة بوسيلتها الأصلية.');
+  }
   const technician_notes = body.technician_notes !== undefined
     ? cleanText(body.technician_notes, 500)
     : existing.technician_notes;
@@ -3148,7 +3185,15 @@ app.post('/api/studies/:id/request-change', requireRoles('reception', 'admin'), 
     let payload = {};
     if (request_type === 'edit') {
       const detail = await db.get(`SELECT * FROM studies WHERE id = ?`, [id]);
-      payload = computeStudyFields(detail, req.body || {}, req.user.role === 'admin');
+      const computed = computeStudyFields(detail, req.body || {}, req.user.role === 'admin');
+      const editableFields = ['modality', 'study_name', 'price', 'paid_amount', 'payment_method', 'technician_notes'];
+      payload = { preconditions: {} };
+      for (const field of editableFields) {
+        if (req.body[field] !== undefined) {
+          payload[field] = computed[field];
+          payload.preconditions[field] = detail[field];
+        }
+      }
       // Include patient fields for the approval flow.
       const patientBody = req.body || {};
       if (patientBody.full_name !== undefined || patientBody.age !== undefined
@@ -3195,7 +3240,7 @@ app.post('/api/studies/:id/request-change', requireRoles('reception', 'admin'), 
 });
 
 // Execute an edit immediately. Requires manager PIN or admin role (Zero-Trust).
-app.put('/api/studies/:id/edit-details', requireAuth, requireManagerPin, async (req, res) => {
+app.put('/api/studies/:id/edit-details', requireAuth, authorizeStudyEdit('protected'), async (req, res) => {
   try {
     const id = parsePositiveId(req.params.id);
     if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
@@ -3209,13 +3254,14 @@ app.put('/api/studies/:id/edit-details', requireAuth, requireManagerPin, async (
       const body = req.body || {};
 
       // Optionally update patient (name / age / phone / gender / referring doctor).
-      let patientNew = null;
+      let patientNew = null, patientBefore = null;
       const patientOld = await tx.get(`SELECT * FROM patients WHERE id = ?`, [existing.patient_id]);
       if (patientOld) {
         const patientOldValues = {
           full_name: patientOld.full_name, age: patientOld.age, phone: patientOld.phone,
           gender: patientOld.gender, referring_doctor: patientOld.referring_doctor
         };
+        patientBefore = patientOldValues;
         const patientNewValues = { ...patientOldValues };
         if (body.full_name !== undefined) {
           const fn = cleanText(body.full_name, 150);
@@ -3245,7 +3291,7 @@ app.put('/api/studies/:id/edit-details', requireAuth, requireManagerPin, async (
       const old_values = {
         modality: existing.modality, study_name: existing.study_name, price: existing.price,
         paid_amount: existing.paid_amount, remaining_amount: existing.remaining_amount,
-        payment_method: existing.payment_method, technician_notes: existing.technician_notes
+        payment_method: existing.payment_method, technician_notes: existing.technician_notes, patient: patientBefore
       };
       await tx.run(
         `UPDATE studies
@@ -3257,11 +3303,13 @@ app.put('/api/studies/:id/edit-details', requireAuth, requireManagerPin, async (
           fields.paymentChanged ? req.user.id : existing.collected_by, id]
       );
 
-      await db.createAuditLog({
-        study_id: id, action_type: 'edit', old_values: JSON.stringify(old_values),
-        new_values: JSON.stringify({ ...old_values, modality: fields.modality, study_name: fields.study_name, price: fields.price, paid_amount: fields.paid_amount, remaining_amount: fields.remaining_amount, payment_method: fields.payment_method, technician_notes: fields.technician_notes, patient: patientNew }),
-        reason, changed_by: req.user.id, approved_by: is_admin ? null : req.user.id
-      }, tx);
+      await logStudyEdit(tx, {
+        studyId: id, oldValues: old_values,
+        newValues: { modality: fields.modality, study_name: fields.study_name, price: fields.price,
+          paid_amount: fields.paid_amount, remaining_amount: fields.remaining_amount,
+          payment_method: fields.payment_method, technician_notes: fields.technician_notes, patient: patientNew },
+        reason, actorId: req.user.id, actorRole: req.user.role, authorization: req.managerAuthorization
+      });
 
       return tx.get(`SELECT * FROM studies WHERE id = ?`, [id]);
     });
@@ -3415,6 +3463,15 @@ app.post('/api/admin/approvals/:id/approve', requireRoles('admin'), async (req, 
       const study = await tx.get('SELECT * FROM studies WHERE id = ?', [request.study_id]);
       if (!study) throw financeError(404, 'الفحص غير موجود.');
       if (request.request_type === 'edit') {
+        // New requests carry original values so a delayed approval cannot undo
+        // a newer financial or exam edit. Legacy requests have no preconditions.
+        if (payload.preconditions && typeof payload.preconditions === 'object') {
+          for (const field of ['modality', 'study_name', 'price', 'paid_amount', 'payment_method', 'technician_notes']) {
+            if (Object.hasOwn(payload.preconditions, field) && payload.preconditions[field] !== study[field]) {
+              throw financeError(409, 'تغيرت بيانات الفحص منذ إرسال الطلب؛ أعد تقديمه بعد تحديث البيانات.');
+            }
+          }
+        }
         const fields = computeStudyFields(study, payload, true);
         const old_values = {
           modality: study.modality, study_name: study.study_name, price: study.price,
@@ -3422,7 +3479,7 @@ app.post('/api/admin/approvals/:id/approve', requireRoles('admin'), async (req, 
           payment_method: study.payment_method, technician_notes: study.technician_notes
         };
         // Patient fields (if included in the approved payload).
-        let patientNew = null;
+        let patientNew = null, patientBefore = null;
         const patientPayload = payload.patient || {};
         const patientOld = await tx.get(`SELECT * FROM patients WHERE id = ?`, [study.patient_id]);
         if (patientOld && Object.keys(patientPayload).length > 0) {
@@ -3430,6 +3487,7 @@ app.post('/api/admin/approvals/:id/approve', requireRoles('admin'), async (req, 
             full_name: patientOld.full_name, age: patientOld.age, phone: patientOld.phone,
             gender: patientOld.gender, referring_doctor: patientOld.referring_doctor
           };
+          patientBefore = patientOldValues;
           const patientNewValues = { ...patientOldValues };
           if (patientPayload.full_name !== undefined) {
             patientNewValues.full_name = cleanText(patientPayload.full_name, 150);
@@ -3463,11 +3521,13 @@ app.post('/api/admin/approvals/:id/approve', requireRoles('admin'), async (req, 
             fields.payment_method, fields.technician_notes,
             fields.paymentChanged ? reviewer.id : study.collected_by, request.study_id]
         );
-        await db.createAuditLog({
-          study_id: request.study_id, action_type: 'edit', old_values: JSON.stringify(old_values),
-          new_values: JSON.stringify({ ...old_values, modality: fields.modality, study_name: fields.study_name, price: fields.price, paid_amount: fields.paid_amount, remaining_amount: fields.remaining_amount, payment_method: fields.payment_method, technician_notes: fields.technician_notes, patient: patientNew }),
-          reason: request.reason, changed_by: request.requested_by, approved_by: reviewer.id
-        }, tx);
+        const requester = await tx.get('SELECT role FROM users WHERE id = ?', [request.requested_by]);
+        await logStudyEdit(tx, { studyId: request.study_id, oldValues: { ...old_values, patient: patientBefore },
+          newValues: { modality: fields.modality, study_name: fields.study_name, price: fields.price,
+            paid_amount: fields.paid_amount, remaining_amount: fields.remaining_amount,
+            payment_method: fields.payment_method, technician_notes: fields.technician_notes, patient: patientNew },
+          reason: request.reason, actorId: request.requested_by, actorRole: requester?.role || null,
+          authorization: { method: 'admin_approval', manager_id: reviewer.id } });
       } else if (request.request_type === 'cancel') {
         const denied = checkStudyTransition(study, reviewer, 'cancel', 'cancelled');
         if (denied) throw denied;
