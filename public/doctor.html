@@ -9,6 +9,8 @@
   <link rel="stylesheet" href="/tailwind.css">
   <script src="/vendor/html2canvas.js"></script>
   <script src="/vendor/jspdf.js"></script>
+  <script src="/vendor/pdf-lib.js"></script>
+  <script src="/vendor/fflate.js"></script>
   <link rel="stylesheet" href="/styles.css">
   <!-- Installable PWA: dynamic manifest + icons generated from the center logo -->
   <link rel="manifest" href="/manifest.json">
@@ -213,6 +215,11 @@
                   حفظ التقرير كقالب جديد
                 </button>
                 <button type="button" id="manageTemplatesBtn" class="doc-tpl-btn" title="تعديل وحذف القوالب">إدارة القوالب</button>
+                <button type="button" id="importDocxBtn" class="doc-tpl-btn" title="استيراد ملف Word (.docx) وتحويل محتواه وتنسيقه داخل محرر التقرير">
+                  <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 16v-4m0 0l-2.5 2.5M12 12l2.5 2.5M6 20h12a2 2 0 002-2V8l-4-4H6a2 2 0 00-2 2v12a2 2 0 002 2z"/></svg>
+                  استيراد من Word (.docx)
+                </button>
+                <input type="file" id="importDocxInput" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" class="hidden" aria-hidden="true" tabindex="-1">
               </div>
 
               <span class="w-px h-4 bg-slate-200"></span>
@@ -312,6 +319,19 @@
               <div class="flex items-center gap-1" dir="ltr">
                 <button type="button" data-cmd="insertUnorderedList" title="قائمة نقطية (Bullets)" class="editor-tool word-toolbar-btn text-[11px]">• List</button>
                 <button type="button" data-cmd="insertOrderedList" title="قائمة رقمية (Numbered List)" class="editor-tool word-toolbar-btn text-[11px]">1. List</button>
+              </div>
+
+              <span class="w-px h-4 bg-slate-200"></span>
+
+              <!-- Table Insert / Edit (Word-like) -->
+              <div class="flex items-center gap-1" title="إدراج وتعديل الجداول">
+                <button type="button" id="insertTableBtn" title="إدراج جدول جديد" class="word-toolbar-btn text-[11px] whitespace-nowrap">جدول +</button>
+                <button type="button" id="insertSonarTableBtn" title="إدراج جدول قياسات السونار / الدوبلر" class="word-toolbar-btn text-[11px] whitespace-nowrap">جدول سونار</button>
+                <button type="button" id="tableAddRowBtn" title="إضافة صف للجدول الحالي" class="word-toolbar-btn text-[11px] whitespace-nowrap">+ صف</button>
+                <button type="button" id="tableAddColBtn" title="إضافة عمود للجدول الحالي" class="word-toolbar-btn text-[11px] whitespace-nowrap">+ عمود</button>
+                <button type="button" id="tableDelRowBtn" title="حذف الصف الحالي" class="word-toolbar-btn text-[11px] whitespace-nowrap">− صف</button>
+                <button type="button" id="tableDelColBtn" title="حذف العمود الحالي" class="word-toolbar-btn text-[11px] whitespace-nowrap">− عمود</button>
+                <button type="button" id="tableDelBtn" title="حذف الجدول الحالي بالكامل" class="word-toolbar-btn text-[11px] !text-red-600 hover:!bg-red-50 whitespace-nowrap">حذف الجدول</button>
               </div>
 
               <span class="w-px h-4 bg-slate-200"></span>
@@ -461,6 +481,12 @@
               طباعة الملف الموحد (تقرير + مرفقات)
             </button>
 
+            <!-- Smart WhatsApp delivery: native file share on mobile, download + wa.me on desktop -->
+            <button type="button" id="docWhatsAppBtn" class="w-full flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-55 disabled:cursor-not-allowed text-white text-xs font-bold shadow-sm transition-colors whitespace-nowrap">
+              <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12.04 2C6.58 2 2.13 6.45 2.13 11.91c0 1.75.46 3.45 1.32 4.95L2.05 22l5.25-1.38c1.45.79 3.08 1.21 4.74 1.21 5.46 0 9.91-4.45 9.91-9.91C21.95 6.45 17.5 2 12.04 2zm5.8 14.03c-.25.69-1.45 1.32-2 1.37-.51.05-1.15.26-3.87-.81-3.27-1.29-5.36-4.63-5.52-4.85-.16-.21-1.32-1.76-1.32-3.36s.84-2.38 1.13-2.71c.3-.32.65-.4.86-.4l.62.01c.2.01.47-.08.73.56.27.65.92 2.25 1 2.41.08.16.13.35.03.56-.11.21-.16.35-.32.54-.16.19-.34.42-.48.56-.16.16-.33.34-.14.66.19.32.84 1.39 1.81 2.25 1.24 1.11 2.29 1.45 2.61 1.61.32.16.51.13.7-.08.19-.21.81-.94 1.02-1.27.21-.32.43-.27.73-.16.3.11 1.89.89 2.21 1.05.32.16.54.24.62.37.08.14.08.79-.17 1.49z"/></svg>
+              إرسال التقرير عبر واتساب للمريض
+            </button>
+
             <!-- Upload Progress Bar -->
             <div id="docUploadProgressWrap" class="hidden space-y-1">
               <div class="flex items-center justify-between text-[11px] font-semibold text-teal-700">
@@ -581,6 +607,7 @@
   </div>
 
   <script src="common.js"></script>
+  <script src="print-engine.js"></script>
   <script>
     /* Page-local printing adapter. Deliberately embedded in each requested HTML file:
        common.js, server.js and database.js remain unchanged. */
@@ -643,6 +670,16 @@
           #printHost .configured-sheet:last-child {break-after:auto!important;page-break-after:auto!important;}
           #printHost .configured-sheet .report-rendered {page-break-inside:auto!important;break-inside:auto!important;overflow-wrap:anywhere;}
           #printHost .configured-sheet .lh-header,#printHost .configured-sheet table.lh-meta,#printHost .configured-sheet .lh-footer,#printHost .configured-sheet .report-signature-block,#printHost .configured-sheet .configured-signature {page-break-inside:avoid!important;break-inside:avoid!important;page-break-after:avoid!important;break-after:avoid!important;}
+          /* Multi-page report flow: never split a paragraph, list item, table row or image
+             across two A4 pages, and never leave a heading alone at the bottom of a page. */
+          #printHost .report-rendered p,#printHost .report-rendered li,#printHost .report-rendered img,
+          #printHost .report-rendered table,#printHost .report-rendered tr,#printHost .report-rendered .report-table,
+          #printHost .report-rendered ul,#printHost .report-rendered ol {page-break-inside:avoid!important;break-inside:avoid!important;}
+          #printHost .report-rendered h1,#printHost .report-rendered h2,#printHost .report-rendered h3,
+          #printHost .report-rendered h4,#printHost .report-rendered h5,#printHost .report-rendered h6,
+          #printHost .configured-sheet .lh-report-title {page-break-after:avoid!important;break-after:avoid!important;page-break-inside:avoid!important;break-inside:avoid!important;}
+          /* The addendum section always stays with the report tail (never split from its heading). */
+          #printHost .report-rendered .report-addendum,#printHost .report-rendered [data-addendum] {page-break-inside:avoid!important;break-inside:avoid!important;}
           #printHost .alamal-a4-document {gap:0!important;display:block!important;}
           #printHost .configured-receipt {margin:0!important;max-width:none!important;}
           #printHost .configured-thermal .thermal-receipt-sheet {width:100%!important;padding:0!important;}
@@ -770,7 +807,15 @@
           }
           if (!pages.length) { const page = template.cloneNode(true); page.querySelector('.report-rendered').innerHTML=''; pages.push(page); }
           pages[pages.length-1].querySelector('.configured-signature').style.visibility = unsignedPreview ? 'hidden' : 'visible';
-          pages.forEach((page,index) => page.querySelector('.configured-page-number').textContent = `${index+1} / ${pages.length}`);
+          const signatureName = String(doctor || '').trim();
+          pages.forEach((page,index) => {
+            const number = page.querySelector('.configured-page-number');
+            // Footer on every printed page: radiologist signature + page X of Y.
+            number.textContent = signatureName
+              ? `صفحة ${index+1} من ${pages.length} · ${signatureName}`
+              : `صفحة ${index+1} من ${pages.length}`;
+            number.setAttribute('dir','auto');
+          });
           return pages;
         } finally {host.remove();}
       }
@@ -802,11 +847,12 @@
         window.print();
       }
       let previewRevision = 0, closeCurrentPreview = null;
-      async function preview(html, title, mode) {
+      async function preview(html, title, mode, share = null) {
         if (closeCurrentPreview) closeCurrentPreview();
         const overlay = document.createElement('div'); overlay.className='configured-preview';overlay.id='configuredPrintPreview';
         overlay.setAttribute('role','dialog'); overlay.setAttribute('aria-modal','true');overlay.setAttribute('aria-label', title);
-        overlay.innerHTML=`<section><nav><strong>${escape(title)}</strong><span><button type="button" data-print class="btn-atelier-primary px-4 py-2">طباعة</button> <button type="button" data-close class="px-4 py-2">إغلاق</button></span><small>طباعة 100% دون ترويسات المتصفح — اختر المقاس نفسه في الطابعة.</small></nav><main>${html}</main></section>`;
+        const waButton = share ? `<button type="button" data-share-wa class="px-4 py-2 font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-md">مشاركة واتساب</button> ` : '';
+        overlay.innerHTML=`<section><nav><strong>${escape(title)}</strong><span>${waButton}<button type="button" data-print class="btn-atelier-primary px-4 py-2">طباعة</button> <button type="button" data-close class="px-4 py-2">إغلاق</button></span><small>طباعة 100% دون ترويسات المتصفح — اختر المقاس نفسه في الطابعة.</small></nav><main>${html}</main></section>`;
         const previous = document.activeElement;
         const keydown = event => {
           if (event.key==='Escape') close();
@@ -821,6 +867,23 @@
         overlay.querySelector('[data-close]').onclick=close;
         overlay.onclick=event=>{if(event.target===overlay) close();};
         overlay.querySelector('[data-print]').onclick=()=>execute(html,mode).catch(error=>RIS.showToast(error.message,'error'));
+        // Smart WhatsApp share for the receipt: real PDF File → native share on
+        // mobile / auto-download + wa.me chat on desktop (unified in common.js).
+        const waShareBtn = overlay.querySelector('[data-share-wa]');
+        if (waShareBtn && share) {
+          waShareBtn.onclick = async (event) => {
+            const button = event.currentTarget;
+            const label = button.textContent;
+            button.disabled = true; button.textContent = 'جاري التجهيز…';
+            try {
+              const result = await RIS.shareReceiptPdfViaWhatsApp({ ...share, html: share.html() });
+              if (result.mode === 'shared') RIS.showToast('تمت مشاركة الإيصال عبر واتساب بنجاح', 'success');
+              else if (result.mode === 'cancelled') RIS.showToast('تم إلغاء المشاركة', 'info', 2200);
+              else if (result.mode === 'queued') RIS.showToast('تم حفظ الإيصال في «واتساب مؤجل» — سيُرسل عند عودة الاتصال', 'success', 4500);
+            } catch (error) { RIS.showToast(error.message, 'error'); }
+            finally { button.disabled = false; button.textContent = label; }
+          };
+        }
         document.addEventListener('keydown',keydown);document.body.appendChild(overlay);overlay.querySelector('button').focus();
       }
       const documentHtml = pages => `<div class="alamal-a4-document">${pages.map(page=>page.outerHTML).join('')}</div>`;
@@ -831,7 +894,13 @@
       async function previewReceipt(study,queue,override) {
         try {
           const cfg = override ? settings(override) : settings(await RIS.loadCenterSettings(true));
-          await preview(receipt(study,queue,cfg), `معاينة الإيصال — ${cfg.receipt_paper_size}`, 'receipt');
+          const paperWidthMm = { a4_split: 210, a5_half: 210, thermal_80mm: 80, thermal_58mm: 58 }[cfg.receipt_paper_size] || 210;
+          await preview(
+            receipt(study,queue,cfg),
+            `معاينة الإيصال — ${cfg.receipt_paper_size}`,
+            'receipt',
+            { study, queue, paperWidthMm, html: () => receipt(study, queue, cfg) }
+          );
         } catch(error) {RIS.showToast(error.message,'error');}
       }
       async function previewReport(study,doctor='') {
@@ -841,114 +910,25 @@
           if (revision===previewRevision) await preview(documentHtml(pages),`معاينة التقرير — ${cfg.report_paper_size} — ${pages.length} صفحة`,'report');
         } catch(error) {RIS.showToast(error.message,'error');}
       }
+      // Unified Case PDF export — now built with the local pdf-lib merge engine
+      // (print-engine.js): report pages first, then organized exam-image pages
+      // (patient name + accession), then attached PDF documents — one final file.
+      // The legacy html2canvas/jsPDF rasterizer was replaced by this engine.
       async function pdf(studies, options={}) {
         if (!Array.isArray(studies) || !studies.length || studies.some(study=>!study?.id)) throw new Error('بيانات الحالة غير مكتملة.');
-        if (typeof window.html2canvas !== 'function' || !window.jspdf?.jsPDF) throw new Error('تعذر تحميل مكتبات PDF من خادم المركز. حدّث الصفحة ثم أعد المحاولة.');
-        const progress = options.onProgress || (()=>{}), cfg = settings(await RIS.loadCenterSettings(true));
-        const width = cfg.report_paper_size==='A5'?148:210, height = cfg.report_paper_size==='A5'?210:297;
-        const output = new window.jspdf.jsPDF({unit:'mm',format:cfg.report_paper_size.toLowerCase(),orientation:'portrait',compress:true});
-        const host = stage(); let pageCount=0, imageCount=0, documentCount=0;
-        async function add(page) {
-          host.replaceChildren(page); await ready(host);
-          const canvas = await window.html2canvas(page,{scale:2,useCORS:true,backgroundColor:'#ffffff',logging:false,windowWidth:Math.ceil(width*mm)});
-          if(pageCount++) output.addPage([width,height],'portrait');
-          output.addImage(canvas.toDataURL('image/jpeg',0.95),'JPEG',0,0,width,height,undefined,'FAST');
-          canvas.width=canvas.height=1;
+        if (typeof RIS.buildUnifiedCasePdf !== 'function') throw new Error('مكوّن تصدير PDF الموحّد (print-engine) غير متاح. حدّث الصفحة ثم أعد المحاولة.');
+        const progress = options.onProgress || (()=>{});
+        const result = await RIS.buildUnifiedCasePdf(studies, { ...options, onProgress: progress });
+        // Preserve the legacy download contract: download unless the caller opens
+        // the blob itself (options.open === true) or explicitly opts out.
+        if (options.open !== true && options.download !== false && result && result.blob) {
+          const url = URL.createObjectURL(result.blob);
+          const link = document.createElement('a');
+          link.href = url; link.download = result.filename || 'case.pdf';
+          document.body.appendChild(link); link.click(); link.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 60000);
         }
-        // Fit an already-rendered canvas (a PDF page) onto a fresh A4 page, keeping aspect ratio.
-        function addCanvasFitted(canvas) {
-          if(pageCount++) output.addPage([width,height],'portrait');
-          const imgData=canvas.toDataURL('image/jpeg',0.92);
-          const cw=canvas.width, ch=canvas.height, imgAspect=cw/ch, boxAspect=width/height;
-          let imgW, imgH;
-          if (imgAspect > boxAspect) { imgW=width; imgH=width/imgAspect; }
-          else { imgH=height; imgW=height*imgAspect; }
-          output.addImage(imgData,'JPEG',(width-imgW)/2,(height-imgH)/2,imgW,imgH,undefined,'FAST');
-          canvas.width=canvas.height=1;
-        }
-        // Render every page of an attached PDF document to white-background canvases.
-        function pdfCoverPage(study, doc, index, total) {
-          const page=reportShell({...study,report_text:''},options.doctorName,cfg);
-          page.querySelector('.configured-signature').remove();
-          const body=page.querySelector('.report-rendered');
-          body.style.cssText='flex:1;min-height:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;text-align:center;';
-          body.innerHTML=`<div style="font-size:14px;font-weight:800;color:#0f3b68;" dir="auto">${escape(doc.display_name || doc.filename)}</div>`+
-            `<div style="font-size:11px;color:#64748b;" class="font-mono">مرفق PDF · ${escape(study.accession_number || '')}</div>`+
-            `<div style="font-size:10.5px;color:#94a3b8;" dir="auto">${escape(study.full_name || '')} · ${escape(study.study_name || '')}</div>`;
-          page.querySelector('.configured-page-number').textContent=`مرفق PDF ${index+1} / ${total}`;
-          return page;
-        }
-        try {
-          const content = options.content || 'all';
-          const includeReport = ['report','report_images','report_documents','all'].includes(content);
-          const includeImages = ['images','report_images','all'].includes(content);
-          const includeDocuments = ['documents','report_documents','all'].includes(content);
-          if (!includeReport && !includeImages && !includeDocuments) throw new Error('المحتوى المطلوب لا يحتوي على أي عنصر قابل للتصدير.');
-          for (const study of studies) {
-            if (includeReport) {
-              progress('جاري تقسيم التقرير إلى صفحات…');
-              const pages = await paginate(study,options.doctorName || study.assigned_doctor_name || '',cfg);
-              for(const page of pages) await add(page);
-            }
-            // Resolve images + attached PDF documents only when the selected content needs them.
-            let images = [];
-            let documents = [];
-            if (includeImages || includeDocuments) {
-              images = Array.isArray(study.images) ? study.images : studies.length===1 && Array.isArray(options.images) ? options.images : null;
-              documents = Array.isArray(study.documents) ? study.documents : studies.length===1 && Array.isArray(options.documents) ? options.documents : null;
-              if ((includeImages && images === null) || (includeDocuments && documents === null)) {
-                const attachments = await RIS.apiFetch(`/api/studies/${study.id}/images`);
-                if (images === null) images = attachments.images || [];
-                if (documents === null) documents = attachments.documents || [];
-              }
-            }
-            if (includeImages) {
-            for(let index=0;index<images.length;index++) {
-              progress(`جاري إضافة الصورة ${index+1} من ${images.length}…`);
-              const image=images[index], page=reportShell({...study,report_text:''},options.doctorName,cfg);
-              page.querySelector('.configured-signature').remove();
-              const body=page.querySelector('.report-rendered');
-              body.style.cssText='flex:1;min-height:0;display:flex;align-items:center;justify-content:center;';
-              const img = document.createElement('img');
-              const rawUrl=image.url || image.path || '';
-              const url=new URL(rawUrl,location.origin);
-              if (!rawUrl || url.origin!==location.origin || !['http:','https:'].includes(url.protocol)) throw new Error('رابط مرفق غير صالح.');
-              img.src=url.href;img.style.cssText='width:100%;height:100%;object-fit:contain;';body.replaceChildren(img);
-              host.replaceChildren(page);await ready(host);
-              if(!img.naturalWidth) throw new Error('تعذر تحميل إحدى صور الفحص؛ لم يتم حفظ PDF ناقص.');
-              page.querySelector('.configured-page-number').textContent=`Image ${index+1} / ${images.length}`;
-              await add(page);imageCount++;
-            }
-            }
-            if (includeDocuments) {
-            for(let dIndex=0;dIndex<documents.length;dIndex++) {
-              const doc=documents[dIndex];
-              progress(`جاري إضافة ملف PDF ${dIndex+1} من ${documents.length}…`);
-              const canvases=await RIS.renderPdfPages(doc.url);
-              await add(pdfCoverPage(study,doc,dIndex,documents.length));
-              for(const canvas of canvases) addCanvasFitted(canvas);
-              documentCount++;
-            }
-            }
-          }
-          // Append extra standalone PDF documents (e.g. patient archive files) after the studies.
-          if (Array.isArray(options.extraDocuments) && options.extraDocuments.length) {
-            const total = options.extraDocuments.length;
-            for(let eIndex=0;eIndex<total;eIndex++) {
-              const ex=options.extraDocuments[eIndex];
-              progress(`جاري إضافة أرشيف المريض ${eIndex+1} من ${total}…`);
-              const canvases=await RIS.renderPdfPages(ex.url);
-              await add(pdfCoverPage(studies[studies.length-1] || studies[0], ex, eIndex, total));
-              for(const canvas of canvases) addCanvasFitted(canvas);
-              documentCount++;
-            }
-          }
-          const filename=String(options.filename || `${studies[0].full_name || 'Patient'}_${studies.length>1?'ملف_طبي':studies[0].study_name || 'Report'}`).replace(/[\\/:*?"<>|\x00-\x1f]/g,'_').slice(0,150).replace(/\.pdf$/i,'')+'.pdf';
-          progress('جاري حفظ الملف…');
-          if (options.open !== true && options.download !== false) output.save(filename);
-          const blob=output.output('blob');
-          return {filename,pageCount,imageCount,documentCount,studyCount:studies.length,blob};
-        } finally {host.remove();}
+        return result;
       }
       // Open a generated PDF blob in a new tab for immediate printing.
       // Generate the Unified Case PDF (report + images + attached PDF pages) and open it for printing.
@@ -968,40 +948,10 @@
           button.addEventListener('click',event=>{event.stopImmediatePropagation();printReport(study).catch(error=>RIS.showToast(error.message,'error'));},true);
         }
       };
-      const selectiveModal = RIS.openSelectiveWhatsAppModal;
-      RIS.openSelectiveWhatsAppModal = async (options={}) => {
-        await selectiveModal(options);
-        const overlay=document.getElementById('risSelectiveWaModal') || document.querySelector('#risWaSendBtn')?.closest('[role="dialog"]');
-        const button=overlay?.querySelector('#risWaSendBtn');
-        if(!button) return;
-        button.addEventListener('click',async event=>{
-          event.stopImmediatePropagation();
-          if(button.dataset.busy) return;
-          const selected=[...overlay.querySelectorAll('.ris-wa-study-cb:checked')].map(input=>input.value);
-          const rawPhone=overlay.querySelector('#risWaPhoneInput')?.value.trim() || '';
-          const phone=RIS.formatWhatsAppPhone(rawPhone);
-          if(!selected.length || !phone) {RIS.showToast('اختر خدمة وأدخل رقم هاتف صحيحاً','warning');return;}
-          button.dataset.busy='1';button.disabled=true;
-          const status=overlay.querySelector('#risWaStatusText');
-          try {
-            const chosen=await Promise.all(selected.map(id=>RIS.apiFetch('/api/studies/'+encodeURIComponent(id))));
-            const first=chosen[0];
-            if(first.patient_id && rawPhone!==String(first.phone || '')) {
-              const patient=await RIS.apiFetch('/api/patients/'+first.patient_id);
-              await RIS.apiFetch('/api/patients/'+first.patient_id,{method:'PUT',body:{full_name:patient.full_name,age:patient.age,gender:patient.gender,referring_doctor:patient.referring_doctor || '',phone:rawPhone}});
-              if(options.onPhoneUpdated) await options.onPhoneUpdated(rawPhone);
-            }
-            const result=await pdf(chosen,{download:false,onProgress:message=>{if(status) status.textContent=message;}});
-            const message=overlay.querySelector('#risWaMessageInput')?.value.trim() || '';
-            await RIS.queueWhatsAppDraft(phone, message, chosen, result);
-            overlay.querySelector('#risWaDoneBanner')?.classList.remove('hidden');
-            const detail=overlay.querySelector('#risWaDoneDetail');
-            if(detail) detail.textContent=`تم حفظ ${result.filename} مع رسالة واتساب المؤجلة.`;
-            if(status) status.textContent='تم حفظ الرسالة والمرفق على خادم المركز.';
-          } catch(error) {RIS.showToast(error.message,'error');if(status) status.textContent=error.message;}
-          finally {delete button.dataset.busy;button.disabled=false;}
-        },true);
-      };
+      // NOTE: the smart WhatsApp delivery lives entirely in RIS.openSelectiveWhatsAppModal
+      // (common.js). The page-local override that used to re-attach a second send handler
+      // (stopImmediatePropagation cannot cancel the base handler — at-target listeners run
+      // in registration order) caused DOUBLE sends, so it was removed.
       RIS.buildThermalReceiptHtml = receipt;
       RIS.previewThermalReceipt = previewReceipt;
       RIS.previewConfiguredReceipt = previewReceipt;
@@ -1093,6 +1043,15 @@
         dirRtlBtn: document.getElementById('dirRtlBtn'),
         clearFormatBtn: document.getElementById('clearFormatBtn'),
         clearEditorBtn: document.getElementById('clearEditorBtn'),
+        importDocxBtn: document.getElementById('importDocxBtn'),
+        importDocxInput: document.getElementById('importDocxInput'),
+        insertTableBtn: document.getElementById('insertTableBtn'),
+        insertSonarTableBtn: document.getElementById('insertSonarTableBtn'),
+        tableAddRowBtn: document.getElementById('tableAddRowBtn'),
+        tableAddColBtn: document.getElementById('tableAddColBtn'),
+        tableDelRowBtn: document.getElementById('tableDelRowBtn'),
+        tableDelColBtn: document.getElementById('tableDelColBtn'),
+        tableDelBtn: document.getElementById('tableDelBtn'),
         togglePaperZoomBtn: document.getElementById('togglePaperZoomBtn'),
 
         pageOverflowBanner: document.getElementById('pageOverflowBanner'),
@@ -1162,6 +1121,7 @@
         docPriorHistoryList: document.getElementById('docPriorHistoryList'),
         docDropzone: document.getElementById('docDropzone'),
         docPrintUnifiedBtn: document.getElementById('docPrintUnifiedBtn'),
+        docWhatsAppBtn: document.getElementById('docWhatsAppBtn'),
         docUploadProgressWrap: document.getElementById('docUploadProgressWrap'),
         docUploadProgressLabel: document.getElementById('docUploadProgressLabel'),
         docUploadProgressPct: document.getElementById('docUploadProgressPct'),
@@ -2303,6 +2263,170 @@
         }
       });
 
+      // ─── Word-like Table Insert / Edit ───────────────────────────────────────
+      // All helpers operate on the table that contains the current selection.
+
+      const CELL_STYLE = 'border:1px solid #334155;padding:5px 7px;vertical-align:top;overflow-wrap:anywhere;';
+      const TABLE_STYLE = 'border-collapse:collapse;width:100%;margin:6px 0;table-layout:fixed;';
+
+      function currentEditorTable() {
+        const sel = window.getSelection();
+        if (!sel || !sel.anchorNode || !els.reportEditor.contains(sel.anchorNode)) return null;
+        let node = sel.anchorNode;
+        while (node && node !== els.reportEditor) {
+          if (node.nodeType === Node.ELEMENT_NODE && node.tagName === 'TABLE') return node;
+          node = node.parentNode;
+        }
+        return null;
+      }
+
+      function currentEditorCell() {
+        const sel = window.getSelection();
+        if (!sel || !sel.anchorNode || !els.reportEditor.contains(sel.anchorNode)) return null;
+        let node = sel.anchorNode;
+        while (node && node !== els.reportEditor) {
+          if (node.nodeType === Node.ELEMENT_NODE && ['TD', 'TH'].includes(node.tagName)) return node;
+          node = node.parentNode;
+        }
+        return null;
+      }
+
+      function buildReportTable(rows, cols, headerLabels) {
+        const head = headerLabels
+          ? `<tr>${headerLabels.map((label) => `<th style="${CELL_STYLE}background:#0f3b68;color:#fff;font-weight:700;text-align:center;" dir="auto">${RIS.escapeHtml(label)}</th>`).join('')}</tr>`
+          : '';
+        const bodyRows = Array.from({ length: rows }, () => `<tr>${Array.from({ length: cols }, () => `<td style="${CELL_STYLE}"><p><br></p></td>`).join('')}</tr>`).join('');
+        return `<table style="${TABLE_STYLE}">${head}${bodyRows}</table><p><br></p>`;
+      }
+
+      function insertTableAtCursor(rows, cols, headerLabels) {
+        els.reportEditor.focus();
+        const inserted = document.execCommand('insertHTML', false, buildReportTable(rows, cols, headerLabels));
+        if (!inserted) els.reportEditor.insertAdjacentHTML('beforeend', buildReportTable(rows, cols, headerLabels));
+        requestAnimationFrame(updatePaperScale);
+      }
+
+      els.insertTableBtn?.addEventListener('click', () => insertTableAtCursor(3, 3, ['Item', 'Finding', 'Notes']));
+
+      // Ready-made sonar / doppler measurements table (keep-editable rows).
+      els.insertSonarTableBtn?.addEventListener('click', () => {
+        const labels = ['القياس / Measurement', 'Right', 'Left'];
+        const sample = [
+          ['Kidney (mm)', '', ''],
+          ['Liver lobe (mm)', '', ''],
+          ['Doppler Vmax (cm/s)', '', '']
+        ];
+        const rowsHtml = sample.map((cells) => `<tr>${cells.map((value, idx) => `<td style="${CELL_STYLE}${idx === 0 ? ';font-weight:600;' : ''}" dir="auto">${RIS.escapeHtml(value)}</td>`).join('')}</tr>`).join('');
+        els.reportEditor.focus();
+        const html = `<table style="${TABLE_STYLE}"><tr>${labels.map((label) => `<th style="${CELL_STYLE}background:#0f3b68;color:#fff;font-weight:700;text-align:center;" dir="auto">${RIS.escapeHtml(label)}</th>`).join('')}</tr>${rowsHtml}</table><p><br></p>`;
+        const inserted = document.execCommand('insertHTML', false, html);
+        if (!inserted) els.reportEditor.insertAdjacentHTML('beforeend', html);
+        requestAnimationFrame(updatePaperScale);
+        RIS.showToast('تم إدراج جدول قياسات السونار — عدّل القيم مباشرة داخل الجدول', 'success', 3000);
+      });
+
+      els.tableAddRowBtn?.addEventListener('click', () => {
+        const table = currentEditorTable();
+        if (!table) { RIS.showToast('ضع المؤشر داخل جدول أولاً', 'warning'); return; }
+        const row = currentEditorCell()?.parentElement || table.querySelector('tbody tr:last-child') || table.querySelector('tr:last-child');
+        const newRow = row.cloneNode(true);
+        newRow.querySelectorAll('td,th').forEach((cell) => { cell.innerHTML = '<p><br></p>'; });
+        row.parentElement.insertBefore(newRow, row.nextSibling);
+        requestAnimationFrame(updatePaperScale);
+      });
+
+      els.tableAddColBtn?.addEventListener('click', () => {
+        const table = currentEditorTable();
+        if (!table) { RIS.showToast('ضع المؤشر داخل جدول أولاً', 'warning'); return; }
+        table.querySelectorAll('tr').forEach((row) => {
+          const cell = document.createElement(row.querySelector('th') && !row.querySelector('td') ? 'th' : 'td');
+          cell.setAttribute('style', CELL_STYLE);
+          cell.innerHTML = '<p><br></p>';
+          row.appendChild(cell);
+        });
+        requestAnimationFrame(updatePaperScale);
+      });
+
+      els.tableDelRowBtn?.addEventListener('click', () => {
+        const table = currentEditorTable();
+        if (!table) { RIS.showToast('ضع المؤشر داخل جدول أولاً', 'warning'); return; }
+        const row = currentEditorCell()?.parentElement;
+        const allRows = table.querySelectorAll('tr');
+        if (!row || allRows.length <= 1) { RIS.showToast('لا يمكن حذف الصف — الجدول يحتاج صفاً واحداً على الأقل', 'warning'); return; }
+        row.remove();
+        requestAnimationFrame(updatePaperScale);
+      });
+
+      els.tableDelColBtn?.addEventListener('click', () => {
+        const table = currentEditorTable();
+        if (!table) { RIS.showToast('ضع المؤشر داخل جدول أولاً', 'warning'); return; }
+        const cell = currentEditorCell();
+        const firstRow = table.querySelector('tr');
+        if (!cell || !firstRow || firstRow.children.length <= 1) { RIS.showToast('لا يمكن حذف العمود — الجدول يحتاج عموداً واحداً على الأقل', 'warning'); return; }
+        const index = Array.from(cell.parentElement.children).indexOf(cell);
+        table.querySelectorAll('tr').forEach((row) => {
+          if (row.children[index]) row.children[index].remove();
+        });
+        requestAnimationFrame(updatePaperScale);
+      });
+
+      els.tableDelBtn?.addEventListener('click', () => {
+        const table = currentEditorTable();
+        if (!table) { RIS.showToast('ضع المؤشر داخل جدول أولاً', 'warning'); return; }
+        table.remove();
+        requestAnimationFrame(updatePaperScale);
+      });
+
+      // ─── Import from Word (.docx) ────────────────────────────────────────────
+      // Parses the .docx fully offline (native DecompressionStream OOXML parser in
+      // print-engine.js) and pours the converted rich text into the A4 editor.
+
+      async function importDocxIntoEditor(file) {
+        if (!file) return;
+        if (!/\.docx$/i.test(file.name || '')) {
+          RIS.showToast('اختر ملف Word بصيغة .docx (الملفات القديمة .doc غير مدعومة)', 'warning');
+          return;
+        }
+        if (els.reportEditor.textContent.trim() && !(await RIS.showConfirmModal({
+          title: 'استيراد ملف Word',
+          message: 'يحتوي محرر التقرير على نص حالي. هل تريد استبداله بمحتوى ملف Word المحدد؟',
+          confirmLabel: 'استبدال بالمحتوى المستورد',
+          dangerous: true
+        }))) {
+          return;
+        }
+        const originalLabel = els.importDocxBtn ? els.importDocxBtn.innerHTML : '';
+        if (els.importDocxBtn) {
+          els.importDocxBtn.disabled = true;
+          els.importDocxBtn.textContent = 'جاري استيراد الملف…';
+        }
+        try {
+          const html = await RIS.importDocx(file);
+          els.reportEditor.innerHTML = RIS.sanitizeReportHtml(html);
+          els.reportEditor.focus();
+          requestAnimationFrame(updatePaperScale);
+          RIS.showToast(`تم استيراد محتوى «${file.name}» إلى محرر التقرير بنجاح — راجعه ثم احفظ كمسودة أو اعتمد`, 'success', 4500);
+        } catch (err) {
+          RIS.showToast(err.message || 'تعذر استيراد ملف Word', 'error', 5000);
+        } finally {
+          if (els.importDocxBtn) {
+            els.importDocxBtn.disabled = false;
+            els.importDocxBtn.innerHTML = originalLabel || 'استيراد من Word (.docx)';
+          }
+          els.importDocxInput.value = '';
+        }
+      }
+
+      els.importDocxBtn?.addEventListener('click', () => {
+        if (!els.importDocxInput) return;
+        els.importDocxInput.value = '';
+        els.importDocxInput.click();
+      });
+      els.importDocxInput?.addEventListener('change', () => {
+        const file = els.importDocxInput.files && els.importDocxInput.files[0];
+        if (file) void importDocxIntoEditor(file);
+      });
+
       // Keep scale height and page overflow warning updated while doctor types
       els.reportEditor?.addEventListener('input', () => {
         requestAnimationFrame(updatePaperScale);
@@ -2351,13 +2475,29 @@
         publishingApprovedPdfs.add(revision);
         syncApprovedPdfButton();
         try {
-          const result = await RIS.compileCasePdf(study, { content: 'all', doctorName: study.signed_by_name });
+          // Build the unified case file ONCE with the local pdf-lib engine:
+          // report pages first, then exam-image pages, then attached PDF documents.
+          const result = await RIS.compileCasePdf(study, { content: 'all', doctorName: study.signed_by_name, download: false });
+          // 1) Legacy approved copy — keeps existing reception/print flows working.
           const saved = await RIS.saveApprovedCasePdf(study, result.blob);
+          // 2) Unified archive copy (comprehensive.pdf) — the ready file for instant
+          //    print / WhatsApp from reception & doctor screens.
+          let comprehensiveUrl = null;
+          try {
+            const savedComprehensive = await RIS.saveComprehensivePdf(study, result.blob);
+            comprehensiveUrl = (savedComprehensive && savedComprehensive.comprehensive_pdf_url) || null;
+          } catch (comprehensiveError) {
+            console.warn('comprehensive pdf save failed:', comprehensiveError && comprehensiveError.message);
+          }
           const current = state.studiesMap.get(String(study.id));
           if (current?.approved_pdf_revision === revision) {
-            state.studiesMap.set(String(study.id), { ...current, ...saved });
+            state.studiesMap.set(String(study.id), {
+              ...current,
+              ...saved,
+              comprehensive_pdf_url: comprehensiveUrl || current.comprehensive_pdf_url || null
+            });
           }
-          RIS.showToast('الملف المعتمد جاهز للتسليم في الاستقبال', 'success');
+          RIS.showToast('الملف الموحّد (تقرير + صور + مرفقات) جاهز للتسليم والطباعة في الاستقبال', 'success');
         } catch (error) {
           RIS.showToast(`التقرير معتمد. تعذر تجهيز الملف: ${error.message}`, 'warning', 6000);
         } finally {
@@ -2604,6 +2744,24 @@
           els.docPrintUnifiedBtn.disabled = false;
           els.docPrintUnifiedBtn.textContent = originalLabel;
         }
+      });
+
+      // Smart WhatsApp delivery from the doctor screen: opens the selective send
+      // modal (unified logic in common.js) for the currently selected study.
+      els.docWhatsAppBtn?.addEventListener('click', () => {
+        const study = state.studiesMap.get(String(state.selectedStudyId));
+        if (!study) {
+          RIS.showToast('اختر حالة أولاً قبل إرسال الواتساب للمريض', 'warning');
+          return;
+        }
+        RIS.openSelectiveWhatsAppModal({
+          patientId: study.patient_id,
+          focusStudyId: study.id,
+          fallbackStudy: study,
+          onPhoneUpdated: async () => {
+            await loadStudies(true);
+          }
+        });
       });
 
       els.docDropzone?.addEventListener('click', () => {

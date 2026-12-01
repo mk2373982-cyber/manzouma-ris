@@ -764,12 +764,17 @@ app.get('/assets/*.html', (_req, res) => res.redirect(302, '/login.html'));
 for (const [url, specifier] of [
   ['/vendor/html2canvas.js', 'html2canvas/dist/html2canvas.min.js'],
   ['/vendor/jspdf.js', 'jspdf/dist/jspdf.umd.min.js'],
+  ['/vendor/pdf-lib.js', 'pdf-lib/dist/pdf-lib.min.js'],
   ['/vendor/pdfjs/pdf.min.mjs', 'pdfjs-dist/legacy/build/pdf.min.mjs'],
   ['/vendor/pdfjs/pdf.worker.min.mjs', 'pdfjs-dist/legacy/build/pdf.worker.min.mjs']
 ]) {
   const assetPath = require.resolve(specifier);
   app.get(url, (_req, res) => res.sendFile(assetPath, { maxAge: '1h' }));
 }
+// fflate's UMD bundle is not in the package "exports" map, so resolve it by path
+// (served locally for the offline Word (.docx) importer in print-engine.js).
+const fflateUmdPath = path.join(path.dirname(require.resolve('fflate/package.json')), 'umd', 'index.js');
+app.get('/vendor/fflate.js', (_req, res) => res.sendFile(fflateUmdPath, { maxAge: '1h' }));
 const pdfjsRoot = path.dirname(require.resolve('pdfjs-dist/package.json'));
 for (const directory of ['cmaps', 'standard_fonts']) {
   app.use(`/vendor/pdfjs/${directory}`, express.static(path.join(pdfjsRoot, directory), { index: false, maxAge: '1h' }));
@@ -1197,12 +1202,18 @@ function getApprovedPdfPath(study) {
   return directory ? path.join(directory.fullPath, 'approved', `${revision}.pdf`) : null;
 }
 
+function getComprehensivePdfPath(study) {
+  const directory = getStudyUploadDir(study.patient_id, study.id);
+  return directory ? path.join(directory.fullPath, 'comprehensive.pdf') : null;
+}
+
 function attachStudyFolderMeta(study) {
   if (!study) return study;
   const info = getStudyUploadDir(study.patient_id, study.id);
   const images = listStudyImages(study);
   const documents = listStudyDocuments(study);
   const approvedPdf = getApprovedPdfPath(study);
+  const comprehensivePdf = getComprehensivePdfPath(study);
   return {
     ...study,
     folder_path: info ? info.relativePath : '',
@@ -1210,6 +1221,9 @@ function attachStudyFolderMeta(study) {
     document_count: documents.length,
     approved_pdf_url: approvedPdf && fs.existsSync(approvedPdf)
       ? `/api/studies/${study.id}/approved-pdf?v=${study.approved_pdf_revision}`
+      : null,
+    comprehensive_pdf_url: comprehensivePdf && fs.existsSync(comprehensivePdf)
+      ? `/api/studies/${study.id}/comprehensive-pdf`
       : null
   };
 }
@@ -3676,6 +3690,56 @@ app.get('/api/studies/:id/approved-pdf', requireAuth, resolveStudyMiddleware, (r
     return res.status(404).json({ error: 'ملف هذا الاعتماد غير متاح.' });
   }
   res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Content-Type', 'application/octet-stream');
+  res.sendFile(file);
+});
+
+// ─── Comprehensive unified PDF (report + exam images + attached PDFs) ─────────
+// Saved by the doctor's workstation after "اعتماد / طباعة الملف الشامل" and used
+// as the single ready-to-print / ready-to-send file for reception & WhatsApp.
+app.post(
+  '/api/studies/:id/comprehensive-pdf',
+  requireAuth,
+  resolveStudyMiddleware,
+  express.raw({ type: 'application/pdf', limit: '50mb' }),
+  async (req, res) => {
+    try {
+      const study = req.studyRecord;
+      const buffer = Buffer.isBuffer(req.body) ? req.body : null;
+      if (!buffer || buffer.length < 8 || buffer.subarray(0, 5).toString('latin1') !== '%PDF-') {
+        return res.status(400).json({ error: 'الملف المرسل ليس ملف PDF صالحاً.' });
+      }
+      const info = ensureStudyUploadDir(study.patient_id, study.id);
+      if (!info) return res.status(400).json({ error: 'معرّف المريض أو الفحص غير صالح.' });
+      const file = path.join(info.fullPath, 'comprehensive.pdf');
+      const temporary = `${file}.${crypto.randomUUID()}.tmp`;
+      try {
+        fs.writeFileSync(temporary, buffer, { flag: 'wx' });
+        fs.renameSync(temporary, file);
+      } finally {
+        if (fs.existsSync(temporary)) removeTemporaryFile(temporary);
+      }
+      const url = `/api/studies/${study.id}/comprehensive-pdf`;
+      broadcastEvent('study:comprehensive_pdf_ready', {
+        study_id: study.id,
+        full_name: study.full_name,
+        accession_number: study.accession_number
+      });
+      res.json({ comprehensive_pdf_url: url, filename: 'comprehensive.pdf', size: buffer.length });
+    } catch (err) {
+      console.error('POST /api/studies/:id/comprehensive-pdf error:', err);
+      res.status(500).json({ error: 'تعذر حفظ الملف الموحّد في مجلد المريض.' });
+    }
+  }
+);
+
+app.get('/api/studies/:id/comprehensive-pdf', requireAuth, resolveStudyMiddleware, (req, res) => {
+  const study = req.studyRecord;
+  const file = getComprehensivePdfPath(study);
+  if (!file || !fs.existsSync(file)) {
+    return res.status(404).json({ error: 'الملف الموحّد غير متاح بعد.' });
+  }
+  res.setHeader('Cache-Control', 'private, max-age=3600');
   res.setHeader('Content-Type', 'application/octet-stream');
   res.sendFile(file);
 });
