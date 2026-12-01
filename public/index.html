@@ -975,12 +975,14 @@
         sheet.classList.toggle('is-preprinted', preprinted);
         if (preprinted) {
           sheet.querySelectorAll('.alamal-custom-letterhead-bg,.alamal-watermark,.alamal-dual-footer').forEach(node => node.remove());
+          if (!sheet.querySelector('.contact-qr-overlay')) sheet.insertAdjacentHTML('beforeend', RIS.buildContactQrOverlayHtml(cfg));
           // Legacy header consists of a grid and its SVG divider, immediately before metadata.
           while (inner.firstElementChild && inner.firstElementChild.tagName !== 'TABLE') inner.firstElementChild.remove();
         }
         if (preprinted || (cfg.use_custom_letterhead && cfg.letterhead_path)) {
-          inner.style.padding = `${cfg.top_margin_mm}mm ${a5?10:15}mm ${cfg.bottom_margin_mm}mm`;
-          sheet.style.setProperty('--number-bottom', `${Math.max(1,cfg.bottom_margin_mm-4)}mm`);
+          const bottom = Math.max(Number(cfg.bottom_margin_mm) || 0, RIS.getReportQrSource(null, cfg) ? 27 : 0);
+          inner.style.padding = `${cfg.top_margin_mm}mm ${a5?10:15}mm ${bottom}mm`;
+          sheet.style.setProperty('--number-bottom', `${Math.max(1,bottom-4)}mm`);
         } else {
           inner.style.padding = '';
         }

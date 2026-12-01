@@ -801,7 +801,7 @@
             <label class="block text-sm">ورق التقرير / الروشتة / التحاليل
               <select id="set_report_paper_size" class="atelier-input"><option>A4</option><option>A5</option></select></label>
             <label class="block text-sm">نوع الورق
-              <select id="set_print_mode" class="atelier-input"><option value="digital_letterhead">طباعة الفورمة الرقمية</option><option value="preprinted_paper">ورق المطبعة الجاهز — النص فقط بالهوامش</option></select></label>
+              <select id="set_print_mode" class="atelier-input"><option value="digital_letterhead">طباعة الفورمة الرقمية</option><option value="preprinted_paper">ورق المطبعة الجاهز — النص ورمز التواصل المفعّل بالهوامش</option></select></label>
             <p class="text-xs text-slate-500">هوامش الورق الجاهز تستخدم القيم العلوية والسفلية أدناه. اختر نفس المقاس في تعريف الطابعة وأوقف ترويسات المتصفح واضبط المقياس على 100%. لا يستطيع المتصفح اختيار طابعة النظام تلقائياً.</p>
             <div class="flex gap-3"><button id="testReportPrint" type="button" class="btn-atelier-primary px-4 py-2">طباعة ورقة اختبار</button><button id="testReceiptPrint" type="button" class="btn-atelier-sapphire px-4 py-2">اختبار الإيصال</button></div>
           </div>
@@ -862,6 +862,38 @@
           </div>
         </div>
       </div>
+
+      <form id="socialQrForm" class="atelier-card p-5 sm:p-6 space-y-4">
+        <div>
+          <h3 class="font-display text-base font-bold text-[#0B1F3A]">رمز التواصل في تذييل التقرير</h3>
+          <p class="text-xs text-slate-500 mt-1">للتواصل فقط وليس للتحقق من صحة التقرير. يمكن إنشاء الرمز محلياً من رابط أو رفع صورة جاهزة؛ تظهر النسخة المحفوظة في المعاينة بعد الحفظ.</p>
+        </div>
+        <label for="socialQrMode" class="block text-xs font-semibold text-slate-700">طريقة الرمز</label>
+        <select id="socialQrMode" class="atelier-input">
+          <option value="disabled">إخفاء الرمز</option>
+          <option value="url">إنشاء رمز من رابط تواصل</option>
+          <option value="image">رفع صورة QR جاهزة</option>
+        </select>
+        <div id="socialQrUrlRow" class="hidden">
+          <label for="socialQrUrl" class="block text-xs font-semibold text-slate-700 mb-1">الرابط (HTTP أو HTTPS؛ اتركه فارغاً لإخفاء الرمز)</label>
+          <input id="socialQrUrl" type="url" maxlength="512" dir="ltr" placeholder="https://wa.me/..." class="atelier-input text-left">
+        </div>
+        <div id="socialQrImageRow" class="hidden">
+          <label for="socialQrImage" class="block text-xs font-semibold text-slate-700 mb-1">صورة QR (PNG / JPG / WebP، حتى 5 MB)</label>
+          <input id="socialQrImage" type="file" accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp" class="block w-full text-xs">
+          <p class="text-xs text-slate-500 mt-1">اترك الصورة فارغة للاحتفاظ بالصورة المحفوظة الحالية.</p>
+        </div>
+        <div id="socialQrLabelRow" class="hidden">
+          <label for="socialQrLabel" class="block text-xs font-semibold text-slate-700 mb-1">الوصف القصير أسفل الرمز</label>
+          <input id="socialQrLabel" type="text" maxlength="100" placeholder="تواصل معنا عبر واتساب" class="atelier-input">
+        </div>
+        <div class="flex items-center gap-3">
+          <img id="socialQrPreview" alt="رمز التواصل المحفوظ" class="hidden" style="width:64px;height:64px;object-fit:contain">
+          <p id="socialQrStatus" class="text-xs text-slate-500">الرمز مخفي</p>
+        </div>
+        <button type="submit" id="saveSocialQrBtn" class="btn-atelier-primary px-5 py-2.5 text-xs font-bold">حفظ رمز التواصل</button>
+        <p class="text-xs text-slate-500">في الورق الجاهز والفورمة المخصصة يظهر الرمز فوق مساحة التذييل؛ تأكد من عدم تعارضه مع التصميم المطبوع.</p>
+      </form>
     </section>
 
     <!-- TAB 4: Staff Accounts & Role-Based Access Control -->
@@ -1961,6 +1993,7 @@
       function populateBrandingForm(settings) {
         const s = RIS.getCenterSettings(settings);
         brandingState.saved = s;
+        populateSocialQr(s);
         for (const key of ['receipt_paper_size','report_paper_size','print_mode']) document.getElementById('set_' + key).value = s[key] || ({receipt_paper_size:'a4_split', report_paper_size:'A4', print_mode:'digital_letterhead'}[key]);
         brandingState.logoFile = null;
         brandingState.removeLogo = false;
@@ -2158,6 +2191,52 @@
       brandingEls.reloadBtn?.addEventListener('click', async () => {
         await loadBrandingSettings(true);
         RIS.showToast('تم تحميل الإعدادات المحفوظة من قاعدة البيانات', 'info', 2200);
+      });
+
+      const socialQrForm = document.getElementById('socialQrForm');
+      const socialQrMode = document.getElementById('socialQrMode');
+      const socialQrUrl = document.getElementById('socialQrUrl');
+      const socialQrImage = document.getElementById('socialQrImage');
+      const socialQrLabel = document.getElementById('socialQrLabel');
+      const socialQrPreview = document.getElementById('socialQrPreview');
+      function syncSocialQrMode() {
+        const mode = socialQrMode.value;
+        document.getElementById('socialQrUrlRow').classList.toggle('hidden', mode !== 'url');
+        document.getElementById('socialQrImageRow').classList.toggle('hidden', mode !== 'image');
+        document.getElementById('socialQrLabelRow').classList.toggle('hidden', mode === 'disabled');
+        socialQrUrl.required = false;
+        socialQrImage.required = mode === 'image' && !(brandingState.saved.social_qr_mode === 'image' && brandingState.saved.social_qr_path);
+      }
+      function populateSocialQr(settings) {
+        socialQrMode.value = settings.social_qr_mode || 'disabled';
+        socialQrUrl.value = settings.social_qr_url || '';
+        socialQrLabel.value = settings.social_qr_label || '';
+        socialQrImage.value = '';
+        socialQrPreview.classList.toggle('hidden', !settings.social_qr_path);
+        if (settings.social_qr_path) socialQrPreview.src = settings.social_qr_path;
+        else socialQrPreview.removeAttribute('src');
+        document.getElementById('socialQrStatus').textContent = settings.social_qr_path ? 'الرمز المحفوظ حالياً' : 'الرمز مخفي';
+        syncSocialQrMode();
+      }
+      socialQrMode.addEventListener('change', syncSocialQrMode);
+      socialQrForm.addEventListener('submit', async e => {
+        e.preventDefault();
+        const button = document.getElementById('saveSocialQrBtn');
+        const formData = new FormData();
+        formData.append('mode', socialQrMode.value);
+        formData.append('label', socialQrLabel.value.trim());
+        if (socialQrMode.value === 'url') formData.append('url', socialQrUrl.value.trim());
+        if (socialQrMode.value === 'image' && socialQrImage.files[0]) formData.append('qr_image', socialQrImage.files[0]);
+        button.disabled = true;
+        try {
+          const saved = await RIS.apiFetch('/api/admin/social-qr', { method: 'PUT', body: formData });
+          RIS.setCenterSettings(saved, true);
+          brandingState.saved = saved;
+          populateSocialQr(saved);
+          renderBrandingPreview();
+          RIS.showToast('تم حفظ رمز التواصل وتطبيقه على التقارير الجديدة.', 'success');
+        } catch (err) { RIS.showToast(err.message || 'تعذر حفظ رمز التواصل.', 'error'); }
+        finally { button.disabled = false; }
       });
 
       // Save Branding & Stationery Settings to SQLite

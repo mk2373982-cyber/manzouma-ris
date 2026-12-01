@@ -713,12 +713,14 @@
         sheet.classList.toggle('is-preprinted', preprinted);
         if (preprinted) {
           sheet.querySelectorAll('.alamal-custom-letterhead-bg,.alamal-watermark,.alamal-dual-footer').forEach(node => node.remove());
+          if (!sheet.querySelector('.contact-qr-overlay')) sheet.insertAdjacentHTML('beforeend', RIS.buildContactQrOverlayHtml(cfg));
           // Legacy header consists of a grid and its SVG divider, immediately before metadata.
           while (inner.firstElementChild && inner.firstElementChild.tagName !== 'TABLE') inner.firstElementChild.remove();
         }
         if (preprinted || (cfg.use_custom_letterhead && cfg.letterhead_path)) {
-          inner.style.padding = `${cfg.top_margin_mm}mm ${a5?10:15}mm ${cfg.bottom_margin_mm}mm`;
-          sheet.style.setProperty('--number-bottom', `${Math.max(1,cfg.bottom_margin_mm-4)}mm`);
+          const bottom = Math.max(Number(cfg.bottom_margin_mm) || 0, RIS.getReportQrSource(null, cfg) ? 27 : 0);
+          inner.style.padding = `${cfg.top_margin_mm}mm ${a5?10:15}mm ${bottom}mm`;
+          sheet.style.setProperty('--number-bottom', `${Math.max(1,bottom-4)}mm`);
         } else {
           inner.style.padding = '';
         }
@@ -1142,18 +1144,19 @@
         els.liveAlamalA4Sheet.classList.toggle('is-custom-letterhead', isCustom);
         els.liveAlamalA4Sheet.classList.toggle('is-preprinted', preprinted);
 
+        const footerMargin = Math.max(Number(cfg.bottom_margin_mm) || 0, RIS.getReportQrSource(null, cfg) ? 27 : 0);
         if (preprinted) {
           els.paperCustomBgSlot.innerHTML = '';
           els.paperWatermarkSlot.innerHTML = '';
           els.paperHeaderSlot.innerHTML = '';
           els.paperFooterSlot.innerHTML = '';
-          els.a4InnerContainer.style.padding = `${cfg.top_margin_mm}mm 10mm ${cfg.bottom_margin_mm}mm`;
+          els.a4InnerContainer.style.padding = `${cfg.top_margin_mm}mm 10mm ${footerMargin}mm`;
         } else if (isCustom) {
           els.paperCustomBgSlot.innerHTML = `<img src="${RIS.escapeHtml(cfg.letterhead_path)}" alt="" crossorigin="anonymous" class="alamal-custom-letterhead-bg" />`;
           els.paperWatermarkSlot.innerHTML = '';
           els.paperHeaderSlot.innerHTML = '';
           els.paperFooterSlot.innerHTML = '';
-          els.a4InnerContainer.style.padding = `${cfg.top_margin_mm}mm 15mm ${cfg.bottom_margin_mm}mm 15mm`;
+          els.a4InnerContainer.style.padding = `${cfg.top_margin_mm}mm 15mm ${footerMargin}mm 15mm`;
         } else {
           els.paperCustomBgSlot.innerHTML = '';
           els.a4InnerContainer.style.padding = '';
@@ -1188,13 +1191,13 @@
         requestAnimationFrame(updatePaperScale);
       }
 
-      // Footer (address · phones · verification QR) — hidden entirely on pre-printed paper
+      // Contact QR is also available on custom and pre-printed stationery.
       function renderPaperFooter(rawSettings) {
         const cfg = RIS.getCenterSettings(rawSettings);
         const preprinted = cfg.print_mode === 'preprinted_paper';
         const isCustom = !preprinted && Boolean(cfg.use_custom_letterhead && cfg.letterhead_path);
         if (preprinted || isCustom) {
-          els.paperFooterSlot.innerHTML = '';
+          els.paperFooterSlot.innerHTML = RIS.buildContactQrOverlayHtml(cfg);
           return;
         }
         const study = state.selectedStudyId ? state.studiesMap.get(String(state.selectedStudyId)) : null;

@@ -11,7 +11,7 @@
     "start": "node server.js",
     "build": "npm run build:css && npm run lint",
     "build:css": "tailwindcss --content \"./public/*.html,./public/common.js\" -o public/tailwind.css --minify",
-    "lint": "node --check database.js && node --check full-backup.js && node --check full-restore.js && node --check server.js && node --check whatsapp-outbox.js && node --check public/common.js",
+    "lint": "node --check database.js && node --check full-backup.js && node --check full-restore.js && node --check server.js && node --check whatsapp-outbox.js && node --check public/common.js && node --check public/print-engine.js",
     "test": "node --test tests/*.test.js"
   },
   "dependencies": {

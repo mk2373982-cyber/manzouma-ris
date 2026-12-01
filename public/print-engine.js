@@ -210,6 +210,8 @@
           throw new Error('مكوّن ترقيم صفحات التقرير غير متاح.');
         }
         var reserve = study.status === 'completed' || study.include_signature;
+        // Shared pagination renders the configured contact QR (never a verification token)
+        // and waitReady below ensures the local branding image is ready before rasterizing.
         var pages = await RIS.paginateConfiguredReport(study, doctorName, cfg, { reserveApprovalSpace: reserve });
         var rHost = makeStage();
         try {
