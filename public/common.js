@@ -2931,7 +2931,8 @@
           <div id="lbMeta" class="text-[11px] text-slate-400 tabular-nums mt-0.5"></div>
         </div>
         <div class="flex items-center gap-2 shrink-0">
-          <a id="lbDownload" download class="px-3 py-1.5 text-xs font-semibold bg-white/10 hover:bg-white/20 rounded-lg text-white transition-colors">تحميل الصورة</a>
+          <a id="lbOriginal" download class="px-3 py-1.5 text-xs font-semibold bg-teal-700 hover:bg-teal-600 rounded-lg text-white transition-colors">تحميل الأصل الكامل</a>
+          <a id="lbDownload" download class="px-3 py-1.5 text-xs font-semibold bg-white/10 hover:bg-white/20 rounded-lg text-white transition-colors">تحميل المعاينة</a>
           <button type="button" data-lb="close" class="px-3 py-1.5 text-xs font-bold bg-white text-slate-900 hover:bg-slate-200 rounded-lg transition-colors">إغلاق</button>
         </div>
       </div>
@@ -2947,6 +2948,7 @@
     const nameEl = overlay.querySelector('#lbFilename');
     const metaEl = overlay.querySelector('#lbMeta');
     const dlEl = overlay.querySelector('#lbDownload');
+    const originalEl = overlay.querySelector('#lbOriginal');
     const prevBtn = overlay.querySelector('[data-lb="prev"]');
     const nextBtn = overlay.querySelector('[data-lb="next"]');
 
@@ -2955,7 +2957,12 @@
       imgEl.src = item.url;
       imgEl.alt = item.filename;
       nameEl.textContent = item.filename;
-      metaEl.textContent = `صورة ${currentIdx + 1} من ${images.length} · ${formatFileSize(item.size)}`;
+      metaEl.textContent = `صورة ${currentIdx + 1} من ${images.length} · معاينة مضغوطة غير تشخيصية · ${formatFileSize(item.size)}${item.original_available ? '' : ' · الأصل غير متوفر'}`;
+      originalEl.hidden = !item.original_available || !item.original_url;
+      if (item.original_available && item.original_url) {
+        originalEl.href = item.original_url;
+        originalEl.setAttribute('download', item.original_name || 'original');
+      } else originalEl.removeAttribute('href');
       dlEl.href = item.url;
       dlEl.setAttribute('download', item.filename);
       prevBtn.style.display = images.length > 1 ? 'flex' : 'none';
