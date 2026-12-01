@@ -1,3 +1,4 @@
+const fetch = require('./helpers/fetch');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -214,9 +215,10 @@ test('full backup and restore roll back database, originals, previews and brandi
     const boundary = 'ris-test-boundary';
     const prefix = Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="images"; filename="original.png"\r\nContent-Type: image/png\r\n\r\n`);
     const suffix = Buffer.from(`\r\n--${boundary}--\r\n`);
+    const csrf = (await (await fetch(base + '/api/me', { headers: { cookie: admin } })).json()).csrf_token;
     let req;
     const uploadDone = new Promise((resolve, reject) => {
-      req = http.request(base + imageUrl, { method: 'POST', headers: { cookie: admin,
+      req = http.request(base + imageUrl, { method: 'POST', headers: { cookie: admin, origin: base, 'x-csrf-token': csrf,
         'content-type': `multipart/form-data; boundary=${boundary}`, 'content-length': prefix.length + image.length + suffix.length } },
       response => { const parts = []; response.on('data', b => parts.push(b)); response.on('end', () => resolve({ status: response.statusCode, body: Buffer.concat(parts).toString() })); });
       req.on('error', reject);

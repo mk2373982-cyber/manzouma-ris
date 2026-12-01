@@ -7,6 +7,8 @@ const multer = require('multer');
 const archiver = require('archiver');
 const sharp = require('sharp');
 const QRCode = require('qrcode');
+const sanitize = require('sanitize-html');
+const { Parser } = require('htmlparser2');
 const sqlite3 = require('sqlite3').verbose();
 const db = require('./database');
 const registerWhatsAppOutbox = require('./whatsapp-outbox');
@@ -14,7 +16,21 @@ const fullBackup = require('./full-backup');
 const fullRestore = require('./full-restore');
 
 const app = express();
-app.set('trust proxy', 1);
+// Direct LAN connections must not trust client-supplied forwarding headers.
+// Only opt in when direct access is blocked and the listed proxies are trusted.
+const proxySetting = (process.env.RIS_TRUST_PROXY || 'false').trim();
+if (proxySetting === 'false' || proxySetting === '') app.set('trust proxy', false);
+else if (/^[1-9]\d*$/.test(proxySetting)) app.set('trust proxy', Number(proxySetting));
+else if (proxySetting === 'true' || proxySetting === '0') throw new Error('RIS_TRUST_PROXY must be false, a positive hop count, or trusted proxy addresses.');
+else app.set('trust proxy', proxySetting.split(',').map(value => value.trim()).filter(Boolean));
+const configuredOrigin = process.env.RIS_PUBLIC_ORIGIN || '';
+let publicOrigin = '';
+if (configuredOrigin) {
+  const parsed = new URL(configuredOrigin);
+  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password ||
+      parsed.pathname !== '/' || parsed.search || parsed.hash) throw new Error('RIS_PUBLIC_ORIGIN must be an HTTP(S) origin without a path.');
+  publicOrigin = parsed.origin;
+}
 const PORT = parseInt(process.env.PORT, 10) || 3000;
 
 const UPLOADS_DIR = path.resolve(process.env.RIS_UPLOADS_DIR || path.join(__dirname, 'uploads'));
@@ -45,7 +61,8 @@ const ALLOWED_BRANDING_MIMES = new Set([
 ]);
 const ALLOWED_HTML_TAGS = new Set([
   'b', 'strong', 'i', 'em', 'u', 's', 'strike', 'del', 'sub', 'sup',
-  'h1', 'h2', 'h3', 'h4', 'p', 'br', 'ul', 'ol', 'li', 'div', 'span', 'font'
+  'h1', 'h2', 'h3', 'h4', 'p', 'br', 'ul', 'ol', 'li', 'div', 'span', 'font',
+  'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'colgroup', 'col'
 ]);
 
 const upload = multer({
@@ -240,6 +257,7 @@ const SESSION_TTL_SECONDS = 12 * 60 * 60; // 12 hours
 const LOGIN_RATE_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
 const LOGIN_MAX_ATTEMPTS = 12;
 const loginAttemptsMap = new Map();
+const pinAttemptsMap = new Map();
 
 function parseCookies(req) {
   const header = req.headers.cookie;
@@ -261,9 +279,7 @@ function parseCookies(req) {
 }
 
 function isSecureRequest(req) {
-  if (req.secure) return true;
-  const fwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
-  return fwdProto === 'https';
+  return req.secure;
 }
 
 function setSessionCookie(req, res, rawToken, maxAgeSeconds = SESSION_TTL_SECONDS) {
@@ -399,6 +415,12 @@ async function requireManagerPin(req, res, next) {
     if (!supplied) {
       return res.status(403).json({ error: 'هذا الإجراء محجوز للمدیر. أدخل رمز المدير أو سجّل دخول كمدير.', code: 'MANAGER_PIN_REQUIRED' });
     }
+    const pinRateKey = req.ip || 'local';
+    if (checkLoginRateLimit(pinRateKey, pinAttemptsMap).blocked) {
+      return res.status(429).json({ error: 'تم تجاوز الحد المسموح لمحاولات رمز المدير.', code: 'MANAGER_PIN_RATE_LIMIT' });
+    }
+    // Reserve before awaiting the database so parallel guesses cannot all pass the limit.
+    recordRateAttempt(pinRateKey, pinAttemptsMap);
     const expected = await db.getManagerPin();
     if (!expected) {
       return res.status(403).json({ error: 'لم يتم تعيين رمز المدير في إعدادات المركز.', code: 'MANAGER_PIN_NOT_SET' });
@@ -408,6 +430,7 @@ async function requireManagerPin(req, res, next) {
     if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
       return res.status(403).json({ error: 'رمز المدير غير صحيح.', code: 'MANAGER_PIN_INVALID' });
     }
+    clearFailedLogin(pinRateKey, pinAttemptsMap);
     // A shared center PIN is not linked to any individual manager account.
     req.managerAuthorization = { method: 'shared_manager_pin', manager_id: null };
     return next();
@@ -417,9 +440,9 @@ async function requireManagerPin(req, res, next) {
   }
 }
 
-function checkLoginRateLimit(key) {
+function checkLoginRateLimit(key, attempts = loginAttemptsMap) {
   const now = Date.now();
-  const entry = loginAttemptsMap.get(key);
+  const entry = attempts.get(key);
   if (!entry || now - entry.windowStart > LOGIN_RATE_WINDOW_MS) {
     return { blocked: false };
   }
@@ -429,47 +452,69 @@ function checkLoginRateLimit(key) {
   return { blocked: false };
 }
 
-function recordFailedLogin(key) {
+function recordRateAttempt(key, attempts = loginAttemptsMap) {
   const now = Date.now();
-  const entry = loginAttemptsMap.get(key);
+  const entry = attempts.get(key);
   if (!entry || now - entry.windowStart > LOGIN_RATE_WINDOW_MS) {
-    loginAttemptsMap.set(key, { count: 1, windowStart: now });
+    attempts.set(key, { count: 1, windowStart: now });
   } else {
     entry.count += 1;
   }
-  if (loginAttemptsMap.size > 2000) {
-    for (const [k, v] of loginAttemptsMap.entries()) {
-      if (now - v.windowStart > LOGIN_RATE_WINDOW_MS) loginAttemptsMap.delete(k);
+  if (attempts.size > 2000) {
+    for (const [k, v] of attempts.entries()) {
+      if (now - v.windowStart > LOGIN_RATE_WINDOW_MS) attempts.delete(k);
     }
   }
 }
 
-function clearFailedLogin(key) {
-  loginAttemptsMap.delete(key);
+function clearFailedLogin(key, attempts = loginAttemptsMap) {
+  attempts.delete(key);
 }
 
-// Same-Origin CSRF & Origin Guard for Cookie-Authenticated State-Changing API Requests
-function verifySameOriginMutation(req, res, next) {
-  const method = (req.method || 'GET').toUpperCase();
-  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
-    return next();
-  }
-  const originHeader = req.headers.origin;
-  if (originHeader) {
-    try {
-      const originHost = new URL(originHeader).host.toLowerCase();
-      const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
-        .split(',')[0]
-        .trim()
-        .toLowerCase();
-      if (expectedHost && originHost !== expectedHost) {
-        return res.status(403).json({ error: 'طلب غير مصرح به من مصدر خارجي.' });
+// Derive a separate unguessable CSRF value from the HTTP-only session secret.
+// The cookie itself is never exposed to JavaScript or sent in this header.
+function sessionCsrfToken(rawToken) {
+  return crypto.createHash('sha256').update('ris-csrf-v1:').update(rawToken).digest('hex');
+}
+function matchingRequestOrigin(req) {
+  try {
+    // Do not use X-Forwarded-Host, even when a proxy is trusted. Proxies must
+    // preserve Host; RIS_PUBLIC_ORIGIN is preferred for a fixed deployment.
+    const expected = publicOrigin || new URL(`${req.protocol}://${req.get('host')}`).origin;
+    const origin = req.get('origin');
+    const referer = req.get('referer');
+    if (!origin && !referer) return false;
+    if (origin) {
+      const parsed = new URL(origin);
+      if (origin !== parsed.origin || parsed.origin !== expected) return false;
+    }
+    if (referer && new URL(referer).origin !== expected) return false;
+    return true;
+  } catch (_) { return false; }
+}
+async function verifySameOriginMutation(req, res, next) {
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return next();
+  // Login itself needs origin and a non-simple header to prevent login CSRF.
+  const cookieToken = parseCookies(req)[SESSION_COOKIE_NAME];
+  try {
+    const user = cookieToken ? await resolveSessionUser(req) : null;
+    if (user || req.path === '/login') {
+      if (!matchingRequestOrigin(req)) return res.status(403).json({ error: 'مصدر الطلب غير صالح.', code: 'CSRF_ORIGIN' });
+      if (user) {
+        const supplied = String(req.get('x-csrf-token') || '');
+        const expected = sessionCsrfToken(cookieToken);
+        if (!/^[0-9a-f]{64}$/.test(supplied) || !crypto.timingSafeEqual(Buffer.from(supplied), Buffer.from(expected))) {
+          return res.status(403).json({ error: 'رمز حماية الطلب غير صالح.', code: 'CSRF_TOKEN' });
+        }
+      } else if (req.get('x-requested-with') !== 'XMLHttpRequest') {
+        return res.status(403).json({ error: 'طلب تسجيل الدخول غير صالح.', code: 'CSRF_HEADER' });
       }
-    } catch (_err) {
-      return res.status(403).json({ error: 'مصدر الطلب غير صالح.' });
     }
+    return next();
+  } catch (err) {
+    console.error('CSRF session error:', err);
+    return res.status(500).json({ error: 'تعذر التحقق من جلسة المستخدم.' });
   }
-  return next();
 }
 
 // Maintenance barrier: freeze new operations and drain all requests which could
@@ -518,8 +563,9 @@ async function beginMaintenance(req) {
   } catch (err) { maintenanceInProgress = false; throw err; }
 }
 function endMaintenance() { maintenanceInProgress = false; }
-app.use(express.json({ limit: '5mb' }));
+// Check origin/session proof before accepting or parsing mutation bodies.
 app.use('/api', verifySameOriginMutation);
+app.use(express.json({ limit: '5mb' }));
 
 // ─── Server-Side Protected HTML Pages (Before express.static) ───────────────
 
@@ -766,106 +812,38 @@ app.use('/assets', express.static(PUBLIC_DIR, { index: false }));
 
 // ─── Security & Sanitization Helpers ────────────────────────────────────────
 
+// sanitize-html uses an HTML parser and parses CSS declarations before applying
+// anchored allowlists. Never admit URLs, event handlers, SVG/MathML or scripts.
 const SAFE_CSS_COLOR_RE = /^(?:#[0-9a-f]{3,8}|transparent|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)|[a-z]{3,20})$/i;
-
-function sanitizeInlineStyle(rawStyle) {
-  if (!rawStyle || typeof rawStyle !== 'string') return '';
-  if (/url\s*\(|expression\s*\(|javascript:|behavior:|@import/i.test(rawStyle)) return '';
-  const safeParts = [];
-  for (const decl of rawStyle.split(';')) {
-    const idx = decl.indexOf(':');
-    if (idx === -1) continue;
-    const prop = decl.slice(0, idx).trim().toLowerCase();
-    const val = decl.slice(idx + 1).trim();
-    if (!val) continue;
-    if (prop === 'text-align' && /^(left|right|center|justify|start|end)$/i.test(val)) {
-      safeParts.push(`text-align:${val.toLowerCase()}`);
-    } else if (prop === 'font-size' && /^\d+(?:\.\d+)?(px|pt|em|rem|%)$/i.test(val)) {
-      safeParts.push(`font-size:${val}`);
-    } else if (prop === 'font-family' && /^[a-zA-Z0-9\s,'"-]{1,120}$/.test(val)) {
-      safeParts.push(`font-family:${val.replace(/"/g, "'")}`);
-    } else if (prop === 'font-weight' && /^(normal|bold|[1-9]00)$/i.test(val)) {
-      safeParts.push(`font-weight:${val}`);
-    } else if (prop === 'font-style' && /^(normal|italic)$/i.test(val)) {
-      safeParts.push(`font-style:${val.toLowerCase()}`);
-    } else if (prop === 'text-decoration' && /^(?:none|underline|line-through|underline\s+line-through|line-through\s+underline)$/i.test(val)) {
-      safeParts.push(`text-decoration:${val.toLowerCase()}`);
-    } else if (prop === 'color' && SAFE_CSS_COLOR_RE.test(val)) {
-      safeParts.push(`color:${val}`);
-    } else if (prop === 'background-color' && SAFE_CSS_COLOR_RE.test(val)) {
-      safeParts.push(`background-color:${val}`);
-    } else if (prop === 'line-height' && /^(?:[0-3](?:\.\d{1,2})?|\d+(?:\.\d+)?(?:px|pt|%))$/i.test(val)) {
-      safeParts.push(`line-height:${val}`);
-    } else if (prop === 'direction' && /^(ltr|rtl)$/i.test(val)) {
-      safeParts.push(`direction:${val.toLowerCase()}`);
-    }
-  }
-  return safeParts.join('; ');
-}
-
+const reportSanitizerOptions = {
+  allowedTags: [...ALLOWED_HTML_TAGS],
+  allowedAttributes: { '*': ['style', 'align', 'dir'], font: ['face', 'size', 'color'], td: ['colspan', 'rowspan'], th: ['colspan', 'rowspan'] },
+  allowedStyles: { '*': {
+    'text-align': [/^(?:left|right|center|justify|start|end)$/i],
+    'font-size': [/^\d+(?:\.\d+)?(?:px|pt|em|rem|%)$/i],
+    'font-family': [/^[a-zA-Z0-9\s,'"-]{1,120}$/],
+    'font-weight': [/^(?:normal|bold|[1-9]00)$/i],
+    'font-style': [/^(?:normal|italic)$/i],
+    'text-decoration': [/^(?:none|underline|line-through|underline\s+line-through|line-through\s+underline)$/i],
+    color: [SAFE_CSS_COLOR_RE], 'background-color': [SAFE_CSS_COLOR_RE],
+    'line-height': [/^(?:[0-3](?:\.\d{1,2})?|\d+(?:\.\d+)?(?:px|pt|%))$/i],
+    direction: [/^(?:ltr|rtl)$/i],
+    'border-collapse': [/^(?:collapse|separate)$/i],
+    'vertical-align': [/^(?:top|middle|bottom|baseline)$/i]
+  } },
+  nonTextTags: ['script', 'style', 'textarea', 'option', 'svg', 'math', 'iframe', 'object', 'form', 'select', 'button', 'noscript', 'template'],
+  transformTags: { '*': (tagName, attribs) => {
+    if (attribs.align && !/^(?:left|right|center|justify)$/i.test(attribs.align)) delete attribs.align;
+    if (attribs.dir && !/^(?:ltr|rtl)$/i.test(attribs.dir)) delete attribs.dir;
+    if (attribs.face && !/^[a-zA-Z0-9\s,'-]{1,80}$/.test(attribs.face)) delete attribs.face;
+    if (attribs.size && !/^[1-7]$/.test(attribs.size)) delete attribs.size;
+    if (attribs.color && !SAFE_CSS_COLOR_RE.test(attribs.color)) delete attribs.color;
+    for (const attr of ['colspan', 'rowspan']) if (attribs[attr] && !/^[1-9]\d?$/.test(attribs[attr])) delete attribs[attr];
+    return { tagName, attribs };
+  } }
+};
 function sanitizeHtml(input) {
-  if (typeof input !== 'string') return '';
-  let clean = input
-    .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
-    .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, '')
-    .replace(/<(iframe|object|embed|form|input|button|textarea|select|meta|link|base|svg|math)[^>]*>[\s\S]*?<\/\1>/gi, '')
-    .replace(/<(iframe|object|embed|form|input|button|textarea|select|meta|link|base|svg|math)[^>]*\/?>/gi, '');
-
-  // Keep only allowed tags and strictly allowlisted Word formatting attributes
-  clean = clean.replace(/<\/?([a-zA-Z][a-zA-Z0-9]*)(\s[^>]*)?>/g, (match, tagName, rawAttrs = '') => {
-    const lower = tagName.toLowerCase();
-    if (!ALLOWED_HTML_TAGS.has(lower)) {
-      return '';
-    }
-    const isClosing = match.startsWith('</');
-    if (lower === 'br') return '<br>';
-    if (isClosing) return `</${lower}>`;
-
-    const keptAttrs = [];
-    const styleMatch = rawAttrs.match(/\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
-    if (styleMatch) {
-      const safeStyle = sanitizeInlineStyle(styleMatch[1] || styleMatch[2] || '');
-      if (safeStyle) keptAttrs.push(`style="${safeStyle}"`);
-    }
-    const alignMatch = rawAttrs.match(/\balign\s*=\s*(?:"([^"]*)"|'([^']*)'|([a-zA-Z]+))/i);
-    if (alignMatch) {
-      const alignVal = (alignMatch[1] || alignMatch[2] || alignMatch[3] || '').toLowerCase();
-      if (/^(left|right|center|justify)$/.test(alignVal)) {
-        keptAttrs.push(`align="${alignVal}"`);
-      }
-    }
-    const dirMatch = rawAttrs.match(/\bdir\s*=\s*(?:"([^"]*)"|'([^']*)'|([a-zA-Z]+))/i);
-    if (dirMatch) {
-      const dirVal = (dirMatch[1] || dirMatch[2] || dirMatch[3] || '').toLowerCase();
-      if (dirVal === 'ltr' || dirVal === 'rtl') {
-        keptAttrs.push(`dir="${dirVal}"`);
-      }
-    }
-    if (lower === 'font') {
-      const faceMatch = rawAttrs.match(/\bface\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
-      if (faceMatch) {
-        const faceVal = (faceMatch[1] || faceMatch[2] || '').trim();
-        if (/^[a-zA-Z0-9\s,'-]{1,80}$/.test(faceVal)) {
-          keptAttrs.push(`face="${faceVal}"`);
-        }
-      }
-      const sizeMatch = rawAttrs.match(/\bsize\s*=\s*(?:"([1-7])"|'([1-7])'|([1-7]))/i);
-      if (sizeMatch) {
-        keptAttrs.push(`size="${sizeMatch[1] || sizeMatch[2] || sizeMatch[3]}"`);
-      }
-      const colorMatch = rawAttrs.match(/\bcolor\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
-      if (colorMatch) {
-        const colorVal = (colorMatch[1] || colorMatch[2] || '').trim();
-        if (SAFE_CSS_COLOR_RE.test(colorVal)) {
-          keptAttrs.push(`color="${colorVal}"`);
-        }
-      }
-    }
-
-    return keptAttrs.length ? `<${lower} ${keptAttrs.join(' ')}>` : `<${lower}>`;
-  });
-
-  return clean.trim();
+  return typeof input === 'string' ? sanitize(input, reportSanitizerOptions).trim() : '';
 }
 
 function cleanText(val, maxLen = 300) {
@@ -1193,6 +1171,14 @@ function getComprehensivePdfPath(study) {
   return directory ? path.join(directory.fullPath, 'comprehensive.pdf') : null;
 }
 
+function sanitizeStudyReport(study) {
+  if (!study || typeof study.report_text !== 'string') return study;
+  return { ...study, report_text: sanitizeHtml(study.report_text) };
+}
+function sanitizeTemplate(template) {
+  return template ? { ...template, template_body: sanitizeHtml(template.template_body) } : template;
+}
+
 function attachStudyFolderMeta(study) {
   if (!study) return study;
   const info = getStudyUploadDir(study.patient_id, study.id);
@@ -1201,7 +1187,7 @@ function attachStudyFolderMeta(study) {
   const approvedPdf = getApprovedPdfPath(study);
   const comprehensivePdf = getComprehensivePdfPath(study);
   return {
-    ...study,
+    ...sanitizeStudyReport(study),
     folder_path: info ? info.relativePath : '',
     image_count: images.length,
     document_count: documents.length,
@@ -1228,18 +1214,14 @@ function removeStudyUploadDir(patientId, studyId) {
 
 function stripHtmlToPlainText(html) {
   if (!html) return 'No radiology report recorded yet.';
-  return html
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/(p|div|h1|h2|h3|h4|li)>/gi, '\n')
-    .replace(/<li>/gi, ' - ')
-    .replace(/<[^>]+>/g, '')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  let text = '';
+  const parser = new Parser({
+    onopentag(name) { if (name === 'li') text += ' - '; if (name === 'br') text += '\n'; },
+    ontext(value) { text += value; },
+    onclosetag(name) { if (['p', 'div', 'h1', 'h2', 'h3', 'h4', 'li'].includes(name)) text += '\n'; }
+  }, { decodeEntities: true });
+  parser.end(sanitizeHtml(html));
+  return text.replace(/\n{3,}/g, '\n\n').trim();
 }
 
 function buildStandaloneReportHtml(study, imageFilenames = [], settings = null) {
@@ -1367,6 +1349,8 @@ app.post('/api/login', async (req, res) => {
       });
     }
 
+    // Reserve synchronously before the first database await, including in-flight attempts.
+    recordRateAttempt(rateKey);
     const userRow = await db.get(
       `SELECT id, username, password_hash, full_name, role, is_active
        FROM users
@@ -1376,7 +1360,6 @@ app.post('/api/login', async (req, res) => {
     );
 
     if (!userRow || !db.verifyPassword(password, userRow.password_hash)) {
-      recordFailedLogin(rateKey);
       return res.status(401).json({ error: 'اسم المستخدم أو كلمة المرور غير صحيحة.' });
     }
 
@@ -1411,7 +1394,9 @@ app.post('/api/login', async (req, res) => {
       is_active: userRow.is_active
     };
 
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
+      csrf_token: sessionCsrfToken(rawToken),
       user: safeUser,
       redirect_to: getHomeRouteForRole(safeUser.role),
       message: `مرحباً ${safeUser.full_name}`
@@ -1445,6 +1430,7 @@ app.get('/api/me', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     return res.json({
       authenticated: true,
+      csrf_token: sessionCsrfToken(extractRawSessionToken(req)),
       user,
       home_url: getHomeRouteForRole(user.role)
     });
@@ -2057,7 +2043,7 @@ app.get('/api/patients/:id', requireAuth, async (req, res) => {
       `SELECT * FROM studies WHERE patient_id = ? ORDER BY id DESC`,
       [id]
     );
-    res.json({ ...patient, studies });
+    res.json({ ...patient, studies: studies.map(sanitizeStudyReport) });
   } catch (err) {
     console.error('GET /api/patients/:id error:', err);
     res.status(500).json({ error: 'تعذر جلب ملف المريض.' });
@@ -3092,13 +3078,7 @@ app.put('/api/studies/:id/report', requireAuth, async (req, res) => {
       if (denied) throw denied;
       // The authenticated signing account supplies the signature; never approve
       // an empty/formatting-only payload or silently default a missing status.
-      const reportText = sanitizedReport.replace(/<[^>]*>/g, '')
-        .replace(/&(?:nbsp|NewLine|Tab);/gi, ' ')
-        .replace(/&#(x[0-9a-f]+|[0-9]+);/gi, (entity, value) => {
-          const code = value[0].toLowerCase() === 'x' ? parseInt(value.slice(1), 16) : parseInt(value, 10);
-          return code <= 32 || code === 160 || (code >= 0x200b && code <= 0x200d) || code === 0xfeff ? ' ' : entity;
-        })
-        .replace(/[\s\u200b-\u200d\ufeff]/g, '');
+      const reportText = (sanitizedReport ? stripHtmlToPlainText(sanitizedReport) : '').replace(/[\s\u200b-\u200d\ufeff]/g, '');
       if (targetStatus === 'completed' && (!reportText || !signedByName)) {
         throw financeError(400, 'لا يمكن اعتماد تقرير فارغ أو بدون اسم الموقّع.');
       }
@@ -4393,7 +4373,7 @@ app.get(['/api/templates', '/api/report_templates'], requireAuth, async (req, re
     } else {
       rows = await db.all(`SELECT * FROM report_templates ORDER BY modality ASC, id ASC`);
     }
-    res.json(rows);
+    res.json(rows.map(sanitizeTemplate));
   } catch (err) {
     console.error('GET /api/report_templates error:', err);
     res.status(500).json({ error: 'تعذر تحميل قوالب التقارير.' });
@@ -4406,7 +4386,7 @@ app.get(['/api/templates/:id', '/api/report_templates/:id'], requireAuth, async 
     if (!id) return res.status(400).json({ error: 'معرف القالب غير صحيح.' });
     const template = await db.get(`SELECT * FROM report_templates WHERE id = ?`, [id]);
     if (!template) return res.status(404).json({ error: 'القالب غير موجود.' });
-    res.json(template);
+    res.json(sanitizeTemplate(template));
   } catch (err) {
     console.error('GET /api/report_templates/:id error:', err);
     res.status(500).json({ error: 'تعذر تحميل بيانات القالب.' });
@@ -4450,7 +4430,7 @@ app.put('/api/templates/:id', requireRoles('admin', 'doctor'), async (req, res) 
     const title = req.body.title !== undefined ? cleanText(req.body.title, 200) : existing.title;
     const template_body = req.body.template_body !== undefined
       ? sanitizeHtml(req.body.template_body)
-      : existing.template_body;
+      : sanitizeHtml(existing.template_body);
 
     if (!ALLOWED_MODALITIES.includes(modality)) {
       return res.status(400).json({ error: 'نوع الجهاز غير صالح.' });
