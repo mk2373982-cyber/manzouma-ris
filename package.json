@@ -10,9 +10,10 @@
     "dev": "node server.js",
     "start": "node server.js",
     "build": "npm run build:css && npm run lint",
-    "build:css": "tailwindcss --content \"./public/*.html,./public/common.js\" -o public/tailwind.css --minify",
-    "lint": "node --check database.js && node --check full-backup.js && node --check full-restore.js && node --check server.js && node --check whatsapp-outbox.js && node --check public/common.js && node --check public/print-engine.js",
-    "test": "node --test tests/*.test.js"
+    "build:css": "tailwindcss -o public/tailwind.css --minify",
+    "lint": "eslint . --max-warnings=0 && node scripts/lint-inline.js",
+    "test": "node --test --test-concurrency=1 tests/*.test.js",
+    "check:css": "node scripts/check-css.js"
   },
   "dependencies": {
     "@fontsource-variable/cairo": "5.3.0",
@@ -34,7 +35,10 @@
     "yauzl": "^3.4.0"
   },
   "devDependencies": {
+    "eslint": "^9.39.5",
+    "globals": "^16.5.0",
     "jsdom": "^26.1.0",
+    "parse5": "^7.3.0",
     "tailwindcss": "3.4.17"
   }
 }
