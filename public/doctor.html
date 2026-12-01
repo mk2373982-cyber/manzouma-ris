@@ -441,7 +441,7 @@
           <div id="docImagesHeaderMeta" class="flex items-center justify-between gap-2">
             <div>
               <h2 class="doc-text-primary font-display text-sm font-bold text-[#0f3b68]">معرض صور الفحص (WebP)</h2>
-              <p class="doc-text-muted text-[11px] text-slate-500">اضغط على أي صورة للتكبير أثناء كتابة التقرير</p>
+              <p class="doc-text-muted text-[11px] text-slate-500">المعرض يعرض معاينات مضغوطة غير تشخيصية؛ نزّل الأصل الكامل عند الحاجة</p>
             </div>
             <span id="docImagesCountLabel" class="text-xs font-mono font-bold text-teal-700 tabular-nums shrink-0">0 صورة</span>
           </div>
@@ -472,7 +472,7 @@
                 </svg>
               </div>
               <div class="doc-text-primary text-xs font-bold text-[#0f3b68]">اسحب صور الفحص أو ملفات PDF وأفلتها هنا</div>
-              <div class="doc-text-muted text-[10.5px] text-slate-500 mt-0.5">الصور تُضغط WebP بجودة طبية · ملفات PDF تُحفظ كما هي (تقارير خارجية/تحاليل)</div>
+              <div class="doc-text-muted text-[10.5px] text-slate-500 mt-0.5">يُحفظ الأصل كما هو مع معاينة WebP مضغوطة · ملفات PDF تُحفظ كما هي</div>
             </div>
 
             <!-- Unified Case PDF: print the report + all images + attached PDF pages in one file -->
@@ -490,7 +490,7 @@
             <!-- Upload Progress Bar -->
             <div id="docUploadProgressWrap" class="hidden space-y-1">
               <div class="flex items-center justify-between text-[11px] font-semibold text-teal-700">
-                <span id="docUploadProgressLabel">جاري رفع وضغط الصور (WebP)...</span>
+                <span id="docUploadProgressLabel">جاري حفظ الأصل وتجهيز المعاينة...</span>
                 <span id="docUploadProgressPct" class="font-mono tabular-nums">0%</span>
               </div>
               <div class="w-full h-2 bg-slate-200 rounded-full overflow-hidden">
@@ -2809,7 +2809,7 @@
           const filename = delBtn.dataset.docImgDel;
           const ok = await RIS.showConfirmModal({
             title: 'حذف صورة من الحالة',
-            message: `هل تريد حذف الصورة "${filename}" من مجلد هذا المريض؟`,
+            message: `هل تريد حذف الصورة الأصلية ومعاينتها "${filename}" من مجلد هذا المريض؟`,
             confirmLabel: 'حذف الصورة',
             dangerous: true
           });

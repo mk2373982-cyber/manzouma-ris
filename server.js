@@ -95,35 +95,85 @@ function savePdfDocument(file, targetDir) {
     filename,
     original_name: file.originalname || filename,
     original_bytes: buffer.length,
-    compressed_bytes: buffer.length
+    compressed_bytes: buffer.length,
+    stored_bytes: buffer.length
   };
 }
 
-async function saveCompressedWebpImage(file, targetDir) {
-  const rawExt = path.extname(file.originalname || '').toLowerCase();
-  const rawStem = path.basename(file.originalname || 'scan', rawExt)
-    .replace(/[^a-zA-Z0-9_-]/g, '_')
-    .replace(/_+/g, '_')
-    .slice(0, 40) || 'scan';
-  const unique = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
-  const filename = `${unique}-${rawStem}.webp`;
-  const destPath = path.resolve(targetDir, filename);
-  if (!destPath.startsWith(targetDir + path.sep)) {
-    throw new Error('مسار حفظ الصورة غير آمن.');
+// Every new image is an attachment directory with an immutable original,
+// a separate display derivative and a small manifest. Publishing is a single
+// directory rename, so galleries never see a half-written attachment.
+const STUDY_IMAGE_NAME_RE = /^img-([a-f0-9]{32})-display\.webp$/;
+const IMAGE_FORMAT_EXTS = { jpeg: ['.jpg', '.jpeg'], png: ['.png'], webp: ['.webp'], gif: ['.gif'], bmp: ['.bmp'] };
+
+async function saveStudyImage(file, targetDir) {
+  const ext = path.extname(file.originalname || '').toLowerCase();
+  const input = sharp(file.buffer, { failOn: 'error', limitInputPixels: 100_000_000 });
+  const metadata = await input.metadata();
+  if (!IMAGE_FORMAT_EXTS[metadata.format]?.includes(ext)) {
+    throw new Error('صيغة الصورة لا تطابق محتوى الملف.');
   }
+  const id = crypto.randomBytes(16).toString('hex');
+  const parent = path.join(targetDir, 'images');
+  const staging = path.join(parent, `.staging-${id}`);
+  const directory = path.join(parent, id);
+  const originalFile = `original${ext}`;
+  const filename = `img-${id}-display.webp`;
+  const originalName = path.basename(file.originalname || originalFile).replace(/[\x00-\x1f\x7f]/g, '_').slice(0, 200) || originalFile;
+  fs.mkdirSync(parent, { recursive: true });
+  fs.mkdirSync(staging);
+  try {
+    fs.writeFileSync(path.join(staging, originalFile), file.buffer, { flag: 'wx' });
+    const info = await input.rotate()
+      .resize({ width: 2048, height: 2048, fit: 'inside', withoutEnlargement: true })
+      .webp({ quality: 88, effort: 4, smartSubsample: true })
+      .toFile(path.join(staging, 'display.webp'));
+    const manifest = {
+      version: 1, original_file: originalFile, display_file: 'display.webp',
+      original_name: originalName, original_format: metadata.format,
+      original_width: metadata.width, original_height: metadata.height,
+      original_bytes: file.buffer.length, display_width: info.width,
+      display_height: info.height, display_bytes: info.size
+    };
+    const manifestJson = JSON.stringify(manifest);
+    fs.writeFileSync(path.join(staging, 'attachment.json'), manifestJson, { flag: 'wx' });
+    fs.renameSync(staging, directory);
+    return { filename, image_directory: directory, original_bytes: file.buffer.length, compressed_bytes: info.size || 0,
+      stored_bytes: file.buffer.length + (info.size || 0) + Buffer.byteLength(manifestJson) };
+  } catch (err) {
+    fs.rmSync(staging, { recursive: true, force: true });
+    throw err;
+  }
+}
 
-  fs.mkdirSync(targetDir, { recursive: true });
-  const info = await sharp(file.buffer, { failOn: 'error', limitInputPixels: 100_000_000 })
-    .rotate()
-    .resize({ width: 2048, height: 2048, fit: 'inside', withoutEnlargement: true })
-    .webp({ quality: 88, effort: 4, smartSubsample: true })
-    .toFile(destPath);
-
-  return {
-    filename,
-    original_bytes: file.buffer ? file.buffer.length : 0,
-    compressed_bytes: info.size || 0
-  };
+// Resolve only generated attachment IDs and regular files. If a manifest was
+// lost, recover an unambiguous original by its fixed filename rather than
+// silently returning the derivative as an original.
+function getStudyImageFiles(studyDir, filename) {
+  const match = STUDY_IMAGE_NAME_RE.exec(filename);
+  if (!match) return null;
+  const id = match[1];
+  const directory = path.join(studyDir, 'images', id);
+  try {
+    if (!fs.lstatSync(directory).isDirectory()) return null;
+    const entries = fs.readdirSync(directory, { withFileTypes: true });
+    const originals = entries.filter(entry => entry.isFile() && /^original\.[a-z]+$/.test(entry.name)
+      && ALLOWED_IMAGE_EXTS.has(path.extname(entry.name).toLowerCase()));
+    const displayEntry = entries.find(entry => entry.isFile() && entry.name === 'display.webp');
+    let manifest = {};
+    try { manifest = JSON.parse(fs.readFileSync(path.join(directory, 'attachment.json'), 'utf8')); } catch (_) {}
+    const originalEntry = originals.length === 1 ? originals[0] : null;
+    const originalPath = originalEntry ? path.join(directory, originalEntry.name) : null;
+    const displayPath = displayEntry ? path.join(directory, displayEntry.name) : null;
+    const originalName = typeof manifest.original_name === 'string'
+      ? path.basename(manifest.original_name).replace(/[\x00-\x1f\x7f]/g, '_').slice(0, 200) : '';
+    return { id, directory, originalPath, displayPath,
+      originalFile: originalEntry?.name || null,
+      originalName: originalName || (originalEntry ? `image-${id}${path.extname(originalEntry.name)}` : null), manifest };
+  } catch (err) {
+    if (err.code !== 'ENOENT') console.warn('Image attachment lookup warning:', err.message);
+    return null;
+  }
 }
 
 const brandingStorage = multer.diskStorage({
@@ -1140,21 +1190,35 @@ function listStudyImages(study) {
   const info = getStudyUploadDir(study.patient_id, study.id);
   if (!info || !fs.existsSync(info.fullPath)) return [];
   try {
-    const entries = fs.readdirSync(info.fullPath, { withFileTypes: true });
     const images = [];
-    for (const entry of entries) {
-      if (!entry.isFile()) continue;
-      const ext = path.extname(entry.name).toLowerCase();
-      if (!ALLOWED_IMAGE_EXTS.has(ext)) continue;
-      const absFile = path.resolve(info.fullPath, entry.name);
-      if (!absFile.startsWith(info.fullPath + path.sep)) continue;
-      const stat = fs.statSync(absFile);
-      images.push({
-        filename: entry.name,
-        url: `/api/studies/${study.id}/images/${encodeURIComponent(entry.name)}`,
-        size: stat.size,
-        uploaded_at: stat.mtime.toISOString()
-      });
+    // Legacy single-file images remain available as previews; their lost
+    // pre-compression originals cannot be reconstructed or claimed as original.
+    for (const entry of fs.readdirSync(info.fullPath, { withFileTypes: true })) {
+      if (!entry.isFile() || !ALLOWED_IMAGE_EXTS.has(path.extname(entry.name).toLowerCase())) continue;
+      const stat = fs.statSync(path.join(info.fullPath, entry.name));
+      const url = `/api/studies/${study.id}/images/${encodeURIComponent(entry.name)}`;
+      images.push({ filename: entry.name, url, display_url: url, display_path: entry.name,
+        original_path: null, original_url: null, original_available: false, legacy: true,
+        size: stat.size, uploaded_at: stat.mtime.toISOString() });
+    }
+    const imageRoot = path.join(info.fullPath, 'images');
+    if (fs.existsSync(imageRoot)) {
+      for (const entry of fs.readdirSync(imageRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory() || !/^[a-f0-9]{32}$/.test(entry.name)) continue;
+        const filename = `img-${entry.name}-display.webp`;
+        const files = getStudyImageFiles(info.fullPath, filename);
+        if (!files) continue;
+        const displayStat = files.displayPath ? fs.statSync(files.displayPath) : null;
+        const originalStat = files.originalPath ? fs.statSync(files.originalPath) : null;
+        if (!displayStat && !originalStat) continue;
+        const url = `/api/studies/${study.id}/images/${encodeURIComponent(filename)}`;
+        images.push({ filename, url, display_url: url, display_path: `images/${entry.name}/display.webp`,
+          display_available: Boolean(displayStat), original_path: files.originalFile ? `images/${entry.name}/${files.originalFile}` : null,
+          original_url: originalStat ? `${url}?quality=original` : null,
+          original_available: Boolean(originalStat), original_name: files.originalName,
+          original_size: originalStat?.size ?? null, legacy: false,
+          size: displayStat?.size ?? 0, uploaded_at: (displayStat || originalStat).mtime.toISOString() });
+      }
     }
     images.sort((a, b) => new Date(b.uploaded_at).getTime() - new Date(a.uploaded_at).getTime());
     return images;
@@ -3715,8 +3779,7 @@ app.post(
     let totalCompressedBytes = 0;
     let savedImageCount = 0;
     let savedPdfCount = 0;
-    let imageOriginalBytes = 0;
-    let imageCompressedBytes = 0;
+    let totalStoredBytes = 0;
 
     try {
       for (const file of incomingFiles) {
@@ -3726,13 +3789,13 @@ app.post(
           savedPdfCount += 1;
           totalOriginalBytes += result.original_bytes;
           totalCompressedBytes += result.compressed_bytes;
+          totalStoredBytes += result.stored_bytes;
           continue;
         }
-        const result = await saveCompressedWebpImage(file, req.studyDirInfo.fullPath);
+        const result = await saveStudyImage(file, req.studyDirInfo.fullPath);
         savedResults.push(result);
         savedImageCount += 1;
-        imageOriginalBytes += result.original_bytes;
-        imageCompressedBytes += result.compressed_bytes;
+        totalStoredBytes += result.stored_bytes;
         totalOriginalBytes += result.original_bytes;
         totalCompressedBytes += result.compressed_bytes;
       }
@@ -3740,9 +3803,11 @@ app.post(
       console.error('Attachment processing error:', err);
       // Clean up any files written before failure
       for (const item of savedResults) {
-        const cleanupPath = path.resolve(req.studyDirInfo.fullPath, item.filename);
-        if (cleanupPath.startsWith(req.studyDirInfo.fullPath + path.sep) && fs.existsSync(cleanupPath)) {
-          try { fs.unlinkSync(cleanupPath); } catch (_) {}
+        const cleanupPath = item.image_directory || path.resolve(req.studyDirInfo.fullPath, item.filename);
+        if (cleanupPath.startsWith(req.studyDirInfo.fullPath + path.sep)) {
+          try { fs.rmSync(cleanupPath, { recursive: true, force: true }); } catch (cleanupError) {
+            console.warn('Attachment rollback cleanup failed:', cleanupError.message);
+          }
         }
       }
       const pdfError = err && typeof err.message === 'string' && err.message.includes('PDF');
@@ -3750,10 +3815,6 @@ app.post(
         error: pdfError ? err.message : 'تعذر معالجة أحد الملفات المرفوعة. تأكد أن الصور أو ملفات PDF صالحة وغير تالفة.'
       });
     }
-
-    const savedPercent = imageOriginalBytes > 0
-      ? Math.max(0, Math.round((1 - imageCompressedBytes / imageOriginalBytes) * 100))
-      : 0;
 
     const images = listStudyImages(req.studyRecord);
     const documents = listStudyDocuments(req.studyRecord);
@@ -3770,7 +3831,7 @@ app.post(
 
     const messageParts = [];
     if (savedImageCount) {
-      messageParts.push(`${savedImageCount} صورة بصيغة WebP${savedPercent > 0 ? ` (توفير ${savedPercent}% من المساحة)` : ''}`);
+      messageParts.push(`${savedImageCount} صورة أصلية مع نسخة معاينة WebP`);
     }
     if (savedPdfCount) {
       messageParts.push(`${savedPdfCount} ملف PDF`);
@@ -3785,7 +3846,8 @@ app.post(
       format: 'webp',
       original_bytes: totalOriginalBytes,
       compressed_bytes: totalCompressedBytes,
-      saved_percent: savedPercent,
+      saved_percent: null,
+      stored_bytes: totalStoredBytes,
       uploaded: savedResults.map((r) => r.filename),
       image_count: images.length,
       document_count: documents.length,
@@ -3806,15 +3868,28 @@ app.get(['/api/studies/:id/images/:filename', '/api/studies/:id/document-content
   if (!ALLOWED_IMAGE_EXTS.has(ext) && !isDocument) {
     return res.status(400).json({ error: 'نوع الملف غير مسموح به.' });
   }
-  const targetPath = path.resolve(req.studyDirInfo.fullPath, rawName);
-  if (!targetPath.startsWith(req.studyDirInfo.fullPath + path.sep)) {
-    return res.status(403).json({ error: 'وصول غير مصرح به.' });
+  const quality = req.query.quality;
+  if (quality !== undefined && quality !== 'original' && quality !== 'display') {
+    return res.status(400).json({ error: 'جودة الصورة غير صالحة.' });
   }
-  if (!fs.existsSync(targetPath)) {
-    return res.status(404).json({ error: isDocument ? 'الملف غير موجود.' : 'الصورة غير موجودة.' });
+  if (isDocument && quality !== undefined) return res.status(400).json({ error: 'خيار الجودة متاح للصور فقط.' });
+  const files = !isDocument ? getStudyImageFiles(req.studyDirInfo.fullPath, rawName) : null;
+  let targetPath = files ? (quality === 'original' ? files.originalPath : files.displayPath)
+    : path.resolve(req.studyDirInfo.fullPath, rawName);
+  // Never present a legacy compressed image as a recoverable original.
+  if (!isDocument && quality === 'original' && !files) {
+    return res.status(404).json({ error: 'الصورة الأصلية غير متوفرة لهذه الصورة القديمة.', code: 'ORIGINAL_UNAVAILABLE' });
+  }
+  if (!targetPath || !targetPath.startsWith(req.studyDirInfo.fullPath + path.sep) || !fs.existsSync(targetPath)) {
+    return res.status(404).json({ error: quality === 'original' ? 'الصورة الأصلية غير متوفرة.' : (isDocument ? 'الملف غير موجود.' : 'الصورة غير موجودة.') });
   }
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Cache-Control', 'private, max-age=3600');
+  res.setHeader('Cache-Control', 'private, no-store');
+  if (!isDocument && quality === 'original') {
+    res.attachment(files.originalName);
+    res.type(path.extname(files.originalFile));
+    return res.sendFile(targetPath);
+  }
   if (raw && isDocument) {
     // Serve bytes for PDF.js without invoking the browser's inline PDF viewer.
     res.setHeader('Content-Type', 'application/octet-stream');
@@ -3836,7 +3911,8 @@ app.delete('/api/studies/:id/images/:filename', requireAuth, resolveStudyMiddlew
   if (!ALLOWED_IMAGE_EXTS.has(deleteExt) && !ALLOWED_DOCUMENT_EXTS.has(deleteExt)) {
     return res.status(400).json({ error: 'نوع الملف غير مسموح به.' });
   }
-  const targetPath = path.resolve(req.studyDirInfo.fullPath, rawName);
+  const files = ALLOWED_IMAGE_EXTS.has(deleteExt) ? getStudyImageFiles(req.studyDirInfo.fullPath, rawName) : null;
+  const targetPath = files ? files.directory : path.resolve(req.studyDirInfo.fullPath, rawName);
   if (!targetPath.startsWith(req.studyDirInfo.fullPath + path.sep)) {
     return res.status(403).json({ error: 'وصول غير مصرح به.' });
   }
@@ -3845,7 +3921,8 @@ app.delete('/api/studies/:id/images/:filename', requireAuth, resolveStudyMiddlew
   }
 
   try {
-    fs.unlinkSync(targetPath);
+    if (files) fs.rmSync(targetPath, { recursive: true, force: false });
+    else fs.unlinkSync(targetPath);
     const images = listStudyImages(req.studyRecord);
     const documents = listStudyDocuments(req.studyRecord);
     broadcastEvent('study:images_updated', {
@@ -4121,10 +4198,14 @@ app.get('/api/studies/:id/download-zip', requireAuth, resolveStudyMiddleware, as
     // 1. Add all patient study images inside images/
     const imageFilenames = [];
     for (const img of images) {
-      const absPath = path.resolve(req.studyDirInfo.fullPath, img.filename);
-      if (absPath.startsWith(req.studyDirInfo.fullPath + path.sep) && fs.existsSync(absPath)) {
+      const files = getStudyImageFiles(req.studyDirInfo.fullPath, img.filename);
+      const absPath = files ? files.displayPath : path.resolve(req.studyDirInfo.fullPath, img.filename);
+      if (absPath && absPath.startsWith(req.studyDirInfo.fullPath + path.sep) && fs.existsSync(absPath)) {
         archive.file(absPath, { name: `images/${img.filename}` });
         imageFilenames.push(img.filename);
+      }
+      if (files?.originalPath && fs.existsSync(files.originalPath)) {
+        archive.file(files.originalPath, { name: `originals/${files.id}-${files.originalFile}` });
       }
     }
 
@@ -4176,7 +4257,11 @@ app.get('/api/studies/:id/download-zip', requireAuth, resolveStudyMiddleware, as
           study_name: study.study_name,
           status: study.status,
           created_at: study.created_at,
-          images: imageFilenames
+          images: imageFilenames,
+          image_attachments: images.map(img => ({ filename: img.filename, legacy: img.legacy,
+            display: img.display_available === false ? null : `images/${img.filename}`,
+            original: img.original_available ? `originals/${STUDY_IMAGE_NAME_RE.exec(img.filename)[1]}-original${path.extname(img.original_path)}` : null,
+            original_name: img.original_name || null }))
         },
         null,
         2

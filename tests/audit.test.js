@@ -984,3 +984,162 @@ test('existing payment ledgers migrate once and backfill historical refunds with
     }
   } finally { fs.rmSync(temp, { recursive: true, force: true }); }
 });
+
+test('image attachments retain exact originals, serve labelled derivatives and survive backups', { timeout: 60000 }, async () => {
+  const sharp = require('sharp');
+  const { unzipSync, strFromU8 } = require('fflate');
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-images-'));
+  const port = 32000 + Math.floor(Math.random() * 20000);
+  const env = { ...process.env, PORT: String(port), RIS_DB_PATH: path.join(temp, 'db.sqlite'),
+    RIS_UPLOADS_DIR: path.join(temp, 'uploads'), DEFAULT_ADMIN_PASSWORD: 'testadmin' };
+  const child = spawn(process.execPath, ['server.js'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const closed = new Promise(resolve => child.once('close', resolve));
+  let output = '';
+  child.stdout.on('data', b => output += b); child.stderr.on('data', b => output += b);
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    let ready = false;
+    for (let i = 0; i < 100 && !ready; i++) {
+      if (child.exitCode !== null) throw new Error(output);
+      try { ready = (await fetch(base + '/api/settings')).ok; } catch {}
+      if (!ready) await new Promise(r => setTimeout(r, 100));
+    }
+    assert.ok(ready, output);
+    async function json(url, { cookie, method = 'GET', body, expected = 200 } = {}) {
+      const r = await fetch(base + url, { method, headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}) },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+      const data = await r.json();
+      assert.equal(r.status, expected, `${method} ${url}: ${JSON.stringify(data)}\n${output}`);
+      return { data, cookie: r.headers.get('set-cookie')?.split(';')[0] };
+    }
+    const admin = (await json('/api/login', { method: 'POST', body: { username: 'admin', password: 'testadmin' } })).cookie;
+    const study = (await json('/api/studies', { cookie: admin, method: 'POST', expected: 201,
+      body: { full_name: 'Images test', modality: 'CT', study_name: 'CT', price: 0, paid_amount: 0 } })).data;
+    const endpoint = `/api/studies/${study.id}/images`;
+    // Original contains EXIF and exceeds the preview dimensions in both axes.
+    const original = await sharp({ create: { width: 3100, height: 2400, channels: 3, background: '#648db7' } })
+      .png().withMetadata({ orientation: 1 }).toBuffer();
+    async function upload(parts, expected = 201) {
+      const form = new FormData();
+      for (const [name, type, bytes] of parts) form.append('images', new Blob([bytes], { type }), name);
+      const r = await fetch(base + endpoint, { method: 'POST', headers: { cookie: admin }, body: form });
+      const data = await r.json();
+      assert.equal(r.status, expected, JSON.stringify(data) + '\n' + output);
+      return data;
+    }
+    const result = await upload([['scan.png', 'image/png', original]]);
+    const image = result.images[0];
+    assert.equal(image.original_available, true); assert.equal(image.legacy, false);
+    assert.equal(image.original_name, 'scan.png');
+    assert.match(image.original_path, /^images\/[a-f0-9]{32}\/original\.png$/);
+    assert.match(image.display_path, /^images\/[a-f0-9]{32}\/display\.webp$/);
+    const dir = path.join(env.RIS_UPLOADS_DIR, result.folder_path.replace(/^uploads\//, ''));
+    // folder_path may be relative to the configured uploads root rather than its parent.
+    const studyDir = fs.existsSync(path.join(dir, image.original_path)) ? dir : path.join(env.RIS_UPLOADS_DIR, `patient_${study.patient_id}_study_${study.id}`);
+    assert.deepEqual(fs.readFileSync(path.join(studyDir, image.original_path)), original);
+    const preview = fs.readFileSync(path.join(studyDir, image.display_path));
+    const manifestFile = path.join(path.dirname(path.join(studyDir, image.original_path)), 'attachment.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestFile));
+    assert.equal(result.stored_bytes, original.length + preview.length + fs.statSync(manifestFile).size);
+    assert.equal(manifest.original_width, 3100); assert.equal(manifest.original_height, 2400);
+    const displayMetadata = await sharp(preview).metadata();
+    assert.equal(displayMetadata.format, 'webp'); assert.equal(displayMetadata.width, 2048);
+    assert.ok(displayMetadata.height <= 2048);
+    const gallery = await fetch(base + image.url, { headers: { cookie: admin } });
+    assert.equal(gallery.headers.get('content-type'), 'image/webp');
+    assert.deepEqual(Buffer.from(await gallery.arrayBuffer()), preview);
+    const download = await fetch(base + image.original_url, { headers: { cookie: admin } });
+    assert.equal(download.status, 200); assert.match(download.headers.get('content-disposition'), /attachment/);
+    assert.equal(download.headers.get('content-type'), 'image/png');
+    const originalDownload = Buffer.from(await download.arrayBuffer());
+    assert.deepEqual(originalDownload, original);
+    const originalMetadata = await sharp(originalDownload).metadata();
+    assert.equal(originalMetadata.width, 3100); assert.equal(originalMetadata.height, 2400);
+    assert.notEqual((await fetch(base + image.original_url)).status, 200);
+    await json(`${image.url}?quality=invalid`, { cookie: admin, expected: 400 });
+    await json(`${endpoint}/${encodeURIComponent('../original.png')}`, { cookie: admin, expected: 400 });
+
+    // Previously stored flat images remain visible but cannot claim an original.
+    fs.writeFileSync(path.join(studyDir, 'legacy.webp'), preview);
+    const list = (await json(endpoint, { cookie: admin })).data;
+    const legacy = list.images.find(item => item.filename === 'legacy.webp');
+    assert.equal(legacy.legacy, true); assert.equal(legacy.original_url, null);
+    assert.equal((await fetch(base + legacy.url, { headers: { cookie: admin } })).status, 200);
+    const unavailable = (await json(`${legacy.url}?quality=original`, { cookie: admin, expected: 404 })).data;
+    assert.equal(unavailable.code, 'ORIGINAL_UNAVAILABLE');
+
+    const exportResponse = await fetch(base + `/api/studies/${study.id}/download-zip`, { headers: { cookie: admin } });
+    assert.equal(exportResponse.status, 200);
+    const exported = unzipSync(new Uint8Array(await exportResponse.arrayBuffer()));
+    const info = JSON.parse(strFromU8(exported['Study_Info.json']));
+    const item = info.image_attachments.find(i => i.filename === image.filename);
+    assert.deepEqual(Buffer.from(exported[item.original]), original);
+    assert.deepEqual(Buffer.from(exported[item.display]), preview);
+    assert.equal(info.image_attachments.find(i => i.filename === legacy.filename).original, null);
+    const backupResponse = await fetch(base + '/api/backup/full', { headers: { cookie: admin } });
+    assert.equal(backupResponse.status, 200);
+    const backup = unzipSync(new Uint8Array(await backupResponse.arrayBuffer()));
+    const originalKey = Object.keys(backup).find(k => k.endsWith(`/patient_${study.patient_id}_study_${study.id}/${image.original_path}`));
+    const previewKey = Object.keys(backup).find(k => k.endsWith(`/patient_${study.patient_id}_study_${study.id}/${image.display_path}`));
+    assert.ok(originalKey && previewKey, Object.keys(backup).join('\n'));
+    assert.deepEqual(Buffer.from(backup[originalKey]), original); assert.deepEqual(Buffer.from(backup[previewKey]), preview);
+
+    // A later corrupt or mismatched image rolls back earlier completed attachments.
+    const before = fs.readdirSync(path.join(studyDir, 'images')).sort();
+    await upload([['good.png', 'image/png', original], ['bad.png', 'image/png', Buffer.from('not an image')]], 400);
+    await upload([['wrong.jpg', 'image/jpeg', original]], 400);
+    assert.deepEqual(fs.readdirSync(path.join(studyDir, 'images')).sort(), before);
+    assert.equal((await json(endpoint, { cookie: admin })).data.image_count, 2);
+    // If the display is lost, the original remains downloadable and listed.
+    fs.unlinkSync(path.join(studyDir, image.display_path));
+    const missing = (await json(endpoint, { cookie: admin })).data.images.find(i => i.filename === image.filename);
+    assert.equal(missing.display_available, false); assert.equal(missing.original_available, true);
+    assert.equal((await fetch(base + image.url, { headers: { cookie: admin } })).status, 404);
+    assert.deepEqual(Buffer.from(await (await fetch(base + image.original_url, { headers: { cookie: admin } })).arrayBuffer()), original);
+    await json(image.url, { cookie: admin, method: 'DELETE' });
+    assert.equal(fs.existsSync(path.join(studyDir, image.original_path)), false);
+    await json(legacy.url, { cookie: admin, method: 'DELETE' });
+    assert.equal(fs.existsSync(path.join(studyDir, 'legacy.webp')), false);
+    const jpeg = await sharp({ create: { width: 100, height: 80, channels: 3, background: '#335577' } }).jpeg().toBuffer();
+    const another = (await upload([['scan.jpg', 'image/jpeg', jpeg]])).images[0];
+    assert.deepEqual(fs.readFileSync(path.join(studyDir, another.original_path)), jpeg);
+    const smallDisplay = await sharp(path.join(studyDir, another.display_path)).metadata();
+    assert.equal(smallDisplay.width, 100); assert.equal(smallDisplay.height, 80);
+    const jpegResponse = await fetch(base + another.original_url, { headers: { cookie: admin } });
+    assert.equal(jpegResponse.headers.get('content-type'), 'image/jpeg');
+    assert.deepEqual(Buffer.from(await jpegResponse.arrayBuffer()), jpeg);
+    fs.unlinkSync(path.join(studyDir, another.original_path));
+    const noOriginal = (await json(endpoint, { cookie: admin })).data.images[0];
+    assert.equal(noOriginal.original_available, false); assert.equal(noOriginal.original_url, null);
+    await json(`${another.url}?quality=original`, { cookie: admin, expected: 404 });
+    assert.equal((await fetch(base + another.url, { headers: { cookie: admin } })).status, 200);
+    await json(`/api/studies/${study.id}`, { cookie: admin, method: 'DELETE', body: {} });
+    assert.equal(fs.existsSync(studyDir), false);
+  } finally {
+    child.kill(); await closed; fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+
+test('image lightbox distinguishes original downloads from previews and legacy files', () => {
+  const { JSDOM } = require('jsdom');
+  const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/', runScripts: 'outside-only' });
+  try {
+    const w = dom.window;
+    w.eval(fs.readFileSync(path.join(root, 'public/common.js'), 'utf8'));
+    w.RIS.openImageLightbox([
+      { filename: 'display.webp', url: '/preview', size: 100, original_available: true, original_url: '/original?quality=original', original_name: 'scan.png' },
+      { filename: 'legacy.webp', url: '/legacy', size: 10, original_available: false, original_url: null }
+    ]);
+    const modal = w.document.getElementById('risLightboxModal');
+    const original = modal.querySelector('#lbOriginal');
+    assert.equal(original.hidden, false); assert.equal(original.getAttribute('href'), '/original?quality=original');
+    assert.equal(original.getAttribute('download'), 'scan.png');
+    assert.equal(modal.querySelector('#lbDownload').getAttribute('href'), '/preview');
+    assert.match(modal.querySelector('#lbMeta').textContent, /غير تشخيصية/);
+    modal.querySelector('[data-lb="next"]').click();
+    assert.equal(original.hidden, true); assert.equal(original.hasAttribute('href'), false);
+    assert.match(modal.querySelector('#lbMeta').textContent, /الأصل غير متوفر/);
+    modal.querySelector('[data-lb="close"]').click();
+  } finally { dom.window.close(); }
+});
