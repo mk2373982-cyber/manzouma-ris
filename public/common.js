@@ -232,6 +232,7 @@
       const msg = (isJson && data && data.error) ? data.error : `خطأ من الخادم (${response.status})`;
       const err = new Error(msg);
       err.status = response.status;
+      if (isJson && data?.code) err.code = data.code;
       throw err;
     }
     return data;
@@ -582,6 +583,25 @@
 
       document.body.appendChild(overlay);
       overlay.querySelector('[data-action="confirm"]').focus();
+    });
+  }
+
+  function promptManagerPin() {
+    return new Promise(resolve => {
+      const overlay = document.createElement('div');
+      overlay.className = 'fixed inset-0 z-[70] bg-slate-900/60 flex items-center justify-center p-4';
+      overlay.setAttribute('role', 'dialog'); overlay.setAttribute('aria-modal', 'true');
+      overlay.innerHTML = `<form class="bg-white rounded-xl p-5 w-full max-w-md space-y-3" dir="rtl">
+        <label class="block text-sm font-bold">حذف المرفق يتطلب رمز المدير
+          <input data-pin type="password" required autocomplete="off" class="atelier-input mt-2" dir="ltr"></label>
+        <div class="flex gap-2"><button type="submit" class="btn-atelier-primary px-4 py-2">متابعة</button>
+        <button type="button" data-cancel class="px-4 py-2 border rounded-lg">إلغاء</button></div></form>`;
+      const close = value => { overlay.remove(); resolve(value); };
+      overlay.querySelector('form').addEventListener('submit', event => { event.preventDefault(); close(overlay.querySelector('[data-pin]').value.trim() || null); });
+      overlay.querySelector('[data-cancel]').addEventListener('click', () => close(null));
+      overlay.addEventListener('click', event => { if (event.target === overlay) close(null); });
+      overlay.addEventListener('keydown', event => { if (event.key === 'Escape') close(null); });
+      document.body.appendChild(overlay); overlay.querySelector('[data-pin]').focus();
     });
   }
 
@@ -3396,6 +3416,7 @@
     initAuthGuard,
     showToast,
     showConfirmModal,
+    promptManagerPin,
     buildAlamalLogoSvg,
     buildAlamalPulseDividerSvg,
     buildAlamalHeaderHtml,

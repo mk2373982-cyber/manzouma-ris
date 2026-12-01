@@ -1,3 +1,4 @@
+const sqlite3 = require('sqlite3');
 const fetch = require('./helpers/fetch');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -34,8 +35,7 @@ test('API, permissions, audit, approvals, expenses and realtime', { timeout: 600
     assert.deepEqual(freshUsers.map(u => u.username), ['admin']);
     const freshSettings = (await call('/api/settings')).data;
     for (const field of ['center_name_ar', 'center_name_en', 'tagline', 'address', 'phones', 'logo_path', 'default_doctor_name', 'default_doctor_title', 'receipt_footer_note']) assert.equal(freshSettings[field], '', field);
-    const sqlite3 = require('sqlite3');
-    const raw = new sqlite3.Database(env.RIS_DB_PATH, sqlite3.OPEN_READONLY);
+        const raw = new sqlite3.Database(env.RIS_DB_PATH, sqlite3.OPEN_READONLY);
     try {
       for (const table of ['patients', 'studies', 'daily_expenses', 'expenses', 'referring_doctor_contacts', 'exam_presets', 'report_templates']) {
         const row = await new Promise((resolve, reject) => raw.get(`SELECT COUNT(*) AS count FROM ${table}`, (err, value) => err ? reject(err) : resolve(value)));
@@ -216,33 +216,16 @@ test('API, permissions, audit, approvals, expenses and realtime', { timeout: 600
     assert.equal(zip.readUInt32LE(0), 0x04034b50);
     assert.ok(zip.includes('radiology.db') && zip.includes('backup-manifest.json'));
 
-    const invalidPath = path.join(temp, 'incompatible.sqlite');
-    const invalid = new sqlite3.Database(invalidPath);
-    try {
-      await new Promise((resolve, reject) => invalid.run('CREATE TABLE users (id INTEGER PRIMARY KEY)',
-        error => error ? reject(error) : resolve()));
-    } finally {
-      await new Promise((resolve, reject) => invalid.close(error => error ? reject(error) : resolve()));
-    }
-    async function restore(body, expected) {
-      const response = await fetch(base + '/api/restore', {
-        method:'POST', headers:{cookie:admin, 'content-type':'application/octet-stream'}, body
-      });
-      assert.equal(response.status, expected, await response.text());
-    }
-
-    await restore(fs.readFileSync(invalidPath), 400);
     const lastStudyId = studies.at(-1).data.id;
-    assert.equal((await call(`/api/studies/${lastStudyId}`, {cookie:admin})).data.id, lastStudyId);
-
     const laterPatient = (await call('/api/patients', {
       cookie:rec, method:'POST', expected:201, body:{full_name:'Created after the snapshot'}
     })).data;
-    await restore(snapshot, 200);
+    const rejectedRestore = await fetch(base + '/api/restore', {
+      method:'POST', headers:{cookie:admin, 'content-type':'application/octet-stream'}, body:snapshot
+    });
+    assert.equal(rejectedRestore.status, 410);
+    assert.equal((await call(`/api/patients/${laterPatient.id}`, {cookie:admin})).data.id, laterPatient.id);
     assert.equal((await call(`/api/studies/${lastStudyId}`, {cookie:admin})).data.id, lastStudyId);
-    await call(`/api/patients/${laterPatient.id}`, {cookie:admin, expected:404});
-    assert.ok(fs.existsSync(`${env.RIS_DB_PATH}.pre-restore.bak`));
-    assert.deepEqual(fs.readdirSync(temp).filter(name => name.startsWith('.restore-')), []);
 
     const reportUrl = `/api/studies/${lastStudyId}/report`;
     const report = await call(reportUrl, {cookie:doctor, method:'PUT', body:{report_text:'<p>Approved version</p>', status:'completed'}});

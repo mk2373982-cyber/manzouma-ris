@@ -116,11 +116,11 @@
           <div class="hero-metric p-4 sm:p-5">
             <div class="text-xs text-slate-300 mb-1.5">المحصّل النقدي</div>
             <div class="font-display text-2xl sm:text-3xl font-extrabold text-emerald-300 tabular-nums" id="statCollected">0 ج.م</div>
-            <div class="text-[11px] text-slate-300 mt-1.5">Cash حسب طريقة السداد الحالية · بعد المستردات</div>
+            <div class="text-[11px] text-slate-300 mt-1.5">حركات Cash بتاريخ التحصيل · بعد المستردات والتصحيحات</div>
           </div>
 
           <div class="hero-metric p-4 sm:p-5">
-            <div class="text-xs text-slate-300 mb-1.5">إجمالي الفواتير</div>
+            <div class="text-xs text-slate-300 mb-1.5">صافي التحصيل بجميع وسائل السداد</div>
             <div class="font-display text-2xl sm:text-3xl font-extrabold text-white tabular-nums" id="statTotalRevenue">0 ج.م</div>
             <div class="text-[11px] text-amber-300 mt-1.5 tabular-nums" id="statRemaining">متبقي: 0 ج.م</div>
           </div>
@@ -132,9 +132,9 @@
           </div>
 
           <div class="hero-metric p-4 sm:p-5">
-            <div class="text-xs text-slate-300 mb-1.5">صافي الخزينة في الدرج</div>
+            <div class="text-xs text-slate-300 mb-1.5">صافي النقد للفترة (تقديري)</div>
             <div class="font-display text-2xl sm:text-3xl font-extrabold text-white tabular-nums" id="statNetCash">0 ج.م</div>
-            <div class="text-[11px] text-slate-300 mt-1.5 tabular-nums">تحصيل نقدي − مصروفات الفترة</div>
+            <div class="text-[11px] text-slate-300 mt-1.5 tabular-nums">تحصيل نقدي − المصروفات، بافتراض دفعها نقداً</div>
           </div>
 
           <div class="hero-metric p-4 sm:p-5">
@@ -144,9 +144,9 @@
           </div>
 
           <div class="hero-metric p-4 sm:p-5">
-            <div class="text-xs text-slate-300 mb-1.5">صافي الربح</div>
+            <div class="text-xs text-slate-300 mb-1.5">صافي التدفق المالي</div>
             <div class="font-display text-2xl sm:text-3xl font-extrabold text-teal-300 tabular-nums" id="statNetProfit">0 ج.م</div>
-            <div class="text-[11px] text-slate-300 mt-1.5 tabular-nums">تحصيل − مصروفات (قبل استحقاقات)</div>
+            <div class="text-[11px] text-slate-300 mt-1.5 tabular-nums">صافي التحصيل − المصروفات المسجلة</div>
           </div>
         </div>
       </div>
@@ -389,10 +389,10 @@
         <div class="pt-4 md:pt-0 md:pr-6 space-y-3">
           <h3 class="font-display text-sm font-bold text-[#0B1F3A]">2. استعادة النسخة الاحتياطية</h3>
           <p class="text-xs text-slate-600 leading-relaxed">
-            ارفع النسخة الشاملة <span class="font-mono font-semibold">.zip</span> لاستعادة قاعدة البيانات والمرفقات والهوية معاً. استعادة .db وحدها لا تعيد الملفات وقد تسبب تضارباً؛ استخدم ZIP للتعافي.
+            ارفع النسخة الشاملة <span class="font-mono font-semibold">.zip</span> لاستعادة قاعدة البيانات والمرفقات والهوية معاً. استعادة قاعدة البيانات وحدها غير متاحة؛ استخدم النسخة الشاملة للتعافي.
           </p>
           <form id="restoreForm" class="space-y-3">
-            <input type="file" id="restoreFileInput" accept=".zip,.db,.sqlite,.sqlite3" required class="block w-full text-xs text-slate-600 file:ml-3 file:py-2 file:px-3.5 file:rounded-lg file:border file:border-slate-300 file:text-xs file:font-bold file:bg-slate-50 file:text-slate-700 hover:file:bg-slate-100">
+            <input type="file" id="restoreFileInput" accept=".zip" required class="block w-full text-xs text-slate-600 file:ml-3 file:py-2 file:px-3.5 file:rounded-lg file:border file:border-slate-300 file:text-xs file:font-bold file:bg-slate-50 file:text-slate-700 hover:file:bg-slate-100">
             <button type="submit" id="restoreBtn" class="px-4 py-2.5 text-xs font-bold bg-rose-700 hover:bg-rose-800 text-white rounded-xl transition-colors">
               استعادة النسخة المحددة
             </button>
@@ -466,7 +466,7 @@
       <div class="atelier-card p-6 space-y-4">
         <div class="flex flex-wrap justify-between gap-3"><h2 class="font-bold">سجل المصروفات والواردات</h2>
           <button id="exportLedgerBtn" type="button" class="btn-atelier-primary px-4 py-2">تصدير CSV (Excel)</button></div>
-        <p class="text-xs text-slate-500">الفترة المحددة في المالية والخزينة. الوارد هو رصيد المدفوع على فحوصات أُنشئت بالفترة، وليس دفتر حركات تحصيل مؤرخاً؛ هذا الجدول يعرض أرصدة الفحوصات؛ ملخص الورديات يعرض الحركات الفعلية بتاريخ التحصيل وباسم الموظف.</p>
+        <p class="text-xs text-slate-500">الدفتر يعرض التحصيلات والتصحيحات والمستردات بتاريخ الحركة، والمصروفات العامة بتاريخ تسجيلها والمصروفات اليومية بتاريخها المحاسبي. الأرصدة القديمة المرحلة تحمل تاريخاً تقديرياً.</p>
         <p id="ledgerScope" role="status" class="text-xs"></p>
         <div class="overflow-x-auto"><table class="w-full text-sm text-right"><thead><tr><th>التاريخ</th><th>البيان / المرجع</th><th>التصنيف / الوسيلة</th><th>وارد</th><th>منصرف</th></tr></thead><tbody id="ledgerBody"></tbody></table></div>
       </div>
@@ -1762,18 +1762,17 @@
         e.preventDefault();
         const file = els.restoreFileInput.files && els.restoreFileInput.files[0];
         if (!file) {
-          RIS.showToast('اختر نسخة شاملة (.zip) أو قاعدة بيانات (.db) أولاً', 'warning');
+          RIS.showToast('اختر نسخة شاملة (.zip) أولاً', 'warning');
           return;
         }
 
-        const fullRestore = /\.zip$/i.test(file.name);
+        if (!/\.zip$/i.test(file.name)) {
+          RIS.showToast('تقبل الاستعادة النسخ الشاملة بصيغة ZIP فقط.', 'warning'); return;
+        }
         const ok = await RIS.showConfirmModal({
-          title: fullRestore ? 'تأكيد الاستعادة الشاملة' : 'تحذير: استعادة قاعدة البيانات فقط',
-          message: fullRestore
-            ? `سيتم استبدال قاعدة البيانات والمرفقات وهوية المركز بالنسخة "${file.name}" وحذف الملفات الأحدث، وستُغلق الجلسات وتُعاد تهيئة الشاشات المفتوحة. احتفظ بأي عمل غير محفوظ أولاً. يحتفظ النظام بنسخة أمان شاملة تلقائية. هل تريد المتابعة؟`
-            : `سيتم استبدال قاعدة البيانات فقط من "${file.name}" دون المرفقات أو الهوية؛ قد تتضارب الملفات مع معرّفات الفحوص. استخدم النسخة الشاملة للتعافي. هل تريد المتابعة؟`,
-          confirmLabel: 'نعم، استعادة الآن',
-          dangerous: true
+          title: 'تأكيد الاستعادة الشاملة',
+          message: `سيتم استبدال قاعدة البيانات والمرفقات وهوية المركز بالنسخة "${file.name}" وحذف الملفات الأحدث، وستُغلق الجلسات وتُعاد تهيئة الشاشات المفتوحة. احتفظ بأي عمل غير محفوظ أولاً. يحتفظ النظام بنسخة أمان شاملة تلقائية. هل تريد المتابعة؟`,
+          confirmLabel: 'نعم، استعادة الآن', dangerous: true
         });
         if (!ok) return;
 
@@ -1781,18 +1780,14 @@
         els.restoreBtn.textContent = 'جاري الاستعادة...';
         try {
           const formData = new FormData();
-          formData.append(fullRestore ? 'backup' : 'database', file);
-          const result = await RIS.apiFetch(fullRestore ? '/api/restore/full' : '/api/restore', {
+          formData.append('backup', file);
+          const result = await RIS.apiFetch('/api/restore/full', {
             method: 'POST',
             body: formData
           });
           els.restoreForm.reset();
           RIS.showToast(result.message || 'تمت استعادة قاعدة البيانات بنجاح', 'success');
-          if (fullRestore) {
-            window.location.reload();
-          } else {
-            await Promise.all([loadStats(), loadExpenses(), loadTemplates(), loadBrandingSettings(true)]);
-          }
+          window.location.reload();
         } catch (err) {
           RIS.showToast(err.message, 'error');
         } finally {
@@ -2706,30 +2701,17 @@
         }
       });
 
-      // All calculations below use fields exposed by the existing API only.
-      const finance = { durableReady:false, shiftRows:new Map(), studies: [], expenses: [], pending: null, revision: 0, doctors: [], debts: new Map(), complete: false };
+      // Cash movement totals and the ledger come from one server-side period snapshot.
+      const finance = { durableReady:false, shiftRows:new Map(), ledger: [], expenses: [], pending: null, revision: 0, doctors: [], debts: new Map(), complete: false };
       const byId = id => document.getElementById(id);
       const esc = RIS.escapeHtml;
       const money = value => esc(RIS.formatCurrency(value));
-      const sum = (rows, key) => rows.reduce((total, row) => total + (Number(row[key]) || 0), 0);
       const localDay = date => `${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')}`;
-      const sqlDate = value => new Date(/^\d{4}-\d\d-\d\d \d\d:/.test(value || '') ? value.replace(' ', 'T') + 'Z' : value);
       function dateBounds() {
         const end = new Date(), start = new Date();
         if (state.period === 'week') start.setDate(start.getDate() - (start.getDay() + 1) % 7); // Saturday, local calendar
         if (state.period === 'month') start.setDate(1);
         return state.period === 'custom' ? [byId('financeFrom').value, byId('financeTo').value] : [localDay(start), localDay(end)];
-      }
-      async function fetchDays(url, days) {
-        const results = new Array(days.length);
-        let cursor = 0;
-        await Promise.all(Array.from({length: Math.min(4, days.length)}, async () => {
-          while (cursor < days.length) {
-            const index = cursor++;
-            results[index] = await RIS.apiFetch(`${url}?date=${days[index]}`);
-          }
-        }));
-        return { rows: results.flat(), complete: results.every(rows => rows.length < 500) };
       }
       function refreshFinancial() {
         const [from, to] = dateBounds();
@@ -2742,56 +2724,35 @@
             const start = new Date(from + 'T12:00:00'), end = new Date(to + 'T12:00:00');
             if (!/^\d{4}-\d\d-\d\d$/.test(from || '') || !/^\d{4}-\d\d-\d\d$/.test(to || '') || !Number.isFinite(+start) || !Number.isFinite(+end) || start > end || (end-start)/86400000 > 365) throw new Error('اختر فترة صحيحة بحد أقصى 366 يوماً.');
             byId('financeScope').textContent = 'جاري تحميل الفترة…';
-            const days = [];
-            for (let date = new Date(start); date <= end; date.setDate(date.getDate()+1)) days.push(localDay(date));
-            const [studies, expenses] = await Promise.all([fetchDays('/api/studies', days), fetchDays('/api/expenses', days)]);
+            const data = await RIS.apiFetch(`/api/admin/finance-period?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`);
             if (revision !== finance.revision) return;
-            finance.studies = studies.rows;
-            finance.expenses = expenses.rows;
-            finance.complete = studies.complete && expenses.complete;
-            const rows = finance.studies, exp = finance.expenses;
-            const collected = sum(rows, 'paid_amount'), revenue = sum(rows, 'price'), totalExpenses = sum(exp,'amount');
-            // For supported aggregate periods, totals stay authoritative even if a daily list is capped.
-            let totals = {total_revenue: revenue, collected_amount: collected, total_expenses: totalExpenses, remaining_amount: sum(rows,'remaining_amount'), net_profit: collected-totalExpenses, studies_count: rows.length, expenses_count: exp.length, cash: sum(rows.filter(row => row.payment_method === 'Cash'),'paid_amount')};
-            if (state.period === 'today' || state.period === 'month') {
-              const stats = await RIS.apiFetch('/api/stats?period=' + state.period);
-              if (revision !== finance.revision) return;
-              totals = {...stats, cash: stats.by_payment_method?.Cash?.collected || 0};
-              renderModalityCharts(stats.by_modality || {}, stats.studies_count || 0);
-              renderPaymentBreakdown(stats.by_payment_method || {});
-            } else {
-              const byModality = {}, byPayment = {};
-              rows.forEach(row => {
-                const mod = byModality[row.modality] ||= { count:0, revenue:0 };
-                mod.count++; mod.revenue += Number(row.price) || 0;
-                const pay = byPayment[row.payment_method] ||= {count:0, collected:0};
-                pay.count++; pay.collected += Number(row.paid_amount) || 0;
-              });
-              renderModalityCharts(byModality, rows.length); renderPaymentBreakdown(byPayment);
-            }
-            const authoritative = finance.complete || ['today','month'].includes(state.period);
+            finance.ledger = data.ledger;
+            finance.complete = data.complete;
+            finance.expenses = data.ledger.filter(row => row.source === 'expense').map(row => ({
+              id:row.id, created_at:row.date, title:row.title, category:row.category, amount:row.amount, doctor_payout_id:row.doctor_payout_id
+            }));
+            const totals = data.totals;
+            renderModalityCharts(data.by_modality || {}, totals.studies_count || 0);
+            renderPaymentBreakdown(data.by_payment_method || {});
             for (const [id, value] of Object.entries({
-              statTotalRevenue: totals.total_revenue,
-              statCollected: totals.cash_collection ?? totals.cash,
-              statExpenses: totals.total_expenses,
-              statNetProfit: totals.net_profit,
-              statNetCash: totals.net_cash,
-              statRefunds: totals.refunds
-            })) byId(id).textContent = !authoritative ? 'غير مكتمل' : value == null ? 'غير متاح لهذه الفترة' : RIS.formatCurrency(value);
-            els.statRemaining.textContent = 'متبقي: ' + (authoritative ? RIS.formatCurrency(totals.remaining_amount) : 'غير مكتمل');
+              statTotalRevenue: totals.total_collection, statCollected: totals.cash_collection,
+              statExpenses: totals.total_expenses, statNetProfit: totals.net_profit,
+              statNetCash: totals.net_cash, statRefunds: totals.refunds
+            })) byId(id).textContent = RIS.formatCurrency(value);
+            els.statRemaining.textContent = 'متبقي حالي للفحوص المنشأة بالفترة: ' + RIS.formatCurrency(totals.remaining_amount);
             if (els.statStudiesCount) els.statStudiesCount.textContent = totals.studies_count;
             els.statExpensesCount.textContent = (totals.expenses_count || 0) + ' بند';
-            if (els.statPatientsCount) els.statPatientsCount.textContent = `الفحوصات المعروضة: ${rows.length}`;
-            const scope = `${from} ← ${to} · الأسبوع يبدأ السبت. الأرصدة حسب تاريخ إنشاء الفحص، وليست تاريخ التحصيل.`;
-            byId('financeScope').textContent = scope + (finance.complete ? '' : ' تنبيه: أحد الأيام بلغ حد API (500 سجل)؛ التفاصيل والعمولات غير مكتملة. إجماليات اليوم والشهر فقط من مسار الإحصائيات الشامل.');
-            byId('ledgerScope').textContent = scope + (finance.complete ? '' : ' السجل جزئي — التصدير معطّل لمنع تصدير إجماليات ناقصة.');
+            if (els.statPatientsCount) els.statPatientsCount.textContent = `الفحوص المنشأة: ${totals.studies_count}`;
+            const scope = `${from} ← ${to} · الأسبوع يبدأ السبت. التحصيل والمستردات حسب تاريخ الحركة؛ المصروف اليومي حسب تاريخه المحاسبي. المتبقي وتوزيع الأجهزة أرصدة حالية لفحوص منشأة بالفترة.`;
+            byId('financeScope').textContent = scope + (finance.complete ? '' : ' التفاصيل محدودة بأول 10000 حركة؛ الإجماليات شاملة.');
+            byId('ledgerScope').textContent = scope + (finance.complete ? '' : ' السجل جزئي — التصدير معطّل.');
             byId('exportLedgerBtn').disabled = !finance.complete;
             byId('exportLedgerBtn').classList.toggle('opacity-40', !finance.complete);
             document.querySelectorAll('.period-btn').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.period === state.period)));
             renderLedger();
           } catch (error) {
             if (revision !== finance.revision) return;
-            finance.complete = false; finance.studies = []; finance.expenses = [];
+            finance.complete = false; finance.ledger = []; finance.expenses = [];
             ['statTotalRevenue','statCollected','statExpenses','statNetProfit','statNetCash','statRefunds'].forEach(id => byId(id).textContent = 'غير متاح');
             els.statRemaining.textContent = '';
             byId('financeScope').textContent = error.message;
@@ -2806,7 +2767,12 @@
         return task;
       }
       function ledgerRows() {
-        return [...finance.studies.filter(row => Number(row.paid_amount) > 0).map(row => ({date:row.created_at, title:`${row.full_name} — ${row.study_name} (${row.accession_number})`, category:RIS.paymentMethodLabel(row.payment_method), incoming:Number(row.paid_amount), outgoing:0})), ...finance.expenses.map(row => ({date:row.created_at, title:row.title, category:row.category, incoming:0, outgoing:Number(row.amount)}))].sort((a,b) => sqlDate(b.date) - sqlDate(a.date));
+        const kinds = {collection:'تحصيل', correction:'تصحيح', refund:'مسترد', legacy:'رصيد قديم (تاريخ تقديري)', legacy_refund:'مسترد قديم (تاريخ تقديري)'};
+        return finance.ledger.map(row => {
+          if (row.source === 'payment') return {date:row.date, title:`${row.full_name} — ${row.study_name} (${row.accession_number}) · ${kinds[row.kind] || row.kind} · ${row.actor_name || 'غير منسوب'}`,
+            category:RIS.paymentMethodLabel(row.category), incoming:Math.max(0, Number(row.amount)), outgoing:Math.max(0, -Number(row.amount))};
+          return {date:row.date, title:row.title || (row.source === 'daily_expense' ? 'مصروف يومي' : 'مصروف'), category:row.category, incoming:0, outgoing:Number(row.amount)};
+        });
       }
       function renderLedger() {
         byId('ledgerBody').innerHTML = ledgerRows().map(row => `<tr class="border-b"><td class="p-3">${esc(RIS.formatDateTime(row.date))}</td><td class="p-3">${esc(row.title)}</td><td>${esc(row.category)}</td><td>${money(row.incoming)}</td><td>${money(row.outgoing)}</td></tr>`).join('') || '<tr><td colspan="5" class="p-5">لا توجد بيانات معروضة.</td></tr>';
@@ -2819,7 +2785,7 @@
         if (!finance.complete) return;
         // Formula injection protection for spreadsheet programs; quoting alone is insufficient.
         const csvCell = value => '"' + String(value ?? '').replace(/^[\s]*[=+@\-]/, match => "'" + match).replace(/"/g, '""') + '"';
-        const rows = [['التاريخ','البيان','التصنيف / الوسيلة','وارد (رصيد)','منصرف'], ...ledgerRows().map(row => [row.date,row.title,row.category,row.incoming,row.outgoing])];
+        const rows = [['التاريخ','البيان','التصنيف / الوسيلة','وارد (حركة)','منصرف'], ...ledgerRows().map(row => [row.date,row.title,row.category,row.incoming,row.outgoing])];
         const blob = new Blob(['\uFEFF', rows.map(row => row.map(csvCell).join(',')).join('\r\n')], {type:'text/csv;charset=utf-8'});
         const url = URL.createObjectURL(blob), link = document.createElement('a');
         link.href = url; link.download = `ledger_${finance.key.replace(':','_')}.csv`; link.click();

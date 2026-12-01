@@ -75,7 +75,7 @@ test('refunds reconcile with the executing shift and transaction-date dashboard'
     assert.equal(stats.net_profit, 74.75); assert.equal(stats.by_payment_method.Cash.collected, 74.75);
     await call(cancelUrl, { cookie: rec, method: 'POST', expected: 409,
       body: { manager_pin: '8391', reason: 'repeat', refund_amount: 1 } });
-    await call(`/api/studies/${study.id}/edit-details`, { cookie: admin, method: 'PUT', expected: 409, body: { paid_amount: 1 } });
+    await call(`/api/studies/${study.id}/edit-details`, { cookie: admin, method: 'PUT', expected: 409, body: { paid_amount: 1, expected_paid_amount: 100 } });
     assert.equal((await all('SELECT * FROM study_payments WHERE study_id=?', [study.id])).length, 2);
 
     // The old shift remains immutable; a refund after close opens a new shift.
@@ -134,7 +134,7 @@ test('refunds reconcile with the executing shift and transaction-date dashboard'
     const staleRequest = (await call(`/api/studies/${corrected.id}/request-change`, { cookie: rec, method: 'POST', expected: 201,
       body: { request_type: 'cancel', reason: 'stale', refund_amount: 80 } })).data.request;
     await call(`/api/studies/${corrected.id}/edit-details`, { cookie: admin, method: 'PUT',
-      body: { reason: 'partial refund correction', paid_amount: 60 } });
+      body: { reason: 'partial refund correction', paid_amount: 60, expected_paid_amount: 100 } });
     await call(`/api/admin/approvals/${staleRequest.id}/approve`, { cookie: admin, method: 'POST', expected: 400, body: {} });
     assert.equal((await call(`/api/studies/${corrected.id}`, { cookie: rec })).data.status, 'waiting');
     await call(`/api/studies/${corrected.id}/cancel`, { cookie: admin, method: 'POST',

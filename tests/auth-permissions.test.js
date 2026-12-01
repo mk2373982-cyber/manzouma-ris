@@ -270,11 +270,11 @@ test('sensitive study edits require authorization and preserve finance and audit
       reason: 'collect', paid_amount: 50, expected_paid_amount: 0, expected_price: 120 } });
     for (const body of [
       { paid_amount: 60, expected_paid_amount: 0 },
-      { paid_amount: 60, expected_price: 100 },
-      { paid_amount: 60, payment_method: 'InstaPay' }
+      { paid_amount: 60, expected_paid_amount: 50, expected_price: 100 },
+      { paid_amount: 60, expected_paid_amount: 50, payment_method: 'InstaPay' }
     ]) await call(protectedUrl, { cookie: rec, method: 'PUT', expected: 409, body: { manager_pin: '8391', ...body } });
     await call(protectedUrl, { cookie: rec, method: 'PUT', expected: 403,
-      body: { manager_pin: '8391', paid_amount: 30 } });
+      body: { manager_pin: '8391', paid_amount: 30, expected_paid_amount: 50 } });
     current = (await call(url, { cookie: rec })).data;
     assert.equal(current.paid_amount, 50); assert.equal(current.remaining_amount, 70);
     const raw = new (require('sqlite3').Database)(env.RIS_DB_PATH, require('sqlite3').OPEN_READONLY);
