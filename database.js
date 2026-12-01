@@ -361,6 +361,15 @@ async function createExtensionTablesIfNeeded() {
     )
   `);
   await run('CREATE INDEX IF NOT EXISTS idx_whatsapp_outbox_owner ON whatsapp_outbox(user_id, created_at)');
+  await run(`CREATE TABLE IF NOT EXISTS report_deliveries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    study_id INTEGER NOT NULL REFERENCES studies(id) ON DELETE CASCADE,
+    sent_to TEXT NOT NULL CHECK(sent_to IN ('patient','doctor','custom')),
+    phone TEXT NOT NULL, revision TEXT NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`);
+  await run('CREATE INDEX IF NOT EXISTS idx_report_deliveries_study ON report_deliveries(study_id, created_at)');
 
   const studyCols = new Set((await all(`PRAGMA table_info(studies)`)).map((c) => c.name));
   if (!studyCols.has('signed_by_name')) {
@@ -378,6 +387,7 @@ async function createExtensionTablesIfNeeded() {
   if (!studyCols.has('approved_pdf_revision')) {
     await run('ALTER TABLE studies ADD COLUMN approved_pdf_revision TEXT');
   }
+  if (!studyCols.has('draft_pdf_revision')) await run('ALTER TABLE studies ADD COLUMN draft_pdf_revision TEXT');
 }
 
 async function migrateCenterSettingsFacilityTypeIfNeeded() {

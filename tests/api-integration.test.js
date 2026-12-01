@@ -247,30 +247,22 @@ test('API, permissions, audit, approvals, expenses and realtime', { timeout: 600
     const reportUrl = `/api/studies/${lastStudyId}/report`;
     const report = await call(reportUrl, {cookie:doctor, method:'PUT', body:{report_text:'<p>Approved version</p>', status:'completed'}});
     assert.ok(report.data.approved_pdf_revision);
-    assert.equal(report.data.approved_pdf_url, null);
-    const approvedUrl = study => `/api/studies/${study.id}/approved-pdf?v=${study.approved_pdf_revision}`;
-    const firstPdfUrl = approvedUrl(report.data);
-    await call(firstPdfUrl, {cookie:rec, expected:404});
+    const firstPdfUrl = `/api/studies/${report.data.id}/approved-pdf?v=${report.data.approved_pdf_revision}`;
+    assert.equal(report.data.approved_pdf_url, firstPdfUrl);
     async function publish(url, cookie) {
-      return fetch(base + url, {
-        method:'PUT', headers:{cookie, 'content-type':'application/pdf'}, body:attachment
-      });
+      return fetch(base + url, {method:'PUT', headers:{cookie, 'content-type':'application/pdf'}, body:attachment});
     }
     assert.equal((await publish(firstPdfUrl, rec)).status, 403);
-    assert.equal((await publish(firstPdfUrl, doctor)).status, 200);
-    assert.equal((await publish(firstPdfUrl, doctor)).status, 200);
+    assert.equal((await publish(firstPdfUrl, doctor)).status, 403);
     const readyStudy = (await call(`/api/studies/${lastStudyId}`, {cookie:rec})).data;
     assert.equal(readyStudy.approved_pdf_url, firstPdfUrl);
     assert.equal(readyStudy.document_count, 0);
     const approvedPdf = await fetch(base + firstPdfUrl, {headers:{cookie:rec}});
     assert.equal(approvedPdf.status, 200);
-    assert.deepEqual(Buffer.from(await approvedPdf.arrayBuffer()), attachment);
-
-    const newerReport = await call(reportUrl, {cookie:doctor, method:'PUT', body:{report_text:'<p>Reapproved version</p>', status:'completed'}});
-    assert.notEqual(newerReport.data.approved_pdf_revision, report.data.approved_pdf_revision);
-    await call(firstPdfUrl, {cookie:rec, expected:404});
-    assert.equal((await publish(firstPdfUrl, doctor)).status, 409);
-    assert.equal((await publish(approvedUrl(newerReport.data), doctor)).status, 200);
+    const bytes = Buffer.from(await approvedPdf.arrayBuffer());
+    assert.equal(bytes.subarray(0, 5).toString(), '%PDF-');
+    await call(reportUrl, {cookie:doctor, method:'PUT', expected:409, body:{report_text:'<p>Reapproved version</p>', status:'completed'}});
+    assert.equal((await fetch(base + firstPdfUrl, {headers:{cookie:rec}})).status, 200);
   } finally {
     child.kill('SIGTERM');
     await childClosed;

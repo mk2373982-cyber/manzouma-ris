@@ -125,8 +125,7 @@
         if (images === null) images = (data && data.images) || [];
         if (documents === null) documents = (data && data.documents) || [];
       } catch (_) {
-        if (images === null) images = [];
-        if (documents === null) documents = [];
+        throw new Error('تعذر تحميل قائمة المرفقات؛ لن يتم إنشاء ملف ناقص.');
       }
     }
     return { images: images || [], documents: documents || [] };
@@ -249,9 +248,8 @@
               var copied = await merged.copyPages(srcDoc, srcDoc.getPageIndices());
               for (var cp = 0; cp < copied.length; cp++) { merged.addPage(copied[cp]); pageCount += 1; }
               documentCount += 1;
-            } catch (e) {
-              // Skip a corrupt attachment rather than producing a broken file.
-              console.warn('skipping attachment', att.documents[d] && att.documents[d].filename, e && e.message);
+            } catch (_) {
+              throw new Error('تعذر دمج أحد مرفقات PDF؛ أصلح الملف قبل متابعة التصدير.');
             }
           }
         }

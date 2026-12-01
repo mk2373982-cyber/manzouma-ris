@@ -14,6 +14,7 @@ const db = require('./database');
 const registerWhatsAppOutbox = require('./whatsapp-outbox');
 const fullBackup = require('./full-backup');
 const fullRestore = require('./full-restore');
+const reportDocuments = require('./report-documents');
 
 const app = express();
 // Direct LAN connections must not trust client-supplied forwarding headers.
@@ -1083,7 +1084,7 @@ function listPatientArchives(patientId) {
   }
 }
 
-function listStudyImages(study) {
+function listStudyImages(study, strict = false) {
   const info = getStudyUploadDir(study.patient_id, study.id);
   if (!info || !fs.existsSync(info.fullPath)) return [];
   try {
@@ -1104,10 +1105,10 @@ function listStudyImages(study) {
         if (!entry.isDirectory() || !/^[a-f0-9]{32}$/.test(entry.name)) continue;
         const filename = `img-${entry.name}-display.webp`;
         const files = getStudyImageFiles(info.fullPath, filename);
-        if (!files) continue;
+        if (!files) { if (strict) throw new Error('Invalid image attachment'); continue; }
         const displayStat = files.displayPath ? fs.statSync(files.displayPath) : null;
         const originalStat = files.originalPath ? fs.statSync(files.originalPath) : null;
-        if (!displayStat && !originalStat) continue;
+        if (!displayStat && !originalStat) { if (strict) throw new Error('Image attachment files missing'); continue; }
         const url = `/api/studies/${study.id}/images/${encodeURIComponent(filename)}`;
         images.push({ filename, url, display_url: url, display_path: `images/${entry.name}/display.webp`,
           display_available: Boolean(displayStat), original_path: files.originalFile ? `images/${entry.name}/${files.originalFile}` : null,
@@ -1120,6 +1121,7 @@ function listStudyImages(study) {
     images.sort((a, b) => new Date(b.uploaded_at).getTime() - new Date(a.uploaded_at).getTime());
     return images;
   } catch (err) {
+    if (strict) throw err;
     console.warn('listStudyImages warning:', err.message);
     return [];
   }
@@ -1128,13 +1130,13 @@ function listStudyImages(study) {
 // PDF attachments live in the same unified study folder as the images but are
 // listed separately so that every existing image consumer (gallery, lightbox,
 // unified PDF export, ZIP images/) keeps receiving images only.
-function listStudyDocuments(study) {
+function listStudyDocuments(study, strict = false) {
   const info = getStudyUploadDir(study.patient_id, study.id);
   if (!info || !fs.existsSync(info.fullPath)) return [];
   try {
     const docs = [];
     for (const entry of fs.readdirSync(info.fullPath, { withFileTypes: true })) {
-      if (!entry.isFile()) continue;
+      if (!entry.isFile() || entry.name === 'comprehensive.pdf') continue;
       const ext = path.extname(entry.name).toLowerCase();
       if (!ALLOWED_DOCUMENT_EXTS.has(ext)) continue;
       const absFile = path.resolve(info.fullPath, entry.name);
@@ -1154,6 +1156,7 @@ function listStudyDocuments(study) {
     docs.sort((a, b) => new Date(b.uploaded_at).getTime() - new Date(a.uploaded_at).getTime());
     return docs;
   } catch (err) {
+    if (strict) throw err;
     console.warn('listStudyDocuments warning:', err.message);
     return [];
   }
@@ -1161,14 +1164,19 @@ function listStudyDocuments(study) {
 
 function getApprovedPdfPath(study) {
   const revision = study.approved_pdf_revision;
-  if (study.status !== 'completed' || typeof revision !== 'string' || !/^[a-f0-9-]{36}$/.test(revision)) return null;
+  if (study.status !== 'completed' || !study.signed_at || typeof revision !== 'string' || !/^[a-f0-9-]{36}$/.test(revision)) return null;
   const directory = getStudyUploadDir(study.patient_id, study.id);
-  return directory ? path.join(directory.fullPath, 'approved', `${revision}.pdf`) : null;
+  if (!directory) return null;
+  const current = path.join(directory.fullPath, 'approved', revision, 'comprehensive.pdf');
+  // Read older revision-bound approved PDFs, never the old mutable comprehensive.pdf.
+  const legacy = path.join(directory.fullPath, 'approved', `${revision}.pdf`);
+  return fs.existsSync(current) ? current : fs.existsSync(legacy) ? legacy : current;
 }
-
-function getComprehensivePdfPath(study) {
-  const directory = getStudyUploadDir(study.patient_id, study.id);
-  return directory ? path.join(directory.fullPath, 'comprehensive.pdf') : null;
+function getComprehensivePdfPath(study) { return getApprovedPdfPath(study); }
+function getDraftPdfPath(study) {
+  if (!/^[a-f0-9-]{36}$/.test(study.draft_pdf_revision || '') || study.status === 'completed' || study.status === 'cancelled') return null;
+  const dir = getStudyUploadDir(study.patient_id, study.id);
+  return dir ? path.join(dir.fullPath, 'drafts', `${study.draft_pdf_revision}.pdf`) : null;
 }
 
 function sanitizeStudyReport(study) {
@@ -1191,6 +1199,7 @@ function attachStudyFolderMeta(study) {
     folder_path: info ? info.relativePath : '',
     image_count: images.length,
     document_count: documents.length,
+    draft_pdf_url: getDraftPdfPath(study) && fs.existsSync(getDraftPdfPath(study)) ? `/api/studies/${study.id}/draft-pdf?v=${study.draft_pdf_revision}` : null,
     approved_pdf_url: approvedPdf && fs.existsSync(approvedPdf)
       ? `/api/studies/${study.id}/approved-pdf?v=${study.approved_pdf_revision}`
       : null,
@@ -2302,8 +2311,8 @@ app.get('/api/studies', requireAuth, async (req, res) => {
     }
     if (req.query.q) {
       const like = `%${cleanText(req.query.q, 100)}%`;
-      conditions.push(`(p.full_name LIKE ? OR p.phone LIKE ? OR p.patient_code LIKE ? OR s.accession_number LIKE ? OR s.study_name LIKE ?)`);
-      params.push(like, like, like, like, like);
+      conditions.push(`(p.full_name LIKE ? OR p.phone LIKE ? OR p.patient_code LIKE ? OR s.accession_number LIKE ? OR s.study_name LIKE ? OR s.report_text LIKE ?)`);
+      params.push(like, like, like, like, like, like);
     }
     // Doctor queue must never show cancelled or rescheduled (next-day) studies.
     if (req.user && req.user.role === 'doctor') {
@@ -2313,6 +2322,8 @@ app.get('/api/studies', requireAuth, async (req, res) => {
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     const rows = await db.all(
       `SELECT s.*,
+              EXISTS(SELECT 1 FROM report_deliveries d WHERE d.study_id=s.id AND d.sent_to='patient') AS delivered_to_patient,
+              EXISTS(SELECT 1 FROM report_deliveries d WHERE d.study_id=s.id AND d.sent_to='doctor') AS delivered_to_doctor,
               p.patient_code,
               p.full_name,
               p.age,
@@ -2345,6 +2356,8 @@ app.get('/api/studies/:id', requireAuth, async (req, res) => {
 
     const row = await db.get(
       `SELECT s.*,
+              EXISTS(SELECT 1 FROM report_deliveries d WHERE d.study_id=s.id AND d.sent_to='patient') AS delivered_to_patient,
+              EXISTS(SELECT 1 FROM report_deliveries d WHERE d.study_id=s.id AND d.sent_to='doctor') AS delivered_to_doctor,
               p.patient_code,
               p.full_name,
               p.age,
@@ -3063,19 +3076,92 @@ app.post('/api/studies/:id/send-to-doctor', requireAuth, requireStudyWorkflowRol
   }
 });
 
-app.put('/api/studies/:id/report', requireAuth, async (req, res) => {
+// Serialize report publication and media mutations for each study. A request
+// releases only on response completion, not on client socket disconnect.
+const studyMutationTails = new Map();
+async function studyMutationLock(req, res, next) {
+  const key = String(req.params.id || '');
+  const previous = studyMutationTails.get(key) || Promise.resolve();
+  let release;
+  const current = new Promise(resolve => { release = resolve; });
+  studyMutationTails.set(key, current);
+  await previous;
+  let released = false;
+  const unlock = () => {
+    if (released) return;
+    released = true;
+    if (studyMutationTails.get(key) === current) studyMutationTails.delete(key);
+    release();
+  };
+  res.once('finish', unlock);
+  const end = res.end;
+  res.end = function (...args) { const result = end.apply(this, args); if (this.destroyed) unlock(); return result; };
+  next();
+}
+function assertReportAuthor(study, user) {
+  if (user.role === 'doctor' && study.assigned_doctor_id && Number(study.assigned_doctor_id) !== Number(user.id)) {
+    throw financeError(403, 'هذا الفحص مخصص لطبيب آخر.');
+  }
+}
+async function reportStudy(tx, id) {
+  return tx.get(`SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor,
+    doc.full_name AS assigned_doctor_name, doc.username AS assigned_doctor_username
+    FROM studies s JOIN patients p ON p.id=s.patient_id LEFT JOIN users doc ON doc.id=s.assigned_doctor_id WHERE s.id=?`, [id]);
+}
+async function renderUnifiedReport(study, html, signer) {
+  const settings = await db.getCenterSettings();
+  const dir = getStudyUploadDir(study.patient_id, study.id);
+  const images = listStudyImages(study, true).map(img => {
+    const files = getStudyImageFiles(dir.fullPath, img.filename);
+    const file = files ? files.displayPath : path.join(dir.fullPath, img.filename);
+    if (!file || !fs.existsSync(file)) throw financeError(409, 'إحدى صور الفحص غير متاحة؛ تعذر إنشاء الملف الموحد.');
+    return file;
+  });
+  const documents = listStudyDocuments(study, true).map(doc => path.join(dir.fullPath, doc.filename));
+  const qr = settings.social_qr_mode !== 'disabled' && settings.social_qr_path ? resolvePublicAssetFile(settings.social_qr_path) : null;
+  if (settings.social_qr_mode !== 'disabled' && (!qr || !fs.existsSync(qr))) throw financeError(409, 'رمز التواصل المهيأ غير متاح؛ تحقق من إعدادات المركز.');
+  const letterhead = settings.use_custom_letterhead && settings.print_mode !== 'preprinted_paper'
+    ? resolvePublicAssetFile(settings.letterhead_path) : null;
+  const rendered = await reportDocuments.renderReport(study, settings, html, signer, qr, resolvePublicAssetFile(settings.logo_path), letterhead);
+  return { bytes: await reportDocuments.mergeAttachments(rendered.bytes, images, documents), renderer: rendered.renderer };
+}
+function writeReportPdf(study, revision, kind, bytes) {
+  const dir = ensureStudyUploadDir(study.patient_id, study.id).fullPath;
+  const target = kind === 'approved' ? path.join(dir, 'approved', revision, 'comprehensive.pdf') : path.join(dir, 'drafts', `${revision}.pdf`);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  let fd, created = false;
+  try {
+    fd = fs.openSync(target, 'wx', 0o600); created = true;
+    fs.writeFileSync(fd, bytes);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd); fd = null;
+    fullRestore.syncDir(path.dirname(target));
+    return target;
+  } catch (error) {
+    if (fd !== undefined && fd !== null) fs.closeSync(fd);
+    if (created) fs.rmSync(target, { force: true });
+    throw error;
+  }
+}
+
+app.put('/api/studies/:id/report', requireAuth, studyMutationLock, async (req, res) => {
   try {
     const id = parsePositiveId(req.params.id);
     if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
 
     const targetStatus = req.body.status;
     const sanitizedReport = sanitizeHtml(req.body.report_text || '');
-    const signedByName = cleanText(req.body.signature_name, 160) || cleanText(req.user.full_name, 160);
-    const updated = await db.withTransaction(async tx => {
-      const existing = await tx.get('SELECT * FROM studies WHERE id = ?', [id]);
+    const signedByName = cleanText(req.user.full_name, 160) || cleanText(req.user.username, 160);
+    let writtenPdf = null;
+    let updated;
+    try { updated = await db.withTransaction(async tx => {
+      const existing = await reportStudy(tx, id);
       if (!existing) throw financeError(404, 'الفحص غير موجود.');
       const denied = checkStudyTransition(existing, req.user, 'report', targetStatus);
       if (denied) throw denied;
+      assertReportAuthor(existing, req.user);
+      if (req.body.expected_report_text !== undefined && sanitizeHtml(req.body.expected_report_text) !== sanitizeHtml(existing.report_text || '')) throw financeError(409, 'تغير التقرير في جلسة أخرى؛ أعد تحميل الحالة قبل الحفظ.');
+      if (existing.status === 'completed' || existing.signed_at) throw financeError(409, 'التقرير معتمد ومقفل.');
       // The authenticated signing account supplies the signature; never approve
       // an empty/formatting-only payload or silently default a missing status.
       const reportText = (sanitizedReport ? stripHtmlToPlainText(sanitizedReport) : '').replace(/[\s\u200b-\u200d\ufeff]/g, '');
@@ -3083,10 +3169,15 @@ app.put('/api/studies/:id/report', requireAuth, async (req, res) => {
         throw financeError(400, 'لا يمكن اعتماد تقرير فارغ أو بدون اسم الموقّع.');
       }
       const revision = targetStatus === 'completed' ? crypto.randomUUID() : null;
+      if (revision) {
+        const merged = await renderUnifiedReport(existing, sanitizedReport, signedByName);
+        writtenPdf = writeReportPdf(existing, revision, 'approved', merged.bytes);
+      }
       await tx.run(
         `UPDATE studies SET report_text = ?, status = ?, signed_by_name = ?,
-          signed_at = CASE WHEN ? IS NULL THEN NULL ELSE CURRENT_TIMESTAMP END, approved_pdf_revision = ? WHERE id = ?`,
-        [sanitizedReport, targetStatus, signedByName, revision, revision, id]
+          signed_at = CASE WHEN ? IS NULL THEN NULL ELSE CURRENT_TIMESTAMP END, approved_pdf_revision = ?,
+          draft_pdf_revision = NULL, assigned_doctor_id = CASE WHEN ? = 'completed' AND assigned_doctor_id IS NULL AND ? = 'doctor' THEN ? ELSE assigned_doctor_id END WHERE id = ?`,
+        [sanitizedReport, targetStatus, signedByName, revision, revision, targetStatus, req.user.role, req.user.id, id]
       );
       if (existing.status !== targetStatus || targetStatus === 'completed') {
         await logStudyTransition(tx, existing, req.user, targetStatus, 'report');
@@ -3100,7 +3191,10 @@ app.put('/api/studies/:id/report', requireAuth, async (req, res) => {
          WHERE s.id = ?`,
         [id]
       );
-    });
+    }); } catch (error) {
+      if (writtenPdf) fs.rmSync(writtenPdf, { force: true });
+      throw error;
+    }
     const enriched = attachStudyFolderMeta(updated);
 
     if (targetStatus === 'completed') {
@@ -3133,7 +3227,92 @@ app.put('/api/studies/:id/report', requireAuth, async (req, res) => {
   }
 });
 
-app.delete('/api/studies/:id', requireAuth, requireManagerPin, async (req, res) => {
+// Preview is rendered with the same server pipeline but remains unsigned and is
+// never published as the approved artifact or stored as a completed report.
+app.post('/api/studies/:id/report-preview', requireRoles('doctor', 'admin'), studyMutationLock, async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id), html = sanitizeHtml(req.body?.report_text || '');
+    if (!id || !reportDocuments.plainText(html).trim()) throw financeError(400, 'اكتب نص التقرير أولاً.');
+    const merged = await db.withTransaction(async tx => {
+      const study = await reportStudy(tx, id);
+      if (!study) throw financeError(404, 'الفحص غير موجود.');
+      assertReportAuthor(study, req.user);
+      if (['completed', 'cancelled'].includes(study.status) || study.signed_at) throw financeError(409, 'التقرير مقفل.');
+      return renderUnifiedReport(study, html, 'PREVIEW - NOT APPROVED');
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Report-Renderer', merged.renderer);
+    res.type('application/pdf').send(merged.bytes);
+  } catch (error) { financeFail(res, error, 'تعذر تجهيز معاينة الملف الموحد.'); }
+});
+
+// Word template generation uses only a stored, sanitized template and canonical
+// demographics; the Office header is separate from the editable report body.
+app.post('/api/studies/:id/word-template', requireRoles('doctor', 'admin'), studyMutationLock, async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id), templateId = parsePositiveId(req.body?.template_id);
+    if (!id || !templateId) throw financeError(400, 'اختر فحصاً وقالباً صالحين.');
+    const study = await reportStudy(db, id);
+    if (!study) throw financeError(404, 'الفحص غير موجود.');
+    assertReportAuthor(study, req.user);
+    if (['completed', 'cancelled'].includes(study.status) || study.signed_at) throw financeError(409, 'التقرير مقفل.');
+    const template = await db.get('SELECT * FROM report_templates WHERE id=?', [templateId]);
+    if (!template) throw financeError(404, 'القالب غير موجود.');
+    const bytes = await reportDocuments.makeDocx(study, await db.getCenterSettings(), sanitizeHtml(template.template_body));
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+    res.setHeader('Content-Disposition', `attachment; filename="report-${id}.docx"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(bytes);
+  } catch (error) { financeFail(res, error, 'تعذر إنشاء ملف Word.'); }
+});
+const uploadWord = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 0 } }).single('document');
+app.post('/api/studies/:id/word-import', requireRoles('doctor', 'admin'), studyMutationLock, (req, res, next) => {
+  uploadWord(req, res, err => {
+    if (err || !req.file || !/\.docx$/i.test(req.file.originalname || '')) return res.status(400).json({ error: 'اختر ملف DOCX صالحاً لا يزيد عن 10 ميجابايت.' });
+    next();
+  });
+}, async (req, res) => {
+  let written = null;
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) throw financeError(400, 'معرّف الفحص غير صالح.');
+    let html;
+    try { html = await reportDocuments.importDocx(req.file.buffer, sanitizeHtml); }
+    catch (_) { throw financeError(400, 'ملف Word غير صالح أو لا يحتوي على نص تقرير قابل للاستيراد.'); }
+    const result = await db.withTransaction(async tx => {
+      const study = await reportStudy(tx, id);
+      if (!study) throw financeError(404, 'الفحص غير موجود.');
+      const denied = checkStudyTransition(study, req.user, 'report', 'in_progress');
+      if (denied) throw denied;
+      assertReportAuthor(study, req.user);
+      const revision = crypto.randomUUID();
+      const merged = await renderUnifiedReport(study, html, '');
+      written = writeReportPdf(study, revision, 'draft', merged.bytes);
+      await tx.run("UPDATE studies SET report_text=?, status='in_progress', signed_by_name='', signed_at=NULL, draft_pdf_revision=? WHERE id=?", [html, revision, id]);
+      await db.createAuditLog({ study_id: id, action_type: 'edit', old_values: JSON.stringify({status: study.status}),
+        new_values: JSON.stringify({status:'in_progress', word_import: true, renderer:merged.renderer}), reason:'word_import', changed_by:req.user.id }, tx);
+      return { study: await reportStudy(tx, id), renderer: merged.renderer };
+    });
+    const enriched = attachStudyFolderMeta(result.study);
+    broadcastEvent('study:updated', {study_id:id, status:enriched.status});
+    res.json({ study: enriched, renderer: result.renderer, message:'تم استيراد Word وتجهيز مسودة الملف الموحد. راجعها قبل الاعتماد.' });
+  } catch (error) {
+    if (written) fs.rmSync(written, {force:true});
+    await logRejectedTransition(req.user, error);
+    financeFail(res, error, 'تعذر استيراد Word أو دمج المرفقات.');
+  }
+});
+app.get('/api/studies/:id/draft-pdf', requireRoles('doctor', 'admin'), resolveStudyMiddleware, (req, res) => {
+  try {
+    assertReportAuthor(req.studyRecord, req.user);
+    const file = getDraftPdfPath(req.studyRecord);
+    if (!file || req.query.v !== req.studyRecord.draft_pdf_revision || !fs.existsSync(file)) return res.status(404).json({error:'مسودة الملف غير متاحة.'});
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('application/pdf').sendFile(file);
+  } catch (error) { financeFail(res, error, 'تعذر فتح المسودة.'); }
+});
+
+app.delete('/api/studies/:id', requireAuth, requireManagerPin, studyMutationLock, async (req, res) => {
   try {
     const id = parsePositiveId(req.params.id);
     if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
@@ -3718,6 +3897,13 @@ async function resolveStudyMiddleware(req, res, next) {
   }
 }
 
+function requireEditableMedia(req, res, next) {
+  if (['completed', 'cancelled'].includes(req.studyRecord.status) || req.studyRecord.signed_at) {
+    return res.status(409).json({ error: 'مرفقات الفحص المعتمد أو الملغى مقفلة.' });
+  }
+  return next();
+}
+
 app.get('/api/studies/:id/images', requireAuth, resolveStudyMiddleware, (req, res) => {
   const images = listStudyImages(req.studyRecord);
   const documents = listStudyDocuments(req.studyRecord);
@@ -3735,7 +3921,9 @@ app.get('/api/studies/:id/images', requireAuth, resolveStudyMiddleware, (req, re
 app.post(
   '/api/studies/:id/images',
   requireAuth,
+  studyMutationLock,
   resolveStudyMiddleware,
+  requireEditableMedia,
   (req, res, next) => {
     uploadStudyImages.array('images', 30)(req, res, (err) => {
       if (err) {
@@ -3878,7 +4066,7 @@ app.get(['/api/studies/:id/images/:filename', '/api/studies/:id/document-content
   res.sendFile(targetPath);
 });
 
-app.delete('/api/studies/:id/images/:filename', requireAuth, resolveStudyMiddleware, (req, res) => {
+app.delete('/api/studies/:id/images/:filename', requireAuth, studyMutationLock, resolveStudyMiddleware, requireEditableMedia, (req, res) => {
   const rawName = req.params.filename || '';
   if (!rawName || path.basename(rawName) !== rawName) {
     return res.status(400).json({ error: 'اسم الملف غير صالح.' });
@@ -3922,39 +4110,9 @@ app.delete('/api/studies/:id/images/:filename', requireAuth, resolveStudyMiddlew
   }
 });
 
-app.put('/api/studies/:id/approved-pdf', requireRoles('doctor', 'admin'),
-  resolveStudyMiddleware, express.raw({ type: 'application/pdf', limit: '50mb' }), async (req, res) => {
-    const buffer = req.body;
-    if (!Buffer.isBuffer(buffer) || buffer.length < 8 || buffer.subarray(0, 5).toString('latin1') !== '%PDF-') {
-      return res.status(400).json({ error: 'الملف المرسل ليس ملف PDF صالحاً.' });
-    }
-    const { id, full_name, study_name } = req.studyRecord;
-    try {
-      const published = await db.withTransaction(async tx => {
-        const study = await tx.get('SELECT * FROM studies WHERE id = ?', [id]);
-        const file = study && getApprovedPdfPath(study);
-        if (!file || req.query.v !== study.approved_pdf_revision) {
-          throw financeError(409, 'تغيّر اعتماد التقرير. افتح الفحص من جديد وأعد تجهيز الملف.');
-        }
-        if (fs.existsSync(file)) return false;
-        fs.mkdirSync(path.dirname(file), { recursive: true });
-        const temporary = `${file}.${crypto.randomUUID()}.tmp`;
-        try {
-          fs.writeFileSync(temporary, buffer, { flag: 'wx' });
-          fs.renameSync(temporary, file);
-        } finally {
-          if (fs.existsSync(temporary)) removeTemporaryFile(temporary);
-        }
-        return true;
-      });
-      if (published) broadcastEvent('study:approved_pdf_ready', {
-        study_id: id, full_name, study_name, revision: req.query.v
-      });
-      res.json({ approved_pdf_url: `/api/studies/${id}/approved-pdf?v=${req.query.v}` });
-    } catch (error) {
-      financeFail(res, error, 'تعذر حفظ ملف الفحص المعتمد.');
-    }
-  });
+app.put('/api/studies/:id/approved-pdf', requireAuth, (_req, res) => {
+  res.status(403).json({ error: 'الملف المعتمد ينشئه الخادم عند توقيع التقرير فقط.' });
+});
 
 app.get('/api/studies/:id/approved-pdf', requireAuth, resolveStudyMiddleware, (req, res) => {
   const study = req.studyRecord;
@@ -3970,41 +4128,9 @@ app.get('/api/studies/:id/approved-pdf', requireAuth, resolveStudyMiddleware, (r
 // ─── Comprehensive unified PDF (report + exam images + attached PDFs) ─────────
 // Saved by the doctor's workstation after "اعتماد / طباعة الملف الشامل" and used
 // as the single ready-to-print / ready-to-send file for reception & WhatsApp.
-app.post(
-  '/api/studies/:id/comprehensive-pdf',
-  requireAuth,
-  resolveStudyMiddleware,
-  express.raw({ type: 'application/pdf', limit: '50mb' }),
-  async (req, res) => {
-    try {
-      const study = req.studyRecord;
-      const buffer = Buffer.isBuffer(req.body) ? req.body : null;
-      if (!buffer || buffer.length < 8 || buffer.subarray(0, 5).toString('latin1') !== '%PDF-') {
-        return res.status(400).json({ error: 'الملف المرسل ليس ملف PDF صالحاً.' });
-      }
-      const info = ensureStudyUploadDir(study.patient_id, study.id);
-      if (!info) return res.status(400).json({ error: 'معرّف المريض أو الفحص غير صالح.' });
-      const file = path.join(info.fullPath, 'comprehensive.pdf');
-      const temporary = `${file}.${crypto.randomUUID()}.tmp`;
-      try {
-        fs.writeFileSync(temporary, buffer, { flag: 'wx' });
-        fs.renameSync(temporary, file);
-      } finally {
-        if (fs.existsSync(temporary)) removeTemporaryFile(temporary);
-      }
-      const url = `/api/studies/${study.id}/comprehensive-pdf`;
-      broadcastEvent('study:comprehensive_pdf_ready', {
-        study_id: study.id,
-        full_name: study.full_name,
-        accession_number: study.accession_number
-      });
-      res.json({ comprehensive_pdf_url: url, filename: 'comprehensive.pdf', size: buffer.length });
-    } catch (err) {
-      console.error('POST /api/studies/:id/comprehensive-pdf error:', err);
-      res.status(500).json({ error: 'تعذر حفظ الملف الموحّد في مجلد المريض.' });
-    }
-  }
-);
+app.post('/api/studies/:id/comprehensive-pdf', requireAuth, (_req, res) => {
+  res.status(403).json({ error: 'الملف المعتمد مقفل ولا يقبل الرفع المباشر.' });
+});
 
 app.get('/api/studies/:id/comprehensive-pdf', requireAuth, resolveStudyMiddleware, (req, res) => {
   const study = req.studyRecord;
@@ -4012,8 +4138,8 @@ app.get('/api/studies/:id/comprehensive-pdf', requireAuth, resolveStudyMiddlewar
   if (!file || !fs.existsSync(file)) {
     return res.status(404).json({ error: 'الملف الموحّد غير متاح بعد.' });
   }
-  res.setHeader('Cache-Control', 'private, max-age=3600');
-  res.setHeader('Content-Type', 'application/octet-stream');
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('Content-Type', 'application/pdf');
   res.sendFile(file);
 });
 
@@ -4328,6 +4454,41 @@ app.get('/api/referring-doctors', requireRoles('reception', 'admin'), async (req
 });
 
 registerWhatsAppOutbox(app, { db, requireAuth, uploadsDir: UPLOADS_DIR, broadcastEvent });
+
+// This records an operator's initiation, not proof that WhatsApp transmitted or
+// delivered the file. WhatsApp's wa.me interface supplies no delivery receipt.
+app.get('/api/studies/:id/deliveries', requireRoles('reception', 'admin', 'doctor'), async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) throw financeError(400, 'معرّف الفحص غير صالح.');
+    const study = await db.get('SELECT id FROM studies WHERE id=?', [id]);
+    if (!study) throw financeError(404, 'الفحص غير موجود.');
+    const rows = await db.all(`SELECT d.id,d.sent_to,d.phone,d.revision,d.created_at,u.full_name AS user_name
+      FROM report_deliveries d JOIN users u ON u.id=d.user_id WHERE d.study_id=? ORDER BY d.id DESC LIMIT 200`, [id]);
+    res.json(rows);
+  } catch (error) { financeFail(res, error, 'تعذر تحميل سجل الإرسال.'); }
+});
+app.post('/api/studies/:id/deliveries', requireRoles('reception', 'admin'), studyMutationLock, async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id), recipient = req.body?.sent_to;
+    const phone = String(req.body?.phone || '');
+    if (!id || !['patient', 'doctor', 'custom'].includes(recipient) || !/^[1-9]\d{7,14}$/.test(phone)) throw financeError(400, 'نوع المستلم أو رقم الهاتف غير صالح.');
+    const result = await db.withTransaction(async tx => {
+      const study = await reportStudy(tx, id);
+      if (!study) throw financeError(404, 'الفحص غير موجود.');
+      const file = getComprehensivePdfPath(study);
+      if (!file || !fs.existsSync(file) || req.body.revision !== study.approved_pdf_revision) throw financeError(409, 'الملف المعتمد غير متاح أو تغير؛ أعد تحميل الحالة.');
+      const saved = await tx.run('INSERT INTO report_deliveries(study_id,sent_to,phone,revision,user_id) VALUES(?,?,?,?,?)', [id,recipient,phone,study.approved_pdf_revision,req.user.id]);
+      await tx.run('UPDATE studies SET whatsapp_sent_at=CURRENT_TIMESTAMP WHERE id=?', [id]);
+      await db.createAuditLog({study_id:id, action_type:'edit', old_values:'{}',
+        new_values:JSON.stringify({delivery_initiated:true,sent_to:recipient,phone,revision:study.approved_pdf_revision}),
+        reason:'whatsapp_delivery_initiated', changed_by:req.user.id}, tx);
+      return tx.get('SELECT id,sent_to,phone,revision,created_at FROM report_deliveries WHERE id=?', [saved.lastID]);
+    });
+    broadcastEvent('study:updated', {study_id:id, status:'completed'});
+    res.status(201).json({...result, message:'تم تسجيل فتح المحادثة؛ تأكد من إرفاق الملف وإرساله يدوياً.'});
+  } catch (error) { financeFail(res, error, 'تعذر تسجيل محاولة الإرسال.'); }
+});
 
 // ─── Mark a study as sent via WhatsApp (whatsapp_sent_at) ───────────────────
 app.post('/api/studies/:id/whatsapp-sent', requireAuth, resolveStudyMiddleware, async (req, res) => {
