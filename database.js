@@ -16,6 +16,10 @@ const DEFAULT_CENTER_SETTINGS = Object.freeze({
   address: '',
   phones: '',
   logo_path: '',
+  social_qr_mode: 'disabled',
+  social_qr_url: '',
+  social_qr_path: '',
+  social_qr_label: '',
   letterhead_path: '',
   use_custom_letterhead: 0,
   top_margin_mm: 42,
@@ -221,6 +225,10 @@ async function createSchemaTables() {
       address TEXT NOT NULL DEFAULT '',
       phones TEXT NOT NULL DEFAULT '',
       logo_path TEXT NOT NULL DEFAULT '',
+      social_qr_mode TEXT NOT NULL DEFAULT 'disabled',
+      social_qr_url TEXT NOT NULL DEFAULT '',
+      social_qr_path TEXT NOT NULL DEFAULT '',
+      social_qr_label TEXT NOT NULL DEFAULT '',
       letterhead_path TEXT NOT NULL DEFAULT '',
       use_custom_letterhead INTEGER NOT NULL DEFAULT 0 CHECK (use_custom_letterhead IN (0, 1)),
       top_margin_mm REAL NOT NULL DEFAULT 42,
@@ -372,17 +380,6 @@ async function createExtensionTablesIfNeeded() {
   }
 }
 
-// Persistent per-installation secret (e.g. for report QR verification tokens).
-// Stored in the DB so it survives restarts and travels with backups/restores.
-async function getOrCreateAppSecret(key) {
-  const existing = await get(`SELECT value FROM app_meta WHERE key = ?`, [key]);
-  if (existing && existing.value) return existing.value;
-  const value = crypto.randomBytes(32).toString('hex');
-  await run(`INSERT OR IGNORE INTO app_meta (key, value) VALUES (?, ?)`, [key, value]);
-  const row = await get(`SELECT value FROM app_meta WHERE key = ?`, [key]);
-  return (row && row.value) || value;
-}
-
 async function migrateCenterSettingsFacilityTypeIfNeeded() {
   const cols = await all(`PRAGMA table_info(center_settings)`);
   if (!cols || cols.length === 0) return;
@@ -402,6 +399,9 @@ async function migrateCenterSettingsFacilityTypeIfNeeded() {
   if (!colNames.has('print_mode')) {
     console.log('Migrating center_settings table to add print_mode...');
     await run(`ALTER TABLE center_settings ADD COLUMN print_mode TEXT NOT NULL DEFAULT 'digital_letterhead'`);
+  }
+  for (const [name, defaultValue] of [['social_qr_mode', 'disabled'], ['social_qr_url', ''], ['social_qr_path', ''], ['social_qr_label', '']]) {
+    if (!colNames.has(name)) await run(`ALTER TABLE center_settings ADD COLUMN ${name} TEXT NOT NULL DEFAULT '${defaultValue}'`);
   }
 }
 
@@ -968,7 +968,6 @@ module.exports = {
   get,
   all,
   getCenterSettings,
-  getOrCreateAppSecret,
   generatePatientCode,
   generateAccessionNumber,
   hashPassword,

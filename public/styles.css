@@ -1529,7 +1529,7 @@ table.lh-meta {
 .alamal-a4-sheet.is-paper-a5 .lh-sign-script { font-size: 16px; }
 .alamal-a4-sheet.is-paper-a5 .lh-sign-meta { font-size: 8px; }
 
-/* Footer: one clean divider, address, phones, verification QR */
+/* Footer: one clean divider, address, phones, and optional contact QR. */
 .alamal-dual-footer.lh-footer {
   background: #ffffff;
   border-top: 1.2px solid #0f766e;
@@ -1565,9 +1565,25 @@ table.lh-meta {
   font-weight: 700;
   color: #475569;
   line-height: 1.4;
+  max-width: 42mm;
+  overflow-wrap: anywhere;
+}
+
+/* On custom or preprinted stationery only the configured contact QR is added. */
+.contact-qr-overlay {
+  position: absolute;
+  z-index: 3;
+  left: 10mm;
+  bottom: 4mm;
+  direction: ltr;
+  background: white;
+  padding: 1mm;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
 }
 
 .lh-footer-contact {
+  margin-left: auto;
   text-align: right;
   font-size: 11px;
   line-height: 1.6;
@@ -1649,19 +1665,6 @@ table.lh-meta {
   }
 }
 
-.lh-footer-qr-placeholder {
-  width: 17mm;
-  height: 17mm;
-  border: 1.5px dashed #94a3b8;
-  border-radius: 3px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font: 800 11px 'IBM Plex Mono', monospace;
-  color: #94a3b8;
-  box-sizing: border-box;
-}
-.alamal-a4-sheet.is-paper-a5 .lh-footer-qr-placeholder { width: 13mm; height: 13mm; }
 
 /* ═══════════════════════════════════════════════════════════════════════════
    DOCTOR WORKSTATION — full-width 2-column layout

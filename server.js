@@ -700,144 +700,17 @@ app.get('/sw.js', (_req, res) => {
   res.send(SERVICE_WORKER_SOURCE);
 });
 
-// ─── Report QR Verification (Footer QR → public minimal verification page) ──
-
-let reportVerifySecretPromise = null;
-function getReportVerifySecret() {
-  if (!reportVerifySecretPromise) {
-    reportVerifySecretPromise = db.getOrCreateAppSecret('report_verify_secret').catch((err) => {
-      reportVerifySecretPromise = null;
-      throw err;
-    });
-  }
-  return reportVerifySecretPromise;
-}
-
-async function buildReportVerifyToken(accessionNumber) {
-  const secret = await getReportVerifySecret();
-  return crypto
-    .createHmac('sha256', secret)
-    .update(`report-verify:${accessionNumber}`)
-    .digest('base64url')
-    .slice(0, 22);
-}
-
-function getPublicBaseUrl(req) {
-  let host = String(req.get('host') || `localhost:${PORT}`).split(',')[0].trim();
-  const portMatch = host.match(/:(\d+)$/);
-  const hostname = host.replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase();
-  // A QR pointing at "localhost" is useless for a phone; prefer the LAN address.
-  if (['localhost', '127.0.0.1', '::1'].includes(hostname)) {
-    const lan = getLocalNetworkIPs()[0];
-    if (lan) host = `${lan.address}${portMatch ? `:${portMatch[1]}` : ''}`;
-  }
-  return `${req.protocol === 'https' ? 'https' : 'http'}://${host}`;
-}
-
-function maskPatientName(fullName) {
-  const parts = String(fullName || '').trim().split(/\s+/).filter(Boolean);
-  if (!parts.length) return '—';
-  return [parts[0], ...parts.slice(1).map((p) => `${Array.from(p)[0]}.`)].join(' ');
-}
-
-app.get('/api/studies/:id/verify-qr.png', requireAuth, async (req, res) => {
-  try {
-    const id = parsePositiveId(req.params.id);
-    if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
-    const study = await db.get(`SELECT accession_number FROM studies WHERE id = ?`, [id]);
-    if (!study) return res.status(404).json({ error: 'الفحص غير موجود.' });
-    const token = await buildReportVerifyToken(study.accession_number);
-    const url = `${getPublicBaseUrl(req)}/verify/${encodeURIComponent(study.accession_number)}?t=${token}`;
-    const png = await QRCode.toBuffer(url, {
-      type: 'png',
-      width: 264,
-      margin: 1,
-      errorCorrectionLevel: 'M',
-      color: { dark: '#0F172A', light: '#FFFFFF' }
-    });
-    res.setHeader('Content-Type', 'image/png');
-    res.setHeader('Cache-Control', 'private, max-age=600');
-    res.setHeader('X-Verify-Url', url);
-    res.send(png);
-  } catch (err) {
-    console.error('GET verify-qr error:', err);
-    res.status(500).json({ error: 'تعذر إنشاء رمز التحقق.' });
-  }
+// Legacy accession QR tokens never proved report authenticity. Keep old links
+// explicitly retired, without looking up or disclosing patient information.
+app.get('/api/studies/:id/verify-qr.png', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(410).json({ error: 'خدمة رمز التحقق القديمة متوقفة.' });
 });
-
-app.get('/verify/:accession', async (req, res) => {
+app.get('/verify/:accession', (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Robots-Tag', 'noindex, nofollow');
   res.setHeader('Referrer-Policy', 'no-referrer');
-  try {
-    const settings = await db.getCenterSettings();
-    const accession = cleanText(req.params.accession, 64);
-    const token = String(req.query.t || '');
-    let study = null;
-    let tokenValid = false;
-    if (accession && /^[A-Za-z0-9_-]{16,64}$/.test(token)) {
-      const expected = Buffer.from(await buildReportVerifyToken(accession));
-      const given = Buffer.from(token);
-      tokenValid = expected.length === given.length && crypto.timingSafeEqual(expected, given);
-      if (tokenValid) {
-        study = await db.get(
-          `SELECT s.accession_number, s.study_name, s.modality, s.status, s.created_at,
-                  s.signed_by_name, s.signed_at, p.full_name, p.patient_code
-           FROM studies s INNER JOIN patients p ON p.id = s.patient_id
-           WHERE s.accession_number = ?`,
-          [accession]
-        );
-      }
-    }
-    const e = escapeHtmlServer;
-    const approved = Boolean(study && study.status === 'completed');
-    const stateColor = !study ? '#B91C1C' : approved ? '#15803D' : '#B45309';
-    const stateTitle = !study
-      ? 'رمز تحقق غير صالح'
-      : approved ? 'تقرير طبي معتمد وموثّق' : 'التقرير مسجل ولم يُعتمد بعد';
-    const stateNote = !study
-      ? 'تعذر التحقق من هذا التقرير. تأكد من مسح رمز QR الأصلي المطبوع على التقرير أو تواصل مع المركز.'
-      : approved
-        ? 'هذا التقرير صادر من المركز ومعتمد إلكترونياً من الطبيب المختص.'
-        : 'الحالة مسجلة في المركز ولكن التقرير ما زال قيد الإعداد أو المراجعة.';
-    const rows = study ? [
-      ['المريض', maskPatientName(study.full_name)],
-      ['كود الحالة', study.patient_code],
-      ['رقم الفحص', study.accession_number],
-      ['الفحص', `${study.study_name} (${study.modality})`],
-      ['تاريخ الفحص', String(study.created_at || '').slice(0, 10)],
-      ...(approved ? [
-        ['الطبيب الموقّع', study.signed_by_name || '—'],
-        ['تاريخ الاعتماد', String(study.signed_at || '').slice(0, 16)]
-      ] : [])
-    ] : [];
-    res.status(study ? 200 : 404).type('html').send(`<!DOCTYPE html>
-<html lang="ar" dir="rtl"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>التحقق من التقرير — ${e(settings.center_name_ar)}</title>
-<link rel="icon" href="/app-icon-32.png"><meta name="theme-color" content="#0F766E">
-<style>
-  body{margin:0;min-height:100vh;background:#E2E8F0;color:#0F172A;font-family:'Cairo Variable',Tahoma,Arial,sans-serif;display:flex;align-items:center;justify-content:center;padding:18px;box-sizing:border-box}
-  .card{background:#fff;border:1.5px solid #94A3B8;border-radius:16px;max-width:460px;width:100%;overflow:hidden}
-  .head{display:flex;align-items:center;gap:12px;padding:16px 18px;border-bottom:3px double #0F766E}
-  .head img{width:52px;height:52px;object-fit:contain}
-  .head b{display:block;font-size:17px}.head small{color:#334155}
-  .state{margin:16px 18px 6px;padding:12px 14px;border-radius:12px;border:1.5px solid ${stateColor};color:${stateColor};font-weight:800;font-size:16px}
-  .note{margin:0 18px 12px;color:#334155;font-size:13.5px;line-height:1.7}
-  table{width:calc(100% - 36px);margin:0 18px 18px;border-collapse:collapse;font-size:14px}
-  td{border-bottom:1px solid #CBD5E1;padding:9px 4px}td:first-child{color:#334155;width:38%}td:last-child{font-weight:700}
-  .foot{background:#F8FAFC;border-top:1px solid #CBD5E1;padding:10px 18px;font-size:12px;color:#334155}
-</style></head><body>
-<main class="card">
-  <div class="head"><img src="${e(settings.logo_path || '/app-icon-192.png')}" alt="" onerror="this.style.display='none'"><div><b>${e(settings.center_name_ar)}</b><small>${e(settings.center_name_en)}</small></div></div>
-  <div class="state">${approved ? '✓ ' : ''}${e(stateTitle)}</div>
-  <p class="note">${e(stateNote)}</p>
-  ${rows.length ? `<table>${rows.map(([k, v]) => `<tr><td>${e(k)}</td><td dir="auto">${e(v)}</td></tr>`).join('')}</table>` : ''}
-  <div class="foot">${e(settings.address || '')}${settings.phones ? ` · <span dir="ltr">${e(settings.phones)}</span>` : ''}</div>
-</main></body></html>`);
-  } catch (err) {
-    console.error('GET /verify error:', err);
-    res.status(500).type('text').send('تعذر التحقق من التقرير حالياً.');
-  }
+  res.status(410).type('text').send('خدمة التحقق القديمة متوقفة. تواصل مع المركز مباشرة.');
 });
 
 app.get('/login.html', async (req, res) => {
@@ -1982,14 +1855,14 @@ app.post(
         ]
       );
 
-      if (oldLogoToClean && oldLogoToClean !== logo_path) {
+      const updated = await db.getCenterSettings();
+      const stillUsed = new Set([updated.logo_path, updated.letterhead_path, updated.social_qr_path]);
+      if (oldLogoToClean && !stillUsed.has(oldLogoToClean)) {
         removeOldBrandingFileIfManaged(oldLogoToClean);
       }
-      if (oldLetterheadToClean && oldLetterheadToClean !== letterhead_path) {
+      if (oldLetterheadToClean && !stillUsed.has(oldLetterheadToClean)) {
         removeOldBrandingFileIfManaged(oldLetterheadToClean);
       }
-
-      const updated = await db.getCenterSettings();
       broadcastEvent('settings:updated', updated);
       res.json({
         ...updated,
@@ -2001,6 +1874,82 @@ app.post(
     }
   }
 );
+
+// Center contact QR settings are distinct from report verification. Images are
+// retained byte-for-byte; URLs are encoded locally without fetching the URL.
+const uploadSocialQr = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024, files: 1, fields: 3 } }).single('qr_image');
+app.put('/api/admin/social-qr', requireRoles('admin'), (req, res, next) => {
+  if (!(req.headers['content-type'] || '').includes('multipart/form-data')) return next();
+  uploadSocialQr(req, res, err => err ? res.status(400).json({ error: 'تعذر رفع صورة QR؛ الحد الأقصى 5 ميجابايت.' }) : next());
+}, async (req, res) => {
+  let newPath = null;
+  try {
+    const body = req.body || {};
+    let mode = body.mode;
+    if (!['disabled', 'url', 'image'].includes(mode)) throw Object.assign(new Error('اختر طريقة رمز التواصل.'), { status: 400 });
+    if (typeof body.label !== 'string' && body.label !== undefined) throw Object.assign(new Error('وصف رمز التواصل غير صالح.'), { status: 400 });
+    if (mode === 'url' && typeof body.url === 'string' && !body.url.trim() && !req.file) mode = 'disabled';
+    const rawLabel = (body.label || '').trim();
+    if (rawLabel.length > 100 || /[\x00-\x1f\x7f]/.test(rawLabel)) throw Object.assign(new Error('وصف رمز التواصل يجب ألا يتجاوز 100 حرف.'), { status: 400 });
+    const label = mode === 'disabled' ? '' : (rawLabel || 'تواصل مع المركز');
+    let url = '', bytes = null, ext = '';
+    if (req.file && mode !== 'image') throw Object.assign(new Error('الصورة متاحة في وضع رفع الصورة فقط.'), { status: 400 });
+    if (mode === 'url') {
+      if (typeof body.url !== 'string' || body.url.length > 512 || /[\x00-\x20\x7f]/.test(body.url)) {
+        throw Object.assign(new Error('أدخل رابط تواصل صالحاً حتى 512 حرفاً.'), { status: 400 });
+      }
+      try {
+        const parsed = new URL(body.url);
+        if (!['http:', 'https:'].includes(parsed.protocol) || !parsed.hostname || parsed.username || parsed.password) throw new Error('invalid URL');
+        url = parsed.href;
+        if (url.length > 512) throw new Error('URL too long');
+      } catch (_) { throw Object.assign(new Error('يجب أن يكون رابط التواصل HTTP أو HTTPS صالحاً.'), { status: 400 }); }
+      bytes = await QRCode.toBuffer(url, { type: 'png', width: 512, margin: 4, errorCorrectionLevel: 'M' });
+      ext = '.png';
+    } else if (mode === 'image' && req.file) {
+      const imageExt = path.extname(req.file.originalname || '').toLowerCase();
+      const formats = { '.png': ['png', 'image/png'], '.jpg': ['jpeg', 'image/jpeg'],
+        '.jpeg': ['jpeg', 'image/jpeg'], '.webp': ['webp', 'image/webp'] };
+      const expected = formats[imageExt];
+      if (!expected || req.file.mimetype !== expected[1]) throw Object.assign(new Error('الصورة يجب أن تكون PNG أو JPG أو WebP.'), { status: 400 });
+      try {
+        const input = sharp(req.file.buffer, { failOn: 'error', limitInputPixels: 20_000_000 });
+        const metadata = await input.metadata();
+        if (metadata.format !== expected[0] || (metadata.pages || 1) !== 1) throw new Error('Invalid image');
+        await input.resize({ width: 64, height: 64, fit: 'inside' }).png().toBuffer();
+      } catch (_) { throw Object.assign(new Error('صورة QR غير صالحة أو لا تطابق الصيغة.'), { status: 400 }); }
+      bytes = req.file.buffer; ext = imageExt;
+    }
+    const result = await db.withTransaction(async tx => {
+      const current = await tx.get('SELECT social_qr_mode, social_qr_path FROM center_settings WHERE id = 1');
+      if (!current) throw new Error('Missing center settings');
+      let qrPath = '';
+      if (bytes) {
+        const filename = `social-qr-${crypto.randomBytes(16).toString('hex')}${ext}`;
+        const destination = path.join(BRANDING_DIR, filename);
+        const fd = fs.openSync(destination, 'wx', 0o600);
+        newPath = destination;
+        try { fs.writeFileSync(fd, bytes); } finally { fs.closeSync(fd); }
+        qrPath = `/uploads/branding/${filename}`;
+      } else if (mode === 'image') {
+        if (current.social_qr_mode !== 'image' || !current.social_qr_path) throw Object.assign(new Error('يرجى رفع صورة QR.'), { status: 400 });
+        qrPath = current.social_qr_path;
+      }
+      await tx.run(`UPDATE center_settings SET social_qr_mode = ?, social_qr_url = ?, social_qr_path = ?, social_qr_label = ?, updated_at = CURRENT_TIMESTAMP WHERE id = 1`, [mode, url, qrPath, label]);
+      return { oldPath: current.social_qr_path, qrPath };
+    });
+    newPath = null;
+    const settings = await db.getCenterSettings();
+    const stillUsed = new Set([settings.logo_path, settings.letterhead_path, settings.social_qr_path]);
+    if (result.oldPath && !stillUsed.has(result.oldPath)) removeOldBrandingFileIfManaged(result.oldPath);
+    broadcastEvent('settings:updated', settings);
+    res.json(settings);
+  } catch (err) {
+    if (newPath) { try { fs.rmSync(newPath, { force: true }); } catch (_) {} }
+    console.error('Social QR update error:', err);
+    res.status(err.status || 500).json({ error: err.status ? err.message : 'تعذر حفظ رمز التواصل.' });
+  }
+});
 
 // ─── Patients CRUD ──────────────────────────────────────────────────────────
 
@@ -5265,7 +5214,6 @@ app.post('/api/restore/full', requireRoles('admin'), (req, res, next) => {
     // A restored session table must not revive sessions revoked since the backup.
     await db.run('DELETE FROM user_sessions');
     fullRestore.commit(plan); committed = true;
-    reportVerifySecretPromise = null;
     appIconCache.clear();
     try { fullRestore.finish(plan); } catch (cleanupError) { console.warn('Restore cleanup deferred until restart:', cleanupError.message); }
     endMaintenance(); locked = false;
@@ -5342,7 +5290,6 @@ app.post(
       fs.renameSync(tempPath, db.DB_PATH);
       replaced = true;
       await db.initDatabase();
-      reportVerifySecretPromise = null; // restored DB carries its own QR verification secret
       appIconCache.clear();
 
       res.json({

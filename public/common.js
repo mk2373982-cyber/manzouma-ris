@@ -217,6 +217,10 @@
     address: '',
     phones: '',
     logo_path: '',
+    social_qr_mode: 'disabled',
+    social_qr_url: '',
+    social_qr_path: '',
+    social_qr_label: '',
     letterhead_path: '',
     use_custom_letterhead: 0,
     top_margin_mm: 42,
@@ -755,35 +759,35 @@
     `;
   }
 
-  function getReportQrSource(study, settingsOverride) {
+  // The footer QR is center-wide contact information, never a verification token.
+  function getReportQrSource(_study, settingsOverride) {
     const s = getCenterSettings(settingsOverride);
-    const id = study && Number(study.id);
-    if (Number.isInteger(id) && id > 0) {
-      return { src: `/api/studies/${id}/verify-qr.png`, labelEn: 'Scan to verify', labelAr: 'امسح للتحقق من التقرير' };
-    }
-    if (s.logo_path === '/alamal-emblem.png') {
-      return { src: '/alamal-qr.png', labelEn: 'Follow us', labelAr: 'تابعنا' };
-    }
-    return null;
+    if (!['url', 'image'].includes(s.social_qr_mode) || !s.social_qr_path) return null;
+    return { src: s.social_qr_path, label: s.social_qr_label || 'تواصل مع المركز' };
   }
 
-  function buildAlamalFooterHtml(settingsOverride, study = null) {
+  function buildContactQrHtml(settingsOverride) {
+    const qr = getReportQrSource(null, settingsOverride);
+    if (!qr) return '';
+    return `<div class="lh-footer-qr">
+      <img src="${escapeHtml(qr.src)}" alt="رمز التواصل مع المركز" crossorigin="anonymous" onerror="this.closest('.lh-footer-qr').style.visibility='hidden'">
+      <div class="lh-footer-qr-label arabic-text" dir="auto">${escapeHtml(qr.label)}</div>
+    </div>`;
+  }
+
+  function buildContactQrOverlayHtml(settingsOverride) {
+    const qr = buildContactQrHtml(settingsOverride);
+    return qr ? `<div class="contact-qr-overlay">${qr}</div>` : '';
+  }
+
+  function buildAlamalFooterHtml(settingsOverride, _study = null) {
     const s = getCenterSettings(settingsOverride);
     if (s.use_custom_letterhead && s.letterhead_path) return '';
-    const qr = getReportQrSource(study, s);
     const pinIcon = '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5a2.5 2.5 0 110-5 2.5 2.5 0 010 5z"/></svg>';
     const phoneIcon = '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6.62 10.79a15.053 15.053 0 006.59 6.59l2.2-2.2a1 1 0 011.01-.24c1.12.37 2.33.57 3.58.57a1 1 0 011 1V20a1 1 0 01-1 1C10.61 21 3 13.39 3 4a1 1 0 011-1h3.5a1 1 0 011 1c0 1.25.2 2.46.57 3.58a1 1 0 01-.25 1.01l-2.2 2.2z"/></svg>';
     return `
       <div class="alamal-dual-footer lh-footer">
-        ${qr ? `
-        <div class="lh-footer-qr">
-          <img src="${escapeHtml(qr.src)}" alt="QR" crossorigin="anonymous" onerror="this.closest('.lh-footer-qr').style.visibility='hidden'">
-          <div class="lh-footer-qr-label"><span>${escapeHtml(qr.labelEn)}</span><span class="arabic-text">${escapeHtml(qr.labelAr)}</span></div>
-        </div>` : `
-        <div class="lh-footer-qr">
-          <div class="lh-footer-qr-placeholder" aria-hidden="true">QR</div>
-          <div class="lh-footer-qr-label"><span>Verification QR</span><span class="arabic-text">رمز التحقق يُولّد لكل حالة</span></div>
-        </div>`}
+        ${buildContactQrHtml(s)}
         <div class="lh-footer-contact arabic-text">
           <div class="lh-footer-center">${escapeHtml(s.center_name_ar || '')}${s.center_name_en ? ` <span>· ${escapeHtml(s.center_name_en)}</span>` : ''}</div>
           ${s.address ? `<div class="lh-footer-line">${pinIcon}<span>${escapeHtml(s.address)}</span></div>` : ''}
@@ -845,9 +849,8 @@
     return `
       <div class="report-signature-block is-signed">
         <div class="lh-sign-meta">
-          <div class="lh-sign-meta-title">Electronically signed report</div>
+          <div class="lh-sign-meta-title">Report signature</div>
           <div>Signed: <span class="lh-mono">${escapeHtml(when)}</span></div>
-          <div>Authenticity can be verified with the QR code below.</div>
         </div>
         <div class="lh-sign-main">
           <div class="lh-stamp" aria-hidden="true">
@@ -891,7 +894,7 @@
     const safeReport = sanitizeReportHtml(study.report_text || '<p>No report findings recorded.</p>');
     const isCustom = Boolean(s.use_custom_letterhead && s.letterhead_path);
     const topMm = Number(s.top_margin_mm) || 0;
-    const bottomMm = Number(s.bottom_margin_mm) || 0;
+    const bottomMm = Math.max(Number(s.bottom_margin_mm) || 0, isCustom && getReportQrSource(null, s) ? 27 : 0);
     const innerPaddingStyle = isCustom ? `padding: ${topMm}mm 15mm ${bottomMm}mm 15mm;` : '';
     const sig = resolveSignatureForStudy(study, doctorName, s);
     if (previewOptions && previewOptions.includeSignature !== undefined) sig.signed = Boolean(previewOptions.includeSignature);
@@ -925,7 +928,7 @@
           ${buildDoctorSignatureHtml(sig)}
         </div>
 
-        ${isCustom ? '' : buildAlamalFooterHtml(s, study)}
+        ${isCustom ? buildContactQrOverlayHtml(s) : buildAlamalFooterHtml(s, study)}
       </div>
     `;
   }
@@ -1550,7 +1553,7 @@
     const brandingPreloads = Array.from(new Set([
       activeSettings.logo_path,
       activeSettings.use_custom_letterhead ? activeSettings.letterhead_path : '',
-      activeSettings.logo_path === '/alamal-emblem.png' ? '/alamal-qr.png' : ''
+      activeSettings.social_qr_path
     ].filter(Boolean)));
     await Promise.all(brandingPreloads.map((src) => {
       const preload = new Image();
@@ -3317,6 +3320,7 @@
     buildAlamalHeaderHtml,
     buildAlamalWatermarkHtml,
     buildAlamalFooterHtml,
+    buildContactQrOverlayHtml,
     buildReportMetaTableHtml,
     buildReportTitleHtml,
     buildDoctorSignatureHtml,
