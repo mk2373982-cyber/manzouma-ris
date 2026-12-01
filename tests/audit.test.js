@@ -402,3 +402,167 @@ test('restart preserves existing data and never repopulates deleted presets or u
     }
   } finally { fs.rmSync(temp,{recursive:true,force:true}); }
 });
+
+test('study transitions are role- and workflow-gated, terminal and audited', { timeout: 60000 }, async () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-transitions-'));
+  const port = 32000 + Math.floor(Math.random() * 20000);
+  const env = { ...process.env, PORT: String(port), RIS_DB_PATH: path.join(temp, 'db.sqlite'),
+    RIS_UPLOADS_DIR: path.join(temp, 'uploads'), DEFAULT_ADMIN_PASSWORD: 'testadmin' };
+  const child = spawn(process.execPath, ['server.js'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const closed = new Promise(resolve => child.once('close', resolve));
+  let output = '';
+  child.stdout.on('data', b => output += b);
+  child.stderr.on('data', b => output += b);
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    let ready = false;
+    for (let i = 0; i < 100 && !ready; i++) {
+      if (child.exitCode !== null) throw new Error(output);
+      try { ready = (await fetch(base + '/api/settings')).ok; } catch {}
+      if (!ready) await new Promise(r => setTimeout(r, 100));
+    }
+    assert.ok(ready, output);
+    async function call(url, { cookie, method = 'GET', body, expected = 200 } = {}) {
+      const response = await fetch(base + url, {
+        method, headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}) },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {})
+      });
+      const data = await response.json();
+      assert.equal(response.status, expected, `${method} ${url}: ${JSON.stringify(data)}\n${output}`);
+      return { data, cookie: response.headers.get('set-cookie')?.split(';')[0] };
+    }
+    const admin = (await call('/api/login', { method: 'POST', body: { username: 'admin', password: 'testadmin' } })).cookie;
+    for (const role of ['reception', 'doctor']) {
+      await call('/api/users', { cookie: admin, method: 'POST', expected: 201,
+        body: { username: role, full_name: role, role, password: 'testpass' } });
+    }
+    const reception = (await call('/api/login', { method: 'POST', body: { username: 'reception', password: 'testpass' } })).cookie;
+    const doctor = (await call('/api/login', { method: 'POST', body: { username: 'doctor', password: 'testpass' } })).cookie;
+    const users = (await call('/api/users', { cookie: admin })).data;
+    const userId = role => users.find(user => user.role === role).id;
+    await call('/api/admin/manager-pin', { cookie: admin, method: 'PUT', body: { manager_pin: '8391' } });
+    async function createStudy(name) {
+      return (await call('/api/studies', { cookie: reception, method: 'POST', expected: 201,
+        body: { full_name: name, modality: 'CT', study_name: 'CT', price: 0, paid_amount: 0 } })).data;
+    }
+    const study = await createStudy('Transition test');
+    const url = `/api/studies/${study.id}`;
+    assert.equal(study.status, 'waiting'); // The schema's equivalent of "pending".
+    for (const status of ['completed', 'approved', 'reported', 'cancelled']) {
+      await call(`${url}/status`, { cookie: reception, method: 'PUT', expected: 403, body: { status } });
+      await call(url, { cookie: reception, method: 'PUT', expected: 403, body: { status } });
+    }
+    await call(`${url}/report`, { cookie: reception, method: 'PUT', expected: 403,
+      body: { status: 'completed', report_text: '<p>Impersonated report</p>', signature_name: 'Doctor' } });
+    await call(`${url}/status`, { cookie: admin, method: 'PUT', expected: 403, body: { status: 'completed' } });
+    await call(`${url}/status`, { cookie: doctor, method: 'PUT', expected: 403, body: { status: 'completed' } });
+    await call(url, { cookie: doctor, method: 'PUT', expected: 403, body: { status: 'completed' } });
+    await call(`${url}/cancel`, { cookie: doctor, method: 'POST', expected: 403,
+      body: { manager_pin: '8391', reason: 'unauthorized', refund_amount: 0 } });
+    for (const cookie of [doctor, admin]) {
+      for (const report_text of ['', '<p><br>&nbsp;&#x200b;</p>']) {
+        await call(`${url}/report`, { cookie, method: 'PUT', expected: 400, body: { status: 'completed', report_text } });
+      }
+      await call(`${url}/report`, { cookie, method: 'PUT', expected: 400, body: { report_text: '<p>Missing explicit status</p>' } });
+      for (const status of ['cancelled', 'rescheduled', 'waiting', 'approved']) {
+        await call(`${url}/report`, { cookie, method: 'PUT', expected: 403, body: { status, report_text: '<p>Test</p>' } });
+      }
+    }
+    let current = (await call(url, { cookie: reception })).data;
+    assert.equal(current.status, 'waiting');
+    assert.equal(current.signed_at, null);
+    await call(`${url}/status`, { cookie: reception, method: 'PUT', body: { status: 'in_progress' } });
+    await call(`${url}/send-to-doctor`, { cookie: reception, method: 'POST', body: {} });
+    await call(`${url}/report`, { cookie: doctor, method: 'PUT', body: { status: 'in_progress', report_text: '<p>Draft</p>' } });
+    current = (await call(`${url}/report`, { cookie: doctor, method: 'PUT',
+      body: { status: 'completed', report_text: '<p>Signed findings</p>' } })).data;
+    assert.equal(current.status, 'completed');
+    assert.equal(current.signed_by_name, 'doctor');
+    assert.ok(current.signed_at && current.approved_pdf_revision);
+    for (const cookie of [reception, admin]) {
+      await call(`${url}/cancel`, { cookie, method: 'POST', expected: 409,
+        body: { manager_pin: '8391', reason: 'test', refund_amount: 0 } });
+      await call(`${url}/send-to-doctor`, { cookie, method: 'POST', expected: 409, body: {} });
+    }
+    await call(`${url}/report`, { cookie: doctor, method: 'PUT', expected: 409,
+      body: { status: 'in_progress', report_text: '<p>Draft overwrite</p>' } });
+    current = (await call(url, { cookie: admin })).data;
+    assert.equal(current.status, 'completed');
+    assert.ok(current.signed_at);
+    assert.equal(current.report_text, '<p>Signed findings</p>');
+
+    const cancelled = await createStudy('Cancelled study');
+    const cancelledUrl = `/api/studies/${cancelled.id}`;
+    const pendingRequest = (await call(`${cancelledUrl}/request-change`, { cookie: reception, method: 'POST', expected: 201,
+      body: { request_type: 'reschedule', reason: 'later', scheduled_date: '2027-01-30' } })).data.request;
+    await call(`${cancelledUrl}/cancel`, { cookie: reception, method: 'POST',
+      body: { manager_pin: '8391', reason: 'cancel', refund_amount: 0 } });
+    for (const cookie of [reception, doctor, admin]) {
+      for (const status of ['pending', 'waiting', 'in_progress', 'completed']) {
+        await call(`${cancelledUrl}/status`, { cookie, method: 'PUT', expected: 409, body: { status } });
+        await call(`${cancelledUrl}/report`, { cookie, method: 'PUT', expected: 409,
+          body: { status, report_text: '<p>Cannot revive</p>' } });
+      }
+    }
+    for (const cookie of [reception, admin]) {
+      await call(cancelledUrl, { cookie, method: 'PUT', expected: 409, body: { status: 'in_progress' } });
+      await call(`${cancelledUrl}/send-to-doctor`, { cookie, method: 'POST', expected: 409, body: {} });
+      await call(`${cancelledUrl}/reschedule`, { cookie, method: 'POST', expected: 409,
+        body: { manager_pin: '8391', scheduled_date: '2027-02-01' } });
+    }
+    await call(`/api/admin/approvals/${pendingRequest.id}/approve`, { cookie: admin, method: 'POST', expected: 409, body: {} });
+    current = (await call(cancelledUrl, { cookie: admin })).data;
+    assert.equal(current.status, 'cancelled');
+    assert.equal(current.signed_at, null);
+
+    // An admin is an authorized signing role, but still needs a report payload.
+    const adminStudy = await createStudy('Admin signed report');
+    const adminSigned = (await call(`/api/studies/${adminStudy.id}/report`, { cookie: admin, method: 'PUT',
+      body: { status: 'completed', report_text: '<p>Admin findings</p>' } })).data;
+    assert.equal(adminSigned.status, 'completed');
+    assert.ok(adminSigned.signed_at && adminSigned.approved_pdf_revision);
+
+    // The transition check and write must be serialized: whichever operation
+    // wins, the other must not revive a cancellation or cancel a signed report.
+    const raced = await createStudy('Concurrent signing and cancellation');
+    const raceUrl = `/api/studies/${raced.id}`;
+    const requests = [
+      fetch(base + `${raceUrl}/cancel`, { method: 'POST', headers: { cookie: admin, 'content-type': 'application/json' },
+        body: JSON.stringify({ reason: 'race', refund_amount: 0 }) }),
+      fetch(base + `${raceUrl}/report`, { method: 'PUT', headers: { cookie: doctor, 'content-type': 'application/json' },
+        body: JSON.stringify({ status: 'completed', report_text: '<p>Race report</p>' }) })
+    ];
+    const responses = await Promise.all(requests);
+    assert.deepEqual(responses.map(response => response.status).sort(), [200, 409]);
+    const raceResult = (await call(raceUrl, { cookie: admin })).data;
+    if (raceResult.status === 'completed') assert.ok(raceResult.signed_at);
+    else { assert.equal(raceResult.status, 'cancelled'); assert.equal(raceResult.signed_at, null); }
+
+    const transitions = (await call(`/api/admin/audit-logs?study_id=${study.id}`, { cookie: admin })).data.logs
+      .filter(log => log.reason.startsWith('status_transition:'));
+    function assertLog(oldStatus, newStatus, role, workflow, outcome) {
+      const row = transitions.find(log => JSON.parse(log.old_values).status === oldStatus &&
+        JSON.parse(log.new_values).status === newStatus && JSON.parse(log.new_values).role === role &&
+        JSON.parse(log.new_values).workflow === workflow && JSON.parse(log.new_values).outcome === outcome);
+      assert.ok(row, `${oldStatus} -> ${newStatus}, ${role}, ${workflow}, ${outcome}`);
+      assert.equal(row.changed_by, userId(role));
+      assert.ok(row.created_at);
+    }
+    assertLog(null, 'waiting', 'reception', 'register', 'accepted');
+    assertLog('waiting', 'completed', 'reception', 'status', 'rejected');
+    assertLog('waiting', 'completed', 'reception', 'report', 'rejected');
+    assertLog('waiting', 'completed', 'doctor', 'update', 'rejected');
+    assertLog('waiting', 'cancelled', 'doctor', 'cancel', 'rejected');
+    assertLog('waiting', 'in_progress', 'reception', 'status', 'accepted');
+    assertLog('in_progress', 'in_review', 'reception', 'send', 'accepted');
+    assertLog('in_review', 'in_progress', 'doctor', 'report', 'accepted');
+    assertLog('in_progress', 'completed', 'doctor', 'report', 'accepted');
+    const cancelLogs = (await call(`/api/admin/audit-logs?study_id=${cancelled.id}`, { cookie: admin })).data.logs;
+    assert.ok(cancelLogs.some(log => log.reason === 'status_transition:cancel:accepted' &&
+      log.changed_by === userId('reception') && JSON.parse(log.new_values).role === 'reception'));
+  } finally {
+    child.kill('SIGTERM');
+    await closed;
+    fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
