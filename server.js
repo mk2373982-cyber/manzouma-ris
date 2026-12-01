@@ -2096,6 +2096,98 @@ app.delete('/api/patients/:id', requireRoles('admin'), async (req, res) => {
   }
 });
 
+// Status names in the database are waiting/in_progress/in_review/ready_for_review,
+// completed/cancelled/rescheduled (the UI sometimes calls waiting "pending").
+// Each workflow has its own role/target/source map; cancelled is terminal.
+const STUDY_TRANSITIONS = {
+  status: {
+    reception: { in_progress: ['waiting', 'rescheduled'] },
+    doctor: {},
+    admin: { in_progress: ['waiting', 'rescheduled'] }
+  },
+  send: {
+    reception: { in_review: ['waiting', 'in_progress', 'in_review', 'ready_for_review', 'rescheduled'] },
+    admin: { in_review: ['waiting', 'in_progress', 'in_review', 'ready_for_review', 'rescheduled'] }
+  },
+  report: {
+    doctor: { in_progress: ['waiting', 'in_progress', 'in_review', 'ready_for_review'], completed: ['waiting', 'in_progress', 'in_review', 'ready_for_review', 'completed'] },
+    admin: { in_progress: ['waiting', 'in_progress', 'in_review', 'ready_for_review'], completed: ['waiting', 'in_progress', 'in_review', 'ready_for_review', 'completed'] }
+  },
+  cancel: {
+    reception: { cancelled: ['waiting', 'in_progress', 'in_review', 'ready_for_review', 'rescheduled'] },
+    admin: { cancelled: ['waiting', 'in_progress', 'in_review', 'ready_for_review', 'rescheduled'] }
+  },
+  reschedule: {
+    reception: { rescheduled: ['waiting', 'in_progress', 'in_review', 'ready_for_review', 'rescheduled'] },
+    admin: { rescheduled: ['waiting', 'in_progress', 'in_review', 'ready_for_review', 'rescheduled'] }
+  }
+};
+
+function checkStudyTransition(study, user, workflow, target) {
+  const requested = typeof target === 'string' ? target : '';
+  const error = (status, message) => Object.assign(financeError(status, message), {
+    transition: { studyId: study.id, oldStatus: study.status, target: requested.slice(0, 80), workflow }
+  });
+  if (study.status === 'cancelled') return error(409, 'لا يمكن تغيير حالة فحص ملغى.');
+  const roleRules = STUDY_TRANSITIONS[workflow]?.[user.role];
+  if (!roleRules) return error(403, 'ليس لديك صلاحية تغيير الحالة بهذه الطريقة.');
+  if (!ALLOWED_STATUSES.includes(requested) && !['pending', 'reported', 'approved'].includes(requested)) {
+    return error(400, 'حالة الفحص غير صالحة.');
+  }
+  if (!Object.hasOwn(roleRules, requested)) return error(403, 'ليس لديك صلاحية تغيير الحالة بهذه الطريقة.');
+  if (!roleRules[requested].includes(study.status) || (study.signed_at && requested !== 'completed')) {
+    return error(409, 'لا يمكن تنفيذ هذا الانتقال من حالة الفحص الحالية.');
+  }
+  return null;
+}
+
+async function logStudyTransition(tx, study, user, target, workflow, outcome = 'accepted') {
+  await db.createAuditLog({
+    study_id: study.id, action_type: 'edit',
+    old_values: JSON.stringify({ status: study.status }),
+    new_values: JSON.stringify({ status: target, role: user.role, workflow, outcome }),
+    reason: `status_transition:${workflow}:${outcome}`, changed_by: user.id
+  }, tx);
+}
+
+// Rejections must be logged after the failed transaction rolls back. Retain the
+// observed old status from the transaction, rather than rereading a raced state.
+async function logRejectedTransition(user, error) {
+  if (!user || !error.transition) return;
+  const { studyId, oldStatus, target, workflow } = error.transition;
+  try {
+    await db.withTransaction(async tx => {
+      if (await tx.get('SELECT id FROM studies WHERE id = ?', [studyId])) {
+        await logStudyTransition(tx, { id: studyId, status: oldStatus }, user, target, workflow, 'rejected');
+      }
+    });
+  } catch (auditError) {
+    console.error('Failed to audit rejected study transition:', auditError);
+  }
+}
+
+// Audit role denials that would otherwise be returned by requireRoles before
+// the workflow can inspect the study. No PIN or report content is logged.
+function requireStudyWorkflowRole(workflow, target, ...roles) {
+  return async (req, res, next) => {
+    if (roles.includes(req.user.role)) return next();
+    const requested = typeof target === 'function' ? target(req) : target;
+    if (requested !== undefined) {
+      try {
+        const id = parsePositiveId(req.params.id);
+        const study = id && await db.get('SELECT id, status FROM studies WHERE id = ?', [id]);
+        if (study) await logRejectedTransition(req.user, { transition: {
+          studyId: study.id, oldStatus: study.status,
+          target: typeof requested === 'string' ? requested.slice(0, 80) : '', workflow
+        } });
+      } catch (error) {
+        console.error('Failed to audit denied study workflow:', error);
+      }
+    }
+    return res.status(403).json({ error: 'ليس لديك صلاحية تنفيذ هذا الإجراء.', code: 'FORBIDDEN' });
+  };
+}
+
 // ─── Studies CRUD ───────────────────────────────────────────────────────────
 
 app.get('/api/studies', requireAuth, async (req, res) => {
@@ -2608,6 +2700,8 @@ app.post('/api/studies', requireRoles('reception', 'admin'), async (req, res) =>
         ]
       );
 
+      await logStudyTransition(tx, { id: studyResult.lastID, status: null }, req.user, 'waiting', 'register');
+
       const createdStudy = await tx.get(
         `SELECT s.*,
                 p.patient_code,
@@ -2670,7 +2764,7 @@ app.post('/api/studies', requireRoles('reception', 'admin'), async (req, res) =>
   }
 });
 
-app.put('/api/studies/:id', requireRoles('reception', 'admin'), async (req, res) => {
+app.put('/api/studies/:id', requireAuth, requireStudyWorkflowRole('update', req => req.body?.status, 'reception', 'admin'), async (req, res) => {
   try {
     const id = parsePositiveId(req.params.id);
     if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
@@ -2678,6 +2772,12 @@ app.put('/api/studies/:id', requireRoles('reception', 'admin'), async (req, res)
     await db.withTransaction(async tx => {
       const existing = await tx.get(`SELECT * FROM studies WHERE id = ?`, [id]);
       if (!existing) throw financeError(404,'الفحص غير موجود.');
+      if (req.body.status !== undefined) {
+        const target = typeof req.body.status === 'string' ? req.body.status.slice(0, 80) : '';
+        throw Object.assign(financeError(existing.status === 'cancelled' ? 409 : 403, 'غيّر الحالة عبر الإجراء المخصص فقط.'), {
+          transition: { studyId: id, oldStatus: existing.status, target, workflow: 'update' }
+        });
+      }
 
       const modality = req.body.modality !== undefined ? req.body.modality : existing.modality;
       if (!ALLOWED_MODALITIES.includes(modality)) {
@@ -2701,9 +2801,6 @@ app.put('/api/studies/:id', requireRoles('reception', 'admin'), async (req, res)
       const payment_method = req.body.payment_method !== undefined
         ? (ALLOWED_PAYMENT_METHODS.includes(req.body.payment_method) ? req.body.payment_method : existing.payment_method)
         : existing.payment_method;
-      const status = req.body.status !== undefined
-        ? (ALLOWED_STATUSES.includes(req.body.status) ? req.body.status : existing.status)
-        : existing.status;
       const technician_notes = req.body.technician_notes !== undefined
         ? cleanText(req.body.technician_notes, 500)
         : existing.technician_notes;
@@ -2711,9 +2808,9 @@ app.put('/api/studies/:id', requireRoles('reception', 'admin'), async (req, res)
       await tx.run(
         `UPDATE studies
          SET modality = ?, study_name = ?, price = ?, paid_amount = ?, remaining_amount = ?,
-             payment_method = ?, status = ?, technician_notes = ?, collected_by = ?
+             payment_method = ?, technician_notes = ?, collected_by = ?
          WHERE id = ?`,
-        [modality, study_name, price, paid_amount, remaining_amount, payment_method, status, technician_notes, paymentChanged ? req.user.id : existing.collected_by, id]
+        [modality, study_name, price, paid_amount, remaining_amount, payment_method, technician_notes, paymentChanged ? req.user.id : existing.collected_by, id]
       );
 
     });
@@ -2738,6 +2835,7 @@ app.put('/api/studies/:id', requireRoles('reception', 'admin'), async (req, res)
     });
     res.json(enriched);
   } catch (err) {
+    await logRejectedTransition(req.user, err);
     console.error('PUT /api/studies/:id error:', err);
     financeFail(res, err, 'تعذر تحديث بيانات الفحص.');
   }
@@ -2748,23 +2846,19 @@ app.put('/api/studies/:id/status', requireAuth, async (req, res) => {
     const id = parsePositiveId(req.params.id);
     if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
 
-    const { status } = req.body;
-    if (!ALLOWED_STATUSES.includes(status)) {
-      return res.status(400).json({ error: 'حالة الفحص غير صالحة.' });
-    }
-
-    const result = await db.run(`UPDATE studies SET status = ? WHERE id = ?`, [status, id]);
-    if (result.changes === 0) return res.status(404).json({ error: 'الفحص غير موجود.' });
-
-    const updated = await db.get(
-      `SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor,
+    const status = req.body.status;
+    const updated = await db.withTransaction(async tx => {
+      const existing = await tx.get('SELECT * FROM studies WHERE id = ?', [id]);
+      if (!existing) throw financeError(404, 'الفحص غير موجود.');
+      const denied = checkStudyTransition(existing, req.user, 'status', status);
+      if (denied) throw denied;
+      await tx.run('UPDATE studies SET status = ? WHERE id = ?', [status, id]);
+      if (existing.status !== status) await logStudyTransition(tx, existing, req.user, status, 'status');
+      return tx.get(`SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor,
               doc.full_name AS assigned_doctor_name, doc.username AS assigned_doctor_username
-       FROM studies s
-       INNER JOIN patients p ON p.id = s.patient_id
-       LEFT JOIN users doc ON doc.id = s.assigned_doctor_id
-       WHERE s.id = ?`,
-      [id]
-    );
+       FROM studies s INNER JOIN patients p ON p.id = s.patient_id
+       LEFT JOIN users doc ON doc.id = s.assigned_doctor_id WHERE s.id = ?`, [id]);
+    });
     const enriched = attachStudyFolderMeta(updated);
 
     if (status === 'ready_for_review') {
@@ -2794,74 +2888,80 @@ app.put('/api/studies/:id/status', requireAuth, async (req, res) => {
         : 'تم تحديث حالة الفحص بنجاح.'
     });
   } catch (err) {
+    await logRejectedTransition(req.user, err);
     console.error('PUT /api/studies/:id/status error:', err);
     financeFail(res, err, 'تعذر تحديث حالة الفحص.');
   }
 });
 
 // Direct Reception -> Doctor / Specialist Routing with Real-Time SSE Alert
-app.post('/api/studies/:id/send-to-doctor', requireRoles('reception', 'admin'), async (req, res) => {
+app.post('/api/studies/:id/send-to-doctor', requireAuth, requireStudyWorkflowRole('send', 'in_review', 'reception', 'admin'), async (req, res) => {
   try {
     const id = parsePositiveId(req.params.id);
     if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
 
-    const existing = await db.get(`SELECT * FROM studies WHERE id = ?`, [id]);
-    if (!existing) return res.status(404).json({ error: 'الفحص غير موجود.' });
+    const updated = await db.withTransaction(async tx => {
+      const existing = await tx.get(`SELECT * FROM studies WHERE id = ?`, [id]);
+      if (!existing) throw financeError(404, 'الفحص غير موجود.');
+      const denied = checkStudyTransition(existing, req.user, 'send', 'in_review');
+      if (denied) throw denied;
 
-    let assignedDoctorId = null;
-    const requestedDoctorRaw = req.body ? req.body.assigned_doctor_id : undefined;
+      let assignedDoctorId = null;
+      const requestedDoctorRaw = req.body ? req.body.assigned_doctor_id : undefined;
 
-    if (requestedDoctorRaw !== undefined && requestedDoctorRaw !== null && requestedDoctorRaw !== '') {
-      const parsedDocId = parsePositiveId(requestedDoctorRaw);
-      if (!parsedDocId) {
-        return res.status(400).json({ error: 'معرّف الطبيب/الأخصائي غير صالح.' });
+      if (requestedDoctorRaw !== undefined && requestedDoctorRaw !== null && requestedDoctorRaw !== '') {
+        const parsedDocId = parsePositiveId(requestedDoctorRaw);
+        if (!parsedDocId) {
+          throw financeError(400, 'معرّف الطبيب/الأخصائي غير صالح.');
+        }
+        const docRow = await tx.get(
+          `SELECT id, full_name FROM users WHERE id = ? AND role = 'doctor' AND is_active = 1`,
+          [parsedDocId]
+        );
+        if (!docRow) {
+          throw financeError(400, 'الطبيب/الأخصائي المختار غير موجود أو حسابه معطّل.');
+        }
+        assignedDoctorId = docRow.id;
+      } else {
+        const activeDoctors = await tx.all(
+          `SELECT id, full_name FROM users WHERE role = 'doctor' AND is_active = 1 ORDER BY id ASC`
+        );
+        if (activeDoctors.length > 0) {
+          const currentMatch = existing.assigned_doctor_id
+            ? activeDoctors.find((d) => d.id === existing.assigned_doctor_id)
+            : null;
+          assignedDoctorId = currentMatch ? currentMatch.id : activeDoctors[0].id;
+        }
       }
-      const docRow = await db.get(
-        `SELECT id, full_name FROM users WHERE id = ? AND role = 'doctor' AND is_active = 1`,
-        [parsedDocId]
+
+      await tx.run(
+        `UPDATE studies
+         SET status = 'in_review',
+             assigned_doctor_id = ?,
+             sent_to_doctor_at = CURRENT_TIMESTAMP
+         WHERE id = ?`,
+        [assignedDoctorId, id]
       );
-      if (!docRow) {
-        return res.status(400).json({ error: 'الطبيب/الأخصائي المختار غير موجود أو حسابه معطّل.' });
-      }
-      assignedDoctorId = docRow.id;
-    } else {
-      const activeDoctors = await db.all(
-        `SELECT id, full_name FROM users WHERE role = 'doctor' AND is_active = 1 ORDER BY id ASC`
+
+      if (existing.status !== 'in_review') await logStudyTransition(tx, existing, req.user, 'in_review', 'send');
+      return tx.get(
+        `SELECT s.*,
+                p.patient_code,
+                p.full_name,
+                p.age,
+                p.gender,
+                p.phone,
+                p.referring_doctor,
+                doc.full_name AS assigned_doctor_name,
+                doc.username AS assigned_doctor_username,
+                (SELECT COUNT(*) FROM studies s2 WHERE s2.patient_id = s.patient_id) AS patient_study_count
+         FROM studies s
+         INNER JOIN patients p ON p.id = s.patient_id
+         LEFT JOIN users doc ON doc.id = s.assigned_doctor_id
+         WHERE s.id = ?`,
+        [id]
       );
-      if (activeDoctors.length > 0) {
-        const currentMatch = existing.assigned_doctor_id
-          ? activeDoctors.find((d) => d.id === existing.assigned_doctor_id)
-          : null;
-        assignedDoctorId = currentMatch ? currentMatch.id : activeDoctors[0].id;
-      }
-    }
-
-    await db.run(
-      `UPDATE studies
-       SET status = 'in_review',
-           assigned_doctor_id = ?,
-           sent_to_doctor_at = CURRENT_TIMESTAMP
-       WHERE id = ?`,
-      [assignedDoctorId, id]
-    );
-
-    const updated = await db.get(
-      `SELECT s.*,
-              p.patient_code,
-              p.full_name,
-              p.age,
-              p.gender,
-              p.phone,
-              p.referring_doctor,
-              doc.full_name AS assigned_doctor_name,
-              doc.username AS assigned_doctor_username,
-              (SELECT COUNT(*) FROM studies s2 WHERE s2.patient_id = s.patient_id) AS patient_study_count
-       FROM studies s
-       INNER JOIN patients p ON p.id = s.patient_id
-       LEFT JOIN users doc ON doc.id = s.assigned_doctor_id
-       WHERE s.id = ?`,
-      [id]
-    );
+    });
     const enriched = attachStudyFolderMeta(updated);
 
     broadcastEvent('study:sent_to_doctor', {
@@ -2884,37 +2984,46 @@ app.post('/api/studies/:id/send-to-doctor', requireRoles('reception', 'admin'), 
       message: `تم إرسال الحالة بنجاح إلى${recipientLabel || ' الطبيب المختص'} وتثبيتها أعلى قائمة المراجعة.`
     });
   } catch (err) {
+    await logRejectedTransition(req.user, err);
     console.error('POST /api/studies/:id/send-to-doctor error:', err);
     financeFail(res, err, 'تعذر إرسال الحالة للطبيب/الأخصائي حالياً.');
   }
 });
 
-app.put('/api/studies/:id/report', requireRoles('doctor', 'admin'), async (req, res) => {
+app.put('/api/studies/:id/report', requireAuth, async (req, res) => {
   try {
     const id = parsePositiveId(req.params.id);
     if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
 
+    const targetStatus = req.body.status;
     const sanitizedReport = sanitizeHtml(req.body.report_text || '');
-    const targetStatus = req.body.status && ALLOWED_STATUSES.includes(req.body.status)
-      ? req.body.status
-      : 'completed';
-
-    // Final approval stamps the signing physician + timestamp (printed in the
-    // signature/stamp block). The signature name the doctor typed/selected is
-    // always honoured on both save & approve — never silently replaced by the
-    // signed-in account default. A draft keeps the chosen name but no timestamp.
-    const sessionUser = await resolveSessionUser(req).catch(() => null);
-    const signedByName = cleanText(req.body.signature_name, 160)
-      || (sessionUser && sessionUser.full_name)
-      || '';
-    const revision = targetStatus === 'completed' ? crypto.randomUUID() : null;
+    const signedByName = cleanText(req.body.signature_name, 160) || cleanText(req.user.full_name, 160);
     const updated = await db.withTransaction(async tx => {
-      const result = await tx.run(
+      const existing = await tx.get('SELECT * FROM studies WHERE id = ?', [id]);
+      if (!existing) throw financeError(404, 'الفحص غير موجود.');
+      const denied = checkStudyTransition(existing, req.user, 'report', targetStatus);
+      if (denied) throw denied;
+      // The authenticated signing account supplies the signature; never approve
+      // an empty/formatting-only payload or silently default a missing status.
+      const reportText = sanitizedReport.replace(/<[^>]*>/g, '')
+        .replace(/&(?:nbsp|NewLine|Tab);/gi, ' ')
+        .replace(/&#(x[0-9a-f]+|[0-9]+);/gi, (entity, value) => {
+          const code = value[0].toLowerCase() === 'x' ? parseInt(value.slice(1), 16) : parseInt(value, 10);
+          return code <= 32 || code === 160 || (code >= 0x200b && code <= 0x200d) || code === 0xfeff ? ' ' : entity;
+        })
+        .replace(/[\s\u200b-\u200d\ufeff]/g, '');
+      if (targetStatus === 'completed' && (!reportText || !signedByName)) {
+        throw financeError(400, 'لا يمكن اعتماد تقرير فارغ أو بدون اسم الموقّع.');
+      }
+      const revision = targetStatus === 'completed' ? crypto.randomUUID() : null;
+      await tx.run(
         `UPDATE studies SET report_text = ?, status = ?, signed_by_name = ?,
           signed_at = CASE WHEN ? IS NULL THEN NULL ELSE CURRENT_TIMESTAMP END, approved_pdf_revision = ? WHERE id = ?`,
         [sanitizedReport, targetStatus, signedByName, revision, revision, id]
       );
-      if (!result.changes) throw financeError(404, 'الفحص غير موجود.');
+      if (existing.status !== targetStatus || targetStatus === 'completed') {
+        await logStudyTransition(tx, existing, req.user, targetStatus, 'report');
+      }
       return tx.get(
         `SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor,
                 doc.full_name AS assigned_doctor_name, doc.username AS assigned_doctor_username
@@ -2951,6 +3060,7 @@ app.put('/api/studies/:id/report', requireRoles('doctor', 'admin'), async (req, 
       message: targetStatus === 'completed' ? 'تم اعتماد وحفظ التقرير الطبي بنجاح.' : 'تم حفظ مسودة التقرير.'
     });
   } catch (err) {
+    await logRejectedTransition(req.user, err);
     console.error('PUT /api/studies/:id/report error:', err);
     financeFail(res, err, 'تعذر حفظ التقرير الطبي.');
   }
@@ -3023,7 +3133,7 @@ app.post('/api/studies/:id/request-change', requireRoles('reception', 'admin'), 
     const id = parsePositiveId(req.params.id);
     if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
 
-    const existing = await db.get(`SELECT id FROM studies WHERE id = ?`, [id]);
+    const existing = await db.get(`SELECT id, paid_amount FROM studies WHERE id = ?`, [id]);
     if (!existing) return res.status(404).json({ error: 'الفحص غير موجود.' });
 
     const request_type = cleanText(req.body.request_type, 30).toLowerCase();
@@ -3171,7 +3281,7 @@ app.put('/api/studies/:id/edit-details', requireAuth, requireManagerPin, async (
 });
 
 // Cancel/withdraw a study immediately. Requires manager PIN or admin role.
-app.post('/api/studies/:id/cancel', requireAuth, requireManagerPin, async (req, res) => {
+app.post('/api/studies/:id/cancel', requireAuth, requireStudyWorkflowRole('cancel', 'cancelled', 'reception', 'admin'), requireManagerPin, async (req, res) => {
   try {
     const id = parsePositiveId(req.params.id);
     if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
@@ -3184,6 +3294,8 @@ app.post('/api/studies/:id/cancel', requireAuth, requireManagerPin, async (req, 
     const updated = await db.withTransaction(async (tx) => {
       const existing = await tx.get(`SELECT * FROM studies WHERE id = ?`, [id]);
       if (!existing) { const e = new Error('الفحص غير موجود.'); e.status = 404; throw e; }
+      const denied = checkStudyTransition(existing, req.user, 'cancel', 'cancelled');
+      if (denied) throw denied;
       if (existing.status === 'cancelled' || refund_amount > existing.paid_amount) throw financeError(400, 'الفحص ملغى أو مبلغ الاسترداد يتجاوز المدفوع.');
       const old_values = { status: existing.status, refund_amount: existing.refund_amount };
 
@@ -3191,6 +3303,7 @@ app.post('/api/studies/:id/cancel', requireAuth, requireManagerPin, async (req, 
         `UPDATE studies SET status = 'cancelled', cancel_reason = ?, cancelled_at = CURRENT_TIMESTAMP, refund_amount = ? WHERE id = ?`,
         [reason, refund_amount, id]
       );
+      if (existing.status !== 'cancelled') await logStudyTransition(tx, existing, req.user, 'cancelled', 'cancel');
       await db.createAuditLog({
         study_id: id, action_type: 'cancel', old_values: JSON.stringify(old_values),
         new_values: JSON.stringify({ status: 'cancelled', cancel_reason: reason, cancelled_at: new Date().toISOString(), refund_amount }),
@@ -3208,13 +3321,14 @@ app.post('/api/studies/:id/cancel', requireAuth, requireManagerPin, async (req, 
     broadcastEvent('study:updated', { study_id: enriched.id, status: enriched.status, accession_number: enriched.accession_number, full_name: enriched.full_name, modality: enriched.modality, study_name: enriched.study_name });
     res.json({ message: 'تم إلغاء الفحص بنجاح.', study: enriched });
   } catch (err) {
+    await logRejectedTransition(req.user, err);
     console.error('POST /api/studies/:id/cancel error:', err);
     financeFail(res, err, 'تعذر إلغاء الفحص.');
   }
 });
 
 // Reschedule a study to another day. Payments remain unchanged.
-app.post('/api/studies/:id/reschedule', requireAuth, requireManagerPin, async (req, res) => {
+app.post('/api/studies/:id/reschedule', requireAuth, requireStudyWorkflowRole('reschedule', 'rescheduled', 'reception', 'admin'), requireManagerPin, async (req, res) => {
   try {
     const id = parsePositiveId(req.params.id);
     if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
@@ -3226,10 +3340,13 @@ app.post('/api/studies/:id/reschedule', requireAuth, requireManagerPin, async (r
     const updated = await db.withTransaction(async (tx) => {
       const existing = await tx.get(`SELECT * FROM studies WHERE id = ?`, [id]);
       if (!existing) { const e = new Error('الفحص غير موجود.'); e.status = 404; throw e; }
+      const denied = checkStudyTransition(existing, req.user, 'reschedule', 'rescheduled');
+      if (denied) throw denied;
       if (existing.status === 'cancelled') throw financeError(400, 'لا يمكن تأجيل فحص ملغى.');
       const old_values = { status: existing.status, scheduled_date: existing.scheduled_date };
 
       await tx.run(`UPDATE studies SET status = 'rescheduled', scheduled_date = ? WHERE id = ?`, [scheduled_date, id]);
+      if (existing.status !== 'rescheduled') await logStudyTransition(tx, existing, req.user, 'rescheduled', 'reschedule');
       await db.createAuditLog({
         study_id: id, action_type: 'reschedule', old_values: JSON.stringify(old_values),
         new_values: JSON.stringify({ status: 'rescheduled', scheduled_date }),
@@ -3247,6 +3364,7 @@ app.post('/api/studies/:id/reschedule', requireAuth, requireManagerPin, async (r
     broadcastEvent('study:updated', { study_id: enriched.id, status: enriched.status, accession_number: enriched.accession_number, full_name: enriched.full_name, modality: enriched.modality, study_name: enriched.study_name });
     res.json({ message: 'تم تأجيل الفحص بنجاح.', study: enriched });
   } catch (err) {
+    await logRejectedTransition(req.user, err);
     console.error('POST /api/studies/:id/reschedule error:', err);
     financeFail(res, err, 'تعذر تأجيل الفحص.');
   }
@@ -3351,22 +3469,28 @@ app.post('/api/admin/approvals/:id/approve', requireRoles('admin'), async (req, 
           reason: request.reason, changed_by: request.requested_by, approved_by: reviewer.id
         }, tx);
       } else if (request.request_type === 'cancel') {
+        const denied = checkStudyTransition(study, reviewer, 'cancel', 'cancelled');
+        if (denied) throw denied;
         if (study.status === 'cancelled' || !Number.isFinite(payload.refund_amount) || payload.refund_amount < 0 || payload.refund_amount > study.paid_amount) throw financeError(400, 'الفحص ملغى أو مبلغ الاسترداد غير صالح.');
         const old_values = { status: study.status, refund_amount: study.refund_amount };
         await tx.run(
           `UPDATE studies SET status = 'cancelled', cancel_reason = ?, cancelled_at = CURRENT_TIMESTAMP, refund_amount = ? WHERE id = ?`,
           [request.reason, payload.refund_amount || 0, request.study_id]
         );
+        if (study.status !== 'cancelled') await logStudyTransition(tx, study, reviewer, 'cancelled', 'cancel');
         await db.createAuditLog({
           study_id: request.study_id, action_type: 'cancel', old_values: JSON.stringify(old_values),
           new_values: JSON.stringify({ status: 'cancelled', cancel_reason: request.reason, refund_amount: payload.refund_amount || 0 }),
           reason: request.reason, changed_by: request.requested_by, approved_by: reviewer.id
         }, tx);
       } else if (request.request_type === 'reschedule') {
+        const denied = checkStudyTransition(study, reviewer, 'reschedule', 'rescheduled');
+        if (denied) throw denied;
         if (study.status === 'cancelled' || !isValidDateString(payload.scheduled_date)) throw financeError(400, 'لا يمكن تأجيل فحص ملغى أو تحديد تاريخ غير صالح.');
         const old_values = { status: study.status, scheduled_date: study.scheduled_date };
         await tx.run(`UPDATE studies SET status = 'rescheduled', scheduled_date = ? WHERE id = ?`,
           [payload.scheduled_date, request.study_id]);
+        if (study.status !== 'rescheduled') await logStudyTransition(tx, study, reviewer, 'rescheduled', 'reschedule');
         await db.createAuditLog({
           study_id: request.study_id, action_type: 'reschedule', old_values: JSON.stringify(old_values),
           new_values: JSON.stringify({ status: 'rescheduled', scheduled_date: payload.scheduled_date }),
@@ -3387,6 +3511,7 @@ app.post('/api/admin/approvals/:id/approve', requireRoles('admin'), async (req, 
     broadcastEvent('approval:resolved', { approval_id: id, study_id: request.study_id, status: 'approved' });
     res.json({ message: 'تمت الموافقة وتنفيذ الطلب بنجاح.', study: enriched });
   } catch (err) {
+    await logRejectedTransition(req.user, err);
     console.error('POST /api/admin/approvals/:id/approve error:', err);
     financeFail(res, err, 'تعذر تنفيذ طلب الموافقة.');
   }
