@@ -574,6 +574,15 @@
             <label for="rc_refund_amount" class="block text-xs font-semibold text-slate-700 mb-1">مبلغ الاسترداد (ج.م)</label>
             <input type="number" id="rc_refund_amount" min="0" step="0.01" value="0" class="atelier-input font-mono tabular-nums">
           </div>
+          <div>
+            <label for="rc_refund_method" class="block text-xs font-semibold text-slate-700 mb-1">وسيلة الاسترداد الفعلية</label>
+            <select id="rc_refund_method" class="atelier-input bg-[#f8fafc]">
+              <option value="Cash">نقدي (Cash)</option>
+              <option value="InstaPay">إنستاباي (InstaPay)</option>
+              <option value="Vodafone Cash">فودافون كاش (Vodafone Cash)</option>
+              <option value="Insurance">تأمين طبي (Insurance)</option>
+            </select>
+          </div>
           <p class="text-[11px] text-red-600 -mt-1">سيتم سحب الفحص من قائمة الأشعة وحسابات الإيرادات وإدراجه كملغى.</p>
         </div>
 
@@ -1399,6 +1408,7 @@
         rcPaymentMethod: document.getElementById('rc_payment_method'),
         rcScheduledDate: document.getElementById('rc_scheduled_date'),
         rcRefundAmount: document.getElementById('rc_refund_amount'),
+        rcRefundMethod: document.getElementById('rc_refund_method'),
         rcReason: document.getElementById('rc_reason'),
         rcManagerPin: document.getElementById('rc_manager_pin'),
         rcManagerPinRow: document.getElementById('rcManagerPinRow'),
@@ -2316,6 +2326,7 @@
         els.rcManagerPin.value = '';
         els.rcScheduledDate.value = '';
         els.rcRefundAmount.value = '0';
+        els.rcRefundMethod.value = study.payment_method || 'Cash';
         els.requestChangeSubtitle.textContent = `${study.full_name} · ${study.accession_number} · ${study.study_name}`;
         if (study.patient_id || study.full_name !== undefined) {
           els.rcFullName.value = study.full_name || '';
@@ -2397,7 +2408,7 @@
             } else if (type === 'cancel') {
               await RIS.apiFetch(`/api/studies/${id}/cancel`, {
                 method: 'POST',
-                body: { manager_pin: pin, reason, refund_amount: Number(els.rcRefundAmount.value) || 0 }
+                body: { manager_pin: pin, reason, refund_amount: Number(els.rcRefundAmount.value) || 0, refund_payment_method: els.rcRefundMethod.value }
               });
             } else if (type === 'reschedule') {
               await RIS.apiFetch(`/api/studies/${id}/reschedule`, {
@@ -2422,6 +2433,7 @@
               body.payment_method = els.rcPaymentMethod.value;
             } else if (type === 'cancel') {
               body.refund_amount = Number(els.rcRefundAmount.value) || 0;
+              body.refund_payment_method = els.rcRefundMethod.value;
             } else if (type === 'reschedule') {
               body.scheduled_date = els.rcScheduledDate.value;
             }

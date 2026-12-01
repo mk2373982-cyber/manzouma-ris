@@ -648,12 +648,36 @@ async function migrateFinance() {
       shift_id INTEGER REFERENCES finance_shifts(id) ON DELETE RESTRICT,
       amount REAL NOT NULL CHECK(amount != 0),
       payment_method TEXT NOT NULL CHECK(payment_method IN ('Cash','InstaPay','Vodafone Cash','Insurance')),
-      kind TEXT NOT NULL DEFAULT 'collection' CHECK(kind IN ('collection','correction','legacy')),
+      kind TEXT NOT NULL DEFAULT 'collection' CHECK(kind IN ('collection','correction','legacy','refund','legacy_refund')),
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     )`);
+    // SQLite cannot alter a CHECK constraint. Rebuild the old ledger in the
+    // same transaction, preserving IDs and immutable historical movements.
+    const paymentSchema = await tx.get("SELECT sql FROM sqlite_master WHERE type='table' AND name='study_payments'");
+    if (!paymentSchema.sql.includes("'legacy_refund'")) {
+      await tx.run(`CREATE TABLE study_payments_refund_migration (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        study_id INTEGER NOT NULL REFERENCES studies(id) ON DELETE RESTRICT,
+        collected_by INTEGER REFERENCES users(id) ON DELETE RESTRICT,
+        shift_id INTEGER REFERENCES finance_shifts(id) ON DELETE RESTRICT,
+        amount REAL NOT NULL CHECK(amount != 0),
+        payment_method TEXT NOT NULL CHECK(payment_method IN ('Cash','InstaPay','Vodafone Cash','Insurance')),
+        kind TEXT NOT NULL DEFAULT 'collection' CHECK(kind IN ('collection','correction','legacy','refund','legacy_refund')),
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )`);
+      await tx.run(`INSERT INTO study_payments_refund_migration
+        (id,study_id,collected_by,shift_id,amount,payment_method,kind,created_at)
+        SELECT id,study_id,collected_by,shift_id,amount,payment_method,kind,created_at FROM study_payments`);
+      // These study triggers reference the old table and are recreated below.
+      await tx.run('DROP TRIGGER IF EXISTS finance_payment_insert');
+      await tx.run('DROP TRIGGER IF EXISTS finance_payment_update');
+      await tx.run('DROP TABLE study_payments');
+      await tx.run('ALTER TABLE study_payments_refund_migration RENAME TO study_payments');
+    }
     await tx.run(`CREATE INDEX IF NOT EXISTS idx_payments_shift ON study_payments(shift_id)`);
     await tx.run(`CREATE INDEX IF NOT EXISTS idx_payments_created ON study_payments(created_at)`);
     await tx.run(`CREATE INDEX IF NOT EXISTS idx_payments_study ON study_payments(study_id)`);
+    await tx.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_one_cancellation_refund ON study_payments(study_id) WHERE kind IN ('refund','legacy_refund')`);
     await tx.run(`CREATE TABLE IF NOT EXISTS doctor_payouts (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       doctor_id INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
@@ -684,6 +708,16 @@ async function migrateFinance() {
       await tx.run(`INSERT INTO study_payments(study_id,amount,payment_method,kind,created_at)
         SELECT id, ROUND(paid_amount,2), payment_method, 'legacy', created_at FROM studies WHERE ROUND(paid_amount,2) != 0`);
       await tx.run("INSERT INTO finance_migrations(name) VALUES ('payment-ledger-v1')");
+    }
+    // Older versions stored cancellation refunds only on the study. Preserve
+    // them as explicitly unattributed legacy movements, never in a past shift.
+    const refundsMigrated = await tx.get("SELECT name FROM finance_migrations WHERE name = 'refund-ledger-v1'");
+    if (!refundsMigrated) {
+      await tx.run(`INSERT INTO study_payments(study_id,amount,payment_method,kind,created_at)
+        SELECT id, -ROUND(refund_amount,2), payment_method, 'legacy_refund',
+               COALESCE(cancelled_at,created_at,CURRENT_TIMESTAMP)
+        FROM studies WHERE status='cancelled' AND ROUND(refund_amount,2) > 0`);
+      await tx.run("INSERT INTO finance_migrations(name) VALUES ('refund-ledger-v1')");
     }
     // Triggers make the study balance and its delta ledger a single atomic SQLite
     // statement, including calls through existing registration/update endpoints.
@@ -723,8 +757,12 @@ async function migrateFinance() {
       WHEN OLD.closed_at IS NOT NULL BEGIN SELECT RAISE(ABORT,'finance_closed_shift'); END`);
     await tx.run(`CREATE TRIGGER IF NOT EXISTS finance_shift_no_delete BEFORE DELETE ON finance_shifts
       BEGIN SELECT RAISE(ABORT,'finance_immutable_record'); END`);
+    await tx.run(`CREATE TRIGGER IF NOT EXISTS finance_refund_sign BEFORE INSERT ON study_payments
+      WHEN NEW.kind IN ('refund','legacy_refund') AND NEW.amount >= 0
+      BEGIN SELECT RAISE(ABORT,'finance_invalid_refund'); END`);
+    await tx.run('DROP TRIGGER IF EXISTS finance_payments_open_shift');
     await tx.run(`CREATE TRIGGER IF NOT EXISTS finance_payments_open_shift BEFORE INSERT ON study_payments
-      WHEN NEW.kind != 'legacy' AND NOT EXISTS(SELECT 1 FROM finance_shifts WHERE id=NEW.shift_id AND employee_id=NEW.collected_by AND closed_at IS NULL)
+      WHEN NEW.kind NOT IN ('legacy','legacy_refund') AND NOT EXISTS(SELECT 1 FROM finance_shifts WHERE id=NEW.shift_id AND employee_id=NEW.collected_by AND closed_at IS NULL)
       BEGIN SELECT RAISE(ABORT,'finance_closed_shift'); END`);
   });
 }

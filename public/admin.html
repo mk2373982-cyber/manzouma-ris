@@ -2970,7 +2970,7 @@
                 }
                 detail = changes.join(' · ') || 'تعديل البيانات';
               } else if (r.request_type === 'cancel') {
-                detail = `استرداد: ${p.refund_amount || 0} ج.م`;
+                detail = `استرداد: ${p.refund_amount || 0} ج.م · ${p.refund_payment_method ? RIS.paymentMethodLabel(p.refund_payment_method) : 'وسيلة الفحص'}`;
               } else if (r.request_type === 'reschedule') {
                 detail = `التاريخ الجديد: ${p.scheduled_date || '—'}`;
               }

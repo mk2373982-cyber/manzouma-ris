@@ -741,3 +741,246 @@ test('sensitive study edits require authorization and preserve finance and audit
     fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5 });
   }
 });
+
+test('refunds reconcile with the executing shift and transaction-date dashboard', { timeout: 60000 }, async () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-refunds-'));
+  const port = 32000 + Math.floor(Math.random() * 20000);
+  const env = { ...process.env, PORT: String(port), RIS_DB_PATH: path.join(temp, 'db.sqlite'),
+    RIS_UPLOADS_DIR: path.join(temp, 'uploads'), DEFAULT_ADMIN_PASSWORD: 'testadmin' };
+  const child = spawn(process.execPath, ['server.js'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const closed = new Promise(resolve => child.once('close', resolve));
+  let output = ''; child.stdout.on('data', b => output += b); child.stderr.on('data', b => output += b);
+  const base = `http://127.0.0.1:${port}`;
+  const sqlite3 = require('sqlite3');
+  let raw;
+  try {
+    let ready = false;
+    for (let i = 0; i < 100 && !ready; i++) {
+      if (child.exitCode !== null) throw new Error(output);
+      try { ready = (await fetch(base + '/api/settings')).ok; } catch {}
+      if (!ready) await new Promise(r => setTimeout(r, 100));
+    }
+    assert.ok(ready, output);
+    async function call(url, { cookie, method = 'GET', body, expected = 200 } = {}) {
+      const response = await fetch(base + url, { method,
+        headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}) },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+      const data = await response.json();
+      assert.equal(response.status, expected, `${method} ${url}: ${JSON.stringify(data)}\n${output}`);
+      return { data, cookie: response.headers.get('set-cookie')?.split(';')[0] };
+    }
+    const admin = (await call('/api/login', { method: 'POST', body: { username: 'admin', password: 'testadmin' } })).cookie;
+    await call('/api/users', { cookie: admin, method: 'POST', expected: 201,
+      body: { username: 'reception', full_name: 'Reception', role: 'reception', password: 'testpass' } });
+    const rec = (await call('/api/login', { method: 'POST', body: { username: 'reception', password: 'testpass' } })).cookie;
+    await call('/api/admin/manager-pin', { cookie: admin, method: 'PUT', body: { manager_pin: '8391' } });
+    const users = (await call('/api/users', { cookie: admin })).data;
+    const recId = users.find(user => user.role === 'reception').id;
+    const adminId = users.find(user => user.role === 'admin').id;
+    raw = new sqlite3.Database(env.RIS_DB_PATH);
+    const all = (sql, params = []) => new Promise((resolve, reject) => raw.all(sql, params, (err, rows) => err ? reject(err) : resolve(rows)));
+    const run = (sql, params = []) => new Promise((resolve, reject) => raw.run(sql, params, err => err ? reject(err) : resolve()));
+    async function create(name, price, method = 'Cash') {
+      return (await call('/api/studies', { cookie: rec, method: 'POST', expected: 201,
+        body: { full_name: name, modality: 'CT', study_name: 'CT', price, paid_amount: price, payment_method: method } })).data;
+    }
+    async function shifts() { return (await call('/api/finance/shifts', { cookie: admin })).data.shifts; }
+    const study = await create('Cash refund', 100);
+    let shift = (await shifts()).find(row => row.employee_id === recId && !row.closed_at);
+    assert.equal(shift.cash_total, 100);
+    const cancelUrl = `/api/studies/${study.id}/cancel`;
+    await call(cancelUrl, { cookie: rec, method: 'POST', expected: 400,
+      body: { manager_pin: '8391', reason: 'too much', refund_amount: 100.01 } });
+    await call(cancelUrl, { cookie: rec, method: 'POST', expected: 400,
+      body: { manager_pin: '8391', reason: 'bad precision', refund_amount: 1.001 } });
+    assert.equal((await call(`/api/studies/${study.id}`, { cookie: rec })).data.status, 'waiting');
+    await call(cancelUrl, { cookie: rec, method: 'POST',
+      body: { manager_pin: '8391', reason: 'partial refund', refund_amount: 25.25 } });
+    let ledger = await all('SELECT * FROM study_payments WHERE study_id=? ORDER BY id', [study.id]);
+    assert.equal(ledger.length, 2);
+    assert.equal(ledger[1].kind, 'refund'); assert.equal(ledger[1].amount, -25.25);
+    assert.equal(ledger[1].payment_method, 'Cash'); assert.equal(ledger[1].collected_by, recId);
+    assert.equal(ledger[1].shift_id, shift.id); assert.ok(ledger[1].created_at);
+    shift = (await shifts()).find(row => row.id === shift.id);
+    assert.equal(shift.cash_total, 74.75); assert.equal(shift.collected_total, 74.75);
+    assert.equal(shift.payments_count, 2);
+    let stats = (await call('/api/stats', { cookie: admin })).data;
+    assert.equal(stats.refunds, 25.25); assert.equal(stats.cash_collection, shift.cash_total);
+    assert.equal(stats.total_collection, 74.75); assert.equal(stats.net_cash, 74.75);
+    assert.equal(stats.net_profit, 74.75); assert.equal(stats.by_payment_method.Cash.collected, 74.75);
+    await call(cancelUrl, { cookie: rec, method: 'POST', expected: 409,
+      body: { manager_pin: '8391', reason: 'repeat', refund_amount: 1 } });
+    await call(`/api/studies/${study.id}/edit-details`, { cookie: admin, method: 'PUT', expected: 409, body: { paid_amount: 1 } });
+    assert.equal((await all('SELECT * FROM study_payments WHERE study_id=?', [study.id])).length, 2);
+
+    // The old shift remains immutable; a refund after close opens a new shift.
+    const later = await create('Refund after close', 30);
+    const oldShift = (await shifts()).find(row => row.id === shift.id);
+    await call(`/api/finance/shifts/${shift.id}/close`, { cookie: admin, method: 'POST',
+      body: { handed_amount: oldShift.cash_total, expected_cash: oldShift.cash_total, payments_count: oldShift.payments_count } });
+    await call(`/api/studies/${later.id}/cancel`, { cookie: rec, method: 'POST',
+      body: { manager_pin: '8391', reason: 'after close', refund_amount: 30 } });
+    const allShifts = await shifts();
+    const historical = allShifts.find(row => row.id === shift.id);
+    const current = allShifts.find(row => row.employee_id === recId && !row.closed_at);
+    assert.equal(historical.cash_total, oldShift.cash_total); assert.equal(historical.payments_count, oldShift.payments_count);
+    assert.notEqual(current.id, historical.id); assert.equal(current.cash_total, -30);
+    ledger = await all('SELECT * FROM study_payments WHERE study_id=? ORDER BY id', [later.id]);
+    assert.equal(ledger[1].shift_id, current.id); assert.equal(ledger[1].collected_by, recId);
+    await call(`/api/finance/shifts/${current.id}/close`, { cookie: admin, method: 'POST',
+      body: { handed_amount: 0, expected_cash: -30, payments_count: 1 } });
+
+    // Approval is executed by the reviewing admin, not the requesting employee.
+    const transfer = await create('Transfer refund', 80, 'InstaPay');
+    const request = (await call(`/api/studies/${transfer.id}/request-change`, { cookie: rec, method: 'POST', expected: 201,
+      body: { request_type: 'cancel', reason: 'transfer refund', refund_amount: 40 } })).data.request;
+    await call(`/api/admin/approvals/${request.id}/approve`, { cookie: admin, method: 'POST', body: {} });
+    ledger = await all('SELECT * FROM study_payments WHERE study_id=? ORDER BY id', [transfer.id]);
+    assert.equal(ledger.length, 2); assert.equal(ledger[1].amount, -40); assert.equal(ledger[1].payment_method, 'InstaPay');
+    assert.equal(ledger[1].collected_by, adminId);
+    const adminShift = (await shifts()).find(row => row.id === ledger[1].shift_id);
+    assert.equal(adminShift.employee_id, adminId); assert.equal(adminShift.cash_total, 0); assert.equal(adminShift.electronic_total, -40);
+    stats = (await call('/api/stats', { cookie: admin })).data;
+    assert.equal(stats.total_collection, 114.75); assert.equal(stats.cash_collection, 74.75);
+    assert.equal(stats.refunds, 95.25); assert.equal(stats.by_payment_method.InstaPay.collected, 40);
+    assert.equal(stats.cash_collection, (await shifts()).reduce((sum, row) => sum + row.cash_total, 0));
+
+    // The ledger insertion and study cancellation must roll back together on failure.
+    const failed = await create('Rollback', 10);
+    await run("CREATE TRIGGER reject_refund_test BEFORE INSERT ON study_payments WHEN NEW.kind='refund' BEGIN SELECT RAISE(ABORT,'test_refund_failure'); END");
+    await call(`/api/studies/${failed.id}/cancel`, { cookie: rec, method: 'POST', expected: 500,
+      body: { manager_pin: '8391', reason: 'fail ledger', refund_amount: 5 } });
+    assert.equal((await call(`/api/studies/${failed.id}`, { cookie: rec })).data.status, 'waiting');
+    assert.equal((await all('SELECT * FROM study_payments WHERE study_id=?', [failed.id])).length, 1);
+    await run('DROP TRIGGER reject_refund_test');
+
+    // Parallel cancellation attempts must never create two refund movements.
+    const concurrent = await create('Concurrent refund', 10);
+    const responses = await Promise.all([1, 2].map(() => fetch(base + `/api/studies/${concurrent.id}/cancel`, {
+      method: 'POST', headers: { cookie: rec, 'content-type': 'application/json' },
+      body: JSON.stringify({ manager_pin: '8391', reason: 'race', refund_amount: 5 })
+    })));
+    assert.deepEqual(responses.map(response => response.status).sort(), [200, 409]);
+    assert.equal((await all("SELECT * FROM study_payments WHERE study_id=? AND kind='refund'", [concurrent.id])).length, 1);
+
+    // A prior partial payment correction reduces the refundable balance. A
+    // stale approved request cannot refund more than remains actually paid.
+    const corrected = await create('Correction and stale request', 100);
+    const staleRequest = (await call(`/api/studies/${corrected.id}/request-change`, { cookie: rec, method: 'POST', expected: 201,
+      body: { request_type: 'cancel', reason: 'stale', refund_amount: 80 } })).data.request;
+    await call(`/api/studies/${corrected.id}/edit-details`, { cookie: admin, method: 'PUT',
+      body: { reason: 'partial refund correction', paid_amount: 60 } });
+    await call(`/api/admin/approvals/${staleRequest.id}/approve`, { cookie: admin, method: 'POST', expected: 400, body: {} });
+    assert.equal((await call(`/api/studies/${corrected.id}`, { cookie: rec })).data.status, 'waiting');
+    await call(`/api/studies/${corrected.id}/cancel`, { cookie: admin, method: 'POST',
+      body: { reason: 'refund remaining paid amount', refund_amount: 60 } });
+    ledger = await all('SELECT * FROM study_payments WHERE study_id=? ORDER BY id', [corrected.id]);
+    assert.deepEqual(ledger.map(row => [row.kind, row.amount]), [['collection', 100], ['correction', -40], ['refund', -60]]);
+    assert.equal(ledger.reduce((sum, row) => sum + row.amount, 0), 0);
+
+    // A refund today for yesterday's collection is counted today, not on the
+    // study's creation date. Period totals and whole-shift totals are distinct.
+    const priorStats = (await call('/api/stats', { cookie: admin })).data;
+    const prior = await create('Previous day collection', 90);
+    const immutableSql = (await all("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='finance_immutable_study_payments_update'"))[0].sql;
+    await run('DROP TRIGGER finance_immutable_study_payments_update');
+    try {
+      await run("UPDATE study_payments SET created_at=datetime('now','-1 day') WHERE study_id=?", [prior.id]);
+    } finally { await run(immutableSql); }
+    await run("UPDATE studies SET created_at=datetime('now','-1 day') WHERE id=?", [prior.id]);
+    assert.equal((await call('/api/stats', { cookie: admin })).data.cash_collection, priorStats.cash_collection);
+    await call(`/api/studies/${prior.id}/cancel`, { cookie: rec, method: 'POST',
+      body: { manager_pin: '8391', reason: 'new day refund', refund_amount: 25 } });
+    const todayStats = (await call('/api/stats', { cookie: admin })).data;
+    const allStats = (await call('/api/stats?period=all', { cookie: admin })).data;
+    assert.equal(todayStats.cash_collection, priorStats.cash_collection - 25);
+    assert.equal(todayStats.refunds, priorStats.refunds + 25);
+    assert.equal(allStats.cash_collection, todayStats.cash_collection + 90);
+
+    // A transfer payment may be refunded in cash; record the actual method,
+    // including in pending approvals, rather than assuming the original method.
+    const alternate = await create('Cash refund of transfer', 50, 'InstaPay');
+    const alternateUrl = `/api/studies/${alternate.id}/cancel`;
+    await call(alternateUrl, { cookie: rec, method: 'POST', expected: 400,
+      body: { manager_pin: '8391', reason: 'invalid method', refund_amount: 20, refund_payment_method: 'unknown' } });
+    assert.equal((await call(`/api/studies/${alternate.id}`, { cookie: rec })).data.status, 'waiting');
+    const beforeCashRefund = (await call('/api/stats', { cookie: admin })).data;
+    await call(alternateUrl, { cookie: rec, method: 'POST',
+      body: { manager_pin: '8391', reason: 'cash issued', refund_amount: 20, refund_payment_method: 'Cash' } });
+    ledger = await all('SELECT * FROM study_payments WHERE study_id=? ORDER BY id', [alternate.id]);
+    assert.equal(ledger[1].payment_method, 'Cash');
+    assert.equal((await call('/api/stats', { cookie: admin })).data.cash_collection, beforeCashRefund.cash_collection - 20);
+    const cashLog = (await call(`/api/admin/audit-logs?study_id=${alternate.id}`, { cookie: admin })).data.logs.find(row => row.action_type === 'cancel');
+    assert.equal(JSON.parse(cashLog.new_values).refund_payment_method, 'Cash');
+    const alternateApproval = await create('Approved cash refund of transfer', 20, 'InstaPay');
+    const pending = (await call(`/api/studies/${alternateApproval.id}/request-change`, { cookie: rec, method: 'POST', expected: 201,
+      body: { request_type: 'cancel', reason: 'cash approval', refund_amount: 10, refund_payment_method: 'Cash' } })).data.request;
+    await call(`/api/admin/approvals/${pending.id}/approve`, { cookie: admin, method: 'POST', body: {} });
+    ledger = await all('SELECT * FROM study_payments WHERE study_id=? ORDER BY id', [alternateApproval.id]);
+    assert.equal(ledger[1].payment_method, 'Cash'); assert.equal(ledger[1].collected_by, adminId);
+  } finally {
+    if (raw) await new Promise(resolve => raw.close(resolve));
+    child.kill('SIGTERM'); await closed;
+    fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test('existing payment ledgers migrate once and backfill historical refunds without inventing shifts', { timeout: 30000 }, () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-refund-migration-'));
+  const env = { ...process.env, RIS_DB_PATH: path.join(temp, 'old.sqlite'), DEFAULT_ADMIN_PASSWORD: 'testadmin' };
+  const script = `
+    const db = require('./database');
+    (async () => {
+      await db.initDatabase();
+      if (process.argv[1] === 'prepare') {
+        await db.run("INSERT INTO patients (patient_code,full_name) VALUES ('1001','Legacy patient')");
+        await db.run("INSERT INTO studies (accession_number,patient_id,modality,study_name,price,paid_amount,remaining_amount,payment_method,collected_by) VALUES ('legacy-refund-study',1,'CT','CT',100,100,0,'Cash',1)");
+        await db.run("UPDATE studies SET status='cancelled',refund_amount=25,cancelled_at='2025-02-03 10:11:12' WHERE id=1");
+        await db.run("UPDATE finance_shifts SET closed_at=CURRENT_TIMESTAMP,closed_by=1,expected_cash=100,handed_amount=100,difference=0 WHERE id=1");
+        const triggerNames = ['finance_payment_insert','finance_payment_update','finance_immutable_study_payments_update','finance_immutable_study_payments_delete','finance_payments_open_shift'];
+        const triggers = [];
+        for (const name of triggerNames) {
+          const trigger = await db.get("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?", [name]);
+          if (trigger) triggers.push(trigger.sql);
+        }
+        await db.run('DROP TRIGGER finance_payment_insert');
+        await db.run('DROP TRIGGER finance_payment_update');
+        await db.run(\`CREATE TABLE old_payment_ledger (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          study_id INTEGER NOT NULL REFERENCES studies(id) ON DELETE RESTRICT,
+          collected_by INTEGER REFERENCES users(id) ON DELETE RESTRICT,
+          shift_id INTEGER REFERENCES finance_shifts(id) ON DELETE RESTRICT,
+          amount REAL NOT NULL CHECK(amount != 0),
+          payment_method TEXT NOT NULL CHECK(payment_method IN ('Cash','InstaPay','Vodafone Cash','Insurance')),
+          kind TEXT NOT NULL DEFAULT 'collection' CHECK(kind IN ('collection','correction','legacy')),
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)\`);
+        await db.run('INSERT INTO old_payment_ledger SELECT * FROM study_payments');
+        await db.run('DROP TABLE study_payments');
+        await db.run('ALTER TABLE old_payment_ledger RENAME TO study_payments');
+        // Restore the old triggers, including references from the studies table.
+        for (const sql of triggers) await db.run(sql);
+        await db.run("DELETE FROM finance_migrations WHERE name='refund-ledger-v1'");
+      } else {
+        const rows = await db.all('SELECT * FROM study_payments ORDER BY id');
+        if (rows.length !== 2) throw Error('refund duplicated or missing: '+JSON.stringify(rows));
+        if (rows[0].id !== 1 || rows[0].amount !== 100 || rows[0].shift_id !== 1 || rows[0].collected_by !== 1) throw Error('original payment damaged');
+        if (rows[1].kind !== 'legacy_refund' || rows[1].amount !== -25 || rows[1].shift_id !== null || rows[1].collected_by !== null || rows[1].created_at !== '2025-02-03 10:11:12') throw Error('incorrect legacy refund: '+JSON.stringify(rows[1]));
+        const shift = await db.get('SELECT closed_at, expected_cash, handed_amount FROM finance_shifts WHERE id=1');
+        if (!shift.closed_at || shift.expected_cash !== 100 || shift.handed_amount !== 100) throw Error('closed shift changed');
+        if ((await db.all('PRAGMA foreign_key_check')).length) throw Error('broken foreign keys');
+        if (!(await db.get("SELECT name FROM finance_migrations WHERE name='refund-ledger-v1'"))) throw Error('missing migration marker');
+        try { await db.run('UPDATE study_payments SET amount=9 WHERE id=1'); throw Error('ledger is mutable'); }
+        catch (e) { if (!String(e.message).includes('finance_immutable_record')) throw e; }
+        const triggers = await db.all("SELECT name FROM sqlite_master WHERE type='trigger' AND name IN ('finance_payment_insert','finance_payment_update','finance_payments_open_shift','finance_refund_sign')");
+        if (triggers.length !== 4) throw Error('missing triggers: '+JSON.stringify(triggers));
+      }
+      await db.closeConnection();
+    })().catch(e => { console.error(e); process.exitCode = 1 });
+  `;
+  try {
+    for (const step of ['prepare', 'verify', 'verify']) {
+      const result = spawnSync(process.execPath, ['-e', script, step], { cwd: root, env, encoding: 'utf8' });
+      assert.equal(result.status, 0, `${step}: ${result.stdout}\n${result.stderr}`);
+    }
+  } finally { fs.rmSync(temp, { recursive: true, force: true }); }
+});

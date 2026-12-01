@@ -3146,6 +3146,9 @@ function computeStudyFields(existing, body, isAdmin = false) {
     const err = new Error('المدفوع لا يمكن أن يزيد عن التكلفة.'); err.status = 400; throw err;
   }
   const paymentChanged = Math.round(paid_amount * 100) !== Math.round(existing.paid_amount * 100);
+  if (paymentChanged && existing.status === 'cancelled') {
+    throw financeError(409, 'لا يمكن تغيير المدفوع لفحص ملغى أو استرداده مرة أخرى.');
+  }
   if (paymentChanged && paid_amount < existing.paid_amount && !isAdmin) {
     const err = new Error('تصحيح أو استرداد المدفوع متاح للإدارة فقط.'); err.status = 403; throw err;
   }
@@ -3170,7 +3173,7 @@ app.post('/api/studies/:id/request-change', requireRoles('reception', 'admin'), 
     const id = parsePositiveId(req.params.id);
     if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
 
-    const existing = await db.get(`SELECT id, paid_amount FROM studies WHERE id = ?`, [id]);
+    const existing = await db.get(`SELECT id, paid_amount, payment_method FROM studies WHERE id = ?`, [id]);
     if (!existing) return res.status(404).json({ error: 'الفحص غير موجود.' });
 
     const request_type = cleanText(req.body.request_type, 30).toLowerCase();
@@ -3208,9 +3211,11 @@ app.post('/api/studies/:id/request-change', requireRoles('reception', 'admin'), 
         };
       }
     } else if (request_type === 'cancel') {
-      const refund = parseNonNegativeNumber(req.body.refund_amount, null);
-      if (refund === null || refund > existing.paid_amount) throw financeError(400, 'مبلغ الاسترداد غير صالح أو يتجاوز المدفوع.');
-      payload = { refund_amount: refund };
+      const refund = financeMoney(req.body.refund_amount, 'مبلغ الاسترداد');
+      if (refund > existing.paid_amount) throw financeError(400, 'مبلغ الاسترداد غير صالح أو يتجاوز المدفوع.');
+      const refundMethod = req.body.refund_payment_method === undefined ? existing.payment_method : req.body.refund_payment_method;
+      if (!ALLOWED_PAYMENT_METHODS.includes(refundMethod)) throw financeError(400, 'وسيلة الاسترداد غير صالحة.');
+      payload = { refund_amount: refund, refund_payment_method: refundMethod };
     } else if (request_type === 'reschedule') {
       const scheduled_date = cleanText(req.body.scheduled_date, 30);
       if (!isValidDateString(scheduled_date)) throw financeError(400, 'تاريخ التأجيل غير صالح.');
@@ -3328,6 +3333,28 @@ app.put('/api/studies/:id/edit-details', requireAuth, authorizeStudyEdit('protec
   }
 });
 
+// Cancellation refunds are separate negative movements: paid_amount remains
+// the pre-cancellation balance, so do not trigger a second correction entry.
+// Like collections, the actual actor's first movement opens their shift.
+async function recordCancellationRefund(tx, study, amount, actorId, paymentMethod) {
+  const refund = financeMoney(amount, 'مبلغ الاسترداد');
+  if (!ALLOWED_PAYMENT_METHODS.includes(paymentMethod)) throw financeError(400, 'وسيلة الاسترداد غير صالحة.');
+  if (refund > financeMoney(study.paid_amount, 'المدفوع')) {
+    throw financeError(400, 'مبلغ الاسترداد يتجاوز المدفوع.');
+  }
+  if (!refund) return;
+  if (await tx.get("SELECT id FROM study_payments WHERE study_id = ? AND kind IN ('refund','legacy_refund')", [study.id])) {
+    throw financeError(409, 'تم تسجيل استرداد لهذا الفحص بالفعل.');
+  }
+  await tx.run(`INSERT INTO finance_shifts(employee_id)
+    SELECT ? WHERE NOT EXISTS (SELECT 1 FROM finance_shifts WHERE employee_id = ? AND closed_at IS NULL)`,
+    [actorId, actorId]);
+  const shift = await tx.get('SELECT id FROM finance_shifts WHERE employee_id = ? AND closed_at IS NULL', [actorId]);
+  if (!shift) throw financeError(409, 'لا توجد وردية مفتوحة لتسجيل الاسترداد.');
+  await tx.run(`INSERT INTO study_payments(study_id,collected_by,shift_id,amount,payment_method,kind)
+    VALUES (?,?,?,?,?,'refund')`, [study.id, actorId, shift.id, -refund, paymentMethod]);
+}
+
 // Cancel/withdraw a study immediately. Requires manager PIN or admin role.
 app.post('/api/studies/:id/cancel', requireAuth, requireStudyWorkflowRole('cancel', 'cancelled', 'reception', 'admin'), requireManagerPin, async (req, res) => {
   try {
@@ -3335,8 +3362,7 @@ app.post('/api/studies/:id/cancel', requireAuth, requireStudyWorkflowRole('cance
     if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
     const reason = cleanText(req.body.reason, 500);
     if (!reason.trim()) return res.status(400).json({ error: 'سبب الإلغاء مطلوب.' });
-    const refund_amount = parseNonNegativeNumber(req.body.refund_amount, null);
-    if (refund_amount === null) throw financeError(400, 'مبلغ الاسترداد غير صالح.');
+    const refund_amount = financeMoney(req.body.refund_amount, 'مبلغ الاسترداد');
     const is_admin = req.user && req.user.role === 'admin';
 
     const updated = await db.withTransaction(async (tx) => {
@@ -3351,10 +3377,12 @@ app.post('/api/studies/:id/cancel', requireAuth, requireStudyWorkflowRole('cance
         `UPDATE studies SET status = 'cancelled', cancel_reason = ?, cancelled_at = CURRENT_TIMESTAMP, refund_amount = ? WHERE id = ?`,
         [reason, refund_amount, id]
       );
+      const refundMethod = req.body.refund_payment_method === undefined ? existing.payment_method : req.body.refund_payment_method;
+      await recordCancellationRefund(tx, existing, refund_amount, req.user.id, refundMethod);
       if (existing.status !== 'cancelled') await logStudyTransition(tx, existing, req.user, 'cancelled', 'cancel');
       await db.createAuditLog({
         study_id: id, action_type: 'cancel', old_values: JSON.stringify(old_values),
-        new_values: JSON.stringify({ status: 'cancelled', cancel_reason: reason, cancelled_at: new Date().toISOString(), refund_amount }),
+        new_values: JSON.stringify({ status: 'cancelled', cancel_reason: reason, cancelled_at: new Date().toISOString(), refund_amount, refund_payment_method: refundMethod }),
         reason, changed_by: req.user.id, approved_by: is_admin ? null : req.user.id
       }, tx);
       return tx.get(`SELECT * FROM studies WHERE id = ?`, [id]);
@@ -3367,6 +3395,7 @@ app.post('/api/studies/:id/cancel', requireAuth, requireStudyWorkflowRole('cance
        LEFT JOIN users doc ON doc.id = s.assigned_doctor_id WHERE s.id = ?`, [id]);
     const enriched = attachStudyFolderMeta(full);
     broadcastEvent('study:updated', { study_id: enriched.id, status: enriched.status, accession_number: enriched.accession_number, full_name: enriched.full_name, modality: enriched.modality, study_name: enriched.study_name });
+    if (refund_amount > 0) broadcastEvent('finance:updated', { kind: 'refund', study_id: id });
     res.json({ message: 'تم إلغاء الفحص بنجاح.', study: enriched });
   } catch (err) {
     await logRejectedTransition(req.user, err);
@@ -3531,16 +3560,19 @@ app.post('/api/admin/approvals/:id/approve', requireRoles('admin'), async (req, 
       } else if (request.request_type === 'cancel') {
         const denied = checkStudyTransition(study, reviewer, 'cancel', 'cancelled');
         if (denied) throw denied;
-        if (study.status === 'cancelled' || !Number.isFinite(payload.refund_amount) || payload.refund_amount < 0 || payload.refund_amount > study.paid_amount) throw financeError(400, 'الفحص ملغى أو مبلغ الاسترداد غير صالح.');
+        const refundAmount = financeMoney(payload.refund_amount, 'مبلغ الاسترداد');
+        if (refundAmount > study.paid_amount) throw financeError(400, 'مبلغ الاسترداد يتجاوز المدفوع.');
         const old_values = { status: study.status, refund_amount: study.refund_amount };
         await tx.run(
           `UPDATE studies SET status = 'cancelled', cancel_reason = ?, cancelled_at = CURRENT_TIMESTAMP, refund_amount = ? WHERE id = ?`,
-          [request.reason, payload.refund_amount || 0, request.study_id]
+          [request.reason, refundAmount, request.study_id]
         );
+        const refundMethod = payload.refund_payment_method === undefined ? study.payment_method : payload.refund_payment_method;
+        await recordCancellationRefund(tx, study, refundAmount, reviewer.id, refundMethod);
         if (study.status !== 'cancelled') await logStudyTransition(tx, study, reviewer, 'cancelled', 'cancel');
         await db.createAuditLog({
           study_id: request.study_id, action_type: 'cancel', old_values: JSON.stringify(old_values),
-          new_values: JSON.stringify({ status: 'cancelled', cancel_reason: request.reason, refund_amount: payload.refund_amount || 0 }),
+          new_values: JSON.stringify({ status: 'cancelled', cancel_reason: request.reason, refund_amount: refundAmount, refund_payment_method: refundMethod }),
           reason: request.reason, changed_by: request.requested_by, approved_by: reviewer.id
         }, tx);
       } else if (request.request_type === 'reschedule') {
@@ -3568,6 +3600,9 @@ app.post('/api/admin/approvals/:id/approve', requireRoles('admin'), async (req, 
        LEFT JOIN users doc ON doc.id = s.assigned_doctor_id WHERE s.id = ?`, [request.study_id]);
     const enriched = attachStudyFolderMeta(updated);
     broadcastEvent('study:updated', { study_id: enriched.id, status: enriched.status, accession_number: enriched.accession_number, full_name: enriched.full_name, modality: enriched.modality, study_name: enriched.study_name });
+    if (request.request_type === 'cancel' && updated.refund_amount > 0) {
+      broadcastEvent('finance:updated', { kind: 'refund', study_id: request.study_id });
+    }
     broadcastEvent('approval:resolved', { approval_id: id, study_id: request.study_id, status: 'approved' });
     res.json({ message: 'تمت الموافقة وتنفيذ الطلب بنجاح.', study: enriched });
   } catch (err) {
@@ -4510,7 +4545,7 @@ app.get('/api/finance/shifts', requireRoles('admin'), async (req,res) => {
     const result=await db.withTransaction(async tx=>{
       const ids=await tx.all(`SELECT s.id FROM finance_shifts s ${where.length?'WHERE '+where.join(' AND '):''} ORDER BY s.id DESC`,params);
       const shifts=[];for(const row of ids) shifts.push(await shiftSummary(tx,row.id));
-      const legacy=await tx.get("SELECT COUNT(*) AS payments_count,COALESCE(ROUND(SUM(amount),2),0) AS amount FROM study_payments WHERE kind='legacy'");
+      const legacy=await tx.get("SELECT COUNT(*) AS payments_count,COALESCE(ROUND(SUM(amount),2),0) AS amount FROM study_payments WHERE kind IN ('legacy','legacy_refund')");
       return {shifts,legacy};
     });
     res.json({...result,...period,message:'الوردية تبدأ تلقائياً بأول حركة مالية وتستمر حتى التقفيل. الإجماليات كامل الوردية؛ التسليم نقدي فقط. الأرصدة السابقة للترحيل غير منسوبة لموظف.'});
@@ -4725,143 +4760,148 @@ app.get('/api/stats', requireRoles('reception', 'admin'), async (req, res) => {
     const requestedPeriod = ['today', 'month', 'all'].includes(req.query.period) ? req.query.period : 'today';
     const period = req.user.role === 'admin' ? requestedPeriod : 'today';
 
-    let studyWhere = "WHERE status NOT IN ('cancelled', 'rescheduled')";
-    let expenseWhere = '';
-    const studyExclude = `AND status NOT IN ('cancelled', 'rescheduled')`;
-    if (period === 'today') {
-      studyWhere = `WHERE date(created_at, 'localtime') = date('now', 'localtime') ${studyExclude}`;
-      expenseWhere = `WHERE date(created_at, 'localtime') = date('now', 'localtime')`;
-    } else if (period === 'month') {
-      studyWhere = `WHERE strftime('%Y-%m', created_at, 'localtime') = strftime('%Y-%m', 'now', 'localtime') ${studyExclude}`;
-      expenseWhere = `WHERE strftime('%Y-%m', created_at, 'localtime') = strftime('%Y-%m', 'now', 'localtime')`;
-    }
+    const stats = await db.withTransaction(async tx => {
+      let studyWhere = "WHERE status NOT IN ('cancelled', 'rescheduled')";
+      let expenseWhere = '';
+      const studyExclude = `AND status NOT IN ('cancelled', 'rescheduled')`;
+      if (period === 'today') {
+        studyWhere = `WHERE date(created_at, 'localtime') = date('now', 'localtime') ${studyExclude}`;
+        expenseWhere = `WHERE date(created_at, 'localtime') = date('now', 'localtime')`;
+      } else if (period === 'month') {
+        studyWhere = `WHERE strftime('%Y-%m', created_at, 'localtime') = strftime('%Y-%m', 'now', 'localtime') ${studyExclude}`;
+        expenseWhere = `WHERE strftime('%Y-%m', created_at, 'localtime') = strftime('%Y-%m', 'now', 'localtime')`;
+      }
 
-    const summary = await db.get(
-      `SELECT COUNT(*) AS studies_count,
-              COALESCE(SUM(price), 0) AS total_revenue,
-              COALESCE(SUM(paid_amount), 0) AS collected_amount,
-              COALESCE(SUM(remaining_amount), 0) AS remaining_amount,
-              SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END) AS waiting_count,
-              SUM(CASE WHEN status = 'in_progress' THEN 1 ELSE 0 END) AS in_progress_count,
-              SUM(CASE WHEN status = 'in_review' THEN 1 ELSE 0 END) AS in_review_count,
-              SUM(CASE WHEN status = 'ready_for_review' THEN 1 ELSE 0 END) AS ready_for_review_count,
-              SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_count
-       FROM studies ${studyWhere}`
-    );
+      const summary = await tx.get(
+        `SELECT COUNT(*) AS studies_count,
+                COALESCE(SUM(price), 0) AS total_revenue,
+                COALESCE(SUM(paid_amount), 0) AS collected_amount,
+                COALESCE(SUM(remaining_amount), 0) AS remaining_amount,
+                SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END) AS waiting_count,
+                SUM(CASE WHEN status = 'in_progress' THEN 1 ELSE 0 END) AS in_progress_count,
+                SUM(CASE WHEN status = 'in_review' THEN 1 ELSE 0 END) AS in_review_count,
+                SUM(CASE WHEN status = 'ready_for_review' THEN 1 ELSE 0 END) AS ready_for_review_count,
+                SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_count
+         FROM studies ${studyWhere}`
+      );
 
-    const todaySummary = await db.get(
-      `SELECT COUNT(*) AS today_studies_count,
-              COALESCE(SUM(price), 0) AS today_revenue,
-              COALESCE(SUM(paid_amount), 0) AS today_collected,
-              COALESCE(SUM(remaining_amount), 0) AS today_remaining
-       FROM studies
-       WHERE date(created_at, 'localtime') = date('now', 'localtime')
-         AND status NOT IN ('cancelled', 'rescheduled')`
-    );
+      const todaySummary = await tx.get(
+        `SELECT COUNT(*) AS today_studies_count,
+                COALESCE(SUM(price), 0) AS today_revenue,
+                COALESCE(SUM(paid_amount), 0) AS today_collected,
+                COALESCE(SUM(remaining_amount), 0) AS today_remaining
+         FROM studies
+         WHERE date(created_at, 'localtime') = date('now', 'localtime')
+           AND status NOT IN ('cancelled', 'rescheduled')`
+      );
 
-    const expRow = await db.get(
-      `SELECT COALESCE(SUM(amount), 0) AS total_expenses, COUNT(*) AS expenses_count FROM expenses ${expenseWhere}`
-    );
+      const expRow = await tx.get(
+        `SELECT COALESCE(SUM(amount), 0) AS total_expenses, COUNT(*) AS expenses_count FROM expenses ${expenseWhere}`
+      );
 
-    // Collections are associated with the study date; refunds with cancellation date.
-    const dateCondition = (column) => period === 'today'
-      ? ` AND date(${column}, 'localtime') = date('now', 'localtime')`
-      : period === 'month' ? ` AND strftime('%Y-%m', ${column}, 'localtime') = strftime('%Y-%m', 'now', 'localtime')` : '';
-    const refundRow = await db.get(
-      `SELECT COALESCE(SUM(refund_amount), 0) AS refunds, COALESCE(SUM(CASE WHEN payment_method = 'Cash' THEN refund_amount ELSE 0 END), 0) AS cash_refunds FROM studies WHERE status = 'cancelled' ${dateCondition('cancelled_at')}`
-    );
-    const collectionRow = await db.get(
-      `SELECT COALESCE(SUM(paid_amount), 0) AS collected, COALESCE(SUM(CASE WHEN payment_method = 'Cash' THEN paid_amount ELSE 0 END), 0) AS cash_collected FROM studies WHERE 1=1 ${dateCondition('created_at')}`
-    );
+      // Cash flow is derived from immutable movements on their actual transaction dates.
+      const dateCondition = (column) => period === 'today'
+        ? ` AND date(${column}, 'localtime') = date('now', 'localtime')`
+        : period === 'month' ? ` AND strftime('%Y-%m', ${column}, 'localtime') = strftime('%Y-%m', 'now', 'localtime')` : '';
+      const refundRow = await tx.get(
+        `SELECT COALESCE(SUM(-amount), 0) AS refunds FROM study_payments
+         WHERE kind IN ('refund', 'legacy_refund') ${dateCondition('created_at')}`
+      );
+      const collectionRow = await tx.get(
+        `SELECT COALESCE(SUM(amount), 0) AS collected,
+                COALESCE(SUM(CASE WHEN payment_method = 'Cash' THEN amount ELSE 0 END), 0) AS cash_collected
+         FROM study_payments WHERE 1=1 ${dateCondition('created_at')}`
+      );
 
-    // Daily expenses recorded by the secretary in daily_expenses for today.
-    const todayDate = getTodayDateString();
-    const dailyExpRow = await db.get(
-      `SELECT COALESCE(SUM(amount), 0) AS daily_expenses_total, COUNT(*) AS daily_expenses_count
-       FROM daily_expenses WHERE expense_date = ?`,
-      [todayDate]
-    );
+      // Daily expenses recorded by the secretary in daily_expenses for today.
+      const todayDate = getTodayDateString();
+      const dailyExpRow = await tx.get(
+        `SELECT COALESCE(SUM(amount), 0) AS daily_expenses_total, COUNT(*) AS daily_expenses_count
+         FROM daily_expenses WHERE expense_date = ?`,
+        [todayDate]
+      );
 
-    const modalityRows = await db.all(
-      `SELECT modality,
-              COUNT(*) AS count,
-              COALESCE(SUM(price), 0) AS revenue,
-              COALESCE(SUM(paid_amount), 0) AS collected
-       FROM studies ${studyWhere}
-       GROUP BY modality`
-    );
+      const modalityRows = await tx.all(
+        `SELECT modality,
+                COUNT(*) AS count,
+                COALESCE(SUM(price), 0) AS revenue,
+                COALESCE(SUM(paid_amount), 0) AS collected
+         FROM studies ${studyWhere}
+         GROUP BY modality`
+      );
 
-    const paymentRows = await db.all(
-      `SELECT payment_method,
-              COUNT(*) AS count,
-              COALESCE(SUM(paid_amount), 0) AS collected
-       FROM studies ${studyWhere}
-       GROUP BY payment_method`
-    );
+      const paymentRows = await tx.all(
+        `SELECT payment_method, COUNT(DISTINCT study_id) AS count,
+                COALESCE(SUM(amount), 0) AS collected
+         FROM study_payments WHERE 1=1 ${dateCondition('created_at')}
+         GROUP BY payment_method`
+      );
 
-    const totalPatientsRow = await db.get(`SELECT COUNT(*) AS total_patients FROM patients`);
+      const totalPatientsRow = await tx.get(`SELECT COUNT(*) AS total_patients FROM patients`);
 
-    const byModality = {};
-    for (const m of ALLOWED_MODALITIES) {
-      const found = modalityRows.find((r) => r.modality === m);
-      byModality[m] = {
-        count: found ? found.count : 0,
-        revenue: found ? found.revenue : 0,
-        collected: found ? found.collected : 0
+      const byModality = {};
+      for (const m of ALLOWED_MODALITIES) {
+        const found = modalityRows.find((r) => r.modality === m);
+        byModality[m] = {
+          count: found ? found.count : 0,
+          revenue: found ? found.revenue : 0,
+          collected: found ? found.collected : 0
+        };
+      }
+
+      const byPaymentMethod = {};
+      for (const pm of ALLOWED_PAYMENT_METHODS) {
+        const found = paymentRows.find((r) => r.payment_method === pm);
+        byPaymentMethod[pm] = {
+          count: found ? found.count : 0,
+          collected: found ? found.collected : 0
+        };
+      }
+
+      const totalRevenue = Number(summary.total_revenue) || 0;
+      const collectedAmount = Number(summary.collected_amount) || 0;
+      const remainingAmount = Number(summary.remaining_amount) || 0;
+      const totalExpenses = Number(expRow.total_expenses) || 0;
+      const refunds = Number(refundRow.refunds) || 0;
+      const dailyExpensesTotal = Number(dailyExpRow.daily_expenses_total) || 0;
+      const periodDaily = await tx.get(`SELECT COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count FROM daily_expenses WHERE 1=1 ${dateCondition('expense_date')}`);
+      const allExpenses = totalExpenses + Number(periodDaily.total || 0);
+      const totalCollection = Math.round(Number(collectionRow.collected || 0) * 100) / 100;
+      const cashCollection = Math.round(Number(collectionRow.cash_collected || 0) * 100) / 100;
+      const netProfit = Math.round((totalCollection - allExpenses) * 100) / 100;
+      const netCash = Math.round((cashCollection - allExpenses) * 100) / 100;
+
+      return {
+        period,
+        date: getTodayDateString(),
+        month: getMonthPrefixString(),
+        today_studies_count: todaySummary.today_studies_count || 0,
+        studies_count: summary.studies_count || 0,
+        total_patients: totalPatientsRow ? totalPatientsRow.total_patients : 0,
+        total_revenue: totalRevenue,
+        collected_amount: collectedAmount,
+        remaining_amount: remainingAmount,
+        total_expenses: allExpenses,
+        expenses_count: (expRow.expenses_count || 0) + (periodDaily.count || 0),
+        refunds: refunds,
+        cash_collection: cashCollection,
+        total_collection: totalCollection,
+        daily_expenses_total: dailyExpensesTotal,
+        daily_expenses_count: dailyExpRow.daily_expenses_count || 0,
+        net_cash: netCash,
+        net_profit: netProfit,
+        by_status: {
+          waiting: summary.waiting_count || 0,
+          in_progress: summary.in_progress_count || 0,
+          in_review: summary.in_review_count || 0,
+          ready_for_review: summary.ready_for_review_count || 0,
+          completed: summary.completed_count || 0
+        },
+        by_modality: byModality,
+        by_payment_method: byPaymentMethod
       };
-    }
-
-    const byPaymentMethod = {};
-    for (const pm of ALLOWED_PAYMENT_METHODS) {
-      const found = paymentRows.find((r) => r.payment_method === pm);
-      byPaymentMethod[pm] = {
-        count: found ? found.count : 0,
-        collected: found ? found.collected : 0
-      };
-    }
-
-    const totalRevenue = Number(summary.total_revenue) || 0;
-    const collectedAmount = Number(summary.collected_amount) || 0;
-    const remainingAmount = Number(summary.remaining_amount) || 0;
-    const totalExpenses = Number(expRow.total_expenses) || 0;
-    const refunds = Number(refundRow.refunds) || 0;
-    const dailyExpensesTotal = Number(dailyExpRow.daily_expenses_total) || 0;
-    const periodDaily = await db.get(`SELECT COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count FROM daily_expenses WHERE 1=1 ${dateCondition('expense_date')}`);
-    const allExpenses = totalExpenses + Number(periodDaily.total || 0);
-    const totalCollection = Math.round((Number(collectionRow.collected || 0) - refunds) * 100) / 100;
-    const cashCollection = Math.round((Number(collectionRow.cash_collected || 0) - Number(refundRow.cash_refunds || 0)) * 100) / 100;
-    const netProfit = Math.round((totalCollection - allExpenses) * 100) / 100;
-    const netCash = Math.round((cashCollection - allExpenses) * 100) / 100;
-
-    res.json({
-      period,
-      date: getTodayDateString(),
-      month: getMonthPrefixString(),
-      today_studies_count: todaySummary.today_studies_count || 0,
-      studies_count: summary.studies_count || 0,
-      total_patients: totalPatientsRow ? totalPatientsRow.total_patients : 0,
-      total_revenue: totalRevenue,
-      collected_amount: collectedAmount,
-      remaining_amount: remainingAmount,
-      total_expenses: allExpenses,
-      expenses_count: (expRow.expenses_count || 0) + (periodDaily.count || 0),
-      refunds: refunds,
-      cash_collection: cashCollection,
-      total_collection: totalCollection,
-      daily_expenses_total: dailyExpensesTotal,
-      daily_expenses_count: dailyExpRow.daily_expenses_count || 0,
-      net_cash: netCash,
-      net_profit: netProfit,
-      by_status: {
-        waiting: summary.waiting_count || 0,
-        in_progress: summary.in_progress_count || 0,
-        in_review: summary.in_review_count || 0,
-        ready_for_review: summary.ready_for_review_count || 0,
-        completed: summary.completed_count || 0
-      },
-      by_modality: byModality,
-      by_payment_method: byPaymentMethod
     });
+    res.json(stats);
   } catch (err) {
     console.error('GET /api/stats error:', err);
     res.status(500).json({ error: 'تعذر حساب الإحصائيات المالية.' });
