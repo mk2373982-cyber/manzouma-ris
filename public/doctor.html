@@ -207,6 +207,8 @@
                 </select>
               </div>
 
+              <button type="button" id="templateBuiltInBtn" class="doc-tpl-btn is-primary">التعديل في محرر النظام</button>
+              <button type="button" id="templateWordBtn" class="doc-tpl-btn">التعديل في برنامج Word</button>
               <span class="hidden sm:inline-block w-px h-5 bg-slate-200"></span>
 
               <div class="flex items-center gap-1">
@@ -217,7 +219,7 @@
                 <button type="button" id="manageTemplatesBtn" class="doc-tpl-btn" title="تعديل وحذف القوالب">إدارة القوالب</button>
                 <button type="button" id="importDocxBtn" class="doc-tpl-btn" title="استيراد ملف Word (.docx) وتحويل محتواه وتنسيقه داخل محرر التقرير">
                   <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 16v-4m0 0l-2.5 2.5M12 12l2.5 2.5M6 20h12a2 2 0 002-2V8l-4-4H6a2 2 0 00-2 2v12a2 2 0 002 2z"/></svg>
-                  استيراد من Word (.docx)
+                  رفع ملف الوورد بعد الحفظ (.docx)
                 </button>
                 <input type="file" id="importDocxInput" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" class="hidden" aria-hidden="true" tabindex="-1">
               </div>
@@ -529,7 +531,7 @@
         <div class="flex flex-wrap items-center gap-2">
           <label class="doc-sig-field" title="الاسم الذي يظهر في توقيع التقرير">
             <span>اسم الطبيب في التوقيع</span>
-            <input type="text" id="doctorSignatureInput" aria-label="اسم الطبيب في التوقيع" placeholder="Dr. Consultant Radiologist" dir="auto">
+            <input type="text" id="doctorSignatureInput" readonly aria-label="اسم الطبيب في التوقيع" placeholder="Dr. Consultant Radiologist" dir="auto">
           </label>
           <button type="button" id="insertSignatureBtn" disabled class="doc-action-btn is-sign">
             <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M15.232 5.232l3.536 3.536M9 13l6.232-6.232a2.5 2.5 0 113.536 3.536L12.536 16.536 8 18l1-5z"/><path stroke-linecap="round" d="M4 21h16"/></svg>
@@ -540,11 +542,14 @@
           <button type="button" id="previewReportPagesBtn" disabled class="doc-action-btn">معاينة صفحات التقرير</button>
           <button type="button" id="printReportBtn" disabled class="doc-action-btn">طباعة التقرير</button>
           <button type="button" id="downloadCasePdfBtn" disabled class="doc-action-btn is-navy">تحميل ملف الحالة (PDF واحد)</button>
+          <button type="button" id="unifiedPreviewBtn" disabled class="doc-action-btn">طباعة / معاينة الملف الموحد</button>
+          <a id="unifiedPreviewLink" target="_blank" rel="noopener" class="doc-action-btn hidden">فتح الملف المحفوظ</a>
           <button type="button" id="retryApprovedPdfBtn" class="doc-action-btn hidden">إعادة تجهيز الملف المعتمد</button>
         </div>
 
+        <p class="text-xs text-amber-800" role="note">قبل الاعتماد، افتح معاينة الملف الموحد وراجع كل الصفحات والنص العربي والمرفقات بصرياً؛ قد يختلف تنسيق Word واتجاه النص في التحويل. لا تعتمد الملف إذا لم يطابق الأصل.</p>
         <button type="button" id="approveReportBtn" disabled class="doc-approve-btn">
-          اعتماد التقرير النهائي
+          اعتماد وتوقيع التقرير نهائياً
         </button>
       </div>
     </section>
@@ -977,6 +982,7 @@
         templates: [],
         templatesMap: new Map(),
         selectedStudyId: null,
+        editorBaseline: '',
         selectedStudyImages: [],
         patientPriorStudies: [],
         activeSideTab: 'images',
@@ -1045,6 +1051,10 @@
         dirRtlBtn: document.getElementById('dirRtlBtn'),
         clearFormatBtn: document.getElementById('clearFormatBtn'),
         clearEditorBtn: document.getElementById('clearEditorBtn'),
+        templateBuiltInBtn: document.getElementById('templateBuiltInBtn'),
+        templateWordBtn: document.getElementById('templateWordBtn'),
+        unifiedPreviewLink: document.getElementById('unifiedPreviewLink'),
+        unifiedPreviewBtn: document.getElementById('unifiedPreviewBtn'),
         importDocxBtn: document.getElementById('importDocxBtn'),
         importDocxInput: document.getElementById('importDocxInput'),
         insertTableBtn: document.getElementById('insertTableBtn'),
@@ -1205,10 +1215,8 @@
       }
 
       function currentSignatureName() {
-        return els.doctorSignatureInput.value.trim()
-          || (state.currentUser && state.currentUser.role === 'doctor' ? state.currentUser.full_name : '')
-          || RIS.getCenterSettings().default_doctor_name
-          || 'Dr. Consultant Radiologist';
+        const study = state.studiesMap.get(String(state.selectedStudyId));
+        return (study?.status === 'completed' && study.signed_by_name) || state.currentUser?.full_name || state.currentUser?.username || '';
       }
 
       // Signature + digital stamp: shown only after "إدراج توقيع الطبيب" or final approval
@@ -1557,6 +1565,7 @@
         els.noStudySelectedState.classList.add('hidden');
         els.selectedStudyHeader.classList.remove('hidden');
 
+        els.doctorSignatureInput.value = (study.status === 'completed' && study.signed_by_name) || state.currentUser?.full_name || '';
         els.hdrPatientName.textContent = study.full_name;
         els.hdrPatientCaseId.textContent = `Case ID: ${study.patient_code || study.patient_id || '—'}`;
         els.hdrAccession.textContent = study.accession_number;
@@ -1577,11 +1586,17 @@
         renderPaperFooter();
 
         els.insertSignatureBtn.disabled = false;
-        els.saveDraftBtn.disabled = false;
+        const locked = study.status === 'completed' || study.status === 'cancelled';
+        els.reportEditor.contentEditable = locked ? 'false' : 'true';
+        els.saveDraftBtn.disabled = locked;
+        els.importDocxBtn.disabled = locked;
+        els.templateBuiltInBtn.disabled = locked;
+        els.templateWordBtn.disabled = locked;
         els.previewReportPagesBtn.disabled = false;
+        els.unifiedPreviewBtn.disabled = false;
         els.printReportBtn.disabled = false;
         els.downloadCasePdfBtn.disabled = false;
-        els.approveReportBtn.disabled = false;
+        els.approveReportBtn.disabled = locked;
         syncApprovedPdfButton();
 
         // Activate Side Images Gallery & History Tabs
@@ -1785,6 +1800,7 @@
         const study = state.studiesMap.get(String(studyId));
         if (!study) return;
         state.selectedStudyId = study.id;
+        state.editorBaseline = study.report_text || '';
         state.selectedStudyImages = [];
         state.patientPriorStudies = [];
         state.signatureInserted = study.status === 'completed';
@@ -2224,32 +2240,31 @@
         requestAnimationFrame(updatePaperScale);
       }
 
-      // Dynamically fetch selected template body and insert at cursor position using execCommand('insertHTML')
-      els.reportTemplateSelector.onchange = async () => {
-        const tplId = els.reportTemplateSelector.value;
-        if (!tplId) return;
-
-        els.reportTemplateSelector.disabled = true;
+      // The selected template is applied only after the doctor chooses an editor.
+      els.templateBuiltInBtn?.addEventListener('click', async () => {
+        const id = els.reportTemplateSelector.value;
+        if (!state.selectedStudyId || !id) return RIS.showToast('اختر الحالة والقالب أولاً.', 'warning');
         try {
-          let tpl = null;
-          try {
-            tpl = await RIS.apiFetch(`/api/report_templates/${encodeURIComponent(tplId)}`);
-          } catch (_) {
-            tpl = state.templatesMap.get(String(tplId)) || null;
-          }
-          if (!tpl) {
-            RIS.showToast('تعذر تحميل محتوى القالب المحدد', 'error');
-            return;
-          }
-
-          const templateBody = RIS.sanitizeReportHtml(tpl.template_body || '');
-          insertHtmlAtEditorCursor(templateBody);
-          RIS.showToast(`تم إدراج القالب عند موضع المؤشر: ${tpl.title}`, 'success', 2400);
-        } finally {
-          els.reportTemplateSelector.disabled = false;
-          els.reportTemplateSelector.value = '';
-        }
-      };
+          const tpl = await RIS.apiFetch(`/api/report_templates/${encodeURIComponent(id)}`);
+          insertHtmlAtEditorCursor(RIS.sanitizeReportHtml(tpl.template_body || ''));
+          RIS.showToast('تم إدراج القالب في محرر النظام.', 'success');
+        } catch (error) { RIS.showToast(error.message, 'error'); }
+      });
+      els.templateWordBtn?.addEventListener('click', async () => {
+        const id = els.reportTemplateSelector.value;
+        if (!state.selectedStudyId || !id) return RIS.showToast('اختر الحالة والقالب أولاً.', 'warning');
+        els.templateWordBtn.disabled = true;
+        try {
+          const blob = await RIS.apiFetch(`/api/studies/${state.selectedStudyId}/word-template`, {
+            method:'POST', body:{template_id:Number(id)}, responseType:'blob'
+          });
+          const url = URL.createObjectURL(blob), link = document.createElement('a');
+          link.href = url; link.download = `report-${state.selectedStudyId}.docx`; link.click();
+          setTimeout(() => URL.revokeObjectURL(url), 60000);
+          RIS.showToast('افتح الملف في Word واحفظه ثم ارفعه للمراجعة.', 'success');
+        } catch (error) { RIS.showToast(error.message, 'error'); }
+        finally { els.templateWordBtn.disabled = false; }
+      });
 
       els.clearEditorBtn?.addEventListener('click', async () => {
         if (!els.reportEditor.textContent.trim()) return;
@@ -2385,39 +2400,27 @@
       // print-engine.js) and pours the converted rich text into the A4 editor.
 
       async function importDocxIntoEditor(file) {
-        if (!file) return;
-        if (!/\.docx$/i.test(file.name || '')) {
-          RIS.showToast('اختر ملف Word بصيغة .docx (الملفات القديمة .doc غير مدعومة)', 'warning');
-          return;
-        }
+        if (!file || !/\.docx$/i.test(file.name)) return RIS.showToast('اختر ملف .docx صالحاً.', 'warning');
+        if (!state.selectedStudyId) return RIS.showToast('اختر الحالة أولاً.', 'warning');
         if (els.reportEditor.textContent.trim() && !(await RIS.showConfirmModal({
-          title: 'استيراد ملف Word',
-          message: 'يحتوي محرر التقرير على نص حالي. هل تريد استبداله بمحتوى ملف Word المحدد؟',
-          confirmLabel: 'استبدال بالمحتوى المستورد',
-          dangerous: true
-        }))) {
-          return;
-        }
-        const originalLabel = els.importDocxBtn ? els.importDocxBtn.innerHTML : '';
-        if (els.importDocxBtn) {
-          els.importDocxBtn.disabled = true;
-          els.importDocxBtn.textContent = 'جاري استيراد الملف…';
-        }
+          title:'رفع ملف Word', message:'سيستبدل الملف نص المسودة الحالية. تأكد من حفظ أي تعديلات قبل المتابعة.', confirmLabel:'استيراد'
+        }))) return;
+        const studyId = state.selectedStudyId;
+        els.importDocxBtn.disabled = true;
         try {
-          const html = await RIS.importDocx(file);
-          els.reportEditor.innerHTML = RIS.sanitizeReportHtml(html);
-          els.reportEditor.focus();
-          requestAnimationFrame(updatePaperScale);
-          RIS.showToast(`تم استيراد محتوى «${file.name}» إلى محرر التقرير بنجاح — راجعه ثم احفظ كمسودة أو اعتمد`, 'success', 4500);
-        } catch (err) {
-          RIS.showToast(err.message || 'تعذر استيراد ملف Word', 'error', 5000);
-        } finally {
-          if (els.importDocxBtn) {
-            els.importDocxBtn.disabled = false;
-            els.importDocxBtn.innerHTML = originalLabel || 'استيراد من Word (.docx)';
+          const form = new FormData(); form.append('document', file);
+          const result = await RIS.apiFetch(`/api/studies/${studyId}/word-import`, {method:'POST', body:form});
+          state.studiesMap.set(String(studyId), result.study);
+          if (String(state.selectedStudyId) === String(studyId)) {
+            state.editorBaseline = result.study.report_text || '';
+            els.reportEditor.innerHTML = RIS.sanitizeReportHtml(result.study.report_text || '');
+            populateA4FromStudy(result.study);
           }
-          els.importDocxInput.value = '';
-        }
+          RIS.showToast(result.renderer === 'fallback'
+            ? 'تم استيراد النص وتجهيز مسودة PDF بالتنسيق المبسط؛ راجع كل الصفحات قبل الاعتماد.'
+            : 'تم استيراد التقرير وتجهيز مسودة الملف الموحد؛ راجعها قبل الاعتماد.', 'success', 6000);
+        } catch (error) { RIS.showToast(error.message || 'تعذر استيراد Word', 'error', 6000); }
+        finally { els.importDocxBtn.disabled = false; els.importDocxInput.value = ''; }
       }
 
       els.importDocxBtn?.addEventListener('click', () => {
@@ -2461,52 +2464,13 @@
         };
       }
 
-      const publishingApprovedPdfs = new Set();
-
       function syncApprovedPdfButton() {
         const study = state.studiesMap.get(String(state.selectedStudyId));
-        const pending = study?.status === 'completed' && study.approved_pdf_revision && !study.approved_pdf_url;
-        const publishing = pending && publishingApprovedPdfs.has(study.approved_pdf_revision);
-        els.retryApprovedPdfBtn.classList.toggle('hidden', !pending);
-        els.retryApprovedPdfBtn.disabled = Boolean(publishing);
-        els.retryApprovedPdfBtn.textContent = publishing ? 'جاري تجهيز الملف المعتمد…' : 'إعادة تجهيز الملف المعتمد';
-      }
-
-      async function publishApprovedPdf(study) {
-        const revision = study.approved_pdf_revision;
-        if (publishingApprovedPdfs.has(revision)) return;
-        publishingApprovedPdfs.add(revision);
-        syncApprovedPdfButton();
-        try {
-          // Build the unified case file ONCE with the local pdf-lib engine:
-          // report pages first, then exam-image pages, then attached PDF documents.
-          const result = await RIS.compileCasePdf(study, { content: 'all', doctorName: study.signed_by_name, download: false });
-          // 1) Legacy approved copy — keeps existing reception/print flows working.
-          const saved = await RIS.saveApprovedCasePdf(study, result.blob);
-          // 2) Unified archive copy (comprehensive.pdf) — the ready file for instant
-          //    print / WhatsApp from reception & doctor screens.
-          let comprehensiveUrl = null;
-          try {
-            const savedComprehensive = await RIS.saveComprehensivePdf(study, result.blob);
-            comprehensiveUrl = (savedComprehensive && savedComprehensive.comprehensive_pdf_url) || null;
-          } catch (comprehensiveError) {
-            console.warn('comprehensive pdf save failed:', comprehensiveError && comprehensiveError.message);
-          }
-          const current = state.studiesMap.get(String(study.id));
-          if (current?.approved_pdf_revision === revision) {
-            state.studiesMap.set(String(study.id), {
-              ...current,
-              ...saved,
-              comprehensive_pdf_url: comprehensiveUrl || current.comprehensive_pdf_url || null
-            });
-          }
-          RIS.showToast('الملف الموحّد (تقرير + صور + مرفقات) جاهز للتسليم والطباعة في الاستقبال', 'success');
-        } catch (error) {
-          RIS.showToast(`التقرير معتمد. تعذر تجهيز الملف: ${error.message}`, 'warning', 6000);
-        } finally {
-          publishingApprovedPdfs.delete(revision);
-          syncApprovedPdfButton();
-        }
+        const url = study?.comprehensive_pdf_url || study?.draft_pdf_url;
+        els.unifiedPreviewLink.classList.toggle('hidden', !url);
+        if (url) els.unifiedPreviewLink.href = url;
+        else els.unifiedPreviewLink.removeAttribute('href');
+        els.retryApprovedPdfBtn.classList.add('hidden');
       }
 
       async function persistReport(targetStatus) {
@@ -2520,63 +2484,61 @@
           return;
         }
 
-        // Final approval always places the doctor's signature + digital stamp
-        // at the end of the report (right above the footer line).
-        if (targetStatus === 'completed' && !state.signatureInserted) {
-          state.signatureInserted = true;
-          renderPaperSignature();
-        }
-
         const sanitized = getSerializedReportHtml();
         els.approveReportBtn.disabled = true;
         els.saveDraftBtn.disabled = true;
 
         try {
-          const body = { report_text: sanitized, status: targetStatus };
-          // Always persist the signature name the doctor typed/selected — on both
-          // draft save and final approval — so it is stored in signed_by_name
-          // instead of being replaced by the account default.
-          body.signature_name = currentSignatureName();
+          const body = { report_text: sanitized, status: targetStatus, expected_report_text: state.editorBaseline };
           const updated = await RIS.apiFetch(`/api/studies/${state.selectedStudyId}/report`, {
             method: 'PUT',
             body
           });
           state.studiesMap.set(String(updated.id), updated);
           if (String(state.selectedStudyId) === String(updated.id)) {
+            state.editorBaseline = updated.report_text || '';
+            if (updated.status === 'completed') state.signatureInserted = true;
             populateA4FromStudy(updated);
             renderPaperSignature();
           }
           RIS.showToast(
             targetStatus === 'completed'
-              ? 'تم اعتماد التقرير. جاري تجهيز الملف للاستقبال…'
+              ? 'تم توقيع التقرير وتجهيز الملف الموحد للاستقبال.'
               : 'تم حفظ المسودة بنجاح',
             'success'
           );
-          if (targetStatus === 'completed') {
-            await publishApprovedPdf(updated);
-          }
           await loadStudies(true);
         } catch (err) {
           RIS.showToast(err.message, 'error');
         } finally {
-          els.approveReportBtn.disabled = false;
-          els.saveDraftBtn.disabled = false;
+          const locked = state.studiesMap.get(String(state.selectedStudyId))?.status === 'completed';
+          els.approveReportBtn.disabled = locked;
+          els.saveDraftBtn.disabled = locked;
         }
       }
 
       els.saveDraftBtn?.addEventListener('click', () => persistReport('in_progress'));
       els.approveReportBtn?.addEventListener('click', () => persistReport('completed'));
+      els.unifiedPreviewBtn?.addEventListener('click', async () => {
+        const study = state.studiesMap.get(String(state.selectedStudyId));
+        if (!study) return;
+        if (study.status === 'completed' && study.comprehensive_pdf_url) {
+          window.open(study.comprehensive_pdf_url, '_blank', 'noopener'); return;
+        }
+        els.unifiedPreviewBtn.disabled = true;
+        try {
+          const pdf = await RIS.apiFetch(`/api/studies/${study.id}/report-preview`, {
+            method:'POST', body:{report_text:getSerializedReportHtml()}, responseType:'blob'
+          });
+          RIS.openPdfBlob(pdf, `${study.patient_code || study.id}-preview.pdf`);
+          RIS.showToast('هذه معاينة غير معتمدة؛ راجع التقرير والمرفقات قبل التوقيع.', 'info');
+        } catch (error) { RIS.showToast(error.message, 'error'); }
+        finally { els.unifiedPreviewBtn.disabled = false; }
+      });
       els.previewReportPagesBtn?.addEventListener('click', () => {
         const study = buildLiveStudyPayload();
         if (study) RIS.previewA4Report(study, currentSignatureName());
       });
-      els.retryApprovedPdfBtn?.addEventListener('click', () => {
-        const study = state.studiesMap.get(String(state.selectedStudyId));
-        if (study?.status === 'completed' && study.approved_pdf_revision && !study.approved_pdf_url) {
-          void publishApprovedPdf(study);
-        }
-      });
-
       // Direct A4 Print: prints ONLY the clean Alamal Scan A4 paper (zero toolbars/sidebars)
       els.printReportBtn?.addEventListener('click', () => {
         const liveStudy = buildLiveStudyPayload();
@@ -3211,6 +3173,7 @@
               els.saveDraftBtn.disabled = true;
               els.printReportBtn.disabled = true;
               els.previewReportPagesBtn.disabled = true;
+              els.unifiedPreviewBtn.disabled = true;
               els.retryApprovedPdfBtn.classList.add('hidden');
               els.downloadCasePdfBtn.disabled = true;
               els.approveReportBtn.disabled = true;
@@ -3272,7 +3235,7 @@
         state.currentUser = user;
 
         // Pre-fill doctor signature with signed-in doctor's name if not customized yet
-        if (user.role === 'doctor' && els.doctorSignatureInput && !localStorage.getItem('ris_doctor_name')) {
+        if (els.doctorSignatureInput) {
           els.doctorSignatureInput.value = user.full_name;
         }
         renderPaperSignature();

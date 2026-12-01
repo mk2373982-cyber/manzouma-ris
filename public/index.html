@@ -2005,6 +2005,8 @@
               </td>
               <td class="py-3.5 px-3.5 whitespace-nowrap">
                 <div class="text-xs ${st.textClass}">${RIS.escapeHtml(st.shortLabel)}</div>
+                ${s.delivered_to_patient ? '<div class="text-[10px] text-emerald-700" title="تم فتح المحادثة؛ تأكد من إرسال الملف في واتساب">محاولة فتح محادثة المريض</div>' : ''}
+                ${s.delivered_to_doctor ? '<div class="text-[10px] text-emerald-700" title="تم فتح المحادثة؛ تأكد من إرسال الملف في واتساب">محاولة فتح محادثة الطبيب</div>' : ''}
                 ${pendingApprovals > 0
                   ? `<span class="inline-flex items-center gap-1 mt-1 px-2 py-0.5 text-[10px] font-bold text-amber-900 bg-amber-100 border border-amber-300 rounded-full whitespace-nowrap">⏳ بانتظار موافقة المدير</span>`
                   : ''}
@@ -2167,6 +2169,10 @@
 
       function openWhatsAppForStudy(study) {
         if (!study) return;
+        if (study.status === 'completed') {
+          void RIS.openApprovedRecipientModal(study, { onRecorded: () => loadStudies(true) });
+          return;
+        }
         RIS.openSelectiveWhatsAppModal({
           patientId: study.patient_id,
           focusStudyId: study.id,
@@ -3465,6 +3471,10 @@
       els.folderRefDocSaveBtn?.addEventListener('click', async () => {
         const study = state.studiesMap.get(String(state.activeFolderStudyId));
         if (!study || !study.referring_doctor) return;
+        if (study.status === 'completed') {
+          await RIS.openApprovedRecipientModal(study, { initialRecipient:'doctor', onRecorded: () => loadStudies(true) });
+          return;
+        }
         const phone = els.folderRefDocPhoneInput.value.trim();
         if (!RIS.formatWhatsAppPhone(phone)) {
           RIS.showToast('أدخل رقم واتساب صحيح للطبيب المعالج', 'warning');
@@ -3511,6 +3521,9 @@
 
       // Table row button → compact dialog with phone field + editable message
       async function openReferringDoctorWaModal(study) {
+        if (study.status === 'completed') {
+          return RIS.openApprovedRecipientModal(study, { initialRecipient:'doctor', onRecorded: () => loadStudies(true) });
+        }
         const doctor = String(study.referring_doctor || '').trim();
         if (!doctor) {
           RIS.showToast('لا يوجد طبيب معالج مسجل لهذه الحالة', 'warning');

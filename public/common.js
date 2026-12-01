@@ -160,7 +160,7 @@
   }
 
   async function apiFetch(url, options = {}) {
-    const { skipAuthRedirect = false, csrfRetried = false, ...restOptions } = options || {};
+    const { skipAuthRedirect = false, csrfRetried = false, responseType = '', ...restOptions } = options || {};
     const config = {
       credentials: 'same-origin',
       ...restOptions,
@@ -206,7 +206,7 @@
 
     const contentType = response.headers.get('content-type') || '';
     const isJson = contentType.includes('application/json');
-    const data = isJson ? await response.json().catch(() => ({})) : await response.text();
+    const data = isJson ? await response.json().catch(() => ({})) : responseType === 'blob' && response.ok ? await response.blob() : await response.text();
 
     if (sameOrigin && isJson && data && data.csrf_token) csrfToken = data.csrf_token;
     if (sameOrigin && response.status === 403 && data?.code === 'CSRF_TOKEN' && !csrfRetried) {
@@ -2470,6 +2470,81 @@
     return { mode: 'desktop', filename };
   }
 
+  // A wa.me link cannot attach a file or report actual delivery. Prefetch the
+  // locked PDF, then keep the final download and chat opening in the click gesture.
+  async function openApprovedRecipientModal(study, { onRecorded = null, initialRecipient = 'patient' } = {}) {
+    if (!study || study.status !== 'completed' || !study.comprehensive_pdf_url || !study.approved_pdf_revision) {
+      showToast('الملف المعتمد غير جاهز للإرسال.', 'warning'); return;
+    }
+    document.getElementById('risApprovedRecipient')?.remove();
+    const overlay = document.createElement('div');
+    overlay.id = 'risApprovedRecipient';
+    overlay.className = 'fixed inset-0 z-[70] bg-slate-900/60 flex items-center justify-center p-4';
+    overlay.setAttribute('role', 'dialog'); overlay.setAttribute('aria-modal', 'true');
+    overlay.innerHTML = `<div class="bg-white rounded-2xl p-5 w-full max-w-lg shadow-xl" dir="rtl">
+      <h2 class="font-bold text-lg">إرسال الملف المعتمد عبر واتساب</h2>
+      <p class="text-xs text-slate-600 mt-2">اختر المستلم، وتحقق من الرقم قبل إرسال معلومات المريض.</p>
+      <label class="block mt-3 text-sm font-bold">المستلم
+        <select data-recipient class="block w-full border rounded-lg p-2 mt-1">
+          <option value="patient">المريض</option><option value="doctor">الطبيب المعالج / المحوّل</option><option value="custom">رقم آخر</option>
+        </select></label>
+      <label class="block mt-3 text-sm font-bold">رقم واتساب
+        <input data-phone type="tel" dir="ltr" class="block w-full border rounded-lg p-2 mt-1" autocomplete="off"></label>
+      <label class="block mt-3 text-sm font-bold">الرسالة
+        <textarea data-message rows="4" class="block w-full border rounded-lg p-2 mt-1"></textarea></label>
+      <p data-hint class="text-xs text-slate-600 mt-2">جاري تجهيز الملف المعتمد…</p>
+      <p class="text-xs text-slate-500 mt-1">السجل يثبت محاولة فتح المحادثة فقط، ولا يؤكد فتحها أو تسليم الرسالة أو الملف.</p>
+      <ul data-history class="text-xs text-slate-600 mt-2 max-h-24 overflow-auto"></ul>
+      <div class="flex gap-2 mt-4"><button data-send type="button" disabled class="btn-atelier-primary px-4 py-2">تنزيل الملف وفتح واتساب</button>
+      <button data-close type="button" class="px-4 py-2 border rounded-lg">إلغاء</button></div></div>`;
+    document.body.appendChild(overlay);
+    const select = overlay.querySelector('[data-recipient]'), phone = overlay.querySelector('[data-phone]');
+    const message = overlay.querySelector('[data-message]'), hint = overlay.querySelector('[data-hint]'), send = overlay.querySelector('[data-send]');
+    select.value = ['patient', 'doctor', 'custom'].includes(initialRecipient) ? initialRecipient : 'patient';
+    let referringPhone = '', blob = null;
+    const center = getCenterSettings().center_name_ar || 'المركز الطبي';
+    const update = () => {
+      const kind = select.value;
+      phone.value = kind === 'patient' ? (study.phone || '') : kind === 'doctor' ? referringPhone : '';
+      message.value = kind === 'doctor'
+        ? `السيد الدكتور ${study.referring_doctor || 'المعالج'}، تحية طيبة من ${center}. يرجى الاطلاع على تقرير وصور فحص ${study.full_name} (${study.study_name}). مع خالص التقدير.`
+        : `أهلاً أ/ ${study.full_name}، تحية طيبة من ${center}. نرفق لحضرتك تقرير وصور فحص ${study.study_name}. مع تمنياتنا لكم بدوام الصحة.`;
+    };
+    update(); select.addEventListener('change', update);
+    overlay.querySelector('[data-close]').addEventListener('click', () => overlay.remove());
+    overlay.addEventListener('click', event => { if (event.target === overlay) overlay.remove(); });
+    send.addEventListener('click', async () => {
+      const normalized = formatWhatsAppPhone(phone.value);
+      if (!/^[1-9]\d{7,14}$/.test(normalized)) { hint.textContent = 'أدخل رقم واتساب صحيحاً مع رمز الدولة.'; phone.focus(); return; }
+      if (!blob) return;
+      send.disabled = true;
+      const name = `${sanitizePdfFilename(`${study.full_name || 'Patient'}-${study.study_name || 'Exam'}`)}.pdf`;
+      const opened = openWhatsAppWeb(normalized, message.value.trim());
+      const downloaded = downloadPdfBlob(blob, name);
+      void tryCopyPdfToClipboard(blob);
+      if (!opened || !downloaded) { hint.textContent = 'تعذر فتح واتساب أو تنزيل الملف؛ تحقق من إعدادات المتصفح.'; send.disabled = false; return; }
+      try {
+        await apiFetch(`/api/studies/${encodeURIComponent(study.id)}/deliveries`, { method:'POST', body:{sent_to:select.value, phone:normalized, revision:study.approved_pdf_revision} });
+        overlay.remove();
+        showToast('تم تنزيل الملف وفتح المحادثة. أرفق الملف أو الصقه ثم اضغط إرسال في واتساب؛ لم يتم التحقق من التسليم.', 'success', 9000);
+        if (onRecorded) await onRecorded();
+      } catch (error) { hint.textContent = `فُتحت المحادثة لكن تعذر تسجيل المحاولة: ${error.message}`; send.disabled = false; }
+    });
+    try {
+      const [pdf, contact, history] = await Promise.all([
+        fetchPdfBlobAt(study.comprehensive_pdf_url),
+        study.referring_doctor ? apiFetch(`/api/referring-doctor-contacts?name=${encodeURIComponent(study.referring_doctor)}`) : Promise.resolve(null),
+        apiFetch(`/api/studies/${study.id}/deliveries`)
+      ]);
+      if (!pdf) throw new Error('تعذر تحميل الملف المعتمد.');
+      blob = pdf; referringPhone = contact?.whatsapp_phone || '';
+      if (select.value === 'doctor' && !phone.value) phone.value = referringPhone;
+      hint.textContent = `الملف جاهز. ${history.length ? `عدد محاولات فتح المحادثة السابقة: ${history.length}.` : 'لا توجد محاولات سابقة.'}`;
+      overlay.querySelector('[data-history]').innerHTML = history.map(row => `<li>${escapeHtml(({patient:'المريض',doctor:'الطبيب',custom:'رقم آخر'})[row.sent_to] || row.sent_to)} · ${escapeHtml(row.phone)} · ${escapeHtml(row.user_name || '')} · ${escapeHtml(formatDateTime(row.created_at))}</li>`).join('');
+      send.disabled = false;
+    } catch (error) { hint.textContent = error.message; }
+  }
+
   async function openSelectiveWhatsAppModal({ patientId, focusStudyId = null, fallbackStudy = null, onPhoneUpdated = null } = {}) {
     const existing = document.getElementById('risSelectiveWaModal');
     if (existing) existing.remove();
@@ -3376,6 +3451,7 @@
     renderReceiptPdfBlob,
     shareReceiptPdfViaWhatsApp,
     openSelectiveWhatsAppModal,
+    openApprovedRecipientModal,
     openImageLightbox,
     lookupCaseById,
     getPatientHistory,
