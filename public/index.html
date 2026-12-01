@@ -1326,6 +1326,7 @@
         globalSearchDebounce: null,
         duplicateCheckDebounce: null,
         duplicateMatches: [],
+        requestChangeSnapshot: null,
         activeFolderStudyId: null,
         activeFolderPatient: null,
         activeFolderHistory: [],
@@ -2328,6 +2329,7 @@
       }
 
       function openRequestChangeModal(study) {
+        state.requestChangeSnapshot = { id: String(study.id), paid: Number(study.paid_amount), price: Number(study.price) };
         els.rcStudyId.value = study.id;
         els.rcRequestType.value = 'edit';
         els.rcReason.value = '';
@@ -2379,6 +2381,9 @@
         const id = els.rcStudyId.value;
         const type = els.rcRequestType.value;
         const reason = els.rcReason.value.trim();
+        if (type === 'edit' && (!state.requestChangeSnapshot || state.requestChangeSnapshot.id !== String(id))) {
+          RIS.showToast('أعد فتح الحالة لتحميل الرصيد الحالي.', 'warning'); return;
+        }
         if (!reason) {
           RIS.showToast('يرجى إدخال سبب الطلب', 'warning');
           return;
@@ -2410,6 +2415,8 @@
                   study_name: els.rcStudyName.value.trim(),
                   price: Number(els.rcPrice.value),
                   paid_amount: Number(els.rcPaid.value),
+                  expected_paid_amount: state.requestChangeSnapshot.paid,
+                  expected_price: state.requestChangeSnapshot.price,
                   payment_method: els.rcPaymentMethod.value
                 }
               });
@@ -2438,6 +2445,8 @@
               body.study_name = els.rcStudyName.value.trim();
               body.price = Number(els.rcPrice.value);
               body.paid_amount = Number(els.rcPaid.value);
+              body.expected_paid_amount = state.requestChangeSnapshot.paid;
+              body.expected_price = state.requestChangeSnapshot.price;
               body.payment_method = els.rcPaymentMethod.value;
             } else if (type === 'cancel') {
               body.refund_amount = Number(els.rcRefundAmount.value) || 0;
@@ -3309,15 +3318,19 @@
             dangerous: true
           });
           if (!ok) return;
-          try {
-            const res = await RIS.apiFetch(`/api/studies/${state.activeFolderStudyId}/images/${encodeURIComponent(filename)}`, {
-              method: 'DELETE'
+          const studyId = state.activeFolderStudyId;
+          const doDelete = async pin => {
+            const res = await RIS.apiFetch(`/api/studies/${studyId}/images/${encodeURIComponent(filename)}`, {
+              method: 'DELETE', body: pin ? {manager_pin:pin} : {}
             });
-            renderFolderImages(res.images || [], res.documents);
+            if (String(state.activeFolderStudyId) === String(studyId)) renderFolderImages(res.images || [], res.documents);
             RIS.showToast(isPdf ? 'تم حذف ملف PDF من مجلد الحالة' : 'تم حذف الصورة من المجلد الموحد', 'success');
             await loadStudies(true);
-          } catch (err) {
-            RIS.showToast(err.message, 'error');
+          };
+          try { await doDelete(); }
+          catch (err) {
+            if (err.status === 403 && err.code === 'MANAGER_PIN_REQUIRED') openManagerPinPrompt('حذف المرفق يتطلب رمز المدير.', doDelete);
+            else RIS.showToast(err.message, 'error');
           }
         }
       }

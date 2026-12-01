@@ -66,11 +66,6 @@ const ALLOWED_HTML_TAGS = new Set([
   'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'colgroup', 'col'
 ]);
 
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 50 * 1024 * 1024 } // 50 MB max for DB restore
-});
-
 const uploadStudyImages = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 25 * 1024 * 1024, files: 30 },
@@ -3407,6 +3402,7 @@ app.post('/api/studies/:id/request-change', requireRoles('reception', 'admin'), 
     let payload = {};
     if (request_type === 'edit') {
       const detail = await db.get(`SELECT * FROM studies WHERE id = ?`, [id]);
+      requireExpectedBalance(req.body);
       const computed = computeStudyFields(detail, req.body || {}, req.user.role === 'admin');
       const editableFields = ['modality', 'study_name', 'price', 'paid_amount', 'payment_method', 'technician_notes'];
       payload = { preconditions: {} };
@@ -3463,6 +3459,14 @@ app.post('/api/studies/:id/request-change', requireRoles('reception', 'admin'), 
   }
 });
 
+// A paid balance is a snapshot, not an increment. Require the caller's baseline
+// so concurrent edits cannot silently overwrite a newer collection.
+function requireExpectedBalance(body) {
+  if (Object.hasOwn(body || {}, 'paid_amount') && !Object.hasOwn(body || {}, 'expected_paid_amount')) {
+    throw financeError(400, 'يجب إرسال رصيد المدفوع المتوقع عند تعديله؛ حدّث البيانات أولاً.');
+  }
+}
+
 // Execute an edit immediately. Requires manager PIN or admin role (Zero-Trust).
 app.put('/api/studies/:id/edit-details', requireAuth, authorizeStudyEdit('protected'), async (req, res) => {
   try {
@@ -3474,6 +3478,7 @@ app.put('/api/studies/:id/edit-details', requireAuth, authorizeStudyEdit('protec
       const existing = await tx.get(`SELECT * FROM studies WHERE id = ?`, [id]);
       if (!existing) { const e = new Error('الفحص غير موجود.'); e.status = 404; throw e; }
       const is_admin = req.user && req.user.role === 'admin';
+      requireExpectedBalance(req.body);
       const fields = computeStudyFields(existing, req.body || {}, is_admin);
       const body = req.body || {};
 
@@ -3711,6 +3716,11 @@ app.post('/api/admin/approvals/:id/approve', requireRoles('admin'), async (req, 
       const study = await tx.get('SELECT * FROM studies WHERE id = ?', [request.study_id]);
       if (!study) throw financeError(404, 'الفحص غير موجود.');
       if (request.request_type === 'edit') {
+        // Legacy queued financial requests without an observed balance cannot
+        // safely be approved after later collections; require resubmission.
+        if (Object.hasOwn(payload, 'paid_amount') && !Object.hasOwn(payload.preconditions || {}, 'paid_amount')) {
+          throw financeError(409, 'طلب تعديل المدفوع قديم ولا يتضمن الرصيد الأصلي؛ أعد تقديمه بعد تحديث البيانات.');
+        }
         // New requests carry original values so a delayed approval cannot undo
         // a newer financial or exam edit. Legacy requests have no preconditions.
         if (payload.preconditions && typeof payload.preconditions === 'object') {
@@ -4066,7 +4076,29 @@ app.get(['/api/studies/:id/images/:filename', '/api/studies/:id/document-content
   res.sendFile(targetPath);
 });
 
-app.delete('/api/studies/:id/images/:filename', requireAuth, studyMutationLock, resolveStudyMiddleware, requireEditableMedia, (req, res) => {
+async function deleteAuditedAttachment(req, targetPath, studyId, metadata) {
+  const tombstone = path.join(path.dirname(targetPath), `.deleted-${crypto.randomUUID()}`);
+  let staged = false, audited = false;
+  try {
+    fs.renameSync(targetPath, tombstone); staged = true;
+    await db.withTransaction(async tx => {
+      await db.createAuditLog({ study_id: studyId, action_type: 'delete', old_values: JSON.stringify(metadata),
+        new_values: JSON.stringify({ actor_role: req.user.role, authorization: req.managerAuthorization }),
+        reason: 'attachment_deleted', changed_by: req.user.id, approved_by: req.managerAuthorization.manager_id }, tx);
+    });
+    audited = true;
+    try { fs.rmSync(tombstone, { recursive: true, force: true }); }
+    catch (cleanupError) { console.error('Attachment tombstone cleanup failed:', cleanupError); }
+  } catch (error) {
+    if (staged && !audited) {
+      try { fs.renameSync(tombstone, targetPath); }
+      catch (recoveryError) { console.error('Attachment recovery failed:', recoveryError); }
+    }
+    throw error;
+  }
+}
+
+app.delete('/api/studies/:id/images/:filename', requireAuth, requireManagerPin, studyMutationLock, resolveStudyMiddleware, requireEditableMedia, async (req, res) => {
   const rawName = req.params.filename || '';
   if (!rawName || path.basename(rawName) !== rawName) {
     return res.status(400).json({ error: 'اسم الملف غير صالح.' });
@@ -4085,8 +4117,9 @@ app.delete('/api/studies/:id/images/:filename', requireAuth, studyMutationLock, 
   }
 
   try {
-    if (files) fs.rmSync(targetPath, { recursive: true, force: false });
-    else fs.unlinkSync(targetPath);
+    await deleteAuditedAttachment(req, targetPath, req.studyRecord.id, {
+      attachment: rawName, type: ALLOWED_IMAGE_EXTS.has(deleteExt) ? 'image' : 'pdf'
+    });
     const images = listStudyImages(req.studyRecord);
     const documents = listStudyDocuments(req.studyRecord);
     broadcastEvent('study:images_updated', {
@@ -4106,7 +4139,7 @@ app.delete('/api/studies/:id/images/:filename', requireAuth, studyMutationLock, 
     });
   } catch (err) {
     console.error('DELETE image error:', err);
-    res.status(500).json({ error: 'تعذر حذف الصورة.' });
+    res.status(500).json({ error: 'تعذر حذف المرفق أو تسجيله.' });
   }
 });
 
@@ -4240,11 +4273,11 @@ app.get(['/api/patients/:id/archives/:filename', '/api/patients/:id/archive-cont
   }
 });
 
-app.delete('/api/patients/:id/archives/:filename', requireAuth, async (req, res) => {
+app.delete('/api/patients/:id/archives/:filename', requireAuth, requireManagerPin, async (req, res) => {
   try {
     const patientId = parsePositiveId(req.params.id);
     const rawName = req.params.filename || '';
-    if (!rawName || path.basename(rawName) !== rawName) {
+    if (!rawName || path.basename(rawName) !== rawName || path.extname(rawName).toLowerCase() !== '.pdf') {
       return res.status(400).json({ error: 'اسم الملف غير صالح.' });
     }
     const info = getPatientArchiveDir(patientId);
@@ -4254,7 +4287,7 @@ app.delete('/api/patients/:id/archives/:filename', requireAuth, async (req, res)
       return res.status(403).json({ error: 'وصول غير مصرح به.' });
     }
     if (!fs.existsSync(targetPath)) return res.status(404).json({ error: 'الملف غير موجود.' });
-    fs.unlinkSync(targetPath);
+    await deleteAuditedAttachment(req, targetPath, null, {patient_id: patientId, attachment: rawName, type:'patient_archive_pdf'});
     broadcastEvent('patient:archive_updated', {
       patient_id: patientId,
       filename: rawName,
@@ -4975,6 +5008,62 @@ app.delete('/api/daily-expenses/:id', requireAuth, requireManagerPin, async (req
   }
 });
 
+// A consistent period snapshot: invoice balances are shown separately from
+// dated cash movements. Legacy migrated balances have approximate dates.
+app.get('/api/admin/finance-period', requireRoles('admin'), async (req, res) => {
+  try {
+    const { from, to } = financePeriod(req.query);
+    if (!from || !to || (Date.parse(to) - Date.parse(from)) / 86400000 > 365) {
+      throw financeError(400, 'اختر فترة صحيحة بحد أقصى 366 يوماً.');
+    }
+    const data = await db.withTransaction(async tx => {
+      const bounds = [from, to];
+      const studyWhere = "date(created_at,'localtime') BETWEEN ? AND ? AND status NOT IN ('cancelled','rescheduled')";
+      const summary = await tx.get(`SELECT COUNT(*) AS studies_count, COALESCE(SUM(price),0) AS total_revenue,
+        COALESCE(SUM(remaining_amount),0) AS remaining_amount FROM studies WHERE ${studyWhere}`, bounds);
+      const modality = await tx.all(`SELECT modality, COUNT(*) AS count, COALESCE(SUM(price),0) AS revenue
+        FROM studies WHERE ${studyWhere} GROUP BY modality`, bounds);
+      const payment = await tx.get(`SELECT ROUND(COALESCE(SUM(amount),0),2) AS total_collection,
+        ROUND(COALESCE(SUM(CASE WHEN payment_method='Cash' THEN amount ELSE 0 END),0),2) AS cash_collection,
+        ROUND(COALESCE(SUM(CASE WHEN kind IN ('refund','legacy_refund') THEN -amount ELSE 0 END),0),2) AS refunds
+        FROM study_payments WHERE date(created_at,'localtime') BETWEEN ? AND ?`, bounds);
+      const methods = await tx.all(`SELECT payment_method, COUNT(DISTINCT study_id) AS count, SUM(amount) AS collected
+        FROM study_payments WHERE date(created_at,'localtime') BETWEEN ? AND ? GROUP BY payment_method`, bounds);
+      const general = await tx.get(`SELECT COALESCE(SUM(amount),0) AS amount, COUNT(*) AS count
+        FROM expenses WHERE date(created_at,'localtime') BETWEEN ? AND ?`, bounds);
+      const daily = await tx.get(`SELECT COALESCE(SUM(amount),0) AS amount, COUNT(*) AS count
+        FROM daily_expenses WHERE expense_date BETWEEN ? AND ?`, bounds);
+      const rows = await tx.all(`SELECT * FROM (
+        SELECT 'payment' AS source, sp.id, sp.created_at AS date, sp.amount, sp.payment_method AS category,
+          sp.kind, s.study_name, s.accession_number, p.full_name, u.full_name AS actor_name,
+          NULL AS title, NULL AS doctor_payout_id
+        FROM study_payments sp JOIN studies s ON s.id=sp.study_id JOIN patients p ON p.id=s.patient_id
+          LEFT JOIN users u ON u.id=sp.collected_by
+        WHERE date(sp.created_at,'localtime') BETWEEN ? AND ?
+        UNION ALL
+        SELECT 'expense', e.id, e.created_at, e.amount, e.category, NULL, NULL, NULL, NULL, NULL, e.title, dp.id
+        FROM expenses e LEFT JOIN doctor_payouts dp ON dp.expense_id=e.id
+        WHERE date(e.created_at,'localtime') BETWEEN ? AND ?
+        UNION ALL
+        SELECT 'daily_expense', de.id, de.expense_date || ' 12:00:00', de.amount, de.category, NULL,
+          NULL, NULL, NULL, de.recorded_by, de.description, NULL
+        FROM daily_expenses de WHERE de.expense_date BETWEEN ? AND ?
+      ) ORDER BY date DESC, source, id DESC LIMIT 10001`, [...bounds, ...bounds, ...bounds]);
+      const expenses = Math.round((Number(general.amount) + Number(daily.amount)) * 100) / 100;
+      return {
+        totals: { ...summary, ...payment, total_expenses: expenses, expenses_count: general.count + daily.count,
+          net_profit: Math.round((Number(payment.total_collection) - expenses) * 100) / 100,
+          net_cash: Math.round((Number(payment.cash_collection) - expenses) * 100) / 100 },
+        by_modality: Object.fromEntries(modality.map(row => [row.modality, row])),
+        by_payment_method: Object.fromEntries(methods.map(row => [row.payment_method, row])),
+        ledger: rows.slice(0, 10000), complete: rows.length <= 10000
+      };
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(data);
+  } catch (error) { financeFail(res, error, 'تعذر تحميل حركات الفترة.'); }
+});
+
 // ─── Statistics Endpoint ────────────────────────────────────────────────────
 
 app.get('/api/stats', requireRoles('reception', 'admin'), async (req, res) => {
@@ -5386,80 +5475,10 @@ app.post('/api/restore/full', requireRoles('admin'), (req, res, next) => {
   }
 });
 
-app.post(
-  '/api/restore',
-  requireRoles('admin'),
-  (req, res, next) => {
-    const contentType = req.headers['content-type'] || '';
-    if (contentType.includes('multipart/form-data')) {
-      return upload.single('database')(req, res, (err) => {
-        if (err) {
-          return res.status(400).json({ error: 'فشل رفع الملف: تأكد أن الحجم لا يتجاوز 50 ميجابايت.' });
-        }
-        next();
-      });
-    }
-    return express.raw({ type: '*/*', limit: '50mb' })(req, res, next);
-  },
-  async (req, res) => {
-    const fileBuffer = req.file ? req.file.buffer : (Buffer.isBuffer(req.body) ? req.body : null);
-    const validationError = validateSqliteBuffer(fileBuffer);
-    if (validationError) {
-      return res.status(400).json({ error: validationError });
-    }
-    let locked = false;
-
-    const tempPath = path.join(path.dirname(db.DB_PATH), `.restore-${crypto.randomUUID()}.db`);
-    const safetyBackupPath = `${db.DB_PATH}.pre-restore.bak`;
-    const stagedBackupPath = `${tempPath}.bak`;
-    let replaced = false;
-
-    try {
-      fs.writeFileSync(tempPath, fileBuffer, { flag: 'wx' });
-      await verifySqliteFileIntegrity(tempPath);
-      await beginMaintenance(req); locked = true;
-
-      await db.closeConnection();
-
-      // The last SQLite connection checkpoints and removes the WAL on close.
-      if (fs.existsSync(`${db.DB_PATH}-wal`) || fs.existsSync(`${db.DB_PATH}-shm`)) {
-        throw financeError(409, 'قاعدة البيانات ما زالت مفتوحة في عملية أخرى؛ أغلقها ثم أعد المحاولة.');
-      }
-
-      fs.copyFileSync(db.DB_PATH, stagedBackupPath);
-      fs.renameSync(stagedBackupPath, safetyBackupPath);
-      fs.renameSync(tempPath, db.DB_PATH);
-      replaced = true;
-      await db.initDatabase();
-      appIconCache.clear();
-
-      res.json({
-        message: 'تمت استعادة قاعدة البيانات بنجاح وإعادة الاتصال تلقائياً.'
-      });
-    } catch (err) {
-      console.error('POST /api/restore error:', err);
-      try {
-        if (replaced) {
-          await db.closeConnection();
-          fs.copyFileSync(safetyBackupPath, stagedBackupPath);
-          fs.renameSync(stagedBackupPath, db.DB_PATH);
-        }
-        if (!db.getDb()) {
-          await db.initDatabase();
-        }
-      } catch (reopenErr) {
-        console.error('Failed to recover DB after restore error:', reopenErr);
-        return res.status(500).json({ error: 'تعذرت إعادة فتح قاعدة البيانات؛ راجع النسخة الاحتياطية التلقائية.' });
-      }
-      res.status(err.status || 400).json({ error: err.status ? err.message : 'تعذر استعادة قاعدة البيانات المرفوعة.' });
-    } finally {
-      for (const file of [tempPath, `${tempPath}-wal`, `${tempPath}-shm`, stagedBackupPath]) {
-        removeTemporaryFile(file);
-      }
-      if (locked) endMaintenance();
-    }
-  }
-);
+// Database-only restore cannot coordinate uploads, branding, or session revocation.
+app.post('/api/restore', requireRoles('admin'), (_req, res) => {
+  res.status(410).json({ error: 'استعادة قاعدة البيانات وحدها معطلة؛ استخدم الاستعادة الشاملة بصيغة ZIP.' });
+});
 
 // ─── Global Error Fallback ──────────────────────────────────────────────────
 

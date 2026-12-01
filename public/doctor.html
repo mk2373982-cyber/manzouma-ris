@@ -2762,6 +2762,19 @@
         }
       });
 
+      async function deleteDoctorAttachment(studyId, filename) {
+        const send = pin => RIS.apiFetch(`/api/studies/${studyId}/images/${encodeURIComponent(filename)}`, {
+          method:'DELETE', body: pin ? {manager_pin:pin} : {}
+        });
+        try { return await send(); }
+        catch (error) {
+          if (error.status !== 403 || error.code !== 'MANAGER_PIN_REQUIRED') throw error;
+          const pin = await RIS.promptManagerPin();
+          if (!pin) return null;
+          return send(pin);
+        }
+      }
+
       els.docImagesGrid?.addEventListener('click', async (e) => {
         const openBtn = e.target.closest('button[data-doc-img-open]');
         if (openBtn) {
@@ -2771,7 +2784,7 @@
         }
         const delBtn = e.target.closest('button[data-doc-img-del]');
         if (delBtn && state.selectedStudyId) {
-          const filename = delBtn.dataset.docImgDel;
+          const filename = delBtn.dataset.docImgDel, studyId = state.selectedStudyId;
           const ok = await RIS.showConfirmModal({
             title: 'حذف صورة من الحالة',
             message: `هل تريد حذف الصورة الأصلية ومعاينتها "${filename}" من مجلد هذا المريض؟`,
@@ -2780,10 +2793,9 @@
           });
           if (!ok) return;
           try {
-            const res = await RIS.apiFetch(`/api/studies/${state.selectedStudyId}/images/${encodeURIComponent(filename)}`, {
-              method: 'DELETE'
-            });
-            renderDocStudyImages(res.images || [], res.documents);
+            const res = await deleteDoctorAttachment(studyId, filename);
+            if (!res) return;
+            if (String(state.selectedStudyId) === String(studyId)) renderDocStudyImages(res.images || [], res.documents);
             RIS.showToast('تم حذف الصورة من المجلد', 'success');
             await loadStudies(true);
           } catch (err) {
@@ -2797,7 +2809,7 @@
       els.docDocumentsList?.addEventListener('click', async (e) => {
         const delBtn = e.target.closest('button[data-doc-pdf-del]');
         if (!delBtn || !state.selectedStudyId) return;
-        const filename = delBtn.dataset.docPdfDel;
+        const filename = delBtn.dataset.docPdfDel, studyId = state.selectedStudyId;
         const doc = state.selectedStudyDocuments.find((d) => d.filename === filename);
         const ok = await RIS.showConfirmModal({
           title: 'حذف ملف PDF',
@@ -2807,8 +2819,9 @@
         });
         if (!ok) return;
         try {
-          const res = await RIS.apiFetch(`/api/studies/${state.selectedStudyId}/images/${encodeURIComponent(filename)}`, { method: 'DELETE' });
-          renderDocStudyImages(res.images || [], res.documents || []);
+          const res = await deleteDoctorAttachment(studyId, filename);
+          if (!res) return;
+          if (String(state.selectedStudyId) === String(studyId)) renderDocStudyImages(res.images || [], res.documents || []);
           RIS.showToast('تم حذف ملف PDF من مجلد الحالة', 'success');
           await loadStudies(true);
         } catch (err) {
