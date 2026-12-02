@@ -42,9 +42,9 @@ test('API, permissions, audit, approvals, expenses and realtime', { timeout: 600
         assert.equal(row.count, 0, table);
       }
     } finally { await new Promise(resolve => raw.close(resolve)); }
-    await call('/api/users', {cookie:admin, method:'POST', expected:201, body:{username:'reception',full_name:'موظف الاستقبال',role:'reception',password:'testrec'}});
+    await call('/api/users', {cookie:admin, method:'POST', expected:201, body:{username:'reception',full_name:'موظف الاستقبال',role:'reception',password:'testrec1'}});
     await call('/api/users', {cookie:admin, method:'POST', expected:201, body:{username:'doctor',full_name:'طبيب',role:'doctor',password:'testdoctor'}});
-    const rec = (await call('/api/login', {method:'POST', body:{username:'reception',password:'testrec'}})).cookie;
+    const rec = (await call('/api/login', {method:'POST', body:{username:'reception',password:'testrec1'}})).cookie;
     const doctor = (await call('/api/login', {method:'POST', body:{username:'doctor',password:'testdoctor'}})).cookie;
     await call('/api/admin/manager-pin', {cookie:admin, method:'PUT', body:{manager_pin:'8391'}});
     const settings = (await call('/api/settings')).data;

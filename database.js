@@ -270,6 +270,7 @@ async function createSchemaTables() {
       full_name TEXT NOT NULL,
       role TEXT NOT NULL CHECK(role IN ('admin', 'reception', 'doctor')),
       is_active INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0, 1)),
+      must_change_password INTEGER NOT NULL DEFAULT 0 CHECK(must_change_password IN (0, 1)),
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )
@@ -574,17 +575,38 @@ function hashSessionToken(rawToken) {
   return crypto.createHash('sha256').update(String(rawToken || '')).digest('hex');
 }
 
+const WELL_KNOWN_DEFAULT_PASSWORD = 'admin123';
+
 // Bootstrap only when there are no users at all; never recreate accounts on an
 // existing installation or restore. Staff accounts must be created by an admin.
+// The documented fallback password must be replaced at first login.
 async function seedDefaultAdminIfEmpty() {
   const row = await get(`SELECT COUNT(*) AS count FROM users`);
   if (row && row.count === 0) {
+    const configured = process.env.DEFAULT_ADMIN_PASSWORD;
     await run(
-      `INSERT INTO users (username, password_hash, full_name, role, is_active)
-       VALUES ('admin', ?, 'مدير النظام', 'admin', 1)`,
-      [hashPassword(process.env.DEFAULT_ADMIN_PASSWORD || 'admin123')]
+      `INSERT INTO users (username, password_hash, full_name, role, is_active, must_change_password)
+       VALUES ('admin', ?, 'مدير النظام', 'admin', 1, ?)`,
+      [hashPassword(configured || WELL_KNOWN_DEFAULT_PASSWORD), configured ? 0 : 1]
     );
-    console.log('Created the initial administrator account.');
+    console.log(configured
+      ? 'Created the initial administrator account.'
+      : 'Created the initial administrator account (admin / admin123). A new password is required at first login.');
+  }
+}
+
+// Existing installations gain the column; accounts still using the well-known
+// default password are flagged so they must choose a new one at next login.
+async function migrateUsersMustChangePasswordIfNeeded() {
+  const cols = await all(`PRAGMA table_info(users)`);
+  if (cols.some(col => col.name === 'must_change_password')) return;
+  console.log('Migrating users table to add must_change_password...');
+  await run(`ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0 CHECK(must_change_password IN (0, 1))`);
+  const users = await all(`SELECT id, password_hash FROM users`);
+  for (const user of users) {
+    if (verifyPassword(WELL_KNOWN_DEFAULT_PASSWORD, user.password_hash)) {
+      await run(`UPDATE users SET must_change_password = 1 WHERE id = ?`, [user.id]);
+    }
   }
 }
 
@@ -791,8 +813,10 @@ async function initDatabase() {
   await migrateCenterSettingsManagerPinIfNeeded();
   await migrateFinance();
   await createExtensionTablesIfNeeded();
+  await migrateUsersMustChangePasswordIfNeeded();
   await createIndexes();
   await seedCenterSettingsIfEmpty();
+  await migrateManagerPinHashIfNeeded();
   await seedDefaultAdminIfEmpty();
   return db;
 }
@@ -925,13 +949,34 @@ async function listAuditLogs({ study_id, limit = 200 } = {}) {
     FROM study_audit_logs ${join} ORDER BY study_audit_logs.created_at DESC LIMIT ?`, [limit]);
 }
 
-async function getManagerPin() {
+// The shared manager PIN is stored as a salted scrypt hash, like passwords, so
+// it is not readable from the database file or from backup archives.
+function hashManagerPin(pin) {
+  return pin ? hashPassword(String(pin)) : '';
+}
+
+async function isManagerPinSet() {
   const row = await get(`SELECT manager_pin FROM center_settings WHERE id = 1`);
-  return (row && row.manager_pin) ? row.manager_pin : '';
+  return Boolean(row && row.manager_pin);
+}
+
+async function verifyManagerPin(supplied) {
+  const row = await get(`SELECT manager_pin FROM center_settings WHERE id = 1`);
+  const stored = row && row.manager_pin ? row.manager_pin : '';
+  if (!stored || typeof supplied !== 'string' || !supplied) return false;
+  return verifyPassword(supplied, stored);
 }
 
 async function setManagerPin(pin) {
-  await run(`UPDATE center_settings SET manager_pin = ?, updated_at = CURRENT_TIMESTAMP WHERE id = 1`, [pin || '']);
+  await run(`UPDATE center_settings SET manager_pin = ?, updated_at = CURRENT_TIMESTAMP WHERE id = 1`, [hashManagerPin(pin)]);
+}
+
+// Upgrade installations (and restored backups) that still hold a plain-text PIN.
+async function migrateManagerPinHashIfNeeded() {
+  const row = await get(`SELECT manager_pin FROM center_settings WHERE id = 1`);
+  if (!row || !row.manager_pin || String(row.manager_pin).startsWith('scrypt$')) return;
+  console.log('Hashing the stored manager PIN...');
+  await run(`UPDATE center_settings SET manager_pin = ? WHERE id = 1`, [hashManagerPin(String(row.manager_pin).trim())]);
 }
 
 async function createExpense({ amount, category, description, recorded_by, expense_date }) {
@@ -983,13 +1028,16 @@ module.exports = {
   hashPassword,
   verifyPassword,
   hashSessionToken,
+  WELL_KNOWN_DEFAULT_PASSWORD,
   createApprovalRequest,
   getApprovalRequest,
   listApprovalRequests,
   updateApprovalStatus,
   createAuditLog,
   listAuditLogs,
-  getManagerPin,
+  hashManagerPin,
+  isManagerPinSet,
+  verifyManagerPin,
   setManagerPin,
   createExpense,
   listExpenses,
