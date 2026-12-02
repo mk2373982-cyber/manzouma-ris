@@ -255,6 +255,37 @@ test('status workflow, path handling and upload type checks', { timeout: 30000 }
   assert.equal(upload.status, 400);
 });
 
+test('patient data is never cached by the browser, and logout clears the cache', { timeout: 30000 }, async t => {
+  const uploads = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-cache-'));
+  t.after(() => fs.rmSync(uploads, { recursive: true, force: true }));
+  const { call, login, base } = await startTestServer(t, { RIS_UPLOADS_DIR: uploads });
+  const admin = await login('admin', 'testadmin');
+  const patient = (await call('/api/patients', { cookie: admin, method: 'POST', expected: 201, body: { full_name: 'Cache Case' } })).data;
+  const archiveDir = path.join(uploads, `patient_${patient.id}_archive`);
+  fs.mkdirSync(archiveDir, { recursive: true });
+  fs.writeFileSync(path.join(archiveDir, 'old-report.pdf'), '%PDF-1.4\n%%EOF\n');
+
+  for (const url of [
+    `/api/patients/${patient.id}/archives/old-report.pdf`,
+    `/api/patients/${patient.id}/archive-content?file=old-report.pdf`
+  ]) {
+    const response = await globalThis.fetch(base + url, { headers: { cookie: admin } });
+    assert.equal(response.status, 200, url);
+    assert.match(response.headers.get('cache-control'), /no-store/, url);
+    assert.doesNotMatch(response.headers.get('cache-control'), /max-age/, url);
+    await response.arrayBuffer();
+  }
+  // Default for every API response, including JSON lists and errors.
+  for (const url of ['/api/patients', `/api/patients/${patient.id}/archives`, '/api/patients/999999/archives/x.pdf']) {
+    const response = await globalThis.fetch(base + url, { headers: { cookie: admin } });
+    assert.match(response.headers.get('cache-control') || '', /no-store/, url);
+    await response.arrayBuffer();
+  }
+  const logout = await fetch(`${base}/api/logout`, { method: 'POST', headers: { ...browserHeaders(base), cookie: admin } });
+  assert.equal(logout.status, 200);
+  assert.equal(logout.headers.get('clear-site-data'), '"cache"');
+});
+
 test('login attempts are also limited per client address', { timeout: 60000 }, async t => {
   const { call } = await startTestServer(t);
   // 5 usernames x 12 failures = the 60-attempt per-IP budget.

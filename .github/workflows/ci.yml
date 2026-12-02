@@ -27,5 +27,5 @@ jobs:
       - run: npm run lint
       - run: npm run check:css
       - run: npm test
-      # Fail on critical advisories in runtime dependencies.
-      - run: npm audit --omit=dev --audit-level=critical
+      # Fail on moderate+ advisories unless documented in scripts/check-audit.js.
+      - run: npm run check:audit
