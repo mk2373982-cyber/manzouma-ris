@@ -637,6 +637,13 @@ async function beginMaintenance(req) {
   } catch (err) { maintenanceInProgress = false; throw err; }
 }
 function endMaintenance() { maintenanceInProgress = false; }
+// API responses carry patient data; never let the browser (or a proxy) keep a
+// copy that outlives the session on a shared reception PC. Routes may still
+// override this, e.g. the SSE stream.
+app.use('/api', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+});
 // Check origin/session proof before accepting or parsing mutation bodies.
 app.use('/api', verifySameOriginMutation);
 app.use(express.json({ limit: '5mb' }));
@@ -1567,6 +1574,9 @@ app.post('/api/logout', async (req, res) => {
     console.warn('POST /api/logout cleanup warning:', err.message);
   }
   clearSessionCookie(req, res);
+  // Drop anything an older version allowed the browser to cache (e.g. patient
+  // archive PDFs). Browsers honour this on HTTPS and localhost only.
+  res.setHeader('Clear-Site-Data', '"cache"');
   res.json({ message: 'تم تسجيل الخروج بنجاح.' });
 });
 
@@ -4512,7 +4522,7 @@ app.get(['/api/patients/:id/archives/:filename', '/api/patients/:id/archive-cont
     }
     if (!fs.existsSync(targetPath)) return res.status(404).json({ error: 'الملف غير موجود.' });
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('Content-Type', raw ? 'application/octet-stream' : 'application/pdf');
     if (!raw) res.setHeader('Content-Disposition', `inline; filename="${rawName.replace(/[^\x20-\x7e]/g, '_').replace(/"/g, '')}"`);
     res.sendFile(targetPath);
