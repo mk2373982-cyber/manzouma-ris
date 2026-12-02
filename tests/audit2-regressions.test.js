@@ -6,6 +6,7 @@ const sharp = require('sharp');
 const { JSDOM } = require('jsdom');
 const fetch = require('./helpers/fetch');
 const { startTestServer } = require('./helpers/server');
+const { runPageScripts } = require('./helpers/page');
 
 async function waitFor(predicate) {
   for (let i = 0; i < 150; i++) {
@@ -21,8 +22,7 @@ function openPage(file, base, cookie) {
   win.addEventListener('error', event => errors.push(event.error || event.message));
   win.fetch = (url, options = {}) => fetch(new URL(url, base), {...options, headers:{...options.headers, cookie}});
   win.EventSource = class { addEventListener() {} close() {} };
-  win.eval(fs.readFileSync(path.join(root, 'public/common.js'), 'utf8'));
-  for (const match of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)) if (!/\bsrc\s*=/.test(match[1])) win.eval(match[2]);
+  runPageScripts(win, html);
   return {dom, win, errors};
 }
 

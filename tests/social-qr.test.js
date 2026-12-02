@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+const { runPageScripts } = require('./helpers/page');
 const root = path.resolve(__dirname, '..');
 
 test('admin contact QR settings, legacy verification retirement and full backup round trip', { timeout: 60000 }, async () => {
@@ -135,10 +136,7 @@ test('admin contact QR settings, legacy verification retirement and full backup 
       w.FormData = FormData;
       w.fetch = (target, options = {}) => fetch(new URL(target, base), { ...options, headers: { ...options.headers, cookie: admin } });
       w.EventSource = class { addEventListener() {} close() {} };
-      w.eval(fs.readFileSync(path.join(root, 'public/common.js'), 'utf8'));
-      for (const match of markup.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)) {
-        if (!/\bsrc\s*=/.test(match[1])) w.eval(match[2]);
-      }
+      runPageScripts(w, markup);
       await new Promise(r => setTimeout(r, 300));
       const mode = w.document.getElementById('socialQrMode');
       assert.equal(mode.value, 'disabled');
@@ -164,15 +162,16 @@ test('report templates use the configured contact QR without verification claims
   const settings = { social_qr_mode: 'url', social_qr_path: '/uploads/branding/social-qr.png',
     social_qr_label: 'تواصل & <معنا>', report_paper_size: 'A4', top_margin_mm: 10, bottom_margin_mm: 5 };
   const study = { id: 1, full_name: 'Patient', status: 'completed', report_text: '<p>Report</p>' };
-  for (const file of ['public/index.html', 'public/doctor.html']) {
+  // Every page prints through the same shared print-ui.js (the admin copy used to lack the QR).
+  for (const file of ['public/index.html', 'public/doctor.html', 'public/admin.html']) {
     const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/', runScripts: 'outside-only', pretendToBeVisual: true });
     try {
       const w = dom.window;
       w.fetch = async () => ({ ok: true, headers: { get: () => 'application/json' }, json: async () => ({}) });
-      w.eval(fs.readFileSync(path.join(root, 'public/common.js'), 'utf8'));
       const html = fs.readFileSync(path.join(root, file), 'utf8');
-      const adapter = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)].find(m => m[2].includes('function reportShell'));
-      assert.ok(adapter, file); w.eval(adapter[2]);
+      // Load only the page's shared scripts (common.js → print-engine.js → print-ui.js), in page order.
+      runPageScripts(w, html, { only: script => Boolean(script.src) });
+      assert.match(html, /<script src="print-ui\.js"><\/script>/, file);
       for (const mode of ['default', 'custom', 'preprinted']) {
         const cfg = { ...settings, print_mode: mode === 'preprinted' ? 'preprinted_paper' : 'digital_letterhead',
           use_custom_letterhead: mode === 'custom' ? 1 : 0, letterhead_path: mode === 'custom' ? '/letterhead.png' : '' };

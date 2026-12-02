@@ -81,6 +81,15 @@
     await new Promise(function (resolve) { requestAnimationFrame(resolve); });
   }
 
+  function assertImagesLoaded(pageEl) {
+    var images = pageEl.querySelectorAll('img');
+    for (var i = 0; i < images.length; i++) {
+      if (!images[i].complete || !images[i].naturalWidth) {
+        throw new Error('تعذر تحميل إحدى صور الفحص؛ لم يتم حفظ PDF ناقص.');
+      }
+    }
+  }
+
   async function rasterizePage(pageEl, widthMm) {
     if (typeof window.html2canvas !== 'function') {
       throw new Error('تعذر تحميل مكتبة رسم الورقة (html2canvas).');
@@ -233,6 +242,9 @@
             for (var ip = 0; ip < imgPages.length; ip++) {
               iHost.appendChild(imgPages[ip]);
               await waitReady(iHost);
+              // A broken image would leave a blank gap in a medical record; refuse
+              // to produce the file instead of saving an incomplete PDF.
+              assertImagesLoaded(imgPages[ip]);
               var ic = await rasterizePage(imgPages[ip], dims.w);
               await addCanvasPage(ic);
               imageCount += Number(imgPages[ip].dataset.imgCount) || 1;
@@ -265,7 +277,9 @@
           var exCopied = await merged.copyPages(exDoc, exDoc.getPageIndices());
           for (var ec = 0; ec < exCopied.length; ec++) { merged.addPage(exCopied[ec]); pageCount += 1; }
           documentCount += 1;
-        } catch (er) { console.warn('skipping extra document', er && er.message); }
+        } catch (_) {
+          throw new Error('تعذر دمج أحد ملفات أرشيف المريض؛ لم يتم حفظ PDF ناقص.');
+        }
       }
     }
 

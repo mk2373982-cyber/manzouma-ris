@@ -8,7 +8,7 @@ const root = path.resolve(__dirname, '..');
 
 test('all JavaScript and inline scripts parse and have no conflict markers', () => {
   const conflictMarker = /^(?:<{7} |={7}\s*$|>{7} )/m;
-  for (const file of ['server.js', 'database.js', 'full-backup.js', 'full-restore.js', 'whatsapp-outbox.js', 'public/common.js']) {
+  for (const file of ['server.js', 'database.js', 'full-backup.js', 'full-restore.js', 'whatsapp-outbox.js', 'public/common.js', 'public/print-engine.js', 'public/print-ui.js']) {
     assert.doesNotMatch(fs.readFileSync(path.join(root, file), 'utf8'), conflictMarker, file);
     const result = spawnSync(process.execPath, ['--check', file], { cwd: root });
     assert.equal(result.status, 0, String(result.stderr));

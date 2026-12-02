@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+const { runPageScripts } = require('./helpers/page');
 const root = path.resolve(__dirname, '..');
 
 test('API, permissions, audit, approvals, expenses and realtime', { timeout: 60000 }, async () => {
@@ -109,10 +110,7 @@ test('API, permissions, audit, approvals, expenses and realtime', { timeout: 600
     w.addEventListener('error', event => errors.push(event.error || event.message));
     w.fetch = (url, options = {}) => fetch(new URL(url, base), {...options, headers:{...options.headers, cookie:rec}});
     w.EventSource = class { addEventListener() {} close() {} };
-    w.eval(fs.readFileSync(path.join(root, 'public/common.js'), 'utf8'));
-    for (const match of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)) {
-      if (!/\bsrc\s*=/.test(match[1])) w.eval(match[2]);
-    }
+    runPageScripts(w, html);
     async function waitFor(fn) {
       for (let i=0; i<100; i++) { if (fn()) return; await new Promise(r => setTimeout(r, 30)); }
       throw Error('Timed out waiting for UI: ' + errors.map(String).join('; '));
@@ -155,10 +153,7 @@ test('API, permissions, audit, approvals, expenses and realtime', { timeout: 600
       win.fetch = (url, options = {}) => fetch(new URL(url, base), {...options, headers:{...options.headers, cookie}});
       win.EventSource = class { addEventListener() {} close() {} };
       try {
-        win.eval(fs.readFileSync(path.join(root, 'public/common.js'), 'utf8'));
-        for (const match of markup.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)) {
-          if (!/\bsrc\s*=/.test(match[1])) win.eval(match[2]);
-        }
+        runPageScripts(win, markup);
         await new Promise(r => setTimeout(r, 300));
         assert.deepEqual(pageErrors, [], file + ': ' + pageErrors.map(String).join('; '));
       } finally { win.close(); }
