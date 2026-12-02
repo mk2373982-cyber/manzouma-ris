@@ -34,6 +34,23 @@ if (configuredOrigin) {
 }
 const PORT = parseInt(process.env.PORT, 10) || 3000;
 
+// Baseline browser hardening. Pages may only be framed by the RIS origin itself
+// (clickjacking protection for approve/delete actions). RIS_FRAME_ANCESTORS can
+// widen this for a trusted embedding host, e.g. "'self' https://portal.example".
+const frameAncestors = (process.env.RIS_FRAME_ANCESTORS || "'self'").trim();
+if (!/^[a-zA-Z0-9\s'.:/*-]+$/.test(frameAncestors)) {
+  throw new Error('RIS_FRAME_ANCESTORS must be a space-separated CSP source list (no ";" or ",").');
+}
+app.disable('x-powered-by');
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  res.setHeader('Content-Security-Policy', `frame-ancestors ${frameAncestors}`);
+  if (frameAncestors === "'self'") res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  else if (frameAncestors === "'none'") res.setHeader('X-Frame-Options', 'DENY');
+  next();
+});
+
 const UPLOADS_DIR = path.resolve(process.env.RIS_UPLOADS_DIR || path.join(__dirname, 'uploads'));
 const PUBLIC_DIR = path.resolve(__dirname, 'public');
 const BRANDING_DIR = path.resolve(process.env.RIS_BRANDING_DIR || path.join(PUBLIC_DIR, 'uploads', 'branding'));
@@ -66,19 +83,23 @@ const ALLOWED_HTML_TAGS = new Set([
   'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'colgroup', 'col'
 ]);
 
+// New uploads exclude BMP: the bundled Sharp build cannot decode it, so it was
+// accepted by the filter and then failed later. Legacy BMP files stay viewable.
+const UPLOAD_IMAGE_EXTS = new Set([...ALLOWED_IMAGE_EXTS].filter(ext => ext !== '.bmp'));
+const UPLOAD_IMAGE_MIMES = new Set([...ALLOWED_IMAGE_MIMES].filter(mime => mime !== 'image/bmp'));
 const uploadStudyImages = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 25 * 1024 * 1024, files: 30 },
   fileFilter: (_req, file, cb) => {
     const ext = path.extname(file.originalname || '').toLowerCase();
     const mime = (file.mimetype || '').toLowerCase();
-    if (ALLOWED_IMAGE_EXTS.has(ext) && ALLOWED_IMAGE_MIMES.has(mime)) {
+    if (UPLOAD_IMAGE_EXTS.has(ext) && UPLOAD_IMAGE_MIMES.has(mime)) {
       return cb(null, true);
     }
     if (ALLOWED_DOCUMENT_EXTS.has(ext) && ALLOWED_DOCUMENT_MIMES.has(mime)) {
       return cb(null, true);
     }
-    return cb(new Error('يُسمح برفع الصور (JPG, PNG, WEBP, GIF, BMP) أو ملفات PDF فقط.'));
+    return cb(new Error('يُسمح برفع الصور (JPG, PNG, WEBP, GIF) أو ملفات PDF فقط.'));
   }
 });
 
@@ -223,11 +244,13 @@ const uploadBrandingAssets = multer({
 
 // ─── Real-Time Server-Sent Events (SSE) Bus ─────────────────────────────────
 
-const sseClients = new Set();
+// Each stream remembers the session that opened it, so logout, password resets,
+// account disabling and session expiry also stop the flow of patient events.
+const sseClients = new Map(); // res -> { tokenHash, userId }
 
 function broadcastEvent(eventName, payload = {}) {
   const frame = `event: ${eventName}\ndata: ${JSON.stringify({ ...payload, timestamp: Date.now() })}\n\n`;
-  for (const clientRes of sseClients) {
+  for (const clientRes of sseClients.keys()) {
     try {
       clientRes.write(frame);
     } catch (_err) {
@@ -236,15 +259,47 @@ function broadcastEvent(eventName, payload = {}) {
   }
 }
 
-setInterval(() => {
-  for (const clientRes of sseClients) {
+function closeEventStreams({ tokenHash, userId, exceptTokenHash } = {}) {
+  for (const [clientRes, meta] of sseClients) {
+    const matches = (tokenHash && meta.tokenHash === tokenHash) || (userId && meta.userId === userId);
+    if (!matches || (exceptTokenHash && meta.tokenHash === exceptTokenHash)) continue;
+    sseClients.delete(clientRes);
+    try {
+      clientRes.write(`event: session:ended\ndata: ${JSON.stringify({ timestamp: Date.now() })}\n\n`);
+      clientRes.end();
+    } catch (_err) { /* already closed */ }
+  }
+}
+
+// Close streams whose session expired or was revoked by any path (including
+// direct database changes or a full restore) at the next keep-alive tick.
+async function revalidateEventStreams() {
+  if (!sseClients.size || !db.getDb()) return;
+  const hashes = [...new Set([...sseClients.values()].map(meta => meta.tokenHash))];
+  try {
+    const rows = await db.all(
+      `SELECT s.token_hash FROM user_sessions s INNER JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash IN (${hashes.map(() => '?').join(',')}) AND s.expires_at > datetime('now') AND u.is_active = 1`,
+      hashes
+    );
+    const valid = new Set(rows.map(row => row.token_hash));
+    for (const tokenHash of hashes) if (!valid.has(tokenHash)) closeEventStreams({ tokenHash });
+  } catch (err) {
+    console.warn('Event stream session check skipped:', err.message);
+  }
+}
+
+const sseKeepAlive = setInterval(() => {
+  for (const clientRes of sseClients.keys()) {
     try {
       clientRes.write(': ping\n\n');
     } catch (_err) {
       sseClients.delete(clientRes);
     }
   }
+  revalidateEventStreams();
 }, 20000);
+sseKeepAlive.unref();
 
 // ─── Authentication, HTTP-Only Sessions & RBAC Guards ──────────────────────
 
@@ -252,7 +307,23 @@ const SESSION_COOKIE_NAME = 'ris_session';
 const SESSION_TTL_SECONDS = 12 * 60 * 60; // 12 hours
 const LOGIN_RATE_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
 const LOGIN_MAX_ATTEMPTS = 12;
+const LOGIN_MAX_ATTEMPTS_PER_IP = 60;
 const loginAttemptsMap = new Map();
+const ipLoginAttemptsMap = new Map();
+const passwordChangeAttemptsMap = new Map();
+// Verified against when the username does not exist (timing equalization).
+const DUMMY_PASSWORD_HASH = db.hashPassword(crypto.randomBytes(16).toString('hex'));
+const MIN_PASSWORD_LENGTH = 8;
+
+function passwordPolicyError(password) {
+  if (typeof password !== 'string' || password.length < MIN_PASSWORD_LENGTH || password.length > 128) {
+    return `كلمة المرور يجب أن تكون ${MIN_PASSWORD_LENGTH} أحرف على الأقل (وحتى 128 حرفاً).`;
+  }
+  if (password.toLowerCase() === db.WELL_KNOWN_DEFAULT_PASSWORD) {
+    return 'لا يمكن استخدام كلمة المرور الافتراضية المعروفة.';
+  }
+  return null;
+}
 const pinAttemptsMap = new Map();
 
 function parseCookies(req) {
@@ -337,7 +408,7 @@ async function resolveSessionUser(req) {
   }
   const tokenHash = db.hashSessionToken(rawToken);
   const row = await db.get(
-    `SELECT u.id, u.username, u.full_name, u.role, u.is_active, s.token_hash
+    `SELECT u.id, u.username, u.full_name, u.role, u.is_active, u.must_change_password, s.token_hash
      FROM user_sessions s
      INNER JOIN users u ON u.id = s.user_id
      WHERE s.token_hash = ?
@@ -356,7 +427,8 @@ async function resolveSessionUser(req) {
     username: row.username,
     full_name: row.full_name,
     role: row.role,
-    is_active: row.is_active
+    is_active: row.is_active,
+    must_change_password: Number(row.must_change_password) === 1
   };
   return req.user;
 }
@@ -394,7 +466,8 @@ function requireRoles(...allowedRoles) {
 
 // Zero-Trust guard: protects any data-edit / status / cancel / reschedule / delete
 // path. Allows the request ONLY if a valid manager_pin is supplied (in the body
-// as manager_pin, or in the x-manager-pin header) OR the session user has the
+// as manager_pin, or in the x-manager-pin header — never in the URL, where it
+// would leak into logs and browser history) OR the session user has the
 // admin role. Otherwise returns 403 Forbidden.
 async function requireManagerPin(req, res, next) {
   try {
@@ -405,8 +478,7 @@ async function requireManagerPin(req, res, next) {
       return next();
     }
     const raw = (req.body && req.body.manager_pin)
-      || req.headers['x-manager-pin']
-      || req.query.manager_pin;
+      || req.headers['x-manager-pin'];
     const supplied = typeof raw === 'string' ? raw.trim() : '';
     if (!supplied) {
       return res.status(403).json({ error: 'هذا الإجراء محجوز للمدیر. أدخل رمز المدير أو سجّل دخول كمدير.', code: 'MANAGER_PIN_REQUIRED' });
@@ -417,13 +489,10 @@ async function requireManagerPin(req, res, next) {
     }
     // Reserve before awaiting the database so parallel guesses cannot all pass the limit.
     recordRateAttempt(pinRateKey, pinAttemptsMap);
-    const expected = await db.getManagerPin();
-    if (!expected) {
+    if (!(await db.isManagerPinSet())) {
       return res.status(403).json({ error: 'لم يتم تعيين رمز المدير في إعدادات المركز.', code: 'MANAGER_PIN_NOT_SET' });
     }
-    const a = Buffer.from(String(supplied));
-    const b = Buffer.from(String(expected));
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    if (!(await db.verifyManagerPin(supplied))) {
       return res.status(403).json({ error: 'رمز المدير غير صحيح.', code: 'MANAGER_PIN_INVALID' });
     }
     clearFailedLogin(pinRateKey, pinAttemptsMap);
@@ -436,13 +505,13 @@ async function requireManagerPin(req, res, next) {
   }
 }
 
-function checkLoginRateLimit(key, attempts = loginAttemptsMap) {
+function checkLoginRateLimit(key, attempts = loginAttemptsMap, maxAttempts = LOGIN_MAX_ATTEMPTS) {
   const now = Date.now();
   const entry = attempts.get(key);
   if (!entry || now - entry.windowStart > LOGIN_RATE_WINDOW_MS) {
     return { blocked: false };
   }
-  if (entry.count >= LOGIN_MAX_ATTEMPTS) {
+  if (entry.count >= maxAttempts) {
     return { blocked: true, retryAfterSec: Math.ceil((LOGIN_RATE_WINDOW_MS - (now - entry.windowStart)) / 1000) };
   }
   return { blocked: false };
@@ -465,6 +534,15 @@ function recordRateAttempt(key, attempts = loginAttemptsMap) {
 
 function clearFailedLogin(key, attempts = loginAttemptsMap) {
   attempts.delete(key);
+}
+
+// A successful login gives back only its own reservation in the per-IP budget,
+// so one valid account cannot reset the counter for guesses against others.
+function releaseIpLoginAttempt(key) {
+  const entry = ipLoginAttemptsMap.get(key);
+  if (!entry) return;
+  entry.count -= 1;
+  if (entry.count <= 0) ipLoginAttemptsMap.delete(key);
 }
 
 // Derive a separate unguessable CSRF value from the HTTP-only session secret.
@@ -563,6 +641,22 @@ function endMaintenance() { maintenanceInProgress = false; }
 app.use('/api', verifySameOriginMutation);
 app.use(express.json({ limit: '5mb' }));
 
+// Accounts flagged with must_change_password (e.g. admin / admin123) may only
+// read their session, change their password or log out until they do so.
+const PASSWORD_CHANGE_ALLOWED_API = new Set(['GET /me', 'POST /me/password', 'POST /logout', 'POST /login', 'GET /settings']);
+app.use('/api', async (req, res, next) => {
+  if (PASSWORD_CHANGE_ALLOWED_API.has(`${req.method} ${req.path}`)) return next();
+  try {
+    const user = await resolveSessionUser(req);
+    if (user && user.must_change_password) {
+      return res.status(403).json({ error: 'يجب تغيير كلمة المرور الافتراضية قبل استخدام النظام.', code: 'PASSWORD_CHANGE_REQUIRED' });
+    }
+    return next();
+  } catch (err) {
+    return next(err);
+  }
+});
+
 // ─── Server-Side Protected HTML Pages (Before express.static) ───────────────
 
 async function serveProtectedHtml(req, res, filename, allowedRoles) {
@@ -571,6 +665,9 @@ async function serveProtectedHtml(req, res, filename, allowedRoles) {
     if (!user) {
       const nextTarget = filename === 'index.html' ? '' : `?next=${encodeURIComponent(`/${filename}`)}`;
       return res.redirect(302, `/login.html${nextTarget}`);
+    }
+    if (user.must_change_password) {
+      return res.redirect(302, '/login.html?change=1');
     }
     if (allowedRoles && !allowedRoles.includes(user.role)) {
       const deniedTag = filename.replace('.html', '');
@@ -758,7 +855,7 @@ app.get('/verify/:accession', (_req, res) => {
 app.get('/login.html', async (req, res) => {
   try {
     const user = await resolveSessionUser(req);
-    if (user) {
+    if (user && !user.must_change_password) {
       return res.redirect(302, getHomeRouteForRole(user.role));
     }
   } catch (_) {}
@@ -908,28 +1005,65 @@ function formatDicomTime(dateObj) {
   return `${hh}${mm}${ss}`;
 }
 
+// SQLite CURRENT_TIMESTAMP values ("YYYY-MM-DD HH:MM:SS") are UTC. Parse them
+// as UTC; DICOM DA/TM and HL7 timestamps are then emitted in server-local time.
+function parseSqliteUtc(value) {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const text = value.trim();
+  const normalized = /[zZ]|[+-]\d{2}:?\d{2}$/.test(text) ? text.replace(' ', 'T') : `${text.replace(' ', 'T')}Z`;
+  const parsed = new Date(normalized);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+// HL7 v2 escape sequences for the standard delimiters (MSH-2 "^~\\&" plus "|").
+// Control characters (CR/LF in particular) would start a new segment, so they
+// are collapsed to spaces before escaping.
+function hl7Escape(value) {
+  return String(value ?? '')
+    .replace(/[\x00-\x1f\x7f]+/g, ' ')
+    .replace(/\\/g, '\\E\\')
+    .replace(/\|/g, '\\F\\')
+    .replace(/\^/g, '\\S\\')
+    .replace(/~/g, '\\R\\')
+    .replace(/&/g, '\\T\\');
+}
+
+// DICOM PN/LO values: "^" separates PN components and control characters are invalid.
+function dicomText(value) {
+  return String(value ?? '').replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\^/g, ' ');
+}
+
+// Deterministic UUID-derived UID (ISO/IEC 9834-8 "2.25" arc) so the center
+// does not need to own an OID root and re-exports keep the same Study UID.
+function studyInstanceUidFor(study) {
+  const bytes = crypto.createHash('sha256').update(`ris-study-uid:${study.id}:${study.accession_number || ''}`).digest().subarray(0, 16);
+  bytes[6] = (bytes[6] & 0x0f) | 0x80; // UUID version 8 (custom, name-based)
+  bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 4122 variant
+  return `2.25.${BigInt(`0x${bytes.toString('hex')}`).toString(10)}`;
+}
+
 function buildDicomAndHl7Item(study) {
-  const created = study.created_at ? new Date(study.created_at.replace(' ', 'T')) : new Date();
-  const validDate = Number.isNaN(created.getTime()) ? new Date() : created;
+  const validDate = parseSqliteUtc(study.created_at) || new Date();
   const dicomDate = formatDicomDate(validDate);
   const dicomTime = formatDicomTime(validDate);
   const hl7Timestamp = `${dicomDate}${dicomTime}`;
   const dicomModalityMap = { 'X-Ray': 'CR', 'CT': 'CT', 'MRI': 'MR', 'US': 'US' };
   const dicomModality = dicomModalityMap[study.modality] || 'OT';
   const dicomSex = study.gender === 'أنثى' ? 'F' : study.gender === 'ذكر' ? 'M' : 'O';
-  const dicomAge = study.age ? `${String(study.age).padStart(3, '0')}Y` : '';
-  const uidSuffix = `${study.id}.${validDate.getTime()}`;
-  const studyInstanceUid = `1.2.826.0.1.3680043.10.543.${uidSuffix}`;
-  const safeName = (study.full_name || '').replace(/\^/g, ' ');
-  const safeDoc = (study.referring_doctor || '').replace(/\^/g, ' ');
-  const safeStudyName = (study.study_name || '').replace(/[|^~\\&]/g, ' ');
+  const ageNumber = Number(study.age);
+  const dicomAge = Number.isInteger(ageNumber) && ageNumber > 0 && ageNumber < 1000 ? `${String(ageNumber).padStart(3, '0')}Y` : '';
+  const studyInstanceUid = studyInstanceUidFor(study);
+  const safeName = dicomText(study.full_name);
+  const safeDoc = dicomText(study.referring_doctor);
+  const studyName = dicomText(study.study_name);
+  const h = hl7Escape;
 
   const hl7Lines = [
     `MSH|^~\\&|RIS_LOCAL|RADIOLOGY_CENTER|MODALITY_MWL|${dicomModality}_STATION|${hl7Timestamp}||ORM^O01|MSG${study.id}|P|2.5`,
-    `PID|1||${study.patient_code}^^^RAD_CENTER||${safeName}||${dicomAge}|${dicomSex}|||||${study.phone || ''}`,
-    `PV1|1|O||||||${safeDoc}`,
-    `ORC|NW|${study.accession_number}|${study.accession_number}||SC||||${hl7Timestamp}|||${safeDoc}`,
-    `OBR|1|${study.accession_number}|${study.accession_number}|${dicomModality}^${safeStudyName}|||${hl7Timestamp}|||||||||${safeDoc}||||||||${dicomModality}`
+    `PID|1||${h(study.patient_code)}^^^RAD_CENTER||${h(study.full_name)}||${dicomAge}|${dicomSex}|||||${h(study.phone)}`,
+    `PV1|1|O||||||${h(study.referring_doctor)}`,
+    `ORC|NW|${h(study.accession_number)}|${h(study.accession_number)}||SC||||${hl7Timestamp}|||${h(study.referring_doctor)}`,
+    `OBR|1|${h(study.accession_number)}|${h(study.accession_number)}|${dicomModality}^${h(study.study_name)}|||${hl7Timestamp}|||||||||${h(study.referring_doctor)}||||||||${dicomModality}`
   ];
 
   return {
@@ -947,7 +1081,7 @@ function buildDicomAndHl7Item(study) {
       '00100040': { vr: 'CS', Value: [dicomSex] },
       '00101010': { vr: 'AS', Value: dicomAge ? [dicomAge] : [] },
       '0020000D': { vr: 'UI', Value: [studyInstanceUid] },
-      '00321060': { vr: 'LO', Value: [study.study_name] },
+      '00321060': { vr: 'LO', Value: [studyName] },
       '00400100': {
         vr: 'SQ',
         Value: [
@@ -956,7 +1090,7 @@ function buildDicomAndHl7Item(study) {
             '00400001': { vr: 'AE', Value: [`${dicomModality}_AET`] },
             '00400002': { vr: 'DA', Value: [dicomDate] },
             '00400003': { vr: 'TM', Value: [dicomTime] },
-            '00400007': { vr: 'LO', Value: [study.study_name] },
+            '00400007': { vr: 'LO', Value: [studyName] },
             '00400009': { vr: 'SH', Value: [`SPS-${study.id}`] },
             '00400020': { vr: 'CS', Value: [study.status === 'completed' ? 'COMPLETED' : 'SCHEDULED'] }
           }
@@ -1346,7 +1480,10 @@ app.post('/api/login', async (req, res) => {
     }
 
     const rateKey = `${req.ip || 'local'}:${username}`;
-    const rateCheck = checkLoginRateLimit(rateKey);
+    const ipRateKey = req.ip || 'local';
+    const userCheck = checkLoginRateLimit(rateKey);
+    const rateCheck = userCheck.blocked ? userCheck
+      : checkLoginRateLimit(ipRateKey, ipLoginAttemptsMap, LOGIN_MAX_ATTEMPTS_PER_IP);
     if (rateCheck.blocked) {
       return res.status(429).json({
         error: `تم تجاوز الحد المسموح لمحاولات تسجيل الدخول. يرجى المحاولة بعد ${Math.ceil(rateCheck.retryAfterSec / 60)} دقيقة.`
@@ -1354,16 +1491,21 @@ app.post('/api/login', async (req, res) => {
     }
 
     // Reserve synchronously before the first database await, including in-flight attempts.
+    // The per-IP budget stops one password being sprayed across many usernames.
     recordRateAttempt(rateKey);
+    recordRateAttempt(ipRateKey, ipLoginAttemptsMap);
     const userRow = await db.get(
-      `SELECT id, username, password_hash, full_name, role, is_active
+      `SELECT id, username, password_hash, full_name, role, is_active, must_change_password
        FROM users
        WHERE LOWER(username) = LOWER(?)
        LIMIT 1`,
       [username]
     );
 
-    if (!userRow || !db.verifyPassword(password, userRow.password_hash)) {
+    // Always run one scrypt verification so response time does not reveal
+    // whether the username exists.
+    const passwordOk = db.verifyPassword(password, userRow ? userRow.password_hash : DUMMY_PASSWORD_HASH);
+    if (!userRow || !passwordOk) {
       return res.status(401).json({ error: 'اسم المستخدم أو كلمة المرور غير صحيحة.' });
     }
 
@@ -1372,6 +1514,7 @@ app.post('/api/login', async (req, res) => {
     }
 
     clearFailedLogin(rateKey);
+    releaseIpLoginAttempt(ipRateKey);
 
     // Opportunistically clean expired sessions
     await db.run(`DELETE FROM user_sessions WHERE expires_at <= datetime('now')`);
@@ -1395,7 +1538,8 @@ app.post('/api/login', async (req, res) => {
       username: userRow.username,
       full_name: userRow.full_name,
       role: userRow.role,
-      is_active: userRow.is_active
+      is_active: userRow.is_active,
+      must_change_password: Number(userRow.must_change_password) === 1
     };
 
     res.setHeader('Cache-Control', 'no-store');
@@ -1416,6 +1560,7 @@ app.post('/api/logout', async (req, res) => {
     const rawToken = extractRawSessionToken(req);
     if (rawToken) {
       const tokenHash = db.hashSessionToken(rawToken);
+      closeEventStreams({ tokenHash });
       await db.run(`DELETE FROM user_sessions WHERE token_hash = ?`, [tokenHash]);
     }
   } catch (err) {
@@ -1441,6 +1586,41 @@ app.get('/api/me', async (req, res) => {
   } catch (err) {
     console.error('GET /api/me error:', err);
     return res.status(500).json({ error: 'تعذر التحقق من بيانات المستخدم.' });
+  }
+});
+
+// Any signed-in user can change their own password; this is also the only way
+// out of a forced change (for example the first login with admin / admin123).
+app.post('/api/me/password', requireAuth, async (req, res) => {
+  try {
+    const current = typeof req.body.current_password === 'string' ? req.body.current_password : '';
+    const next = typeof req.body.new_password === 'string' ? req.body.new_password : '';
+    const rateKey = `user:${req.user.id}`;
+    const rateCheck = checkLoginRateLimit(rateKey, passwordChangeAttemptsMap);
+    if (rateCheck.blocked) {
+      return res.status(429).json({ error: 'تم تجاوز الحد المسموح لمحاولات تغيير كلمة المرور. حاول لاحقاً.' });
+    }
+    recordRateAttempt(rateKey, passwordChangeAttemptsMap);
+    const row = await db.get(`SELECT password_hash FROM users WHERE id = ?`, [req.user.id]);
+    if (!row || !db.verifyPassword(current, row.password_hash)) {
+      return res.status(403).json({ error: 'كلمة المرور الحالية غير صحيحة.', code: 'CURRENT_PASSWORD_INVALID' });
+    }
+    const policyError = passwordPolicyError(next);
+    if (policyError) return res.status(400).json({ error: policyError });
+    if (next === current) return res.status(400).json({ error: 'اختر كلمة مرور مختلفة عن الحالية.' });
+    clearFailedLogin(rateKey, passwordChangeAttemptsMap);
+    await db.run(
+      `UPDATE users SET password_hash = ?, must_change_password = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+      [db.hashPassword(next), req.user.id]
+    );
+    // Keep this session; sign out every other session of the same account.
+    await db.run(`DELETE FROM user_sessions WHERE user_id = ? AND token_hash != ?`, [req.user.id, req.sessionTokenHash]);
+    closeEventStreams({ userId: req.user.id, exceptTokenHash: req.sessionTokenHash });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ message: 'تم تغيير كلمة المرور بنجاح.', redirect_to: getHomeRouteForRole(req.user.role) });
+  } catch (err) {
+    console.error('POST /api/me/password error:', err);
+    res.status(500).json({ error: 'تعذر تغيير كلمة المرور.' });
   }
 });
 
@@ -1493,8 +1673,9 @@ app.post('/api/users', requireRoles('admin'), async (req, res) => {
     if (!ALLOWED_ROLES.includes(role)) {
       return res.status(400).json({ error: 'صلاحية المستخدم غير صالحة (admin, reception, doctor).' });
     }
-    if (password.length < 6 || password.length > 128) {
-      return res.status(400).json({ error: 'كلمة المرور يجب أن تكون 6 أحرف على الأقل.' });
+    const createPolicyError = passwordPolicyError(password);
+    if (createPolicyError) {
+      return res.status(400).json({ error: createPolicyError });
     }
 
     const existing = await db.get(`SELECT id FROM users WHERE LOWER(username) = LOWER(?)`, [username]);
@@ -1525,8 +1706,9 @@ app.put('/api/users/:id/password', requireRoles('admin'), async (req, res) => {
     if (!id) return res.status(400).json({ error: 'معرّف المستخدم غير صالح.' });
 
     const password = typeof req.body.password === 'string' ? req.body.password : '';
-    if (password.length < 6 || password.length > 128) {
-      return res.status(400).json({ error: 'كلمة المرور الجديدة يجب أن تكون 6 أحرف على الأقل.' });
+    const resetPolicyError = passwordPolicyError(password);
+    if (resetPolicyError) {
+      return res.status(400).json({ error: resetPolicyError });
     }
 
     const existing = await db.get(`SELECT id, username, full_name FROM users WHERE id = ?`, [id]);
@@ -1534,15 +1716,17 @@ app.put('/api/users/:id/password', requireRoles('admin'), async (req, res) => {
 
     const passwordHash = db.hashPassword(password);
     await db.run(
-      `UPDATE users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+      `UPDATE users SET password_hash = ?, must_change_password = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
       [passwordHash, id]
     );
 
     // Revoke existing sessions for the updated user (keep current admin session if changing own password)
     if (id === req.user.id && req.sessionTokenHash) {
       await db.run(`DELETE FROM user_sessions WHERE user_id = ? AND token_hash != ?`, [id, req.sessionTokenHash]);
+      closeEventStreams({ userId: id, exceptTokenHash: req.sessionTokenHash });
     } else {
       await db.run(`DELETE FROM user_sessions WHERE user_id = ?`, [id]);
+      closeEventStreams({ userId: id });
     }
 
     res.json({ message: `تم تحديث كلمة مرور "${existing.full_name}" بنجاح.` });
@@ -1588,6 +1772,7 @@ app.put('/api/users/:id/toggle', requireRoles('admin'), async (req, res) => {
 
     if (nextActive === 0) {
       await db.run(`DELETE FROM user_sessions WHERE user_id = ?`, [id]);
+      closeEventStreams({ userId: id });
     }
 
     const updated = await db.get(
@@ -1616,7 +1801,7 @@ app.get('/api/events', requireAuth, (req, res) => {
   res.flushHeaders();
   releaseRequest(req); // Long-lived event streams do not touch the DB after setup.
 
-  sseClients.add(res);
+  sseClients.set(res, { tokenHash: req.sessionTokenHash, userId: req.user.id });
   res.write(`event: connected\ndata: ${JSON.stringify({ status: 'ok', clients: sseClients.size })}\n\n`);
 
   req.on('close', () => {
@@ -1841,10 +2026,11 @@ app.post(
           receipt_paper_size,
           report_paper_size,
           print_mode,
-          body.manager_pin !== undefined ? cleanText(body.manager_pin, 120) : null
+          body.manager_pin !== undefined ? db.hashManagerPin(cleanText(body.manager_pin, 120)) : null
         ]
       );
 
+      if (body.manager_pin !== undefined) await auditManagerPinChange(req.user, 'center_settings');
       const updated = await db.getCenterSettings();
       const stillUsed = new Set([updated.logo_path, updated.letterhead_path, updated.social_qr_path]);
       if (oldLogoToClean && !stillUsed.has(oldLogoToClean)) {
@@ -3073,21 +3259,46 @@ app.post('/api/studies/:id/send-to-doctor', requireAuth, requireStudyWorkflowRol
 
 // Serialize report publication and media mutations for each study. A request
 // releases only on response completion, not on client socket disconnect.
+// The key is the parsed numeric id, so "/studies/01" and "/studies/1" share it.
+const STUDY_LOCK_WAIT_MS = 60 * 1000;
+const STUDY_LOCK_MAX_HOLD_MS = 5 * 60 * 1000;
 const studyMutationTails = new Map();
 async function studyMutationLock(req, res, next) {
-  const key = String(req.params.id || '');
+  const id = parsePositiveId(req.params.id);
+  if (!id) return next(); // the route handler answers 400 for invalid ids
+  const key = String(id);
   const previous = studyMutationTails.get(key) || Promise.resolve();
   let release;
   const current = new Promise(resolve => { release = resolve; });
   studyMutationTails.set(key, current);
-  await previous;
+  let waitTimer;
+  const timedOut = await Promise.race([
+    previous.then(() => false),
+    new Promise(resolve => { waitTimer = setTimeout(() => resolve(true), STUDY_LOCK_WAIT_MS); })
+  ]);
+  clearTimeout(waitTimer);
+  if (timedOut) {
+    // Keep ordering for later requests: this slot frees only after the holder.
+    previous.then(() => {
+      if (studyMutationTails.get(key) === current) studyMutationTails.delete(key);
+      release();
+    });
+    return res.status(503).json({ error: 'عملية أخرى على هذا الفحص ما زالت جارية؛ أعد المحاولة بعد قليل.', code: 'STUDY_BUSY' });
+  }
   let released = false;
   const unlock = () => {
     if (released) return;
     released = true;
+    clearTimeout(holdTimer);
     if (studyMutationTails.get(key) === current) studyMutationTails.delete(key);
     release();
   };
+  // A handler that never answers must not block the study until a restart.
+  const holdTimer = setTimeout(() => {
+    console.error(`Study ${key} mutation lock held for over ${STUDY_LOCK_MAX_HOLD_MS / 1000}s; releasing it.`);
+    unlock();
+  }, STUDY_LOCK_MAX_HOLD_MS);
+  holdTimer.unref();
   res.once('finish', unlock);
   const end = res.end;
   res.end = function (...args) { const result = end.apply(this, args); if (this.destroyed) unlock(); return result; };
@@ -3102,6 +3313,13 @@ async function reportStudy(tx, id) {
   return tx.get(`SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor,
     doc.full_name AS assigned_doctor_name, doc.username AS assigned_doctor_username
     FROM studies s JOIN patients p ON p.id=s.patient_id LEFT JOIN users doc ON doc.id=s.assigned_doctor_id WHERE s.id=?`, [id]);
+}
+// A PDF rendered outside the transaction is committed only if the study row
+// (status, report, demographics, assignment...) is exactly what was rendered.
+function assertStudyUnchanged(snapshot, current) {
+  if (JSON.stringify(snapshot) !== JSON.stringify(current)) {
+    throw financeError(409, 'تغيرت بيانات الفحص أثناء تجهيز الملف الموحد؛ أعد تحميل الحالة وحاول مرة أخرى.');
+  }
 }
 async function renderUnifiedReport(study, html, signer) {
   const settings = await db.getCenterSettings();
@@ -3147,10 +3365,7 @@ app.put('/api/studies/:id/report', requireAuth, studyMutationLock, async (req, r
     const targetStatus = req.body.status;
     const sanitizedReport = sanitizeHtml(req.body.report_text || '');
     const signedByName = cleanText(req.user.full_name, 160) || cleanText(req.user.username, 160);
-    let writtenPdf = null;
-    let updated;
-    try { updated = await db.withTransaction(async tx => {
-      const existing = await reportStudy(tx, id);
+    const assertReportUpdate = (existing) => {
       if (!existing) throw financeError(404, 'الفحص غير موجود.');
       const denied = checkStudyTransition(existing, req.user, 'report', targetStatus);
       if (denied) throw denied;
@@ -3163,30 +3378,44 @@ app.put('/api/studies/:id/report', requireAuth, studyMutationLock, async (req, r
       if (targetStatus === 'completed' && (!reportText || !signedByName)) {
         throw financeError(400, 'لا يمكن اعتماد تقرير فارغ أو بدون اسم الموقّع.');
       }
+    };
+    let writtenPdf = null;
+    let updated;
+    try {
+      // Render the unified PDF (LibreOffice may take seconds) BEFORE taking the
+      // SQLite write lock, so reception/finance writes are never blocked by it.
+      // The transaction then re-validates and commits only if nothing changed.
+      const snapshot = await reportStudy(db, id);
+      assertReportUpdate(snapshot);
       const revision = targetStatus === 'completed' ? crypto.randomUUID() : null;
       if (revision) {
-        const merged = await renderUnifiedReport(existing, sanitizedReport, signedByName);
-        writtenPdf = writeReportPdf(existing, revision, 'approved', merged.bytes);
+        const merged = await renderUnifiedReport(snapshot, sanitizedReport, signedByName);
+        writtenPdf = writeReportPdf(snapshot, revision, 'approved', merged.bytes);
       }
-      await tx.run(
-        `UPDATE studies SET report_text = ?, status = ?, signed_by_name = ?,
-          signed_at = CASE WHEN ? IS NULL THEN NULL ELSE CURRENT_TIMESTAMP END, approved_pdf_revision = ?,
-          draft_pdf_revision = NULL, assigned_doctor_id = CASE WHEN ? = 'completed' AND assigned_doctor_id IS NULL AND ? = 'doctor' THEN ? ELSE assigned_doctor_id END WHERE id = ?`,
-        [sanitizedReport, targetStatus, signedByName, revision, revision, targetStatus, req.user.role, req.user.id, id]
-      );
-      if (existing.status !== targetStatus || targetStatus === 'completed') {
-        await logStudyTransition(tx, existing, req.user, targetStatus, 'report');
-      }
-      return tx.get(
-        `SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor,
-                doc.full_name AS assigned_doctor_name, doc.username AS assigned_doctor_username
-         FROM studies s
-         INNER JOIN patients p ON p.id = s.patient_id
-         LEFT JOIN users doc ON doc.id = s.assigned_doctor_id
-         WHERE s.id = ?`,
-        [id]
-      );
-    }); } catch (error) {
+      updated = await db.withTransaction(async tx => {
+        const existing = await reportStudy(tx, id);
+        assertReportUpdate(existing);
+        assertStudyUnchanged(snapshot, existing);
+        await tx.run(
+          `UPDATE studies SET report_text = ?, status = ?, signed_by_name = ?,
+            signed_at = CASE WHEN ? IS NULL THEN NULL ELSE CURRENT_TIMESTAMP END, approved_pdf_revision = ?,
+            draft_pdf_revision = NULL, assigned_doctor_id = CASE WHEN ? = 'completed' AND assigned_doctor_id IS NULL AND ? = 'doctor' THEN ? ELSE assigned_doctor_id END WHERE id = ?`,
+          [sanitizedReport, targetStatus, signedByName, revision, revision, targetStatus, req.user.role, req.user.id, id]
+        );
+        if (existing.status !== targetStatus || targetStatus === 'completed') {
+          await logStudyTransition(tx, existing, req.user, targetStatus, 'report');
+        }
+        return tx.get(
+          `SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor,
+                  doc.full_name AS assigned_doctor_name, doc.username AS assigned_doctor_username
+           FROM studies s
+           INNER JOIN patients p ON p.id = s.patient_id
+           LEFT JOIN users doc ON doc.id = s.assigned_doctor_id
+           WHERE s.id = ?`,
+          [id]
+        );
+      });
+    } catch (error) {
       if (writtenPdf) fs.rmSync(writtenPdf, { force: true });
       throw error;
     }
@@ -3228,13 +3457,12 @@ app.post('/api/studies/:id/report-preview', requireRoles('doctor', 'admin'), stu
   try {
     const id = parsePositiveId(req.params.id), html = sanitizeHtml(req.body?.report_text || '');
     if (!id || !reportDocuments.plainText(html).trim()) throw financeError(400, 'اكتب نص التقرير أولاً.');
-    const merged = await db.withTransaction(async tx => {
-      const study = await reportStudy(tx, id);
-      if (!study) throw financeError(404, 'الفحص غير موجود.');
-      assertReportAuthor(study, req.user);
-      if (['completed', 'cancelled'].includes(study.status) || study.signed_at) throw financeError(409, 'التقرير مقفل.');
-      return renderUnifiedReport(study, html, 'PREVIEW - NOT APPROVED');
-    });
+    // Read-only: no transaction, so rendering never holds the SQLite write lock.
+    const study = await reportStudy(db, id);
+    if (!study) throw financeError(404, 'الفحص غير موجود.');
+    assertReportAuthor(study, req.user);
+    if (['completed', 'cancelled'].includes(study.status) || study.signed_at) throw financeError(409, 'التقرير مقفل.');
+    const merged = await renderUnifiedReport(study, html, 'PREVIEW - NOT APPROVED');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Report-Renderer', merged.renderer);
     res.type('application/pdf').send(merged.bytes);
@@ -3274,15 +3502,22 @@ app.post('/api/studies/:id/word-import', requireRoles('doctor', 'admin'), studyM
     let html;
     try { html = await reportDocuments.importDocx(req.file.buffer, sanitizeHtml); }
     catch (_) { throw financeError(400, 'ملف Word غير صالح أو لا يحتوي على نص تقرير قابل للاستيراد.'); }
-    const result = await db.withTransaction(async tx => {
-      const study = await reportStudy(tx, id);
+    const assertImportAllowed = (study) => {
       if (!study) throw financeError(404, 'الفحص غير موجود.');
       const denied = checkStudyTransition(study, req.user, 'report', 'in_progress');
       if (denied) throw denied;
       assertReportAuthor(study, req.user);
-      const revision = crypto.randomUUID();
-      const merged = await renderUnifiedReport(study, html, '');
-      written = writeReportPdf(study, revision, 'draft', merged.bytes);
+    };
+    // Render before the write transaction (see PUT /report), then re-validate.
+    const snapshot = await reportStudy(db, id);
+    assertImportAllowed(snapshot);
+    const revision = crypto.randomUUID();
+    const merged = await renderUnifiedReport(snapshot, html, '');
+    written = writeReportPdf(snapshot, revision, 'draft', merged.bytes);
+    const result = await db.withTransaction(async tx => {
+      const study = await reportStudy(tx, id);
+      assertImportAllowed(study);
+      assertStudyUnchanged(snapshot, study);
       await tx.run("UPDATE studies SET report_text=?, status='in_progress', signed_by_name='', signed_at=NULL, draft_pdf_revision=? WHERE id=?", [html, revision, id]);
       await db.createAuditLog({ study_id: id, action_type: 'edit', old_values: JSON.stringify({status: study.status}),
         new_values: JSON.stringify({status:'in_progress', word_import: true, renderer:merged.renderer}), reason:'word_import', changed_by:req.user.id }, tx);
@@ -3862,6 +4097,17 @@ app.post('/api/admin/approvals/:id/reject', requireRoles('admin'), async (req, r
 });
 
 // Set/change the manager PIN (admin only).
+// Record who changed the shared PIN and when (never the PIN or its hash).
+async function auditManagerPinChange(user, source) {
+  try {
+    await db.createAuditLog({ study_id: null, action_type: 'edit', old_values: '{}',
+      new_values: JSON.stringify({ manager_pin: 'changed', source, actor_role: user.role }),
+      reason: 'manager_pin_changed', changed_by: user.id });
+  } catch (err) {
+    console.error('Failed to audit manager PIN change:', err);
+  }
+}
+
 app.put('/api/admin/manager-pin', requireRoles('admin'), async (req, res) => {
   try {
     const pin = cleanText(req.body.manager_pin, 120);
@@ -3869,6 +4115,7 @@ app.put('/api/admin/manager-pin', requireRoles('admin'), async (req, res) => {
       return res.status(400).json({ error: 'رمز المدير يجب أن يتكون من 4 أحرف أو أكثر.' });
     }
     await db.setManagerPin(pin);
+    await auditManagerPinChange(req.user, 'admin_manager_pin_endpoint');
     broadcastEvent('settings:updated', await db.getCenterSettings());
     res.json({ message: 'تم تعيين رمز المدير بنجاح.' });
   } catch (err) {
@@ -3895,7 +4142,9 @@ async function resolveStudyMiddleware(req, res, next) {
     );
     if (!study) return res.status(404).json({ error: 'الفحص غير موجود.' });
 
-    const dirInfo = ensureStudyUploadDir(study.patient_id, study.id);
+    // Reads must not create empty folders for every study that is merely viewed.
+    const readOnly = req.method === 'GET' || req.method === 'HEAD';
+    const dirInfo = readOnly ? getStudyUploadDir(study.patient_id, study.id) : ensureStudyUploadDir(study.patient_id, study.id);
     if (!dirInfo) return res.status(400).json({ error: 'تعذر تجهيز مجلد المريض.' });
 
     req.studyRecord = study;
@@ -5449,7 +5698,8 @@ app.post('/api/restore/full', requireRoles('admin'), (req, res, next) => {
     endMaintenance(); locked = false;
     res.json({ message: 'تمت الاستعادة الشاملة. يرجى تسجيل الدخول مجدداً.', safety_backup: path.basename(safetyPath) });
     broadcastEvent('system:restored');
-    for (const client of sseClients) client.end();
+    for (const client of sseClients.keys()) client.end();
+    sseClients.clear();
   } catch (err) {
     console.error('Full restore error:', err);
     try {
@@ -5487,17 +5737,31 @@ app.use('/api', (req, res) => {
 });
 
 app.use((err, req, res, _next) => {
+  // body-parser and similar middleware attach a client-error status; keep it.
+  const status = Number(err && (err.status || err.statusCode));
+  if (Number.isInteger(status) && status >= 400 && status < 500) {
+    if (res.headersSent) return res.end();
+    const messages = {
+      'entity.parse.failed': 'صيغة البيانات المرسلة (JSON) غير صالحة.',
+      'entity.too.large': 'حجم البيانات المرسلة أكبر من المسموح.'
+    };
+    return res.status(status).json({ error: messages[err.type] || 'الطلب غير صالح.', code: err.type || 'BAD_REQUEST' });
+  }
   console.error('Unhandled server error:', err);
+  if (res.headersSent) return res.end();
   res.status(500).json({ error: 'حدث خطأ داخلي في الخادم.' });
 });
 
 // ─── Startup ────────────────────────────────────────────────────────────────
 
+let httpServer = null;
+let shuttingDown = false;
+
 async function startServer() {
   try {
     fullRestore.recover([db.DB_PATH, UPLOADS_DIR, BRANDING_DIR]);
     await db.initDatabase();
-    app.listen(PORT, '0.0.0.0', () => {
+    httpServer = app.listen(PORT, '0.0.0.0', () => {
       const ips = getLocalNetworkIPs();
       console.log('\n============================================================');
       console.log('  نظام إدارة مركز الأشعة التشخيصي (RIS Local Server)');
@@ -5519,10 +5783,57 @@ async function startServer() {
       }
       console.log('============================================================\n');
     });
+    httpServer.on('error', (err) => {
+      if (err.code === 'EADDRINUSE') {
+        console.error(`المنفذ ${PORT} مستخدم بالفعل (ربما توجد نسخة أخرى من الخادم تعمل). أغلقها أو اضبط PORT على منفذ آخر.`);
+      } else {
+        console.error('HTTP server error:', err);
+      }
+      process.exit(1);
+    });
   } catch (err) {
     console.error('Fatal startup error:', err);
     process.exit(1);
   }
 }
 
-startServer();
+// Stop accepting connections, end event streams, let in-flight requests finish
+// and close SQLite cleanly (WAL checkpoint) on Ctrl+C or a service stop.
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`${signal} received; shutting down the RIS server...`);
+  const forceExit = setTimeout(() => {
+    console.error('Shutdown timed out; forcing exit.');
+    process.exit(1);
+  }, 10000);
+  forceExit.unref();
+  for (const client of sseClients.keys()) {
+    try { client.end(); } catch (_) { /* already closed */ }
+  }
+  sseClients.clear();
+  if (httpServer) {
+    await new Promise((resolve) => {
+      httpServer.close(() => resolve());
+      if (typeof httpServer.closeIdleConnections === 'function') httpServer.closeIdleConnections();
+    });
+  }
+  try {
+    await db.closeConnection();
+  } catch (err) {
+    console.error('Database close error during shutdown:', err);
+  }
+  process.exit(0);
+}
+
+if (require.main === module) {
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  // A stray rejected promise must not take the whole center offline; log it.
+  process.on('unhandledRejection', (reason) => {
+    console.error('Unhandled promise rejection:', reason);
+  });
+  startServer();
+}
+
+module.exports = { app, startServer, shutdown };

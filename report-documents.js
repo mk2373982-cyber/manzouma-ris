@@ -290,7 +290,10 @@ async function renderReport(study, settings, html, signer, qrPath, logoPath, let
       const merged = await PdfLib.create();
       for (const bytes of [cover, pdf]) { const source = await PdfLib.load(bytes); const pages = await merged.copyPages(source, source.getPageIndices()); pages.forEach(page => merged.addPage(page)); }
       return { bytes: Buffer.from(await merged.save()), renderer: 'libreoffice' };
-    } catch (_) {
+    } catch (error) {
+      // Keep the reason so "why was the fallback renderer used?" can be answered.
+      const reason = error && error.code === 'ENOENT' ? 'LibreOffice (soffice) not found' : (error && error.message) || String(error);
+      console.warn(`LibreOffice conversion unavailable; using fallback PDF renderer: ${String(reason).slice(0, 300)}`);
       return { bytes: await fallbackReport(study, settings, html, signer, qrPath, logoPath, letterheadPath), renderer: 'fallback' };
     }
   } finally { await fsp.rm(dir, { recursive: true, force: true }); }
