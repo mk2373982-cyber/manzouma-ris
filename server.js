@@ -7,7 +7,6 @@ const multer = require('multer');
 const archiver = require('archiver');
 const sharp = require('sharp');
 const QRCode = require('qrcode');
-const sanitize = require('sanitize-html');
 const { Parser } = require('htmlparser2');
 const sqlite3 = require('sqlite3').verbose();
 const db = require('./database');
@@ -15,6 +14,11 @@ const registerWhatsAppOutbox = require('./whatsapp-outbox');
 const fullBackup = require('./full-backup');
 const fullRestore = require('./full-restore');
 const reportDocuments = require('./report-documents');
+const { securityHeaders } = require('./lib/security-headers');
+const { createEventBus } = require('./lib/realtime');
+const { sanitizeHtml, escapeHtmlServer, cleanText } = require('./lib/sanitize');
+const { parseNonNegativeNumber, parsePositiveId, isValidDateString, getTodayDateString, getMonthPrefixString } = require('./lib/validation');
+const registerWorklistRoutes = require('./routes/worklist');
 
 const app = express();
 // Direct LAN connections must not trust client-supplied forwarding headers.
@@ -34,22 +38,10 @@ if (configuredOrigin) {
 }
 const PORT = parseInt(process.env.PORT, 10) || 3000;
 
-// Baseline browser hardening. Pages may only be framed by the RIS origin itself
-// (clickjacking protection for approve/delete actions). RIS_FRAME_ANCESTORS can
-// widen this for a trusted embedding host, e.g. "'self' https://portal.example".
-const frameAncestors = (process.env.RIS_FRAME_ANCESTORS || "'self'").trim();
-if (!/^[a-zA-Z0-9\s'.:/*-]+$/.test(frameAncestors)) {
-  throw new Error('RIS_FRAME_ANCESTORS must be a space-separated CSP source list (no ";" or ",").');
-}
+// Baseline browser hardening (frame-ancestors / X-Frame-Options, nosniff,
+// Referrer-Policy); RIS_FRAME_ANCESTORS widens framing for a trusted host.
 app.disable('x-powered-by');
-app.use((_req, res, next) => {
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Referrer-Policy', 'same-origin');
-  res.setHeader('Content-Security-Policy', `frame-ancestors ${frameAncestors}`);
-  if (frameAncestors === "'self'") res.setHeader('X-Frame-Options', 'SAMEORIGIN');
-  else if (frameAncestors === "'none'") res.setHeader('X-Frame-Options', 'DENY');
-  next();
-});
+app.use(securityHeaders({ frameAncestors: process.env.RIS_FRAME_ANCESTORS }));
 
 const UPLOADS_DIR = path.resolve(process.env.RIS_UPLOADS_DIR || path.join(__dirname, 'uploads'));
 const PUBLIC_DIR = path.resolve(__dirname, 'public');
@@ -76,11 +68,6 @@ const ALLOWED_DOCUMENT_MIMES = new Set(['application/pdf', 'application/x-pdf', 
 const ALLOWED_BRANDING_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp']);
 const ALLOWED_BRANDING_MIMES = new Set([
   'image/jpeg', 'image/jpg', 'image/png', 'image/webp'
-]);
-const ALLOWED_HTML_TAGS = new Set([
-  'b', 'strong', 'i', 'em', 'u', 's', 'strike', 'del', 'sub', 'sup',
-  'h1', 'h2', 'h3', 'h4', 'p', 'br', 'ul', 'ol', 'li', 'div', 'span', 'font',
-  'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'colgroup', 'col'
 ]);
 
 // New uploads exclude BMP: the bundled Sharp build cannot decode it, so it was
@@ -243,63 +230,8 @@ const uploadBrandingAssets = multer({
 });
 
 // ─── Real-Time Server-Sent Events (SSE) Bus ─────────────────────────────────
-
-// Each stream remembers the session that opened it, so logout, password resets,
-// account disabling and session expiry also stop the flow of patient events.
-const sseClients = new Map(); // res -> { tokenHash, userId }
-
-function broadcastEvent(eventName, payload = {}) {
-  const frame = `event: ${eventName}\ndata: ${JSON.stringify({ ...payload, timestamp: Date.now() })}\n\n`;
-  for (const clientRes of sseClients.keys()) {
-    try {
-      clientRes.write(frame);
-    } catch (_err) {
-      sseClients.delete(clientRes);
-    }
-  }
-}
-
-function closeEventStreams({ tokenHash, userId, exceptTokenHash } = {}) {
-  for (const [clientRes, meta] of sseClients) {
-    const matches = (tokenHash && meta.tokenHash === tokenHash) || (userId && meta.userId === userId);
-    if (!matches || (exceptTokenHash && meta.tokenHash === exceptTokenHash)) continue;
-    sseClients.delete(clientRes);
-    try {
-      clientRes.write(`event: session:ended\ndata: ${JSON.stringify({ timestamp: Date.now() })}\n\n`);
-      clientRes.end();
-    } catch (_err) { /* already closed */ }
-  }
-}
-
-// Close streams whose session expired or was revoked by any path (including
-// direct database changes or a full restore) at the next keep-alive tick.
-async function revalidateEventStreams() {
-  if (!sseClients.size || !db.getDb()) return;
-  const hashes = [...new Set([...sseClients.values()].map(meta => meta.tokenHash))];
-  try {
-    const rows = await db.all(
-      `SELECT s.token_hash FROM user_sessions s INNER JOIN users u ON u.id = s.user_id
-       WHERE s.token_hash IN (${hashes.map(() => '?').join(',')}) AND s.expires_at > datetime('now') AND u.is_active = 1`,
-      hashes
-    );
-    const valid = new Set(rows.map(row => row.token_hash));
-    for (const tokenHash of hashes) if (!valid.has(tokenHash)) closeEventStreams({ tokenHash });
-  } catch (err) {
-    console.warn('Event stream session check skipped:', err.message);
-  }
-}
-
-const sseKeepAlive = setInterval(() => {
-  for (const clientRes of sseClients.keys()) {
-    try {
-      clientRes.write(': ping\n\n');
-    } catch (_err) {
-      sseClients.delete(clientRes);
-    }
-  }
-  revalidateEventStreams();
-}, 20000);
-sseKeepAlive.unref();
+// Streams are bound to the session that opened them; see lib/realtime.js.
+const { sseClients, broadcastEvent, closeEventStreams } = createEventBus({ db });
 
 // ─── Authentication, HTTP-Only Sessions & RBAC Guards ──────────────────────
 
@@ -912,57 +844,9 @@ app.use('/assets', express.static(PUBLIC_DIR, { index: false }));
 
 // ─── Security & Sanitization Helpers ────────────────────────────────────────
 
-// sanitize-html uses an HTML parser and parses CSS declarations before applying
-// anchored allowlists. Never admit URLs, event handlers, SVG/MathML or scripts.
-const SAFE_CSS_COLOR_RE = /^(?:#[0-9a-f]{3,8}|transparent|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)|[a-z]{3,20})$/i;
-const reportSanitizerOptions = {
-  allowedTags: [...ALLOWED_HTML_TAGS],
-  allowedAttributes: { '*': ['style', 'align', 'dir'], font: ['face', 'size', 'color'], td: ['colspan', 'rowspan'], th: ['colspan', 'rowspan'] },
-  allowedStyles: { '*': {
-    'text-align': [/^(?:left|right|center|justify|start|end)$/i],
-    'font-size': [/^\d+(?:\.\d+)?(?:px|pt|em|rem|%)$/i],
-    'font-family': [/^[a-zA-Z0-9\s,'"-]{1,120}$/],
-    'font-weight': [/^(?:normal|bold|[1-9]00)$/i],
-    'font-style': [/^(?:normal|italic)$/i],
-    'text-decoration': [/^(?:none|underline|line-through|underline\s+line-through|line-through\s+underline)$/i],
-    color: [SAFE_CSS_COLOR_RE], 'background-color': [SAFE_CSS_COLOR_RE],
-    'line-height': [/^(?:[0-3](?:\.\d{1,2})?|\d+(?:\.\d+)?(?:px|pt|%))$/i],
-    direction: [/^(?:ltr|rtl)$/i],
-    'border-collapse': [/^(?:collapse|separate)$/i],
-    'vertical-align': [/^(?:top|middle|bottom|baseline)$/i]
-  } },
-  nonTextTags: ['script', 'style', 'textarea', 'option', 'svg', 'math', 'iframe', 'object', 'form', 'select', 'button', 'noscript', 'template'],
-  transformTags: { '*': (tagName, attribs) => {
-    if (attribs.align && !/^(?:left|right|center|justify)$/i.test(attribs.align)) delete attribs.align;
-    if (attribs.dir && !/^(?:ltr|rtl)$/i.test(attribs.dir)) delete attribs.dir;
-    if (attribs.face && !/^[a-zA-Z0-9\s,'-]{1,80}$/.test(attribs.face)) delete attribs.face;
-    if (attribs.size && !/^[1-7]$/.test(attribs.size)) delete attribs.size;
-    if (attribs.color && !SAFE_CSS_COLOR_RE.test(attribs.color)) delete attribs.color;
-    for (const attr of ['colspan', 'rowspan']) if (attribs[attr] && !/^[1-9]\d?$/.test(attribs[attr])) delete attribs[attr];
-    return { tagName, attribs };
-  } }
-};
-function sanitizeHtml(input) {
-  return typeof input === 'string' ? sanitize(input, reportSanitizerOptions).trim() : '';
-}
 
-function cleanText(val, maxLen = 300) {
-  if (val === undefined || val === null) return '';
-  return String(val).trim().slice(0, maxLen);
-}
 
-function parseNonNegativeNumber(val, fallback = 0) {
-  if (val === undefined || val === null || val === '') return fallback;
-  const num = Number(val);
-  if (!Number.isFinite(num) || num < 0) return null;
-  return Math.round(num * 100) / 100;
-}
 
-function parsePositiveId(raw) {
-  const id = Number(raw);
-  if (!Number.isInteger(id) || id <= 0) return null;
-  return id;
-}
 
 function getLocalNetworkIPs() {
   const interfaces = os.networkInterfaces();
@@ -977,136 +861,15 @@ function getLocalNetworkIPs() {
   return ips;
 }
 
-function isValidDateString(value) {
-  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-  const date = new Date(value + 'T00:00:00Z');
-  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
-}
 
-function getTodayDateString() {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
 
-function getMonthPrefixString() {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  return `${y}-${m}`;
-}
 
-function formatDicomDate(dateObj) {
-  const y = dateObj.getFullYear();
-  const m = String(dateObj.getMonth() + 1).padStart(2, '0');
-  const d = String(dateObj.getDate()).padStart(2, '0');
-  return `${y}${m}${d}`;
-}
 
-function formatDicomTime(dateObj) {
-  const hh = String(dateObj.getHours()).padStart(2, '0');
-  const mm = String(dateObj.getMinutes()).padStart(2, '0');
-  const ss = String(dateObj.getSeconds()).padStart(2, '0');
-  return `${hh}${mm}${ss}`;
-}
 
-// SQLite CURRENT_TIMESTAMP values ("YYYY-MM-DD HH:MM:SS") are UTC. Parse them
-// as UTC; DICOM DA/TM and HL7 timestamps are then emitted in server-local time.
-function parseSqliteUtc(value) {
-  if (typeof value !== 'string' || !value.trim()) return null;
-  const text = value.trim();
-  const normalized = /[zZ]|[+-]\d{2}:?\d{2}$/.test(text) ? text.replace(' ', 'T') : `${text.replace(' ', 'T')}Z`;
-  const parsed = new Date(normalized);
-  return Number.isNaN(parsed.getTime()) ? null : parsed;
-}
 
-// HL7 v2 escape sequences for the standard delimiters (MSH-2 "^~\\&" plus "|").
-// Control characters (CR/LF in particular) would start a new segment, so they
-// are collapsed to spaces before escaping.
-function hl7Escape(value) {
-  return String(value ?? '')
-    .replace(/[\x00-\x1f\x7f]+/g, ' ')
-    .replace(/\\/g, '\\E\\')
-    .replace(/\|/g, '\\F\\')
-    .replace(/\^/g, '\\S\\')
-    .replace(/~/g, '\\R\\')
-    .replace(/&/g, '\\T\\');
-}
 
-// DICOM PN/LO values: "^" separates PN components and control characters are invalid.
-function dicomText(value) {
-  return String(value ?? '').replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\^/g, ' ');
-}
 
-// Deterministic UUID-derived UID (ISO/IEC 9834-8 "2.25" arc) so the center
-// does not need to own an OID root and re-exports keep the same Study UID.
-function studyInstanceUidFor(study) {
-  const bytes = crypto.createHash('sha256').update(`ris-study-uid:${study.id}:${study.accession_number || ''}`).digest().subarray(0, 16);
-  bytes[6] = (bytes[6] & 0x0f) | 0x80; // UUID version 8 (custom, name-based)
-  bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 4122 variant
-  return `2.25.${BigInt(`0x${bytes.toString('hex')}`).toString(10)}`;
-}
 
-function buildDicomAndHl7Item(study) {
-  const validDate = parseSqliteUtc(study.created_at) || new Date();
-  const dicomDate = formatDicomDate(validDate);
-  const dicomTime = formatDicomTime(validDate);
-  const hl7Timestamp = `${dicomDate}${dicomTime}`;
-  const dicomModalityMap = { 'X-Ray': 'CR', 'CT': 'CT', 'MRI': 'MR', 'US': 'US' };
-  const dicomModality = dicomModalityMap[study.modality] || 'OT';
-  const dicomSex = study.gender === 'أنثى' ? 'F' : study.gender === 'ذكر' ? 'M' : 'O';
-  const ageNumber = Number(study.age);
-  const dicomAge = Number.isInteger(ageNumber) && ageNumber > 0 && ageNumber < 1000 ? `${String(ageNumber).padStart(3, '0')}Y` : '';
-  const studyInstanceUid = studyInstanceUidFor(study);
-  const safeName = dicomText(study.full_name);
-  const safeDoc = dicomText(study.referring_doctor);
-  const studyName = dicomText(study.study_name);
-  const h = hl7Escape;
-
-  const hl7Lines = [
-    `MSH|^~\\&|RIS_LOCAL|RADIOLOGY_CENTER|MODALITY_MWL|${dicomModality}_STATION|${hl7Timestamp}||ORM^O01|MSG${study.id}|P|2.5`,
-    `PID|1||${h(study.patient_code)}^^^RAD_CENTER||${h(study.full_name)}||${dicomAge}|${dicomSex}|||||${h(study.phone)}`,
-    `PV1|1|O||||||${h(study.referring_doctor)}`,
-    `ORC|NW|${h(study.accession_number)}|${h(study.accession_number)}||SC||||${hl7Timestamp}|||${h(study.referring_doctor)}`,
-    `OBR|1|${h(study.accession_number)}|${h(study.accession_number)}|${dicomModality}^${h(study.study_name)}|||${hl7Timestamp}|||||||||${h(study.referring_doctor)}||||||||${dicomModality}`
-  ];
-
-  return {
-    study_id: study.id,
-    accession_number: study.accession_number,
-    patient_code: study.patient_code,
-    status: study.status,
-    dicom_mwl: {
-      '00080005': { vr: 'CS', Value: ['ISO_IR 192'] },
-      '00080050': { vr: 'SH', Value: [study.accession_number] },
-      '00080060': { vr: 'CS', Value: [dicomModality] },
-      '00080090': { vr: 'PN', Value: [{ Alphabetic: safeDoc }] },
-      '00100010': { vr: 'PN', Value: [{ Alphabetic: safeName }] },
-      '00100020': { vr: 'LO', Value: [study.patient_code] },
-      '00100040': { vr: 'CS', Value: [dicomSex] },
-      '00101010': { vr: 'AS', Value: dicomAge ? [dicomAge] : [] },
-      '0020000D': { vr: 'UI', Value: [studyInstanceUid] },
-      '00321060': { vr: 'LO', Value: [studyName] },
-      '00400100': {
-        vr: 'SQ',
-        Value: [
-          {
-            '00080060': { vr: 'CS', Value: [dicomModality] },
-            '00400001': { vr: 'AE', Value: [`${dicomModality}_AET`] },
-            '00400002': { vr: 'DA', Value: [dicomDate] },
-            '00400003': { vr: 'TM', Value: [dicomTime] },
-            '00400007': { vr: 'LO', Value: [studyName] },
-            '00400009': { vr: 'SH', Value: [`SPS-${study.id}`] },
-            '00400020': { vr: 'CS', Value: [study.status === 'completed' ? 'COMPLETED' : 'SCHEDULED'] }
-          }
-        ]
-      }
-    },
-    hl7_orm_o01: hl7Lines.join('\r\n')
-  };
-}
 
 function validateSqliteBuffer(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 100) {
@@ -1137,15 +900,6 @@ function verifySqliteFileIntegrity(filePath) {
   });
 }
 
-function escapeHtmlServer(str) {
-  if (str === null || str === undefined) return '';
-  return String(str)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
 
 function getStudyUploadDir(patientId, studyId) {
   const pId = parsePositiveId(patientId);
@@ -5478,74 +5232,8 @@ app.get('/api/stats', requireRoles('reception', 'admin'), async (req, res) => {
   }
 });
 
-// ─── DICOM / HL7 Worklist Export ────────────────────────────────────────────
-
-app.get('/api/dicom/worklist-export', requireRoles('reception', 'admin'), async (req, res) => {
-  try {
-    const format = req.query.format === 'hl7' ? 'hl7' : 'json';
-    const download = req.query.download === '1' || req.query.download === 'true';
-    const studyId = req.query.study_id ? parsePositiveId(req.query.study_id) : null;
-
-    let rows;
-    if (studyId) {
-      rows = await db.all(
-        `SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor
-         FROM studies s INNER JOIN patients p ON p.id = s.patient_id
-         WHERE s.id = ?`,
-        [studyId]
-      );
-      if (rows.length === 0) {
-        return res.status(404).json({ error: 'الفحص المطلوب غير موجود.' });
-      }
-    } else {
-      const statusFilter = ALLOWED_STATUSES.includes(req.query.status) ? req.query.status : null;
-      if (statusFilter) {
-        rows = await db.all(
-          `SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor
-           FROM studies s INNER JOIN patients p ON p.id = s.patient_id
-           WHERE s.status = ?
-           ORDER BY s.id DESC LIMIT 200`,
-          [statusFilter]
-        );
-      } else {
-        rows = await db.all(
-          `SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor
-           FROM studies s INNER JOIN patients p ON p.id = s.patient_id
-           WHERE s.status IN ('waiting', 'in_progress')
-           ORDER BY s.id DESC LIMIT 200`
-        );
-      }
-    }
-
-    const items = rows.map(buildDicomAndHl7Item);
-    const stamp = getTodayDateString();
-
-    if (format === 'hl7') {
-      const hl7Payload = items.map((i) => i.hl7_orm_o01).join('\r\n\r\n');
-      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      if (download) {
-        res.setHeader('Content-Disposition', `attachment; filename="worklist-${stamp}.hl7"`);
-      }
-      return res.send(hl7Payload || '# No scheduled studies in worklist');
-    }
-
-    const payload = {
-      standard: 'DICOM-MWL-JSON + HL7v2.5-ORM',
-      generated_at: new Date().toISOString(),
-      station_count: items.length,
-      worklist: items
-    };
-
-    if (download) {
-      const suffix = studyId ? `study-${studyId}` : stamp;
-      res.setHeader('Content-Disposition', `attachment; filename="dicom-worklist-${suffix}.json"`);
-    }
-    res.json(payload);
-  } catch (err) {
-    console.error('GET /api/dicom/worklist-export error:', err);
-    res.status(500).json({ error: 'تعذر تصدير قائمة عمل الأجهزة (DICOM Worklist).' });
-  }
-});
+// ─── DICOM / HL7 Worklist Export (routes/worklist.js) ───────────────────────
+registerWorklistRoutes(app, { db, requireRoles, allowedStatuses: ALLOWED_STATUSES });
 
 // ─── Backup & Restore ───────────────────────────────────────────────────────
 
