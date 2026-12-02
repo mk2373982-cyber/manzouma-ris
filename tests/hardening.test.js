@@ -12,6 +12,7 @@ const { spawn, spawnSync } = require('node:child_process');
 const { JSDOM, VirtualConsole } = require('jsdom');
 const fetch = require('./helpers/fetch');
 const { startTestServer } = require('./helpers/server');
+const { runPageScripts } = require('./helpers/page');
 
 const root = path.resolve(__dirname, '..');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -132,8 +133,7 @@ test('login page walks a flagged account through the required password change', 
   };
   win.EventSource = class { addEventListener() {} close() {} };
   t.after(() => dom.window.close());
-  win.eval(fs.readFileSync(path.join(root, 'public/common.js'), 'utf8'));
-  for (const match of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)) if (!/\bsrc\s*=/.test(match[1])) win.eval(match[2]);
+  runPageScripts(win, html);
   const waitFor = async predicate => {
     for (let i = 0; i < 150; i++) { if (predicate()) return; await sleep(30); }
     throw new Error('UI operation timed out');

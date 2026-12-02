@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+const { runPageScripts } = require('./helpers/page');
 const root = path.resolve(__dirname, '..');
 
 test('study transitions are role- and workflow-gated, terminal and audited', { timeout: 60000 }, async () => {
@@ -324,10 +325,7 @@ test('sensitive study edits require authorization and preserve finance and audit
       throw Error('Timed out waiting for payment UI: ' + errors.map(String).join('; '));
     }
     try {
-      win.eval(fs.readFileSync(path.join(root, 'public/common.js'), 'utf8'));
-      for (const match of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)) {
-        if (!/\bsrc\s*=/.test(match[1])) win.eval(match[2]);
-      }
+      runPageScripts(win, html);
       await waitFor(() => win.document.querySelector(`[data-action="pay"][data-id="${uiStudy.id}"]`));
       win.document.querySelector(`[data-action="pay"][data-id="${uiStudy.id}"]`).click();
       win.document.getElementById('paymentUpdateForm').dispatchEvent(new win.Event('submit', { bubbles: true, cancelable: true }));
