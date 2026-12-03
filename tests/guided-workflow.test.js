@@ -138,3 +138,53 @@ test('real doctor UI offers editor choice and reviews, approves and opens the sa
     assert.deepEqual(errors,[]);
   } finally { dom.window.close(); }
 });
+
+test('review and approval work with an uploaded opaque JPEG logo and archive the exact preview', { timeout: 30000 }, async t => {
+  const { create, call, doctor, rec, admin, base } = await staff(t);
+  const logo = await sharp({ create: { width: 30, height: 30, channels: 3, background: '#167b92' } }).jpeg().toBuffer();
+  const form = new FormData();
+  form.append('logo', new Blob([logo], { type: 'image/jpeg' }), 'logo.jpg');
+  const uploaded = await fetch(base + '/api/settings', { method: 'POST', headers: { cookie: admin }, body: form });
+  assert.equal(uploaded.status, 200, await uploaded.text());
+  const study = await create();
+  const route = `/api/studies/${study.id}`;
+  const body = { report_text: '<p>Normal findings — نتيجة طبيعية</p>', expected_report_text: '', signature_name: 'Dr Test' };
+  const review = (await call(route + '/report-review', { cookie: doctor, method: 'POST', body })).data;
+  assert.ok(review.page_count > 0);
+  const previewResponse = await fetch(base + review.url, { headers: { cookie: doctor } });
+  assert.equal(previewResponse.status, 200);
+  const preview = Buffer.from(await previewResponse.arrayBuffer());
+  assert.equal(hash(preview), review.sha256);
+  const final = (await call(route + '/report', { cookie: doctor, method: 'PUT', body: { ...body, status: 'completed', review_id: review.id } })).data;
+  assert.equal(final.status, 'completed');
+  const archive = await fetch(base + final.comprehensive_pdf_url, { headers: { cookie: rec } });
+  assert.equal(archive.status, 200);
+  assert.deepEqual(Buffer.from(await archive.arrayBuffer()), preview);
+});
+
+test('failed review stops the loading message and never enables approval or changes the draft', async () => {
+  const dom = new JSDOM('<div id="reportEditor"><p>Unsaved draft</p></div>', { runScripts: 'outside-only', url: 'http://localhost' });
+  const w = dom.window;
+  try {
+    let calls = 0;
+    w.RIS = {
+      escapeHtml: value => String(value),
+      apiFetch: async () => { calls++; throw new Error('تعذر تجهيز المعاينة النهائية.'); }
+    };
+    w.eval(fs.readFileSync(path.resolve(__dirname, '../public/doctor-workflow.js'), 'utf8'));
+    const editor = w.document.getElementById('reportEditor');
+    const original = editor.innerHTML;
+    const workflow = w.RISDoctorWorkflow.create({ current: () => ({ id: 1, status: 'pending', full_name: 'Test', patient_code: '1001' }),
+      html: () => editor.innerHTML, baseline: () => '', signature: () => 'Dr Test' });
+    await workflow.review();
+    assert.equal(calls, 1);
+    assert.match(w.document.querySelector('[data-error]').textContent, /تعذر تجهيز/);
+    assert.doesNotMatch(w.document.querySelector('[data-loading]').textContent, /جاري/);
+    assert.match(w.document.querySelector('[data-summary]').textContent, /لم يتم اعتماد/);
+    assert.equal(w.document.querySelector('[data-reviewed]').disabled, true);
+    assert.equal(w.document.querySelector('[data-approve]').disabled, true);
+    assert.equal(editor.innerHTML, original);
+    w.document.querySelector('[data-close]').click();
+    assert.equal(w.document.getElementById('risWorkflowDialog'), null);
+  } finally { w.close(); }
+});

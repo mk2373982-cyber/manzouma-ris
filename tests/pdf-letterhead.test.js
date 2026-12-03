@@ -128,3 +128,20 @@ test('LibreOffice conversion receives native repeating stationery and does not a
     assert.match(footers, /Center contact QR/);
   } finally { childProcess.execFile = originalExecFile; require.cache[modulePath] = cached; }
 });
+
+test('Word build failure still produces a branded PDF through the independent fallback', async () => {
+  const word = require('../lib/word-letterhead');
+  const original = word.makeBrandedWord;
+  word.makeBrandedWord = async () => { throw new Error('Band expansion using linear is unsupported'); };
+  try {
+    const result = await renderReport(study, settings, '<p>RECOVERED-BODY</p>', 'Dr Test', await pixel('#111111'), await pixel('#168a8a'));
+    assert.equal(result.renderer, 'fallback');
+    const [{ items }] = await pages(result.bytes);
+    for (const value of ['RECOVERED-BODY', 'RADIOLOGY REPORT', 'Footer address', 'Contact center', 'Signed by: Dr Test']) {
+      assert.ok(items.some(item => item.str === value), value);
+    }
+    // The fallback must still reject unavailable stationery, never silently omit it.
+    await assert.rejects(() => renderReport(study, { ...settings, use_custom_letterhead: 1, letterhead_path: '/missing-form.png' },
+      '<p>Body</p>', '', undefined, undefined, undefined), /letterhead is unavailable/);
+  } finally { word.makeBrandedWord = original; }
+});

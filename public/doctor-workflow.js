@@ -64,7 +64,11 @@
         overlay.querySelector('[data-summary]').textContent = `${prepared.page_count} صفحة · التقرير + الصور + PDF · نسخة للمراجعة قبل الاعتماد`;
         const open = overlay.querySelector('[data-open]'); open.href = prepared.url; open.hidden = false;
         check.disabled = false;
-      } catch (err) { error.textContent = err.message; }
+      } catch (err) {
+        error.textContent = err.message || 'تعذر تجهيز المعاينة النهائية.';
+        overlay.querySelector('[data-loading]').textContent = 'لم يتم إنشاء المعاينة. أغلق النافذة وحاول مجددًا بعد معالجة الخطأ.';
+        overlay.querySelector('[data-summary]').textContent = 'لم يتم اعتماد التقرير أو فتح الطباعة؛ مسودتك لم تتغير.';
+      }
       finally { busy = false; }
       check.addEventListener('change', () => { approve.disabled = !check.checked; });
       approve.addEventListener('click', async () => {
