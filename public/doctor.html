@@ -190,7 +190,7 @@
       </div>
 
       <div id="wordWorkflowGuide" class="workflow-word-guide" hidden>
-        <strong>العمل في Word:</strong> نزّل DOCX ← افتحه وعدله في Word ← احفظه ← ارفعه من «رفع ملف الوورد بعد الحفظ» ← أضف المرفقات وراجع الملف الموحد.
+        <strong>العمل في Word:</strong> نزّل DOCX ← افتحه وعدله في Word ← احفظه ← ارفعه من «رفع ملف الوورد بعد الحفظ» أو اسحبه إلى محرر التقرير ← أضف المرفقات وراجع الملف الموحد.
         <span>Word برنامج خارجي؛ الحفظ فيه وحده لا يحدّث أرشيف السيرفر.</span>
       </div>
       <!-- Word Ribbon Toolbar + Templates -->
@@ -477,8 +477,8 @@
                   <path stroke-linecap="round" stroke-linejoin="round" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12"/>
                 </svg>
               </div>
-              <div class="doc-text-primary text-xs font-bold text-[#0f3b68]">اسحب صور الفحص أو ملفات PDF وأفلتها هنا</div>
-              <div class="doc-text-muted text-[10.5px] text-slate-500 mt-0.5">يُحفظ الأصل كما هو مع معاينة WebP مضغوطة · ملفات PDF تُحفظ كما هي</div>
+              <div class="doc-text-primary text-xs font-bold text-[#0f3b68]">اسحب صور الفحص أو PDF أو تقرير Word (.docx) هنا</div>
+              <div class="doc-text-muted text-[10.5px] text-slate-500 mt-0.5">Word يستبدل نص المسودة بعد التأكيد · الصور وPDF تُضاف كمرفقات</div>
             </div>
 
             <!-- Unified Case PDF: print the report + all images + attached PDF pages in one file -->
@@ -1253,7 +1253,7 @@
         els.doctorSignatureInput.disabled = locked;
         els.reportEditor.contentEditable = locked ? 'false' : 'true';
         els.saveDraftBtn.disabled = locked;
-        els.importDocxBtn.disabled = locked;
+        els.importDocxBtn.disabled = locked || wordImportBusy;
         els.templateBuiltInBtn.disabled = locked;
         els.templateWordBtn.disabled = locked;
         els.previewReportPagesBtn.disabled = false;
@@ -2065,18 +2065,27 @@
       });
 
       // ─── Import from Word (.docx) ────────────────────────────────────────────
-      // Parses the .docx fully offline (native DecompressionStream OOXML parser in
-      // print-engine.js) and pours the converted rich text into the A4 editor.
+      // Both file selection and dropping DOCX use the same server-side importer.
+      let wordImportBusy = false;
 
       async function importDocxIntoEditor(file) {
+        if (wordImportBusy) return RIS.showToast('جاري استيراد ملف Word؛ انتظر اكتماله.', 'warning');
         if (!file || !/\.docx$/i.test(file.name)) return RIS.showToast('اختر ملف .docx صالحاً.', 'warning');
-        if (!state.selectedStudyId) return RIS.showToast('اختر الحالة أولاً.', 'warning');
-        if (els.reportEditor.textContent.trim() && !(await RIS.showConfirmModal({
-          title:'رفع ملف Word', message:'سيستبدل الملف نص المسودة الحالية. تأكد من حفظ أي تعديلات قبل المتابعة.', confirmLabel:'استيراد'
-        }))) return;
+        if (file.size > 10 * 1024 * 1024) return RIS.showToast('حجم ملف Word يجب ألا يزيد عن 10 ميجابايت.', 'warning');
         const studyId = state.selectedStudyId;
+        if (!studyId) return RIS.showToast('اختر الحالة أولاً.', 'warning');
+        const isLocked = () => ['completed', 'cancelled'].includes(state.studiesMap.get(String(studyId))?.status);
+        if (isLocked()) return RIS.showToast('الحالة مقفلة؛ لا يمكن استبدال التقرير.', 'warning');
+        wordImportBusy = true;
         els.importDocxBtn.disabled = true;
         try {
+          if (els.reportEditor.textContent.trim() && !(await RIS.showConfirmModal({
+            title:'رفع ملف Word', message:'سيستبدل الملف نص المسودة الحالية. تأكد من حفظ أي تعديلات قبل المتابعة.', confirmLabel:'استيراد'
+          }))) return;
+          if (String(state.selectedStudyId) !== String(studyId) || isLocked()) {
+            RIS.showToast('تغيرت الحالة أثناء التأكيد؛ اختر الحالة المطلوبة وأعد رفع الملف.', 'warning');
+            return;
+          }
           const form = new FormData(); form.append('document', file);
           const result = await RIS.apiFetch(`/api/studies/${studyId}/word-import`, {method:'POST', body:form});
           state.studiesMap.set(String(studyId), result.study);
@@ -2089,7 +2098,12 @@
             ? 'تم استيراد النص وتجهيز مسودة PDF بالتنسيق المبسط؛ راجع كل الصفحات قبل الاعتماد.'
             : 'تم استيراد التقرير وتجهيز مسودة الملف الموحد؛ راجعها قبل الاعتماد.', 'success', 6000);
         } catch (error) { RIS.showToast(error.message || 'تعذر استيراد Word', 'error', 6000); }
-        finally { els.importDocxBtn.disabled = false; els.importDocxInput.value = ''; }
+        finally {
+          wordImportBusy = false;
+          const selected = state.studiesMap.get(String(state.selectedStudyId));
+          els.importDocxBtn.disabled = !selected || ['completed', 'cancelled'].includes(selected.status);
+          els.importDocxInput.value = '';
+        }
       }
 
       els.importDocxBtn?.addEventListener('click', () => {
@@ -2316,28 +2330,44 @@
         }
       });
 
+      const dropTargets = [els.docDropzone, els.reportEditor, els.importDocxBtn].filter(Boolean);
+      // Prevent the browser from navigating away and losing unsaved text when
+      // a local file misses a target. Non-file drags retain normal editor behaviour.
+      ['dragover', 'drop'].forEach(name => document.addEventListener(name, event => {
+        if (Array.from(event.dataTransfer?.types || []).includes('Files')) event.preventDefault();
+      }));
       ['dragenter', 'dragover'].forEach((evName) => {
-        els.docDropzone?.addEventListener(evName, (e) => {
+        dropTargets.forEach(target => target.addEventListener(evName, (e) => {
+          if (!e.dataTransfer?.files?.length && !Array.from(e.dataTransfer?.types || []).includes('Files')) return;
           e.preventDefault();
           e.stopPropagation();
-          els.docDropzone.classList.add('is-dragover');
-        });
+          target.classList.add('is-dragover');
+        }));
       });
 
       ['dragleave', 'drop'].forEach((evName) => {
-        els.docDropzone?.addEventListener(evName, (e) => {
+        dropTargets.forEach(target => target.addEventListener(evName, (e) => {
+          if (!e.dataTransfer?.files?.length && !Array.from(e.dataTransfer?.types || []).includes('Files')) return;
           e.preventDefault();
           e.stopPropagation();
-          els.docDropzone.classList.remove('is-dragover');
-        });
+          target.classList.remove('is-dragover');
+        }));
       });
 
-      els.docDropzone?.addEventListener('drop', (e) => {
-        const files = e.dataTransfer && e.dataTransfer.files;
-        if (files && files.length) {
-          handleDocImageUpload(files);
+      dropTargets.forEach(target => target.addEventListener('drop', (e) => {
+        const files = Array.from(e.dataTransfer?.files || []);
+        if (!files.length) return;
+        e.preventDefault(); e.stopPropagation();
+        const wordFiles = files.filter(file => /\.(docx|doc)$/i.test(file.name));
+        if (wordFiles.length) {
+          if (files.length !== 1) return RIS.showToast('اسحب ملف Word واحدًا فقط؛ ارفع الصور وPDF بشكل منفصل.', 'warning');
+          void importDocxIntoEditor(wordFiles[0]);
+        } else if (target === els.docDropzone) {
+          void handleDocImageUpload(files);
+        } else {
+          RIS.showToast('اسحب ملف .docx هنا؛ الصور وPDF تُرفع في منطقة المرفقات.', 'warning');
         }
-      });
+      }));
 
       async function deleteDoctorAttachment(studyId, filename) {
         const send = pin => RIS.apiFetch(`/api/studies/${studyId}/images/${encodeURIComponent(filename)}`, {
