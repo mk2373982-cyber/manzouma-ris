@@ -90,20 +90,23 @@ test('manager PIN is stored hashed, never accepted from the URL, and changes are
   assert.ok(receptionId);
 });
 
-test('default admin password must be changed before the system can be used', { timeout: 30000 }, async t => {
+test('default admin can use the system immediately and optionally change the password', { timeout: 30000 }, async t => {
   const { call, base } = await startTestServer(t, { DEFAULT_ADMIN_PASSWORD: '' });
   const login = await call('/api/login', { method: 'POST', body: { username: 'admin', password: 'admin123' } });
   const admin = login.cookie;
-  assert.equal(login.data.user.must_change_password, true);
-  assert.equal((await call('/api/me', { cookie: admin })).data.user.must_change_password, true);
-  const blocked = await call('/api/users', { cookie: admin, expected: 403 });
-  assert.equal(blocked.data.code, 'PASSWORD_CHANGE_REQUIRED');
+  assert.equal(login.data.user.must_change_password, false);
+  assert.equal((await call('/api/me', { cookie: admin })).data.user.must_change_password, false);
+  await call('/api/users', { cookie: admin });
   const page = await globalThis.fetch(base + '/admin.html', { headers: { cookie: admin }, redirect: 'manual' });
-  assert.equal(page.status, 302);
-  assert.equal(page.headers.get('location'), '/login.html?change=1');
+  assert.equal(page.status, 200);
+  await page.body?.cancel();
   const loginPage = await globalThis.fetch(base + '/login.html', { headers: { cookie: admin }, redirect: 'manual' });
-  assert.equal(loginPage.status, 200);
+  assert.equal(loginPage.status, 302);
+  assert.equal(loginPage.headers.get('location'), '/admin.html');
   await loginPage.body?.cancel();
+  const changePage = await globalThis.fetch(base + '/login.html?change=1', { headers: { cookie: admin }, redirect: 'manual' });
+  assert.equal(changePage.status, 200);
+  await changePage.body?.cancel();
 
   await call('/api/me/password', { cookie: admin, method: 'POST', expected: 403, body: { current_password: 'wrong-one', new_password: 'n3w-strong-pass' } });
   await call('/api/me/password', { cookie: admin, method: 'POST', expected: 400, body: { current_password: 'admin123', new_password: 'short' } });
@@ -116,11 +119,11 @@ test('default admin password must be changed before the system can be used', { t
     body: { username: 'weakuser', role: 'reception', full_name: 'Weak', password: 'seven77' } });
 });
 
-test('login page walks a flagged account through the required password change', { timeout: 30000 }, async t => {
+test('login page changes the password only when explicitly requested', { timeout: 30000 }, async t => {
   const { call, base } = await startTestServer(t, { DEFAULT_ADMIN_PASSWORD: '' });
   const html = fs.readFileSync(path.join(root, 'public', 'login.html'), 'utf8');
   const virtualConsole = new VirtualConsole(); // jsdom cannot navigate; ignore "not implemented" notices
-  const dom = new JSDOM(html, { url: base + '/login.html', runScripts: 'outside-only', pretendToBeVisual: true, virtualConsole });
+  const dom = new JSDOM(html, { url: base + '/login.html?change=1', runScripts: 'outside-only', pretendToBeVisual: true, virtualConsole });
   const win = dom.window, errors = [], calls = [];
   let cookie = '';
   win.addEventListener('error', event => errors.push(event.error || event.message));
@@ -159,6 +162,39 @@ test('login page walks a flagged account through the required password change', 
   assert.equal(calls.find(call => call.url.includes('/api/me/password')).status, 200);
   assert.equal((await call('/api/me', { cookie })).data.user.must_change_password, false);
   assert.deepEqual(errors, []);
+});
+
+test('normal login ignores legacy forced-change flags and does not open the change form', { timeout: 30000 }, async t => {
+  const { call, base, run } = await startTestServer(t, { DEFAULT_ADMIN_PASSWORD: '' });
+  // Model an old flag present on a running installation, not just a new database.
+  await run("UPDATE users SET must_change_password=1 WHERE username='admin'");
+  const html = fs.readFileSync(path.join(root, 'public', 'login.html'), 'utf8');
+  const dom = new JSDOM(html, { url: base + '/login.html', runScripts: 'outside-only', pretendToBeVisual: true, virtualConsole: new VirtualConsole() });
+  t.after(() => dom.window.close());
+  const win = dom.window, calls = [];
+  let cookie = '';
+  win.fetch = async (url, options = {}) => {
+    const response = await fetch(new URL(url, base), { ...options, headers: { ...options.headers, ...(cookie ? { cookie } : {}) } });
+    const value = response.headers.get('set-cookie');
+    if (value) cookie = value.split(';')[0];
+    calls.push({ url: String(url), status: response.status });
+    return response;
+  };
+  runPageScripts(win, html);
+  for (let i = 0; i < 100 && !calls.some(item => item.url === '/api/me'); i++) await sleep(20);
+  win.document.getElementById('username').value = 'admin';
+  win.document.getElementById('password').value = 'admin123';
+  win.document.getElementById('loginForm').dispatchEvent(new win.Event('submit', { bubbles:true, cancelable:true }));
+  for (let i = 0; i < 100 && !cookie; i++) await sleep(20);
+  assert.ok(cookie);
+  const user = (await call('/api/me', { cookie })).data.user;
+  assert.equal(user.must_change_password, false);
+  assert.equal(win.document.getElementById('changePasswordForm').classList.contains('hidden'), true);
+  assert.ok(!calls.some(item => item.url === '/api/me/password'));
+  await call('/api/users', { cookie });
+  const page = await globalThis.fetch(base + '/admin.html', { headers:{ cookie }, redirect:'manual' });
+  assert.equal(page.status, 200);
+  await page.body?.cancel();
 });
 
 test('event streams end on logout, account disable and password reset', { timeout: 30000 }, async t => {
@@ -362,7 +398,7 @@ test('server shuts down cleanly on SIGTERM and explains a busy port', { timeout:
   assert.match(output, /SIGTERM received/);
 });
 
-test('migration hashes a plain-text manager PIN and flags accounts using the default password', { timeout: 30000 }, () => {
+test('migration hashes a plain-text manager PIN and clears obsolete forced-password flags', { timeout: 30000 }, () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-migration-hardening-'));
   try {
     const env = { ...process.env, RIS_DB_PATH: path.join(temp, 'old.sqlite'), DEFAULT_ADMIN_PASSWORD: '' };
@@ -380,7 +416,10 @@ test('migration hashes a plain-text manager PIN and flags accounts using the def
           if (!pin.startsWith('scrypt$') || pin.includes('4321')) throw Error('PIN not hashed: ' + pin);
           if (!(await db.verifyManagerPin('4321')) || await db.verifyManagerPin('1234')) throw Error('PIN verification failed');
           const flags = await db.all('SELECT username, must_change_password FROM users ORDER BY username');
-          if (JSON.stringify(flags) !== JSON.stringify([{ username: 'admin', must_change_password: 1 }, { username: 'rec', must_change_password: 0 }])) throw Error(JSON.stringify(flags));
+          if (JSON.stringify(flags) !== JSON.stringify([{ username: 'admin', must_change_password: 0 }, { username: 'rec', must_change_password: 0 }])) throw Error(JSON.stringify(flags));
+          if (!db.verifyPassword('admin123', (await db.get("SELECT password_hash FROM users WHERE username='admin'")).password_hash)) throw Error('Existing password was changed');
+          // Next restart must also unlock an existing column with a legacy flag.
+          await db.run("UPDATE users SET must_change_password=1 WHERE username='admin'");
         }
         await db.closeConnection();
       })().catch(error => { console.error(error); process.exit(1); });`;

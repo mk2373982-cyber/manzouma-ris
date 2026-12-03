@@ -601,7 +601,7 @@ const WELL_KNOWN_DEFAULT_PASSWORD = 'admin123';
 
 // Bootstrap only when there are no users at all; never recreate accounts on an
 // existing installation or restore. Staff accounts must be created by an admin.
-// The documented fallback password must be replaced at first login.
+// Changing the documented fallback password is recommended, but optional.
 async function seedDefaultAdminIfEmpty() {
   const row = await get(`SELECT COUNT(*) AS count FROM users`);
   if (row && row.count === 0) {
@@ -609,27 +609,22 @@ async function seedDefaultAdminIfEmpty() {
     await run(
       `INSERT INTO users (username, password_hash, full_name, role, is_active, must_change_password)
        VALUES ('admin', ?, 'مدير النظام', 'admin', 1, ?)`,
-      [hashPassword(configured || WELL_KNOWN_DEFAULT_PASSWORD), configured ? 0 : 1]
+      [hashPassword(configured || WELL_KNOWN_DEFAULT_PASSWORD), 0]
     );
     console.log(configured
       ? 'Created the initial administrator account.'
-      : 'Created the initial administrator account (admin / admin123). A new password is required at first login.');
+      : 'Created the initial administrator account (admin / admin123). Password changes are optional; a unique password is recommended.');
   }
 }
 
-// Existing installations gain the column; accounts still using the well-known
-// default password are flagged so they must choose a new one at next login.
+// Retain the column for backup/schema compatibility, but retire forced changes
+// on both new and upgraded installations. Never change the actual password here.
 async function migrateUsersMustChangePasswordIfNeeded() {
   const cols = await all(`PRAGMA table_info(users)`);
-  if (cols.some(col => col.name === 'must_change_password')) return;
-  console.log('Migrating users table to add must_change_password...');
-  await run(`ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0 CHECK(must_change_password IN (0, 1))`);
-  const users = await all(`SELECT id, password_hash FROM users`);
-  for (const user of users) {
-    if (verifyPassword(WELL_KNOWN_DEFAULT_PASSWORD, user.password_hash)) {
-      await run(`UPDATE users SET must_change_password = 1 WHERE id = ?`, [user.id]);
-    }
+  if (!cols.some(col => col.name === 'must_change_password')) {
+    await run(`ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0 CHECK(must_change_password IN (0, 1))`);
   }
+  await run('UPDATE users SET must_change_password = 0 WHERE must_change_password != 0');
 }
 
 // A dedicated connection keeps multi-statement finance transactions isolated from

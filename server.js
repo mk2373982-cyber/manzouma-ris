@@ -361,7 +361,7 @@ async function resolveSessionUser(req) {
     full_name: row.full_name,
     role: row.role,
     is_active: row.is_active,
-    must_change_password: Number(row.must_change_password) === 1
+    must_change_password: false // Compatibility field: password changes are voluntary.
   };
   return req.user;
 }
@@ -583,22 +583,6 @@ whatsappCloud.registerWebhook(app, db);
 app.use('/api', verifySameOriginMutation);
 app.use(express.json({ limit: '5mb' }));
 
-// Accounts flagged with must_change_password (e.g. admin / admin123) may only
-// read their session, change their password or log out until they do so.
-const PASSWORD_CHANGE_ALLOWED_API = new Set(['GET /me', 'POST /me/password', 'POST /logout', 'POST /login', 'GET /settings']);
-app.use('/api', async (req, res, next) => {
-  if (PASSWORD_CHANGE_ALLOWED_API.has(`${req.method} ${req.path}`)) return next();
-  try {
-    const user = await resolveSessionUser(req);
-    if (user && user.must_change_password) {
-      return res.status(403).json({ error: 'يجب تغيير كلمة المرور الافتراضية قبل استخدام النظام.', code: 'PASSWORD_CHANGE_REQUIRED' });
-    }
-    return next();
-  } catch (err) {
-    return next(err);
-  }
-});
-
 // ─── Server-Side Protected HTML Pages (Before express.static) ───────────────
 
 async function serveProtectedHtml(req, res, filename, allowedRoles) {
@@ -607,9 +591,6 @@ async function serveProtectedHtml(req, res, filename, allowedRoles) {
     if (!user) {
       const nextTarget = filename === 'index.html' ? '' : `?next=${encodeURIComponent(`/${filename}`)}`;
       return res.redirect(302, `/login.html${nextTarget}`);
-    }
-    if (user.must_change_password) {
-      return res.redirect(302, '/login.html?change=1');
     }
     if (allowedRoles && !allowedRoles.includes(user.role)) {
       const deniedTag = filename.replace('.html', '');
@@ -797,7 +778,7 @@ app.get('/verify/:accession', (_req, res) => {
 app.get('/login.html', async (req, res) => {
   try {
     const user = await resolveSessionUser(req);
-    if (user && !user.must_change_password) {
+    if (user && req.query.change !== '1') {
       return res.redirect(302, getHomeRouteForRole(user.role));
     }
   } catch (_) {}
@@ -1304,7 +1285,7 @@ app.post('/api/login', async (req, res) => {
       full_name: userRow.full_name,
       role: userRow.role,
       is_active: userRow.is_active,
-      must_change_password: Number(userRow.must_change_password) === 1
+      must_change_password: false
     };
 
     res.setHeader('Cache-Control', 'no-store');
@@ -1357,8 +1338,7 @@ app.get('/api/me', async (req, res) => {
   }
 });
 
-// Any signed-in user can change their own password; this is also the only way
-// out of a forced change (for example the first login with admin / admin123).
+// Any signed-in user may voluntarily change their own password.
 app.post('/api/me/password', requireAuth, async (req, res) => {
   try {
     const current = typeof req.body.current_password === 'string' ? req.body.current_password : '';
