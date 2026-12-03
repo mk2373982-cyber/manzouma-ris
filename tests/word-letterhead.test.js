@@ -40,6 +40,36 @@ test('Word embeds native letterhead, logo/watermark, full patient grid and conta
   assert.doesNotMatch(html, /Patient Name|Dr Referrer|Test Center|Contact center/);
 });
 
+test('Word export accepts opaque and transparent logos and scales only watermark alpha', async t => {
+  const rgb = Buffer.from([24, 80, 160, 40, 120, 200, 60, 140, 220]);
+  const rgba = Buffer.from([24, 80, 160, 255, 40, 120, 200, 128, 60, 140, 220, 0]);
+  const fixtures = {
+    'RGB PNG': await sharp(rgb, { raw: { width: 3, height: 1, channels: 3 } }).png().toBuffer(),
+    'RGB JPEG': await sharp(rgb, { raw: { width: 3, height: 1, channels: 3 } }).jpeg().toBuffer(),
+    'grayscale PNG': await sharp(Buffer.from([30, 120, 220]), { raw: { width: 3, height: 1, channels: 1 } }).toColourspace('b-w').png().toBuffer(),
+    'RGBA PNG': await sharp(rgba, { raw: { width: 3, height: 1, channels: 4 } }).png().toBuffer()
+  };
+  for (const [name, logo] of Object.entries(fixtures)) await t.test(name, async () => {
+    const docx = await makeDocx(study, settings, '<p>Editable findings نتيجة طبيعية</p>', '', { logo });
+    const result = parts(docx);
+    assert.match(result.header, /Center watermark/);
+    assert.match(await importDocx(docx, sanitizeHtml), /Editable findings/);
+    const original = await sharp(logo).rotate().resize({ width: 600, height: 600, fit: 'inside', withoutEnlargement: true }).png().toBuffer();
+    const expected = await sharp(original).toColourspace('srgb').ensureAlpha().raw().toBuffer();
+    for (let offset = 3; offset < expected.length; offset += 4) expected[offset] = Math.round(expected[offset] * 0.05);
+    const images = await Promise.all(result.media.map(name => sharp(Buffer.from(result.zip[name])).ensureAlpha().raw().toBuffer()));
+    assert.ok(images.some(data => data.equals(expected)), 'embedded watermark preserves colours and scales existing alpha to 5%');
+    const originalPixels = await sharp(original).ensureAlpha().raw().toBuffer();
+    assert.ok(images.some(data => data.equals(originalPixels)), 'header logo remains unchanged');
+  });
+  await t.test('built-in SVG logo', async () => {
+    const result = parts(await makeDocx(study, settings, '<p>Default logo draft</p>', '', {}));
+    assert.match(result.header, /Center logo/);
+    assert.match(result.header, /Center watermark/);
+    assert.match(result.document, /Default logo draft/);
+  });
+});
+
 test('custom form repeats behind content without duplicating the built-in branding; A5 and margins are retained', async () => {
   const docx = await makeDocx(study, { ...settings, report_paper_size: 'A5', use_custom_letterhead: 1,
     letterhead_path: '/uploads/branding/form.png', top_margin_mm: 30, bottom_margin_mm: 31 }, '<p>Editable findings</p>', '',
