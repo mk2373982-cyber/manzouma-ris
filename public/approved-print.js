@@ -31,10 +31,15 @@
         const section = document.createElement('section'); section.className = 'print-page';
         section.style.setProperty('--page-width', `${page.getViewport({scale:1}).width / 72 * 25.4}mm`);
         const canvas = document.createElement('canvas');
+        // PDF glyph positions are already resolved, including Arabic. Do not
+        // let the surrounding RTL UI reorder encoded font glyphs a second time.
+        canvas.dir = 'ltr';
         canvas.width = Math.ceil(viewport.width); canvas.height = Math.ceil(viewport.height);
         canvas.setAttribute('aria-label', `صفحة ${number}`);
         section.append(canvas); container.append(section);
-        await page.render({canvasContext:canvas.getContext('2d'),viewport}).promise;
+        const context = canvas.getContext('2d');
+        context.direction = 'ltr';
+        await page.render({canvasContext:context,viewport}).promise;
         page.cleanup();
       }
       status.textContent = `${study.full_name} · ملف ${study.patient_code} · ${pdf.numPages} صفحة · نسخة معتمدة`;

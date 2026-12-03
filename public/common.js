@@ -1768,9 +1768,14 @@
         const page = await pdf.getPage(number);
         const viewport = page.getViewport({ scale: 2 });
         const canvas = document.createElement('canvas');
+        // PDF.js consumes positioned glyphs, not an RTL paragraph. Isolate the
+        // canvas from the Arabic UI to avoid a second browser bidi pass.
+        canvas.dir = 'ltr';
         canvas.width = Math.ceil(viewport.width);
         canvas.height = Math.ceil(viewport.height);
-        await page.render({ canvasContext: canvas.getContext('2d'), viewport, background: '#ffffff' }).promise;
+        const context = canvas.getContext('2d');
+        context.direction = 'ltr';
+        await page.render({ canvasContext: context, viewport, background: '#ffffff' }).promise;
         canvases.push(canvas);
       }
       return canvases;
