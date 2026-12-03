@@ -15,7 +15,7 @@
   <script src="/workspace.js" defer></script>
   <!-- Installable PWA: dynamic manifest + icons generated from the center logo -->
   <link rel="manifest" href="/manifest.json">
-  <meta name="theme-color" content="#0F766E">
+  <meta name="theme-color" content="#1D2824">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -50,15 +50,16 @@
       </a>
 
       <nav aria-label="التنقل الرئيسي" class="workspace-nav flex items-center gap-6 sm:gap-8 text-sm font-semibold">
-        <a href="index.html" class="text-slate-600 hover:text-[#0B1F3A] py-5 transition-colors whitespace-nowrap shrink-0">الاستقبال</a>
-        <a href="doctor.html" class="text-slate-600 hover:text-[#0B1F3A] py-5 transition-colors whitespace-nowrap shrink-0">بوابة الطبيب</a>
-        <a href="admin.html" class="text-teal-700 border-b-2 border-teal-600 py-5 whitespace-nowrap shrink-0">الإدارة والحسابات</a>
+        <a href="index.html" class="whitespace-nowrap shrink-0"><span class="workspace-nav-index" aria-hidden="true">01</span><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="4" y="6" width="16" height="14" rx="1"/><path d="M8 3v6m8-6v6M4 11h16m-12 4h3"/></svg><span>الاستقبال</span></a>
+        <a href="doctor.html" class="whitespace-nowrap shrink-0"><span class="workspace-nav-index" aria-hidden="true">02</span><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M7 3h8l4 4v14H5V3h2Zm7 0v5h5M9 12h6m-6 4h6"/></svg><span>الطبيب</span></a>
+        <a href="admin.html" class="whitespace-nowrap shrink-0"><span class="workspace-nav-index" aria-hidden="true">03</span><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 20h16M7 16V9m5 7V4m5 12v-5"/></svg><span>الإدارة</span></a>
       </nav>
 
       <div class="flex items-center gap-3 shrink-0">
         <a href="/api/backup/full" class="btn-atelier-primary px-3.5 py-2 text-xs font-bold whitespace-nowrap shrink-0 hidden lg:inline-flex">
           نسخة احتياطية شاملة
         </a>
+        <button type="button" class="workspace-clarity-control" data-clarity-toggle aria-pressed="false" title="تكبير عناصر الواجهة وزيادة وضوح الحدود والنصوص"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg><span>وضوح أعلى</span></button>
         <div id="risAuthBar" class="flex items-center gap-2.5 shrink-0"></div>
       </div>
     </div>
@@ -70,7 +71,7 @@
 
 
     <div class="workspace-page-heading">
-      <div><p class="workspace-eyebrow">مساحة الإدارة</p><h1>الإدارة والحسابات</h1><p>تابع حركة المركز، وراجع الحسابات والإعدادات من مكان واحد.</p></div>
+      <div><p class="workspace-eyebrow"><span class="workspace-section-index" aria-hidden="true">03 /</span> سجل المركز</p><h1>الإدارة والحسابات<span class="workspace-heading-dot" aria-hidden="true">.</span></h1><p>تابع حركة المركز، وراجع الحسابات والإعدادات من مكان واحد.</p></div>
       <a class="workspace-secondary-action" href="/api/backup/full">تنزيل نسخة احتياطية شاملة</a>
     </div>
     <!-- Admin Workspace Section Tabs -->

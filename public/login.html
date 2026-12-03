@@ -12,7 +12,7 @@
   <script src="/workspace.js" defer></script>
   <!-- Installable PWA: dynamic manifest + icons generated from the center logo -->
   <link rel="manifest" href="/manifest.json">
-  <meta name="theme-color" content="#0F766E">
+  <meta name="theme-color" content="#1D2824">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -43,15 +43,6 @@
 
     <!-- Identity & Clinical Brand Stage (5 cols) -->
     <section aria-label="هوية المركز" class="workspace-login-brand lg:col-span-5 relative overflow-hidden bg-[#0B1F3A] text-white flex flex-col justify-between p-8 sm:p-10 lg:p-12">
-      <img
-        src="/radiology_suite_banner_1795942008584.jpg"
-        alt="مركز الأشعة التشخيصي"
-        referrerPolicy="no-referrer"
-        onerror="this.style.display='none'"
-        class="absolute inset-0 w-full h-full object-cover opacity-30"
-      >
-      <div class="absolute inset-0 bg-gradient-to-b from-[#071529]/85 via-[#0B1F3A]/90 to-[#061224]/95"></div>
-
       <!-- Top Center Emblem & Official Name -->
       <div class="relative z-10 space-y-6">
         <div class="flex items-center gap-4">
@@ -77,23 +68,25 @@
         </p>
       </div>
 
-      <!-- Middle Role Overview (Clean Hairline Divided List) -->
-      <div class="relative z-10 my-10 border-t border-b border-white/15 py-6 space-y-4">
-        <div class="text-xs font-semibold text-teal-300">بوابة الدخول الموحدة حسب الصلاحية</div>
-        <div class="space-y-3 text-sm text-slate-200/90">
-          <div class="flex items-baseline justify-between gap-4">
-            <span class="font-bold text-white">الريسبشن والاستقبال</span>
-            <span class="text-xs text-slate-300">تسجيل الحالات · الإيصالات · ملفات المرضى</span>
-          </div>
-          <div class="flex items-baseline justify-between gap-4 border-t border-white/10 pt-3">
-            <span class="font-bold text-white">بوابة الطبيب</span>
-            <span class="text-xs text-slate-300">محرر تقارير A4 · مراجعة الصور · المقارنة</span>
-          </div>
-          <div class="flex items-baseline justify-between gap-4 border-t border-white/10 pt-3">
-            <span class="font-bold text-white">الإدارة والحسابات</span>
-            <span class="text-xs text-slate-300">المالية · الهوية والفورمة · النسخ الاحتياطي · الموظفون</span>
-          </div>
+      <div class="workspace-login-editorial">
+        <p class="workspace-login-overline">مساحة العمل الطبية / منظومة</p>
+        <h2>من التسجيل،<br>إلى <span>التقرير.</span></h2>
+        <p>تفاصيل مرتّبة. خطوات واضحة.<br>ومساحة تترك لك التركيز على المهم.</p>
+        <div class="workspace-instrument" aria-hidden="true">
+          <svg viewBox="0 0 520 230" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path d="M20 35V15h20m440 0h20v20M20 195v20h20m440 0h20v-20" stroke="#E9BB57" stroke-width="2"/>
+            <path d="M260 15v200M20 115h480" stroke="#68776E" stroke-dasharray="3 7"/>
+            <rect x="145" y="28" width="230" height="174" rx="3" stroke="#7E9081"/>
+            <circle cx="260" cy="115" r="74" stroke="#7E9081"/>
+            <circle cx="260" cy="115" r="53" stroke="#E9BB57" stroke-width="2"/>
+            <path d="M260 62a53 53 0 0 1 53 53" stroke="#F9F5E9" stroke-width="6"/>
+            <rect x="244" y="99" width="32" height="32" fill="#E9BB57"/>
+            <path d="M254 115h12m-6-6v12" stroke="#1D2824" stroke-width="2"/>
+            <path d="M48 60h43m-43 12h28m-28 12h36M430 159h43m-43 12h28m-28 12h36" stroke="#8A9A8D"/>
+            <path d="M115 40v150m290-150v150" stroke="#68776E" stroke-dasharray="2 5"/>
+          </svg>
         </div>
+        <div class="workspace-login-route"><span><b>01</b> استقبال</span><span><b>02</b> تقارير</span><span><b>03</b> إدارة</span></div>
       </div>
 
       <!-- Footer Center Contact Details (Loaded from /api/settings) -->
@@ -108,10 +101,10 @@
       <div class="w-full max-w-md space-y-7">
         <div class="space-y-2">
           <h2 class="font-display text-2xl sm:text-3xl font-extrabold text-[#0B1F3A] tracking-tight" style="text-wrap: balance;">
-            أهلاً بعودتك
+            مساحة عملك، جاهزة.
           </h2>
           <p class="text-sm text-slate-500 leading-relaxed">
-            سجّل دخولك للوصول إلى مساحة عملك ومتابعة مهام المركز.
+            أدخل بيانات حسابك. سنفتح لك الشاشة المناسبة لصلاحيتك.
           </p>
         </div>
 

@@ -7,14 +7,17 @@ const { JSDOM } = require('jsdom');
 const root = path.join(__dirname, '../public');
 const chrome = fs.readFileSync(path.join(root, 'workspace.js'), 'utf8');
 
-function fixture(t, pathname = '/') {
+function fixture(t, pathname = '/', { clarity = null, blockStorage = false } = {}) {
   const dom = new JSDOM(`<!doctype html><body class="ris-workspace ris-reception">
     <a class="workspace-skip-link" href="#workspaceMain">المحتوى</a>
     <header class="workspace-topbar"><nav class="workspace-nav"><a href="index.html">الاستقبال</a><a href="doctor.html">الطبيب</a></nav></header>
+    <button data-clarity-toggle aria-pressed="false">وضوح أعلى</button><a href="#workspaceMain" data-workspace-focus="entry">تسجيل</a>
     <main id="workspaceMain" tabindex="-1"><input id="caseIdLookupInput"><input id="entry"><div contenteditable="true"><span id="clinical">نتيجة</span></div></main>
     <details class="workspace-account"><summary>الحساب</summary><button id="accountAction">خروج</button></details>
   </body>`, { url: 'http://localhost' + pathname, runScripts: 'outside-only', pretendToBeVisual: true });
   t.after(() => dom.window.close());
+  if (clarity !== null) dom.window.localStorage.setItem('ris_ui_clarity', clarity);
+  if (blockStorage) Object.defineProperty(dom.window, 'localStorage', { get() { throw new Error('Storage unavailable'); } });
   dom.window.eval(chrome);
   dom.window.document.dispatchEvent(new dom.window.Event('DOMContentLoaded'));
   return dom.window;
@@ -83,4 +86,34 @@ test('offline notice is truthful about browser connectivity and clears without a
   Object.defineProperty(win.navigator, 'onLine', { configurable: true, value: true });
   win.dispatchEvent(new win.Event('online'));
   assert.equal(notice.hidden, true);
+});
+
+
+test('clarity is opt-in, announces its state and persists only the accessibility preference', t => {
+  const win = fixture(t), doc = win.document, toggle = doc.querySelector('[data-clarity-toggle]');
+  assert.equal(doc.body.classList.contains('workspace-clarity'), false);
+  toggle.click();
+  assert.equal(doc.body.classList.contains('workspace-clarity'), true);
+  assert.equal(toggle.getAttribute('aria-pressed'), 'true');
+  assert.equal(win.localStorage.getItem('ris_ui_clarity'), '1');
+  assert.equal(win.localStorage.length, 1);
+  toggle.click();
+  assert.equal(doc.body.classList.contains('workspace-clarity'), false);
+  assert.equal(toggle.getAttribute('aria-pressed'), 'false');
+  assert.equal(win.localStorage.getItem('ris_ui_clarity'), '0');
+  const restored = fixture(t, '/', { clarity: '1' });
+  assert.equal(restored.document.body.classList.contains('workspace-clarity'), true);
+  assert.equal(restored.document.querySelector('[data-clarity-toggle]').getAttribute('aria-pressed'), 'true');
+});
+
+test('blocked storage does not break clarity or new-registration keyboard focus', t => {
+  const win = fixture(t, '/', { blockStorage: true }), doc = win.document;
+  doc.querySelector('[data-clarity-toggle]').click();
+  assert.equal(doc.body.classList.contains('workspace-clarity'), true);
+  doc.querySelector('[data-workspace-focus]').click();
+  assert.equal(doc.activeElement.id, 'entry');
+  doc.getElementById('entry').disabled = true;
+  doc.getElementById('caseIdLookupInput').focus();
+  doc.querySelector('[data-workspace-focus]').click();
+  assert.equal(doc.activeElement.id, 'caseIdLookupInput');
 });
