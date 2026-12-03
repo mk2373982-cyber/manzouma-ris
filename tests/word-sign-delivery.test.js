@@ -63,8 +63,8 @@ test('Word round trip, unified sign-off and recipient delivery are revision-boun
   await call(`/api/studies/${study.id}/report`, {cookie:doctor,method:'PUT',expected:409,
     body:{status:'completed',report_text:imported.study.report_text,expected_report_text:'stale'}});
   const signed = (await call(`/api/studies/${study.id}/report`, {cookie:doctor,method:'PUT',
-    body:{status:'completed',report_text:imported.study.report_text,expected_report_text:imported.study.report_text,signature_name:'forged'}})).data;
-  assert.equal(signed.signed_by_name,'doc1'); assert.ok(signed.signed_at);
+    body:{status:'completed',report_text:imported.study.report_text,expected_report_text:imported.study.report_text,signature_name:'Dr. Ahmed Radiologist'}})).data;
+  assert.equal(signed.signed_by_name,'Dr. Ahmed Radiologist'); assert.ok(signed.signed_at);
   assert.ok(signed.comprehensive_pdf_url);
   response = await fetch(base + signed.comprehensive_pdf_url,{headers:{cookie:reception}});
   assert.equal(response.status,200); const original = Buffer.from(await response.arrayBuffer());

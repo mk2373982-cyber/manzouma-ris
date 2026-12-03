@@ -15,6 +15,7 @@ const fullBackup = require('./full-backup');
 const fullRestore = require('./full-restore');
 const reportDocuments = require('./report-documents');
 const { securityHeaders } = require('./lib/security-headers');
+const { resolveReportSignature } = require('./lib/report-signature');
 const { createEventBus } = require('./lib/realtime');
 const { sanitizeHtml, escapeHtmlServer, cleanText } = require('./lib/sanitize');
 const { parseNonNegativeNumber, parsePositiveId, isValidDateString, getTodayDateString, getMonthPrefixString } = require('./lib/validation');
@@ -2137,11 +2138,11 @@ function checkStudyTransition(study, user, workflow, target) {
   return null;
 }
 
-async function logStudyTransition(tx, study, user, target, workflow, outcome = 'accepted') {
+async function logStudyTransition(tx, study, user, target, workflow, outcome = 'accepted', extra = {}) {
   await db.createAuditLog({
     study_id: study.id, action_type: 'edit',
     old_values: JSON.stringify({ status: study.status }),
-    new_values: JSON.stringify({ status: target, role: user.role, workflow, outcome }),
+    new_values: JSON.stringify({ status: target, role: user.role, workflow, outcome, ...extra }),
     reason: `status_transition:${workflow}:${outcome}`, changed_by: user.id
   }, tx);
 }
@@ -3137,7 +3138,7 @@ app.put('/api/studies/:id/report', requireAuth, studyMutationLock, async (req, r
 
     const targetStatus = req.body.status;
     const sanitizedReport = sanitizeHtml(req.body.report_text || '');
-    const signedByName = cleanText(req.user.full_name, 160) || cleanText(req.user.username, 160);
+    const signedByName = resolveReportSignature(req.body.signature_name, req.user);
     const assertReportUpdate = (existing) => {
       if (!existing) throw financeError(404, 'الفحص غير موجود.');
       const denied = checkStudyTransition(existing, req.user, 'report', targetStatus);
@@ -3145,8 +3146,8 @@ app.put('/api/studies/:id/report', requireAuth, studyMutationLock, async (req, r
       assertReportAuthor(existing, req.user);
       if (req.body.expected_report_text !== undefined && sanitizeHtml(req.body.expected_report_text) !== sanitizeHtml(existing.report_text || '')) throw financeError(409, 'تغير التقرير في جلسة أخرى؛ أعد تحميل الحالة قبل الحفظ.');
       if (existing.status === 'completed' || existing.signed_at) throw financeError(409, 'التقرير معتمد ومقفل.');
-      // The authenticated signing account supplies the signature; never approve
-      // an empty/formatting-only payload or silently default a missing status.
+      // The displayed name is editable; authorization and audit identity still
+      // come from the session. Reject empty reports and missing target status.
       const reportText = (sanitizedReport ? stripHtmlToPlainText(sanitizedReport) : '').replace(/[\s\u200b-\u200d\ufeff]/g, '');
       if (targetStatus === 'completed' && (!reportText || !signedByName)) {
         throw financeError(400, 'لا يمكن اعتماد تقرير فارغ أو بدون اسم الموقّع.');
@@ -3163,7 +3164,7 @@ app.put('/api/studies/:id/report', requireAuth, studyMutationLock, async (req, r
       const revision = targetStatus === 'completed' ? crypto.randomUUID() : null;
       if (revision) {
         const bytes = req.body.review_id
-          ? await reviewedReportBytes(snapshot, sanitizedReport, req.user, req.body.review_id)
+          ? await reviewedReportBytes(snapshot, sanitizedReport, req.user, req.body.review_id, signedByName)
           : (await renderUnifiedReport(snapshot, sanitizedReport, signedByName)).bytes;
         writtenPdf = writeReportPdf(snapshot, revision, 'approved', bytes);
       }
@@ -3178,7 +3179,7 @@ app.put('/api/studies/:id/report', requireAuth, studyMutationLock, async (req, r
           [sanitizedReport, targetStatus, signedByName, revision, revision, targetStatus, req.user.role, req.user.id, id]
         );
         if (existing.status !== targetStatus || targetStatus === 'completed') {
-          await logStudyTransition(tx, existing, req.user, targetStatus, 'report');
+          await logStudyTransition(tx, existing, req.user, targetStatus, 'report', 'accepted', { signature_name: signedByName });
         }
         return tx.get(
           `SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor,
