@@ -171,28 +171,7 @@
             </button>
           </form>
 
-          <!-- Optional self-service password change, requested via ?change=1. -->
-          <form id="changePasswordForm" class="hidden space-y-5" novalidate>
-            <div class="rounded-xl bg-amber-50 border border-amber-200 px-4 py-3 text-xs sm:text-sm font-semibold text-amber-900 leading-relaxed">
-              تغيير كلمة المرور اختياري. يُنصح باختيار كلمة مرور خاصة لحماية بيانات المركز. عند التغيير، استخدم 8 أحرف على الأقل وغير كلمة المرور الافتراضية.
-            </div>
-            <div class="space-y-1.5">
-              <label for="currentPassword" class="block text-xs font-bold text-[#0B1F3A]">كلمة المرور الحالية</label>
-              <input type="password" id="currentPassword" dir="ltr" autocomplete="current-password" required class="atelier-input w-full text-sm text-left font-mono">
-            </div>
-            <div class="space-y-1.5">
-              <label for="newPassword" class="block text-xs font-bold text-[#0B1F3A]">كلمة المرور الجديدة</label>
-              <input type="password" id="newPassword" dir="ltr" autocomplete="new-password" required minlength="8" maxlength="128" class="atelier-input w-full text-sm text-left font-mono">
-            </div>
-            <div class="space-y-1.5">
-              <label for="confirmNewPassword" class="block text-xs font-bold text-[#0B1F3A]">تأكيد كلمة المرور الجديدة</label>
-              <input type="password" id="confirmNewPassword" dir="ltr" autocomplete="new-password" required minlength="8" maxlength="128" class="atelier-input w-full text-sm text-left font-mono">
-            </div>
-            <button type="submit" id="changePasswordBtn" class="btn-atelier-primary w-full py-3 px-5 text-sm font-extrabold tracking-wide disabled:opacity-60 disabled:cursor-not-allowed">
-              حفظ كلمة المرور والمتابعة
-            </button>
-            <button type="button" id="skipPasswordChangeBtn" class="w-full py-2 text-sm font-bold text-slate-600">رجوع للنظام بدون تغيير</button>
-          </form>
+
         </div>
 
         <div class="text-xs text-slate-500 flex items-center justify-between gap-4 border-t border-slate-200/80 pt-4">
@@ -234,22 +213,8 @@
         password: document.getElementById('password'),
         togglePasswordBtn: document.getElementById('togglePasswordBtn'),
         submitBtn: document.getElementById('loginSubmitBtn'),
-        errorBox: document.getElementById('loginErrorBox'),
-        changeForm: document.getElementById('changePasswordForm'),
-        currentPassword: document.getElementById('currentPassword'),
-        newPassword: document.getElementById('newPassword'),
-        confirmNewPassword: document.getElementById('confirmNewPassword'),
-        changeBtn: document.getElementById('changePasswordBtn')
+        errorBox: document.getElementById('loginErrorBox')
       };
-      let pendingUser = null;
-
-      function showPasswordChange(user, currentPassword) {
-        pendingUser = user;
-        els.form.classList.add('hidden');
-        els.changeForm.classList.remove('hidden');
-        if (currentPassword) els.currentPassword.value = currentPassword;
-        (currentPassword ? els.newPassword : els.currentPassword).focus();
-      }
 
       function showError(msg) {
         els.errorBox.textContent = msg;
@@ -327,12 +292,6 @@
             body: { username, password }
           });
 
-          if (res.user && new URLSearchParams(window.location.search).get('change') === '1') {
-            els.submitBtn.disabled = false;
-            els.submitBtn.textContent = originalLabel;
-            showPasswordChange(res.user, password);
-            return;
-          }
           const target = resolveSafeRedirect(res.user, res.redirect_to);
           window.location.replace(target);
         } catch (err) {
@@ -343,45 +302,13 @@
         }
       });
 
-      els.changeForm.addEventListener('submit', async (e) => {
-        e.preventDefault();
-        clearError();
-        const current = els.currentPassword.value;
-        const next = els.newPassword.value;
-        if (!current || !next) return showError('يرجى إدخال كلمة المرور الحالية والجديدة.');
-        if (next.length < 8) return showError('كلمة المرور الجديدة يجب أن تكون 8 أحرف على الأقل.');
-        if (next !== els.confirmNewPassword.value) return showError('تأكيد كلمة المرور غير مطابق.');
-        const originalLabel = els.changeBtn.textContent;
-        els.changeBtn.disabled = true;
-        els.changeBtn.textContent = 'جاري الحفظ...';
-        try {
-          const res = await RIS.apiFetch('/api/me/password', {
-            method: 'POST',
-            skipAuthRedirect: true,
-            body: { current_password: current, new_password: next }
-          });
-          const user = pendingUser || {};
-          window.location.replace(resolveSafeRedirect({ ...user, must_change_password: false }, res.redirect_to));
-        } catch (err) {
-          showError(err.message || 'تعذر تغيير كلمة المرور.');
-          els.changeBtn.disabled = false;
-          els.changeBtn.textContent = originalLabel;
-        }
-      });
-
-      document.getElementById('skipPasswordChangeBtn').addEventListener('click', () => {
-        if (pendingUser) window.location.replace(RIS.getHomeRouteForRole(pendingUser.role));
-      });
-
       // Load public center branding immediately from /api/settings
       applyCenterBranding(RIS.getCenterSettings());
       RIS.loadCenterSettings(true).then(applyCenterBranding).catch(() => {});
 
       // If user already has an active session, redirect straight to their role dashboard
       RIS.getCurrentUser(true).then((user) => {
-        if (user && new URLSearchParams(window.location.search).get('change') === '1') {
-          showPasswordChange(user, '');
-        } else if (user) {
+        if (user) {
           window.location.replace(resolveSafeRedirect(user, RIS.getHomeRouteForRole(user.role)));
         } else {
           els.username.focus();

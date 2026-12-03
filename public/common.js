@@ -3575,7 +3575,6 @@
           class="shrink-0 whitespace-nowrap rounded-lg border border-green-200 bg-green-50 px-2 py-1.5 text-xs font-bold text-green-800">
           واتساب مؤجل
         </button>
-        <a href="/login.html?change=1" class="px-3 py-1.5 text-xs font-bold text-teal-800 whitespace-nowrap" title="تغيير كلمة مرور حسابك اختيارياً">تغيير كلمة المرور</a>
         <button
           type="button"
           id="risLogoutBtn"

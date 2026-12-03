@@ -243,7 +243,6 @@ const LOGIN_MAX_ATTEMPTS = 12;
 const LOGIN_MAX_ATTEMPTS_PER_IP = 60;
 const loginAttemptsMap = new Map();
 const ipLoginAttemptsMap = new Map();
-const passwordChangeAttemptsMap = new Map();
 // Verified against when the username does not exist (timing equalization).
 const DUMMY_PASSWORD_HASH = db.hashPassword(crypto.randomBytes(16).toString('hex'));
 const MIN_PASSWORD_LENGTH = 8;
@@ -778,7 +777,7 @@ app.get('/verify/:accession', (_req, res) => {
 app.get('/login.html', async (req, res) => {
   try {
     const user = await resolveSessionUser(req);
-    if (user && req.query.change !== '1') {
+    if (user) {
       return res.redirect(302, getHomeRouteForRole(user.role));
     }
   } catch (_) {}
@@ -1338,38 +1337,13 @@ app.get('/api/me', async (req, res) => {
   }
 });
 
-// Any signed-in user may voluntarily change their own password.
-app.post('/api/me/password', requireAuth, async (req, res) => {
-  try {
-    const current = typeof req.body.current_password === 'string' ? req.body.current_password : '';
-    const next = typeof req.body.new_password === 'string' ? req.body.new_password : '';
-    const rateKey = `user:${req.user.id}`;
-    const rateCheck = checkLoginRateLimit(rateKey, passwordChangeAttemptsMap);
-    if (rateCheck.blocked) {
-      return res.status(429).json({ error: 'تم تجاوز الحد المسموح لمحاولات تغيير كلمة المرور. حاول لاحقاً.' });
-    }
-    recordRateAttempt(rateKey, passwordChangeAttemptsMap);
-    const row = await db.get(`SELECT password_hash FROM users WHERE id = ?`, [req.user.id]);
-    if (!row || !db.verifyPassword(current, row.password_hash)) {
-      return res.status(403).json({ error: 'كلمة المرور الحالية غير صحيحة.', code: 'CURRENT_PASSWORD_INVALID' });
-    }
-    const policyError = passwordPolicyError(next);
-    if (policyError) return res.status(400).json({ error: policyError });
-    if (next === current) return res.status(400).json({ error: 'اختر كلمة مرور مختلفة عن الحالية.' });
-    clearFailedLogin(rateKey, passwordChangeAttemptsMap);
-    await db.run(
-      `UPDATE users SET password_hash = ?, must_change_password = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-      [db.hashPassword(next), req.user.id]
-    );
-    // Keep this session; sign out every other session of the same account.
-    await db.run(`DELETE FROM user_sessions WHERE user_id = ? AND token_hash != ?`, [req.user.id, req.sessionTokenHash]);
-    closeEventStreams({ userId: req.user.id, exceptTokenHash: req.sessionTokenHash });
-    res.setHeader('Cache-Control', 'no-store');
-    res.json({ message: 'تم تغيير كلمة المرور بنجاح.', redirect_to: getHomeRouteForRole(req.user.role) });
-  } catch (err) {
-    console.error('POST /api/me/password error:', err);
-    res.status(500).json({ error: 'تعذر تغيير كلمة المرور.' });
-  }
+// Legacy self-service URL stays explicitly denied, even for administrators.
+// Password management is available only through the admin users endpoint.
+app.post('/api/me/password', requireAuth, (_req, res) => {
+  res.status(403).json({
+    error: 'تغيير كلمات المرور متاح لمدير النظام من لوحة الإدارة فقط.',
+    code: 'ADMIN_PASSWORD_MANAGEMENT_ONLY'
+  });
 });
 
 // Active Doctors / Specialists list (available to Reception, Doctor & Admin for quick routing)
@@ -1484,56 +1458,91 @@ app.put('/api/users/:id/password', requireRoles('admin'), async (req, res) => {
   }
 });
 
+// Serialize account removal/disable and recheck the acting administrator inside
+// the write transaction: two administrators must not delete/disable each other
+// concurrently and leave the installation without an active administrator.
+async function requireActiveAccountAdmin(tx, id) {
+  const actor = await tx.get("SELECT id FROM users WHERE id = ? AND role = 'admin' AND is_active = 1", [id]);
+  if (!actor) throw Object.assign(new Error('لم يعد حساب المدير نشطاً. أعد تسجيل الدخول.'), { status: 403 });
+}
+
+async function protectLastAdmin(tx, target) {
+  if (target.role !== 'admin' || Number(target.is_active) !== 1) return;
+  const row = await tx.get("SELECT COUNT(*) AS count FROM users WHERE role = 'admin' AND is_active = 1 AND id != ?", [target.id]);
+  if (!row || row.count === 0) throw Object.assign(new Error('يجب الإبقاء على حساب مدير نشط واحد على الأقل في النظام.'), { status: 400 });
+}
+
+app.delete('/api/users/:id', requireRoles('admin'), async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف المستخدم غير صالح.' });
+    const deleted = await db.withTransaction(async tx => {
+      await requireActiveAccountAdmin(tx, req.user.id);
+      const target = await tx.get('SELECT id, username, full_name, role, is_active FROM users WHERE id = ?', [id]);
+      if (!target) throw Object.assign(new Error('المستخدم غير موجود.'), { status: 404 });
+      if (id === req.user.id) throw Object.assign(new Error('لا يمكنك حذف حسابك الحالي أثناء تسجيل الدخول.'), { status: 400 });
+      await protectLastAdmin(tx, target);
+      // Also protect legacy references without foreign keys and references whose
+      // FK action is CASCADE/SET NULL: deleting a login must never erase history.
+      const references = [
+        ['studies', 'assigned_doctor_id = ? OR collected_by = ?', [id, id]],
+        ['approval_requests', 'requested_by = ? OR reviewed_by = ?', [id, id]],
+        ['study_audit_logs', 'changed_by = ? OR approved_by = ?', [id, id]],
+        ['report_reviews', 'user_id = ?', [id]],
+        ['report_deliveries', 'user_id = ?', [id]],
+        ['whatsapp_dispatches', 'user_id = ?', [id]],
+        ['finance_shifts', 'employee_id = ? OR closed_by = ?', [id, id]],
+        ['study_payments', 'collected_by = ?', [id]],
+        ['doctor_payouts', 'doctor_id = ? OR paid_by = ?', [id, id]]
+      ];
+      for (const [table, condition, params] of references) {
+        // Table and column expressions above are hard-coded, never client input.
+        if (await tx.get(`SELECT 1 FROM ${table} WHERE ${condition} LIMIT 1`, params)) {
+          throw Object.assign(new Error('لا يمكن حذف الحساب لارتباطه بفحوصات أو سجلات طبية أو مالية أو سجل مراجعة. يمكنك تعطيله مع الاحتفاظ بالسجلات.'), {
+            status: 409, code: 'USER_HAS_HISTORY'
+          });
+        }
+      }
+      // Sessions and unsent personal WhatsApp outbox entries are disposable.
+      await tx.run('DELETE FROM users WHERE id = ?', [id]);
+      return target;
+    });
+    closeEventStreams({ userId: id });
+    res.json({ id, message: `تم حذف حساب "${deleted.full_name}" نهائياً وإلغاء جلساته النشطة.` });
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message, ...(err.code ? { code: err.code } : {}) });
+    if (err.code === 'SQLITE_CONSTRAINT') return res.status(409).json({ error: 'الحساب مرتبط بسجلات لا يمكن حذفها؛ يمكنك تعطيله بدلاً من ذلك.', code: 'USER_HAS_HISTORY' });
+    console.error('DELETE /api/users/:id error:', err);
+    res.status(500).json({ error: 'تعذر حذف الحساب.' });
+  }
+});
+
 app.put('/api/users/:id/toggle', requireRoles('admin'), async (req, res) => {
   try {
     const id = parsePositiveId(req.params.id);
     if (!id) return res.status(400).json({ error: 'معرّف المستخدم غير صالح.' });
-
-    const existing = await db.get(
-      `SELECT id, username, full_name, role, is_active FROM users WHERE id = ?`,
-      [id]
-    );
-    if (!existing) return res.status(404).json({ error: 'المستخدم غير موجود.' });
-
-    const nextActive = req.body.is_active !== undefined
-      ? (Number(req.body.is_active) === 1 || req.body.is_active === true ? 1 : 0)
-      : (Number(existing.is_active) === 1 ? 0 : 1);
-
-    if (id === req.user.id && nextActive === 0) {
-      return res.status(400).json({ error: 'لا يمكنك تعطيل حسابك الحالي أثناء تسجيل الدخول.' });
-    }
-
-    if (existing.role === 'admin' && nextActive === 0) {
-      const activeAdmins = await db.get(
-        `SELECT COUNT(*) AS count FROM users WHERE role = 'admin' AND is_active = 1 AND id != ?`,
-        [id]
-      );
-      if (!activeAdmins || activeAdmins.count === 0) {
-        return res.status(400).json({ error: 'يجب الإبقاء على حساب مدير نشط واحد على الأقل في النظام.' });
-      }
-    }
-
-    await db.run(
-      `UPDATE users SET is_active = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-      [nextActive, id]
-    );
-
-    if (nextActive === 0) {
-      await db.run(`DELETE FROM user_sessions WHERE user_id = ?`, [id]);
-      closeEventStreams({ userId: id });
-    }
-
-    const updated = await db.get(
-      `SELECT id, username, full_name, role, is_active, commission_type, commission_value, created_at, updated_at FROM users WHERE id = ?`,
-      [id]
-    );
+    const updated = await db.withTransaction(async tx => {
+      await requireActiveAccountAdmin(tx, req.user.id);
+      const existing = await tx.get('SELECT id, role, is_active FROM users WHERE id = ?', [id]);
+      if (!existing) throw Object.assign(new Error('المستخدم غير موجود.'), { status: 404 });
+      const nextActive = req.body.is_active !== undefined
+        ? (Number(req.body.is_active) === 1 || req.body.is_active === true ? 1 : 0)
+        : (Number(existing.is_active) === 1 ? 0 : 1);
+      if (id === req.user.id && nextActive === 0) throw Object.assign(new Error('لا يمكنك تعطيل حسابك الحالي أثناء تسجيل الدخول.'), { status: 400 });
+      if (nextActive === 0) await protectLastAdmin(tx, existing);
+      await tx.run('UPDATE users SET is_active = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [nextActive, id]);
+      if (nextActive === 0) await tx.run('DELETE FROM user_sessions WHERE user_id = ?', [id]);
+      return tx.get('SELECT id, username, full_name, role, is_active, commission_type, commission_value, created_at, updated_at FROM users WHERE id = ?', [id]);
+    });
+    if (Number(updated.is_active) === 0) closeEventStreams({ userId: id });
     res.json({
       ...updated,
-      message: nextActive === 1
+      message: Number(updated.is_active) === 1
         ? `تم تفعيل حساب "${updated.full_name}" بنجاح.`
         : `تم تعطيل حساب "${updated.full_name}" وإلغاء جلساته النشطة.`
     });
   } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
     console.error('PUT /api/users/:id/toggle error:', err);
     res.status(500).json({ error: 'تعذر تحديث حالة الحساب.' });
   }
