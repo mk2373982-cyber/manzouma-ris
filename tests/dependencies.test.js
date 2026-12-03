@@ -16,7 +16,7 @@ test('audit gate fails on new advisories, accepts documented ones and flags stal
     'readdir-glob': { severity: 'moderate', range: '2.0.0 - 3.0.0', via: ['minimatch'] },
     tiny: { severity: 'low', range: '*', via: [{ ...advisory, severity: 'low' }] }
   } };
-  const result = evaluate(report, { tar: ALLOWED.tar, 'left-pad': { reason: 'old', review: '2020-01-01' } });
+  const result = evaluate(report, { tar: { reason: 'Synthetic exception used only to exercise the policy evaluator.', review: '2027-03-01' }, 'left-pad': { reason: 'old', review: '2020-01-01' } });
   assert.deepEqual(result.failures.map(item => item.name), ['minimatch']);
   assert.deepEqual(result.accepted.map(item => item.name), ['tar']);
   assert.deepEqual(result.stale, ['left-pad']);
