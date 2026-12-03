@@ -69,7 +69,8 @@ function htmlBlocks(html) {
   (root.children || []).forEach(walk);
   return blocks.length ? blocks : [new Paragraph(' ')];
 }
-async function makeDocx(study, settings, html, signer = '') {
+async function makeDocx(study, settings, html, signer = '', assets = null) {
+  if (assets) return require('./lib/word-letterhead').makeBrandedWord(study, settings, htmlBlocks(html), signer, assets);
   const header = details(study, settings).map(text => new Paragraph({ children: [new TextRun({ text, bold: true })] }));
   const footer = signer ? [new Paragraph({ children: [new TextRun({ text: `Signed by: ${signer}`, bold: true })] })] : [];
   return Packer.toBuffer(new Document({ sections: [{ headers: { default: new Header({ children: header }) },

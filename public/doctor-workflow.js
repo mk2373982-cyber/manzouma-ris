@@ -32,7 +32,7 @@
       if (!study || ['completed', 'cancelled'].includes(study.status)) return;
       const { overlay, close } = dialog('كيف تود كتابة التقرير؟', `<div class="workflow-patient"><strong>${RIS.escapeHtml(study.full_name)}</strong><span>ملف ${RIS.escapeHtml(study.patient_code)} · ${RIS.escapeHtml(study.study_name)}</span></div>
         <div class="workflow-choices"><button type="button" data-editor="system"><span class="workflow-choice-icon">Aa</span><strong>محرر النظام</strong><small>ابدأ فوراً أو أكمل مسودتك، مع قوالب وتاريخ المريض بجانبك.</small></button>
-        <button type="button" data-editor="word"><span class="workflow-choice-icon">W</span><strong>Microsoft Word</strong><small>نزّل التقرير ببيانات الحالة، حرّره في Word ثم ارفع DOCX هنا.</small></button></div>
+        <button type="button" data-editor="word"><span class="workflow-choice-icon">W</span><strong>Microsoft Word</strong><small>نزّل التقرير بفورمة المركز وبيانات الحالة، حرّره في Word ثم ارفع DOCX هنا.</small></button></div>
         <p class="workflow-note">بعد الكتابة: أضف الصور وPDF ← راجع الملف كاملاً ← اعتمد واحفظ وافتح الطباعة.</p>`);
       overlay.querySelector('[data-editor="system"]').addEventListener('click', () => { close(); document.getElementById('reportEditor')?.focus(); });
       overlay.querySelector('[data-editor="word"]').addEventListener('click', () => { close(); exportWord(); });

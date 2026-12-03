@@ -3248,7 +3248,24 @@ app.post('/api/studies/:id/word-template', requireRoles('doctor', 'admin'), stud
     const template = templateId ? await db.get('SELECT * FROM report_templates WHERE id=?', [templateId]) : null;
     if (templateId && !template) throw financeError(404, 'القالب غير موجود.');
     const html = template ? template.template_body : (req.body?.report_text ?? study.report_text);
-    const bytes = await reportDocuments.makeDocx(study, await db.getCenterSettings(), sanitizeHtml(html || '<p></p>'));
+    const settings = await db.getCenterSettings();
+    const asset = (url, label, enabled = true) => {
+      if (!enabled || !url) return null;
+      const file = resolvePublicAssetFile(url);
+      if (!file) throw financeError(409, `${label} غير متاح؛ أعد رفعه من إعدادات المركز قبل تصدير Word.`);
+      return file;
+    };
+    const digital = settings.print_mode !== 'preprinted_paper';
+    const custom = Number(settings.use_custom_letterhead) === 1 && Boolean(settings.letterhead_path);
+    const qrEnabled = settings.social_qr_mode !== 'disabled';
+    if (qrEnabled && !settings.social_qr_path) throw financeError(409, 'رمز التواصل غير متاح؛ راجع إعدادات المركز.');
+    const assets = {
+      letterhead: asset(settings.letterhead_path, 'خلفية التقرير', digital && custom),
+      logo: asset(settings.logo_path, 'شعار المركز', digital && !custom),
+      qr: asset(settings.social_qr_path, 'رمز التواصل', qrEnabled)
+    };
+    const bytes = await reportDocuments.makeDocx(study, settings, sanitizeHtml(html || '<p></p>'), '', assets);
+    if (bytes.length > 10 * 1024 * 1024) throw financeError(413, 'ملف Word أكبر من حد الاستيراد؛ قلّل حجم صورة الفورمة أو الشعار ثم أعد المحاولة.');
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
     res.setHeader('Content-Disposition', `attachment; filename="report-${id}.docx"`);
     res.setHeader('Cache-Control', 'no-store');
