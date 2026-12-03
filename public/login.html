@@ -8,6 +8,8 @@
   <link rel="stylesheet" href="/fonts.css">
   <link rel="stylesheet" href="/tailwind.css">
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/workspace.css" media="screen">
+  <script src="/workspace.js" defer></script>
   <!-- Installable PWA: dynamic manifest + icons generated from the center logo -->
   <link rel="manifest" href="/manifest.json">
   <meta name="theme-color" content="#0F766E">
@@ -34,12 +36,13 @@
   </script>
   <meta name="apple-mobile-web-app-title" content="RIS">
 </head>
-<body class="min-h-screen bg-[#f4f7fb] text-slate-900">
+<body class="ris-workspace ris-login min-h-screen bg-[#f4f7fb] text-slate-900">
+  <a class="workspace-skip-link" href="#workspaceMain">تخطي إلى المحتوى الرئيسي</a>
 
-  <main class="min-h-screen grid grid-cols-1 lg:grid-cols-12 items-stretch">
+  <main id="workspaceMain" tabindex="-1" class="min-h-screen grid grid-cols-1 lg:grid-cols-12 items-stretch">
 
     <!-- Identity & Clinical Brand Stage (5 cols) -->
-    <section aria-label="هوية المركز" class="lg:col-span-5 relative overflow-hidden bg-[#0B1F3A] text-white flex flex-col justify-between p-8 sm:p-10 lg:p-12">
+    <section aria-label="هوية المركز" class="workspace-login-brand lg:col-span-5 relative overflow-hidden bg-[#0B1F3A] text-white flex flex-col justify-between p-8 sm:p-10 lg:p-12">
       <img
         src="/radiology_suite_banner_1795942008584.jpg"
         alt="مركز الأشعة التشخيصي"
@@ -105,10 +108,10 @@
       <div class="w-full max-w-md space-y-7">
         <div class="space-y-2">
           <h2 class="font-display text-2xl sm:text-3xl font-extrabold text-[#0B1F3A] tracking-tight" style="text-wrap: balance;">
-            تسجيل الدخول إلى النظام
+            أهلاً بعودتك
           </h2>
           <p class="text-sm text-slate-500 leading-relaxed">
-            أدخل بيانات حسابك الوظيفي ليتم توجيهك تلقائياً إلى الشاشة المخصصة لصلاحيتك.
+            سجّل دخولك للوصول إلى مساحة عملك ومتابعة مهام المركز.
           </p>
         </div>
 
@@ -128,6 +131,7 @@
               <input
                 type="text"
                 id="username"
+                autocapitalize="none" spellcheck="false"
                 name="username"
                 dir="ltr"
                 autocomplete="username"

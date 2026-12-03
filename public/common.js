@@ -519,6 +519,8 @@
     };
 
     const toast = document.createElement('div');
+    toast.setAttribute('role', type === 'error' ? 'alert' : 'status');
+    toast.dataset.tone = ['success', 'error', 'warning', 'info'].includes(type) ? type : 'info';
     toast.className = `ris-toast pointer-events-auto rounded-lg border px-4 py-3 shadow-lg flex items-start justify-between gap-3 text-sm ${styles[type] || styles.info}`;
     toast.innerHTML = `
       <div class="leading-relaxed">
@@ -3566,11 +3568,14 @@
     const authMount = document.getElementById('risAuthBar');
     if (authMount) {
       authMount.innerHTML = `
-        <div class="hidden sm:flex items-center gap-1.5 text-xs text-slate-600 doc-auth-meta whitespace-nowrap">
-          <span class="font-bold text-[#0B1F3A] doc-auth-name max-w-[140px] truncate">${escapeHtml(user.full_name)}</span>
-          <span class="text-slate-300" aria-hidden="true">·</span>
-          <span class="text-slate-500 doc-auth-role">${escapeHtml(roleLabel(user.role))}</span>
-        </div>
+        <details class="workspace-account">
+          <summary class="workspace-account-trigger" aria-label="خيارات حساب ${escapeHtml(user.full_name)}">
+            <span class="workspace-avatar" aria-hidden="true">${escapeHtml(Array.from(user.full_name || user.username || 'م')[0])}</span>
+            <span class="workspace-account-identity"><strong class="doc-auth-name">${escapeHtml(user.full_name)}</strong><small class="doc-auth-role">${escapeHtml(roleLabel(user.role))}</small></span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </summary>
+          <div class="workspace-account-panel">
+            <p class="workspace-account-heading">إدارة الحساب</p>
         <button type="button" id="risWhatsAppOutboxBtn"
           class="shrink-0 whitespace-nowrap rounded-lg border border-green-200 bg-green-50 px-2 py-1.5 text-xs font-bold text-green-800">
           واتساب مؤجل
@@ -3584,6 +3589,8 @@
         >
           تسجيل الخروج
         </button>
+          </div>
+        </details>
       `;
       authMount.querySelector('#risWhatsAppOutboxBtn').addEventListener('click', openWhatsAppOutbox);
       refreshWhatsAppOutbox().catch(() => {});
