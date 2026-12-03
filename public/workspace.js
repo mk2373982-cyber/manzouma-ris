@@ -1,4 +1,4 @@
-/* Small, screen-only conveniences. No patient data or preferences are stored. */
+/* Small, screen-only conveniences. No patient data is stored; the only preference is the clarity toggle. */
 (function () {
   'use strict';
   function init() {
@@ -12,6 +12,26 @@
       if (link.getAttribute('href') === page) link.setAttribute('aria-current', 'page');
       else link.removeAttribute('aria-current');
     });
+
+    // Store only an explicit accessibility preference; never patient/session data.
+    const clarityControls = [...document.querySelectorAll('[data-clarity-toggle]')];
+    function setClarity(enabled) {
+      document.body.classList.toggle('workspace-clarity', enabled);
+      clarityControls.forEach(control => control.setAttribute('aria-pressed', String(enabled)));
+    }
+    try { setClarity(localStorage.getItem('ris_ui_clarity') === '1'); } catch (_) { setClarity(false); }
+    clarityControls.forEach(control => control.addEventListener('click', () => {
+      const enabled = !document.body.classList.contains('workspace-clarity');
+      setClarity(enabled);
+      try { localStorage.setItem('ris_ui_clarity', enabled ? '1' : '0'); } catch (_) { /* Private browsing may disallow storage. */ }
+    }));
+    document.querySelectorAll('[data-workspace-focus]').forEach(link => link.addEventListener('click', event => {
+      const input = document.getElementById(link.dataset.workspaceFocus);
+      if (!input || input.disabled) return;
+      event.preventDefault();
+      input.scrollIntoView?.({ block: 'center', behavior: 'auto' });
+      input.focus({ preventScroll: true });
+    }));
 
     // Fit the workstation below the actual (possibly wrapped) header, including
     // account controls inserted asynchronously after session resolution.
