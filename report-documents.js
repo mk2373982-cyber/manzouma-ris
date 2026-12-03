@@ -219,7 +219,12 @@ function wrapFallbackParagraph(doc, text, width, embedding) {
   return lines;
 }
 
-function fallbackText(doc, value, x, y, width, alignment) {
+function fallbackHeight(doc, value, width) {
+  return String(value || '').split('\n').reduce((total, text) => total +
+    wrapFallbackParagraph(doc, text, width, text ? bidi.getEmbeddingLevels(text) : null).length * doc.currentLineHeight(true), 0);
+}
+
+function fallbackText(doc, value, x, y, width, alignment, { paginate = true } = {}) {
   const paragraphs = String(value || '').replace(/\r\n?|[\u2028\u2029]/g, '\n').replace(/\t/g, '    ').split('\n');
   doc.x = x; doc.y = y;
   for (const text of paragraphs) {
@@ -227,14 +232,14 @@ function fallbackText(doc, value, x, y, width, alignment) {
     const rtl = Boolean(embedding?.paragraphs[0]?.level & 1);
     for (const [start, end] of wrapFallbackParagraph(doc, text, width, embedding)) {
       const height = doc.currentLineHeight(true);
-      if (doc.y + height > doc.page.height - doc.page.margins.bottom) {
+      if (paginate && doc.y + height > doc.page.height - doc.page.margins.bottom) {
         doc.addPage(); doc.y = doc.page.margins.top;
       }
       const lineY = doc.y;
       if (start !== end) {
         const { logical, visual } = bidiRuns(text, embedding, start, end);
         const lineWidth = visual.reduce((sum, run) => sum + fallbackWidth(doc, run.text), 0);
-        let cursor = x + ((alignment === 'right' || (!alignment && rtl)) ? Math.max(0, width - lineWidth) : 0);
+        let cursor = x + (alignment === 'center' ? Math.max(0, (width - lineWidth) / 2) : (alignment === 'right' || (!alignment && rtl)) ? Math.max(0, width - lineWidth) : 0);
         for (const run of visual) { run.x = cursor; cursor += fallbackWidth(doc, run.text); }
         // Emit in logical reading order for extractors while positioning the
         // shaped runs in their visual order on the page.
@@ -253,24 +258,32 @@ async function fallbackReport(study, settings, html, signer, qrPath, logoPath, l
   stream.on('data', chunk => chunks.push(chunk));
   const done = new Promise((resolve, reject) => { stream.on('end', () => resolve(Buffer.concat(chunks))); stream.on('error', reject); doc.on('error', reject); });
   doc.pipe(stream); doc.font(fontPath);
-  const sharp = require('sharp');
-  const background = letterheadPath ? await sharp(letterheadPath).resize({width:2000,height:2000,fit:'inside',withoutEnlargement:true}).png().toBuffer() : null;
-  const paintBackground = () => {
-    if (!background) return;
-    const x = doc.x, y = doc.y;
-    doc.image(background, 0, 0, {width:doc.page.width, height:doc.page.height});
-    doc.x = x; doc.y = y;
-  };
-  paintBackground(); doc.on('pageAdded', paintBackground);
-  if (logoPath) doc.image(await sharp(logoPath).png().toBuffer(), 45, 35, { fit: [55, 45] });
-  if (qrPath) {
-    doc.image(await sharp(qrPath).png().toBuffer(), doc.page.width - 95, 35, { fit: [50, 50] });
-    doc.fontSize(7); fallbackText(doc, settings.social_qr_label || 'Contact', doc.page.width - 103, 87, 66);
+  try {
+    const layout = await require('./lib/pdf-letterhead').createPdfLetterhead(doc, study, settings,
+      { qr: qrPath, logo: logoPath, letterhead: letterheadPath }, { text: fallbackText, height: fallbackHeight });
+    const paintPage = () => {
+      doc.page.margins.top = layout.bodyTop;
+      doc.page.margins.bottom = doc.page.height - layout.bodyBottom;
+      doc.page.margins.left = doc.page.margins.right = layout.side;
+      layout.paint();
+      doc.fillColor('#1e293b');
+      doc.x = layout.side; doc.y = layout.bodyTop;
+    };
+    paintPage(); doc.on('pageAdded', paintPage);
+    doc.fillColor('#1e293b').fontSize(11);
+    fallbackText(doc, plainText(html), layout.side, layout.bodyTop, layout.contentWidth);
+    if (signer) {
+      doc.moveDown(2).fontSize(11);
+      fallbackText(doc, `Signed by: ${signer}`, layout.side, doc.y, layout.contentWidth, 'right');
+      if (settings.default_doctor_title) {
+        doc.fontSize(9);
+        fallbackText(doc, settings.default_doctor_title, layout.side, doc.y + 4, layout.contentWidth, 'right');
+      }
+    }
+  } catch (error) {
+    doc.end(); await done;
+    throw error;
   }
-  doc.fontSize(12); fallbackText(doc, details(study, settings).join('\n'), 110, 40, doc.page.width - 220);
-  doc.moveDown().moveTo(45, doc.y).lineTo(doc.page.width - 45, doc.y).stroke().moveDown();
-  doc.fontSize(11); fallbackText(doc, plainText(html), 45, doc.y, doc.page.width - 90);
-  if (signer) { doc.moveDown(2).fontSize(12); fallbackText(doc, `Signed by: ${signer}`, 45, doc.y, doc.page.width - 90, 'right'); }
   doc.end(); return done;
 }
 async function renderReport(study, settings, html, signer, qrPath, logoPath, letterheadPath) {
@@ -279,18 +292,15 @@ async function renderReport(study, settings, html, signer, qrPath, logoPath, let
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'ris-word-render-'));
   try {
     const input = path.join(dir, 'report.docx');
-    await fsp.writeFile(input, await makeDocx(study, settings, html, signer), { mode: 0o600 });
+    await fsp.writeFile(input, await makeDocx(study, settings, html, signer, { logo: logoPath, qr: qrPath, letterhead: letterheadPath }), { mode: 0o600 });
     try {
       const profile = pathToFileURL(path.join(dir, 'profile')).href;
       await execFileAsync(process.env.RIS_SOFFICE_PATH || 'soffice', [`-env:UserInstallation=${profile}`, '--headless', '--convert-to', 'pdf', '--outdir', dir, input], { timeout: 20000, maxBuffer: 1024 * 1024, windowsHide: true });
       const pdf = await fsp.readFile(path.join(dir, 'report.pdf'));
       await PdfLib.load(pdf);
-      // A separate canonical branding page ensures the social QR is present even
-      // when LibreOffice cannot render images from the clean Word header.
-      const cover = await fallbackReport(study, settings, '', signer, qrPath, logoPath, letterheadPath);
-      const merged = await PdfLib.create();
-      for (const bytes of [cover, pdf]) { const source = await PdfLib.load(bytes); const pages = await merged.copyPages(source, source.getPageIndices()); pages.forEach(page => merged.addPage(page)); }
-      return { bytes: Buffer.from(await merged.save()), renderer: 'libreoffice' };
+      // The clean DOCX already has repeating native stationery and its QR.
+      // Do not prepend a second, empty cover or duplicate the signer/contact data.
+      return { bytes: Buffer.from(pdf), renderer: 'libreoffice' };
     } catch (error) {
       // Keep the reason so "why was the fallback renderer used?" can be answered.
       const reason = error && error.code === 'ENOENT' ? 'LibreOffice (soffice) not found' : (error && error.message) || String(error);

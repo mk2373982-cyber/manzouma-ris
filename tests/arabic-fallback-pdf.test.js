@@ -55,14 +55,18 @@ test('fallback wraps Arabic by logical line and paginates without dropping repor
   const pages = await pdfPages(await fallback(paragraphs, {report_paper_size:'A5'}));
   assert.ok(pages.length > 1);
   const items = pages.flat().filter(item => item.str);
-  assert.equal(items.filter(item => item.str.includes('الركبة')).length, 91); // examination and 90 lines
+  assert.equal(items.filter(item => item.str.includes('الركبة')).length, 90 + pages.length); // examination repeats on every report page
   for (let i = 100; i < 190; i++) assert.ok(items.some(item => item.str.includes(String(i))), `missing ${i}`);
 });
 
 test('a single mixed Arabic paragraph wraps within the page without losing terms or numbers', async () => {
   const phrase = 'فحص MRI على الركبة رقم 123، ولا توجد علامات مرضية. ';
   const pages = await pdfPages(await fallback(`<p>${phrase.repeat(12)}</p>`, {report_paper_size:'A5'}));
-  const body = pages.flat().filter(item => item.str && item.transform[5] < 460 && item.transform[5] > 285);
+  const body = pages.flatMap(items => {
+    const heading = items.find(item => item.str === 'RADIOLOGY REPORT');
+    assert.ok(heading);
+    return items.filter(item => item.str && item.transform[5] < heading.transform[5] - 8 && item.transform[5] > 80);
+  });
   assert.equal(body.filter(item => item.str === 'MRI').length, 12);
   assert.equal(body.filter(item => item.str === '123').length, 12);
   assert.ok(new Set(body.map(item => Math.round(item.transform[5]))).size > 2, 'paragraph should wrap over multiple lines');
