@@ -11,6 +11,8 @@
   <script src="/vendor/jspdf.js"></script>
   <script src="/vendor/pdf-lib.js"></script>
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/workspace.css" media="screen">
+  <script src="/workspace.js" defer></script>
   <!-- Installable PWA: dynamic manifest + icons generated from the center logo -->
   <link rel="manifest" href="/manifest.json">
   <meta name="theme-color" content="#0F766E">
@@ -37,17 +39,18 @@
   </script>
   <meta name="apple-mobile-web-app-title" content="RIS">
 </head>
-<body class="min-h-screen flex flex-col theme-hc">
+<body class="ris-workspace ris-admin min-h-screen flex flex-col theme-hc">
+  <a class="workspace-skip-link" href="#workspaceMain">تخطي إلى المحتوى الرئيسي</a>
 
   <!-- Top Navigation Bar (Strict 3-Zone Contract) -->
-  <header class="bg-white/85 backdrop-blur-md border-b border-slate-200/80 sticky top-0 z-30">
+  <header class="workspace-topbar bg-white/85 backdrop-blur-md border-b border-slate-200/80 sticky top-0 z-30">
     <div class="max-w-[1440px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
       <a href="index.html" data-brand-link class="flex items-center gap-2.5 font-display text-lg font-extrabold tracking-tight text-[#0f3b68] whitespace-nowrap shrink-0">
         نظام إدارة المركز
       </a>
 
-      <nav class="flex items-center gap-6 sm:gap-8 text-sm font-semibold">
-        <a href="index.html" class="text-slate-600 hover:text-[#0B1F3A] py-5 transition-colors whitespace-nowrap shrink-0">الريسبشن</a>
+      <nav aria-label="التنقل الرئيسي" class="workspace-nav flex items-center gap-6 sm:gap-8 text-sm font-semibold">
+        <a href="index.html" class="text-slate-600 hover:text-[#0B1F3A] py-5 transition-colors whitespace-nowrap shrink-0">الاستقبال</a>
         <a href="doctor.html" class="text-slate-600 hover:text-[#0B1F3A] py-5 transition-colors whitespace-nowrap shrink-0">بوابة الطبيب</a>
         <a href="admin.html" class="text-teal-700 border-b-2 border-teal-600 py-5 whitespace-nowrap shrink-0">الإدارة والحسابات</a>
       </nav>
@@ -61,11 +64,15 @@
     </div>
   </header>
 
-  <main class="max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-6 flex-1 space-y-6">
+  <main id="workspaceMain" tabindex="-1" class="max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-6 flex-1 space-y-6">
 
     <!-- Executive Financial Hero Stage -->
 
 
+    <div class="workspace-page-heading">
+      <div><p class="workspace-eyebrow">مساحة الإدارة</p><h1>الإدارة والحسابات</h1><p>تابع حركة المركز، وراجع الحسابات والإعدادات من مكان واحد.</p></div>
+      <a class="workspace-secondary-action" href="/api/backup/full">تنزيل نسخة احتياطية شاملة</a>
+    </div>
     <!-- Admin Workspace Section Tabs -->
     <div class="admin-tabs-bar flex flex-wrap items-center justify-between gap-3 bg-white rounded-2xl p-2 shadow-sm">
       <div class="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="أقسام لوحة الإدارة">
@@ -78,7 +85,7 @@
 
     <!-- TAB 1: Financial Analytics, Expenses, Templates & Backup -->
     <div id="adminTabDashboard" class="space-y-6">
-    <section class="hero-stage p-6 sm:p-8 text-white">
+    <section class="hero-stage workspace-summary p-6 sm:p-8 text-white">
       <img
         src="/mri_light_wave_1795942008846.jpg"
         alt="خلفية ضوئية للوحة القيادة المالية"
@@ -92,9 +99,9 @@
         <div class="flex flex-col md:flex-row md:items-end justify-between gap-4">
           <div>
             <div class="text-xs font-semibold text-teal-300 mb-1">لوحة القيادة المالية والتشغيلية</div>
-            <h1 class="font-display text-2xl sm:text-3xl font-extrabold tracking-tight text-white">
-              الأداء المالي وتوزيع أجهزة الأشعة
-            </h1>
+            <h2 class="font-display text-2xl sm:text-3xl font-extrabold tracking-tight text-white">
+              نظرة عامة على الحسابات
+            </h2>
           </div>
 
           <div class="inline-flex items-center p-1 bg-white/10 backdrop-blur-md rounded-xl border border-white/15 self-start md:self-auto" role="group" aria-label="الفترة الزمنية">
@@ -157,11 +164,11 @@
       <div class="flex flex-wrap justify-between gap-3"><h2 class="font-bold">المديونيات والمتبقي لدى المرضى</h2>
         <form id="debtSearchForm" class="flex gap-2"><input id="debtSearch" aria-label="بحث المديونيات" placeholder="اسم / هاتف / كود" class="atelier-input"><button class="btn-atelier-primary px-4">بحث / تحديث</button></form></div>
       <p id="debtScope" class="text-xs text-slate-500" role="status"></p>
-      <div class="overflow-x-auto"><table class="w-full text-right text-sm"><thead><tr><th>المريض / الملف</th><th>الفحص / التاريخ</th><th>الإجمالي</th><th>المدفوع</th><th>المتبقي</th><th>الإجراء</th></tr></thead><tbody id="debtBody"></tbody></table></div>
+      <div class="overflow-x-auto"><table class="workspace-data-table w-full text-right text-sm"><thead><tr><th scope="col">المريض / الملف</th><th scope="col">الفحص / التاريخ</th><th scope="col">الإجمالي</th><th scope="col">المدفوع</th><th scope="col">المتبقي</th><th scope="col">الإجراء</th></tr></thead><tbody id="debtBody"></tbody></table></div>
     </section>
     <section class="atelier-card p-6 space-y-3"><div class="flex justify-between gap-3"><h2 class="font-bold">تقفيل الورديات لكل موظف</h2><button id="reloadShifts" class="text-teal-800 font-bold">تحديث الورديات</button></div>
       <p id="shiftScope" class="text-xs text-slate-600" role="status"></p>
-      <div class="overflow-x-auto"><table class="w-full text-right text-sm"><thead><tr><th>الموظف</th><th>الوردية</th><th>كل الوسائل</th><th>نقدي</th><th>إلكتروني / تأمين</th><th>المسلّم</th><th>الفرق</th><th>الحالة / ملاحظة</th><th>الإجراء</th></tr></thead><tbody id="shiftsBody"></tbody></table></div>
+      <div class="overflow-x-auto"><table class="workspace-data-table w-full text-right text-sm"><thead><tr><th scope="col">الموظف</th><th scope="col">الوردية</th><th scope="col">كل الوسائل</th><th scope="col">نقدي</th><th scope="col">إلكتروني / تأمين</th><th scope="col">المسلّم</th><th scope="col">الفرق</th><th scope="col">الحالة / ملاحظة</th><th scope="col">الإجراء</th></tr></thead><tbody id="shiftsBody"></tbody></table></div>
     </section>
     <!-- Visual Analytics: Bespoke SVG Donut Chart + Modality Bars + Payment & Wi-Fi Hub -->
     <section class="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -223,8 +230,8 @@
           <button type="button" id="reloadDailyExpensesBtn" class="px-3.5 py-1.5 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl whitespace-nowrap">تحديث</button>
         </div>
       </div>
-      <div class="overflow-x-auto"><table class="w-full text-right text-sm">
-        <thead><tr><th>التاريخ</th><th>البند</th><th>البيان</th><th>المسجل</th><th>المبلغ</th><th>الإجراء</th></tr></thead>
+      <div class="overflow-x-auto"><table class="workspace-data-table w-full text-right text-sm">
+        <thead><tr><th scope="col">التاريخ</th><th scope="col">البند</th><th scope="col">البيان</th><th scope="col">المسجل</th><th scope="col">المبلغ</th><th scope="col">الإجراء</th></tr></thead>
         <tbody id="adminDailyExpenseBody" class="divide-y divide-slate-100 bg-white">
           <tr><td colspan="6" class="py-8 text-center text-xs text-slate-400">لا توجد مصروفات اليوم</td></tr>
         </tbody>
@@ -271,14 +278,14 @@
           <div class="text-xs font-mono font-bold text-rose-700 tabular-nums" id="expensesTableTotal">الإجمالي: 0 ج.م</div>
         </div>
         <div class="overflow-x-auto border border-slate-200/80 rounded-xl">
-          <table class="w-full text-right border-collapse text-sm">
+          <table class="workspace-data-table w-full text-right border-collapse text-sm">
             <thead>
               <tr class="bg-slate-50/90 border-b border-slate-200/80 text-xs font-bold text-slate-500">
-                <th class="py-3 px-3.5">التاريخ</th>
-                <th class="py-3 px-3.5">البيان</th>
-                <th class="py-3 px-3.5">التصنيف</th>
-                <th class="py-3 px-3.5">المبلغ</th>
-                <th class="py-3 px-3.5 text-left">إجراء</th>
+                <th scope="col" class="py-3 px-3.5">التاريخ</th>
+                <th scope="col" class="py-3 px-3.5">البيان</th>
+                <th scope="col" class="py-3 px-3.5">التصنيف</th>
+                <th scope="col" class="py-3 px-3.5">المبلغ</th>
+                <th scope="col" class="py-3 px-3.5 text-left">إجراء</th>
               </tr>
             </thead>
             <tbody id="expensesTableBody" class="divide-y divide-slate-100 bg-white">
@@ -317,12 +324,12 @@
           </div>
 
           <div class="overflow-x-auto border border-slate-200/80 rounded-xl max-h-[430px] overflow-y-auto ris-scroll">
-            <table class="w-full text-right border-collapse text-sm">
+            <table class="workspace-data-table w-full text-right border-collapse text-sm">
               <thead class="sticky top-0 bg-slate-50 border-b border-slate-200/80 text-xs font-bold text-slate-500">
                 <tr>
-                  <th class="py-3 px-3.5">الجهاز</th>
-                  <th class="py-3 px-3.5">عنوان القالب</th>
-                  <th class="py-3 px-3.5 text-left">إجراءات</th>
+                  <th scope="col" class="py-3 px-3.5">الجهاز</th>
+                  <th scope="col" class="py-3 px-3.5">عنوان القالب</th>
+                  <th scope="col" class="py-3 px-3.5 text-left">إجراءات</th>
                 </tr>
               </thead>
               <tbody id="adminTemplatesBody" class="divide-y divide-slate-100 bg-white"></tbody>
@@ -432,9 +439,9 @@
           </div>
         </div>
         <div id="approvalsAlert" class="hidden rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-sm font-bold text-amber-900 flex items-center gap-2"></div>
-        <div class="overflow-x-auto"><table class="w-full text-right text-sm">
+        <div class="overflow-x-auto"><table class="workspace-data-table w-full text-right text-sm">
           <thead><tr>
-            <th>الفحص / المريض</th><th>النوع</th><th>السبب</th><th>المقدم</th><th>التفاصيل</th><th>التاريخ</th><th>الإجراء</th>
+            <th scope="col">الفحص / المريض</th><th scope="col">النوع</th><th scope="col">السبب</th><th scope="col">المقدم</th><th scope="col">التفاصيل</th><th scope="col">التاريخ</th><th scope="col">الإجراء</th>
           </tr></thead>
           <tbody id="approvalsBody" class="divide-y divide-slate-100 bg-white">
             <tr><td colspan="7" class="py-10 text-center text-xs text-slate-400">لا توجد طلبات معلقة</td></tr>
@@ -451,9 +458,9 @@
           </div>
           <button type="button" id="reloadAuditBtn" class="px-3.5 py-2 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors whitespace-nowrap">تحديث</button>
         </div>
-        <div class="overflow-x-auto"><table class="w-full text-right text-sm">
+        <div class="overflow-x-auto"><table class="workspace-data-table w-full text-right text-sm">
           <thead><tr>
-            <th>التاريخ</th><th>الفحص</th><th>الإجراء</th><th>قبل → بعد</th><th>السبب</th><th>السكرتارية</th><th>المدقق</th>
+            <th scope="col">التاريخ</th><th scope="col">الفحص</th><th scope="col">الإجراء</th><th scope="col">قبل → بعد</th><th scope="col">السبب</th><th scope="col">السكرتارية</th><th scope="col">المدقق</th>
           </tr></thead>
           <tbody id="auditBody" class="divide-y divide-slate-100 bg-white">
             <tr><td colspan="7" class="py-10 text-center text-xs text-slate-400">لا توجد سجلات</td></tr>
@@ -469,17 +476,17 @@
           <button id="exportLedgerBtn" type="button" class="btn-atelier-primary px-4 py-2">تصدير CSV (Excel)</button></div>
         <p class="text-xs text-slate-500">الدفتر يعرض التحصيلات والتصحيحات والمستردات بتاريخ الحركة، والمصروفات العامة بتاريخ تسجيلها والمصروفات اليومية بتاريخها المحاسبي. الأرصدة القديمة المرحلة تحمل تاريخاً تقديرياً.</p>
         <p id="ledgerScope" role="status" class="text-xs"></p>
-        <div class="overflow-x-auto"><table class="w-full text-sm text-right"><thead><tr><th>التاريخ</th><th>البيان / المرجع</th><th>التصنيف / الوسيلة</th><th>وارد</th><th>منصرف</th></tr></thead><tbody id="ledgerBody"></tbody></table></div>
+        <div class="overflow-x-auto"><table class="workspace-data-table w-full text-sm text-right"><thead><tr><th scope="col">التاريخ</th><th scope="col">البيان / المرجع</th><th scope="col">التصنيف / الوسيلة</th><th scope="col">وارد</th><th scope="col">منصرف</th></tr></thead><tbody id="ledgerBody"></tbody></table></div>
       </div>
     </section>
     <section id="adminTabCommissions" class="hidden space-y-6" role="tabpanel">
       <div class="atelier-card p-6 space-y-4"><h2 class="font-bold">حسابات ونسب الأطباء / الأخصائيين</h2>
         <p class="text-sm text-slate-600 bg-slate-50 p-4 rounded-xl">احفظ نسبة أو مبلغ كل طبيب، ثم اصرف المستحقات للحالات المعتمدة غير المسوّاة ضمن الفترة المحددة في المالية. يتم إنشاء مصروف خزينة تلقائياً لكل صرف، مع حفظ الحالات والنسبة وقت التسوية ومنع الصرف المكرر. النسبة على قيمة الفحص لا المدفوع؛ التقريب لأقرب قرش لكل حالة.</p>
         <button id="reloadDurableFinance" class="btn-atelier-primary px-4 py-2">تحديث المستحقات وسجل الصرف</button>
-        <div class="overflow-x-auto"><table class="w-full text-right text-sm"><thead><tr><th>الطبيب</th><th>نوع الحساب</th><th>النسبة / مبلغ للحالة</th><th>المعتمد / غير المسوّى</th><th>قيمة الفحوصات المعتمدة</th><th>المتبقي للصرف</th><th>مصروف سابقاً (كل الفترات)</th><th>التسوية</th></tr></thead><tbody id="commissionsBody"></tbody></table></div>
+        <div class="overflow-x-auto"><table class="workspace-data-table w-full text-right text-sm"><thead><tr><th scope="col">الطبيب</th><th scope="col">نوع الحساب</th><th scope="col">النسبة / مبلغ للحالة</th><th scope="col">المعتمد / غير المسوّى</th><th scope="col">قيمة الفحوصات المعتمدة</th><th scope="col">المتبقي للصرف</th><th scope="col">مصروف سابقاً (كل الفترات)</th><th scope="col">التسوية</th></tr></thead><tbody id="commissionsBody"></tbody></table></div>
         <p id="commissionScope" class="text-xs" role="status"></p>
         <h3 class="font-bold">سجل صرف المستحقات</h3><p id="payoutHistoryScope" class="text-xs"></p>
-        <div class="overflow-x-auto"><table class="w-full text-right text-sm"><thead><tr><th>رقم</th><th>الطبيب</th><th>المبلغ</th><th>الحالات</th><th>بيان الفترة</th><th>تاريخ الصرف</th><th>صرف بواسطة</th><th>مصروف الخزينة</th></tr></thead><tbody id="payoutHistoryBody"></tbody></table></div>
+        <div class="overflow-x-auto"><table class="workspace-data-table w-full text-right text-sm"><thead><tr><th scope="col">رقم</th><th scope="col">الطبيب</th><th scope="col">المبلغ</th><th scope="col">الحالات</th><th scope="col">بيان الفترة</th><th scope="col">تاريخ الصرف</th><th scope="col">صرف بواسطة</th><th scope="col">مصروف الخزينة</th></tr></thead><tbody id="payoutHistoryBody"></tbody></table></div>
       </div>
     </section>
     <!-- TAB 2: Quick Registration Ready Forms (Exam Presets Manager) -->
@@ -514,13 +521,13 @@
           </div>
 
           <div class="overflow-x-auto border border-slate-200/80 rounded-xl max-h-[520px] overflow-y-auto ris-scroll">
-            <table class="w-full text-right border-collapse text-sm">
+            <table class="workspace-data-table w-full text-right border-collapse text-sm">
               <thead class="sticky top-0 bg-slate-50 border-b border-slate-200/80 text-xs font-bold text-slate-500">
                 <tr>
-                  <th class="py-3 px-3">الجهاز</th>
-                  <th class="py-3 px-3">اسم الفورمة والفحص</th>
-                  <th class="py-3 px-3">السعر</th>
-                  <th class="py-3 px-3 text-left">إجراءات</th>
+                  <th scope="col" class="py-3 px-3">الجهاز</th>
+                  <th scope="col" class="py-3 px-3">اسم الفورمة والفحص</th>
+                  <th scope="col" class="py-3 px-3">السعر</th>
+                  <th scope="col" class="py-3 px-3 text-left">إجراءات</th>
                 </tr>
               </thead>
               <tbody id="adminPresetsBody" class="divide-y divide-slate-100 bg-white">
@@ -917,13 +924,13 @@
           </div>
 
           <div class="overflow-x-auto">
-            <table class="w-full text-right border-collapse">
+            <table class="workspace-data-table w-full text-right border-collapse">
               <thead>
                 <tr class="border-b border-slate-200 text-xs text-slate-500 font-semibold">
-                  <th class="py-2.5 px-3">الموظف واسم المستخدم</th>
-                  <th class="py-2.5 px-3">الصلاحية</th>
-                  <th class="py-2.5 px-3">الحالة</th>
-                  <th class="py-2.5 px-3 text-left">إجراءات</th>
+                  <th scope="col" class="py-2.5 px-3">الموظف واسم المستخدم</th>
+                  <th scope="col" class="py-2.5 px-3">الصلاحية</th>
+                  <th scope="col" class="py-2.5 px-3">الحالة</th>
+                  <th scope="col" class="py-2.5 px-3 text-left">إجراءات</th>
                 </tr>
               </thead>
               <tbody id="adminUsersBody" class="divide-y divide-slate-100 text-sm">

@@ -12,6 +12,8 @@
   <script src="/vendor/pdf-lib.js"></script>
   <script src="/vendor/fflate.js"></script>
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/workspace.css" media="screen">
+  <script src="/workspace.js" defer></script>
   <!-- Installable PWA: dynamic manifest + icons generated from the center logo -->
   <link rel="manifest" href="/manifest.json">
   <meta name="theme-color" content="#0F766E">
@@ -38,17 +40,18 @@
   </script>
   <meta name="apple-mobile-web-app-title" content="RIS">
 </head>
-<body class="doctor-workstation">
+<body class="ris-workspace ris-doctor doctor-workstation">
+  <a class="workspace-skip-link" href="#workspaceMain">تخطي إلى المحتوى الرئيسي</a>
 
   <!-- Compact Top Navigation Bar (full width) -->
-  <header class="doc-topbar">
+  <header class="workspace-topbar doc-topbar">
     <div class="doc-topbar-inner">
       <a href="index.html" data-brand-link class="doc-topbar-brand font-display text-base font-extrabold tracking-tight whitespace-nowrap shrink-0">
         نظام إدارة المركز
       </a>
 
-      <nav class="flex items-center gap-5 text-sm font-semibold">
-        <a href="index.html" class="doc-nav-link py-4 whitespace-nowrap">الريسبشن</a>
+      <nav aria-label="التنقل الرئيسي" class="workspace-nav flex items-center gap-5 text-sm font-semibold">
+        <a href="index.html" class="doc-nav-link py-4 whitespace-nowrap">الاستقبال</a>
         <a href="doctor.html" class="doc-nav-active py-4 whitespace-nowrap">بوابة الطبيب</a>
         <a href="admin.html" class="doc-nav-link py-4 whitespace-nowrap">الإدارة والحسابات</a>
       </nav>
@@ -70,7 +73,7 @@
   </header>
 
   <!-- Full-width 2-column workstation: fixed 260px case sidebar (right) + editor workspace -->
-  <main class="doc-shell">
+  <main id="workspaceMain" tabindex="-1" class="doc-shell">
 
     <!-- Fixed Right Sidebar: pending / approved cases -->
     <aside class="doc-sidebar" aria-label="قائمة الحالات">
