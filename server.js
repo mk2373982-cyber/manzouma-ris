@@ -3282,6 +3282,7 @@ app.post('/api/studies/:id/word-template', requireRoles('doctor', 'admin'), stud
     res.send(bytes);
   } catch (error) { financeFail(res, error, 'تعذر إنشاء ملف Word.'); }
 });
+const { WordImportError } = require('./lib/word-import-error');
 const uploadWord = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 0 } }).single('document');
 app.post('/api/studies/:id/word-import', requireRoles('doctor', 'admin'), studyMutationLock, (req, res, next) => {
   uploadWord(req, res, err => {
@@ -3295,7 +3296,10 @@ app.post('/api/studies/:id/word-import', requireRoles('doctor', 'admin'), studyM
     if (!id) throw financeError(400, 'معرّف الفحص غير صالح.');
     let html;
     try { html = await reportDocuments.importDocx(req.file.buffer, sanitizeHtml); }
-    catch (_) { throw financeError(400, 'ملف Word غير صالح أو لا يحتوي على نص تقرير قابل للاستيراد.'); }
+    catch (error) {
+      if (error instanceof WordImportError) return res.status(400).json({ error: error.message, code: error.code });
+      throw error;
+    }
     const assertImportAllowed = (study) => {
       if (!study) throw financeError(404, 'الفحص غير موجود.');
       const denied = checkStudyTransition(study, req.user, 'report', 'in_progress');
