@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="noindex,nofollow">
+  <title>طباعة النسخة المعتمدة</title>
+  <link rel="stylesheet" href="/fonts.css">
+  <link rel="stylesheet" href="/approved-print.css">
+  <script src="/approved-print.js" defer></script>
+</head>
+<body>
+  <header>
+    <div><strong>النسخة المعتمدة من أرشيف المريض</strong><p id="printStatus" role="status">جاري التحقق من النسخة وتجهيز الصفحات…</p></div>
+    <nav aria-label="خيارات الملف"><button id="printButton" type="button" disabled>طباعة</button><a id="pdfLink" hidden target="_blank" rel="noopener">فتح PDF الأصلي</a><button id="retryButton" type="button" hidden>إعادة المحاولة</button></nav>
+  </header>
+  <p class="notice">تتم طباعة صفحات الملف المعتمد نفسه دون إعادة إنشاء التقرير. اختيار الطابعة وعدد النسخ من نافذة الطباعة؛ إلغاء الطباعة لا يلغي الاعتماد.</p>
+  <main id="pages" aria-label="صفحات الملف المعتمد"></main>
+</body>
+</html>

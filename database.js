@@ -372,6 +372,28 @@ async function createExtensionTablesIfNeeded() {
   )`);
   await run('CREATE INDEX IF NOT EXISTS idx_report_deliveries_study ON report_deliveries(study_id, created_at)');
 
+  await run(`CREATE TABLE IF NOT EXISTS report_reviews (
+    id TEXT PRIMARY KEY,
+    study_id INTEGER NOT NULL REFERENCES studies(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    source_hash TEXT NOT NULL, report_text TEXT NOT NULL, pdf_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`);
+  await run(`CREATE TABLE IF NOT EXISTS whatsapp_dispatches (
+    id TEXT PRIMARY KEY,
+    study_id INTEGER NOT NULL REFERENCES studies(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    recipient TEXT NOT NULL, phone TEXT NOT NULL, revision TEXT NOT NULL,
+    request_hash TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'sending',
+    provider_id TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`);
+  await run('CREATE INDEX IF NOT EXISTS idx_whatsapp_dispatch_study ON whatsapp_dispatches(study_id, created_at)');
+  await run(`CREATE TABLE IF NOT EXISTS whatsapp_receipts (
+    provider_id TEXT PRIMARY KEY, status TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`);
+
   const studyCols = new Set((await all(`PRAGMA table_info(studies)`)).map((c) => c.name));
   if (!studyCols.has('signed_by_name')) {
     console.log('Migrating studies table to add signed_by_name...');

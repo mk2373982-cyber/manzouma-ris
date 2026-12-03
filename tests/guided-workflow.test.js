@@ -1,0 +1,114 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const { JSDOM } = require('jsdom');
+const { PDFDocument } = require('pdf-lib');
+const sharp = require('sharp');
+const { unzipSync, strFromU8 } = require('fflate');
+const fetch = require('./helpers/fetch');
+const { startTestServer } = require('./helpers/server');
+const { runPageScripts } = require('./helpers/page');
+
+async function staff(t) {
+  const env = await startTestServer(t, { RIS_SOFFICE_PATH:'/nonexistent/soffice' });
+  const admin = await env.login('admin', 'testadmin');
+  for (const role of ['reception', 'doctor']) await env.call('/api/users', { cookie:admin, method:'POST', expected:201, body:{ username:role, full_name:role, role, password:'testpass' } });
+  const rec = await env.login('reception'), doctor = await env.login('doctor');
+  const create = async body => (await env.call('/api/studies', { cookie:rec, method:'POST', expected:201, body:{ full_name:'Archive Patient', phone:'01012345678', modality:'CT', study_name:'CT head', price:0, paid_amount:0, ...body } })).data;
+  return { ...env, admin, rec, doctor, create };
+}
+const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+
+test('review binds exact archived PDF bytes, owner, demographics, attachments and expiration', { timeout:60000 }, async t => {
+  const { create, call, doctor, rec, admin, base, run } = await staff(t);
+  const study = await create();
+  const route = `/api/studies/${study.id}`;
+  const report = '<p>Normal findings — نتيجة طبيعية</p>';
+  const prepare = () => call(route + '/report-review', { cookie:doctor, method:'POST', body:{ report_text:report, expected_report_text:'' } });
+  await call(route + '/report-review', { cookie:rec, method:'POST', expected:403, body:{report_text:report} });
+  let review = (await prepare()).data;
+  assert.equal(review.page_count, 1);
+  assert.equal((await fetch(base + review.url, { headers:{cookie:rec} })).status, 403);
+  assert.equal((await fetch(base + review.url, { headers:{cookie:admin} })).status, 404);
+  await call(route + '/report', { cookie:admin, method:'PUT', expected:409, body:{ status:'completed',report_text:report,review_id:review.id } });
+  await call(route + '/report', { cookie:doctor, method:'PUT', expected:409, body:{ status:'completed',report_text:'<p>Different</p>',review_id:review.id } });
+  await call(`/api/patients/${study.patient_id}`, { cookie:rec, method:'PUT', body:{ phone:'01011111111' } });
+  await call(route + '/report', { cookie:doctor, method:'PUT', expected:409, body:{ status:'completed',report_text:report,review_id:review.id } });
+  review = (await prepare()).data;
+  await run("UPDATE report_reviews SET created_at=datetime('now','-2 hours') WHERE id=?", [review.id]);
+  await call(route + '/report', { cookie:doctor, method:'PUT', expected:409, body:{ status:'completed',report_text:report,review_id:review.id } });
+  review = (await prepare()).data;
+  const attachment = await PDFDocument.create(); attachment.addPage();
+  const form = new FormData();
+  form.append('images', new Blob([await attachment.save()], {type:'application/pdf'}), 'attachment.pdf');
+  const png = await sharp({create:{width:20,height:20,channels:3,background:'#38b2ac'}}).png().toBuffer();
+  form.append('images', new Blob([png], {type:'image/png'}), 'scan.png');
+  const upload = await fetch(base + route + '/images', {method:'POST',headers:{cookie:doctor},body:form});
+  assert.equal(upload.status,201);
+  await call(route + '/report', { cookie:doctor, method:'PUT', expected:409, body:{ status:'completed',report_text:report,review_id:review.id } });
+  review = (await prepare()).data;
+  assert.equal(review.page_count,3);
+  const preview = Buffer.from(await (await fetch(base + review.url, {headers:{cookie:doctor}})).arrayBuffer());
+  assert.equal(hash(preview), review.sha256);
+  const final = (await call(route + '/report', { cookie:doctor, method:'PUT', body:{status:'completed',report_text:report,review_id:review.id,expected_report_text:''} })).data;
+  const archived = Buffer.from(await (await fetch(base + final.comprehensive_pdf_url,{headers:{cookie:rec}})).arrayBuffer());
+  assert.deepEqual(archived,preview);
+  const revisit = await create({patient_id:study.patient_id});
+  assert.equal(revisit.patient_code, study.patient_code);
+  const dossier = (await call(`/api/patients/${study.patient_id}/history`,{cookie:rec})).data;
+  assert.equal(dossier.studies.length,2);
+  assert.ok(dossier.studies.some(item => item.id === study.id && item.comprehensive_pdf_url));
+  await call(route + '/report', {cookie:doctor,method:'PUT',expected:409,body:{status:'completed',report_text:report,review_id:review.id}});
+  // Word can start from the current draft without an obligatory template.
+  const word = await fetch(`${base}/api/studies/${revisit.id}/word-template`, {method:'POST',headers:{cookie:doctor,'content-type':'application/json'},body:JSON.stringify({report_text:'<p>Existing draft content</p>'})});
+  assert.equal(word.status,200);
+  const xml = strFromU8(unzipSync(new Uint8Array(await word.arrayBuffer()))['word/document.xml']);
+  assert.match(xml,/Existing draft content/);
+  const config = (await call('/api/whatsapp-cloud/status',{cookie:rec})).data;
+  assert.equal(config.configured,false);
+  await call(route + '/whatsapp-dispatches',{cookie:rec,method:'POST',expected:503,body:{}});
+});
+
+test('real doctor UI offers editor choice and reviews, approves and opens the same PDF', {timeout:60000}, async t => {
+  const { create, call, doctor, rec, base } = await staff(t);
+  const study = await create();
+  const html = fs.readFileSync(path.resolve(__dirname,'../public/doctor.html'),'utf8');
+  const dom = new JSDOM(html,{url:base+'/doctor.html',runScripts:'outside-only',pretendToBeVisual:true});
+  const w = dom.window, errors = [], opened = [];
+  w.addEventListener('error', event => errors.push(String(event.error || event.message)));
+  w.fetch = (url,options={}) => fetch(new URL(url,base),{...options,headers:{...options.headers,cookie:doctor}});
+  w.EventSource = class { addEventListener() {} close() {} };
+  w.open = () => { const result = {opener:null,document:{title:''},location:{replace(url) { opened.push(url); }},close() {}}; return result; };
+  async function waitFor(fn) {
+    for (let i=0; i<200; i++) { if (fn()) return; await new Promise(resolve => setTimeout(resolve,25)); }
+    throw new Error('UI timeout: '+ errors.join('; '));
+  }
+  try {
+    runPageScripts(w,html);
+    await waitFor(() => w.document.querySelector(`[data-study-id="${study.id}"]`));
+    w.document.querySelector(`[data-study-id="${study.id}"]`).click();
+    assert.ok(w.document.querySelector('[data-editor="word"]'));
+    w.document.querySelector('[data-editor="system"]').click();
+    const editor = w.document.getElementById('reportEditor');
+    editor.innerHTML = '<p>Reviewed normal examination.</p>';
+    w.document.getElementById('approveReportBtn').click();
+    await waitFor(() => w.document.querySelector('[data-reviewed]:not(:disabled)'));
+    const frame = w.document.querySelector('#risWorkflowDialog iframe');
+    const preview = Buffer.from(await (await fetch(frame.src,{headers:{cookie:doctor}})).arrayBuffer());
+    assert.equal(w.document.querySelector('[data-approve]').disabled,true);
+    const check = w.document.querySelector('[data-reviewed]');
+    check.checked = true; check.dispatchEvent(new w.Event('change'));
+    w.document.querySelector('[data-approve]').click();
+    await waitFor(() => opened.length === 1 && !w.document.getElementById('risWorkflowDialog'));
+    const final = (await call(`/api/studies/${study.id}`,{cookie:rec})).data;
+    assert.equal(final.status,'completed');
+    assert.match(opened[0], /^\/approved-print.html\?study=/);
+    assert.ok(opened[0].includes(final.approved_pdf_revision));
+    assert.equal((await fetch(base+opened[0],{headers:{cookie:rec}})).status,200);
+    assert.deepEqual(Buffer.from(await (await fetch(base+final.comprehensive_pdf_url,{headers:{cookie:rec}})).arrayBuffer()),preview);
+    assert.equal(editor.contentEditable,'false');
+    assert.deepEqual(errors,[]);
+  } finally { dom.window.close(); }
+});

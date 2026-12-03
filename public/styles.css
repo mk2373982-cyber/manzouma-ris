@@ -2476,3 +2476,82 @@ body.doctor-workstation #risToastContainer {
 .actions-dropdown > summary::before {
   content: none;
 }
+
+/* Guided report workspace: editing → attachments → one immutable final PDF. */
+[hidden], .doc-action-btn.hidden { display: none !important; }
+.workflow-steps { display:flex; align-items:center; flex-wrap:wrap; gap:18px; padding:14px 22px; border-top:1px solid #cbd5e1; background:#eaf5f3; color:#115e59; font-size:13px; font-weight:700; }
+.workflow-steps span { display:flex; align-items:center; gap:8px; }
+.workflow-steps b { display:grid; place-items:center; width:25px; height:25px; border:1px solid #99c9c2; border-radius:50%; background:white; }
+.workflow-steps small { margin-inline-start:auto; font-weight:400; }
+.workflow-more { position:relative; }
+.workflow-more summary { cursor:pointer; padding:10px; font-weight:700; color:#475569; }
+.workflow-more-body { position:absolute; inset-inline-end:0; bottom:100%; width:280px; padding:12px; background:white; border:1px solid #cbd5e1; border-radius:14px; box-shadow:0 15px 45px #0b1f3a26; z-index:35; display:grid; gap:8px; }
+.workflow-overlay { position:fixed; inset:0; background:#071426b8; backdrop-filter:blur(5px); z-index:80; display:grid; place-items:center; padding:18px; }
+.workflow-dialog { background:#fff; color:#0b1f3a; width:min(700px,100%); max-height:94vh; overflow:auto; border:1px solid #cbd5e1; border-radius:22px; box-shadow:0 30px 100px #0005; }
+.workflow-dialog-head { display:flex; justify-content:space-between; align-items:center; gap:16px; padding:20px 24px; background:#0b253c; color:#fff; }
+.workflow-eyebrow { color:#7de0ce; font-size:11px; }
+.workflow-dialog-head h2 { font-size:20px; font-weight:800; margin-top:5px; }
+.workflow-dialog-head button { font-size:28px; width:38px; border-radius:10px; background:#ffffff14; }
+.workflow-patient { padding:20px 24px 0; display:flex; flex-direction:column; gap:5px; }
+.workflow-patient span { font-size:12px; color:#64748b; }
+.workflow-choices { display:grid; grid-template-columns:1fr 1fr; padding:24px; gap:16px; }
+.workflow-choices button { border:1px solid #cbd5e1; border-radius:16px; padding:24px; display:flex; flex-direction:column; gap:12px; text-align:start; transition:background .2s,border-color .2s; }
+.workflow-choices button:hover, .workflow-choices button:focus-visible { background:#f0fdfa; border-color:#0d9488; outline:2px solid #99f6e4; }
+.workflow-choice-icon { font-family:Georgia,serif; font-size:28px; color:#0f766e; }
+.workflow-choices small { color:#64748b; line-height:1.8; }
+.workflow-note { padding:0 24px 24px; font-size:12px; color:#475569; }
+.workflow-wide { width:min(1200px,100%); height:94vh; display:flex; flex-direction:column; overflow:hidden; }
+.workflow-review-info { padding:10px 20px; display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; font-size:12px; background:#edf7f5; }
+.workflow-preview { flex:1; min-height:120px; background:#dbe3eb; display:grid; place-items:center; }
+.workflow-preview iframe { width:100%; height:100%; border:0; }
+.workflow-review-footer { padding:14px 20px; display:grid; gap:8px; font-size:13px; }
+.workflow-review-footer small { color:#64748b; font-size:11px; }
+.workflow-review-footer [role=alert] { color:#b91c1c; }
+.workflow-review-actions { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; }
+.workflow-review-actions a { color:#0f766e; text-decoration:underline; }
+.workflow-review-footer input { accent-color:#0f766e; }
+@media (max-width:639px) { .workflow-overlay { padding:8px; } .workflow-choices { grid-template-columns:1fr; padding:16px; } .workflow-dialog-head { padding:14px; } .workflow-steps { gap:9px; padding:12px; font-size:11px; } .workflow-steps small { display:none; } }
+
+.wa-cloud-panel { display:grid; gap:10px; margin-top:16px; padding:14px; border:1px solid #99c9c2; border-radius:14px; background:#f0fdfa; color:#134e4a; font-size:12px; }
+.wa-cloud-panel label { display:block; line-height:1.8; }
+.wa-cloud-panel button { padding:10px 16px; border-radius:10px; font-weight:700; }
+.wa-cloud-panel button:disabled { opacity:.5; cursor:not-allowed; }
+.wa-cloud-panel ul { max-height:90px; overflow:auto; font-size:11px; }
+
+.wa-recipient-dialog { max-height:92vh; overflow-y:auto; }
+
+.workflow-word-guide { padding:12px 22px; background:#eff6ff; border-bottom:1px solid #bfdbfe; color:#1e3a8a; font-size:12px; line-height:1.9; }
+.workflow-word-guide span { display:block; font-size:11px; color:#475569; }
+
+/* Archive-first manual WhatsApp Web sharing. No connection/token UI needed. */
+.wa-share-overlay { position:fixed; inset:0; z-index:80; display:grid; place-items:center; padding:16px; background:#071426b8; backdrop-filter:blur(4px); }
+.wa-share-dialog { width:min(1120px,100%); max-height:94vh; display:flex; flex-direction:column; overflow:hidden; border-radius:20px; background:#fff; color:#0b1f3a; box-shadow:0 30px 100px #0005; }
+.wa-share-header { padding:18px 24px; background:#0b3b35; color:#fff; display:flex; justify-content:space-between; gap:16px; align-items:center; }
+.wa-share-header small { color:#99f6e4; font-size:11px; }
+.wa-share-header h2 { font-size:21px; font-weight:800; }
+.wa-share-header p { font-size:12px; margin-top:4px; }
+.wa-share-header button { width:36px; font-size:28px; background:#ffffff18; border-radius:9px; }
+.wa-share-body { display:grid; grid-template-columns:minmax(280px,.9fr) minmax(0,1.1fr); overflow:auto; min-height:0; }
+.wa-share-controls { padding:20px; display:grid; gap:10px; font-size:13px; }
+.wa-share-controls label { display:grid; gap:6px; font-weight:700; }
+.wa-share-controls select,.wa-share-controls input,.wa-share-controls textarea { width:100%; border:1px solid #94a3b8; border-radius:9px; padding:9px 12px; background:#fff; color:#0f172a; font:inherit; font-weight:400; }
+.wa-share-controls :is(input,select,textarea):focus-visible { outline:2px solid #0d9488; outline-offset:2px; }
+.wa-share-controls textarea { resize:vertical; }
+.wa-share-muted { font-size:11px; color:#64748b; line-height:1.8; }
+.wa-share-account { padding:12px; border-radius:12px; background:#ecfdf5; border:1px solid #a7f3d0; font-size:12px; line-height:1.8; }
+.wa-share-account a { display:inline-block; color:#047857; text-decoration:underline; font-weight:700; margin-top:5px; }
+.wa-share-instructions { list-style:decimal; padding-inline-start:20px; color:#475569; font-size:12px; line-height:1.9; }
+.wa-share-controls summary { cursor:pointer; font-size:12px; }
+.wa-share-history { max-height:90px; overflow:auto; font-size:11px; color:#64748b; }
+.wa-share-file { display:flex; flex-direction:column; padding:16px; gap:10px; background:#e9eef3; min-height:480px; }
+.wa-share-file-head { display:grid; gap:5px; font-size:13px; }
+.wa-share-file-head span { font-size:11px; overflow-wrap:anywhere; }
+.wa-share-file-head a { font-size:12px; color:#0f766e; text-decoration:underline; }
+.wa-share-file iframe { flex:1; min-height:380px; width:100%; border:1px solid #cbd5e1; border-radius:10px; background:#fff; }
+.wa-share-file > p { padding:40px 12px; font-size:13px; text-align:center; color:#64748b; }
+.wa-share-footer { padding:14px 20px; border-top:1px solid #cbd5e1; background:#f8fafc; display:grid; gap:10px; }
+.wa-share-footer p { font-size:12px; line-height:1.8; }
+.wa-share-footer > div { display:flex; flex-wrap:wrap; gap:8px; }
+.wa-share-footer .btn-atelier-primary { padding:9px 16px; border-radius:9px; font-size:13px; font-weight:700; }
+.wa-share-dialog button:disabled { opacity:.5; cursor:not-allowed; }
+@media (max-width:700px) { .wa-share-overlay { padding:7px; } .wa-share-body { grid-template-columns:minmax(0,1fr); } .wa-share-file { min-height:300px; } .wa-share-file iframe { min-height:300px; } .wa-share-header { padding:14px 18px; } }
