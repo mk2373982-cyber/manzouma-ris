@@ -117,6 +117,24 @@ html, body {
   outline: none;
 }
 
+/* Keep the phone's width independent of .atelier-input { width: 100% }.
+   minmax(0, 1fr) lets the name fit inside the narrow reception panel. */
+.referring-doctor-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.5rem;
+}
+
+.referring-doctor-fields > .atelier-input {
+  min-width: 0;
+}
+
+@media (min-width: 640px) {
+  .referring-doctor-fields {
+    grid-template-columns: minmax(0, 1fr) 9rem;
+  }
+}
+
 /* Tactile Modality Selector Tiles */
 .modality-tile {
   border: 1.5px solid #e2e8f0;

@@ -234,9 +234,9 @@
 
             <div>
               <label for="referring_doctor" class="block text-xs font-semibold text-slate-700 mb-1">الطبيب المحوّل (Referring Doctor)</label>
-              <div class="flex gap-2">
-                <input type="text" id="referring_doctor" list="referringDoctorSuggestions" placeholder="مثال: أ.د. هشام فؤاد — استشاري المخ والأعصاب" class="atelier-input flex-1" autocomplete="off">
-                <input type="tel" id="referring_doctor_phone" dir="ltr" inputmode="tel" placeholder="01xxxxxxxxx" aria-label="رقم واتساب الطبيب المحوّل" class="atelier-input font-mono text-right w-36">
+              <div class="referring-doctor-fields">
+                <input type="text" id="referring_doctor" list="referringDoctorSuggestions" placeholder="مثال: أ.د. هشام فؤاد — استشاري المخ والأعصاب" class="atelier-input" autocomplete="off">
+                <input type="tel" id="referring_doctor_phone" dir="ltr" inputmode="tel" placeholder="01xxxxxxxxx" aria-label="رقم واتساب الطبيب المحوّل" class="atelier-input font-mono text-right">
               </div>
               <datalist id="referringDoctorSuggestions"></datalist>
               <div id="referringDoctorHint" class="text-[11px] text-teal-700 mt-1 min-h-[14px]"></div>
@@ -2166,6 +2166,9 @@
         els.submitStudyBtn.disabled = true;
         els.submitStudyBtn.textContent = 'جاري التسجيل...';
 
+        // Capture contact details before the successful submission resets the form.
+        const refDocName = els.referringDoctor.value.trim();
+        const refDocPhone = els.referringDoctorPhone.value.trim();
         try {
           const payload = {
             patient_id: els.selectedPatientId.value || undefined,
@@ -2173,7 +2176,7 @@
             age: els.age.value !== '' ? Number(els.age.value) : null,
             gender: els.gender.value,
             phone: els.phone.value.trim(),
-            referring_doctor: els.referringDoctor.value.trim(),
+            referring_doctor: refDocName,
             modality: els.modality.value,
             study_name: els.studyName.value.trim(),
             price: Number(els.price.value),
@@ -2195,8 +2198,6 @@
           RIS.previewThermalReceipt(created, created.queue_number);
 
           // Persist the referring doctor's WhatsApp number (if provided) for future autocomplete.
-          const refDocName = els.referringDoctor.value.trim();
-          const refDocPhone = els.referringDoctorPhone.value.trim();
           if (refDocName && RIS.formatWhatsAppPhone(refDocPhone)) {
             try {
               await RIS.apiFetch('/api/referring-doctor-contacts', {
@@ -2204,9 +2205,12 @@
                 body: { doctor_name: refDocName, whatsapp_phone: refDocPhone }
               });
               referringPhoneCache.set(refDocName.toLowerCase(), refDocPhone);
-              referringDoctorLoaded = false;
-            } catch (_) {}
+            } catch (_) {
+              RIS.showToast('تم تسجيل الحالة، لكن تعذر حفظ رقم واتساب الطبيب. أعد حفظه من ملف الحالة.', 'warning');
+            }
           }
+          // Registration also saves new names even when no phone was entered.
+          referringDoctorLoaded = false;
         } catch (err) {
           RIS.showToast(err.message, 'error');
         } finally {
