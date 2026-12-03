@@ -42,6 +42,7 @@
     "sanitize-html": "^2.18.2",
     "sharp": "^0.35.6",
     "sqlite3": "^6.0.1",
+    "tar": "file:vendor/tar-install-compat",
     "yauzl": "^3.4.0"
   },
   "devDependencies": {
@@ -54,6 +55,7 @@
   "overrides": {
     "archiver": {
       "readdir-glob": "^4.0.0"
-    }
+    },
+    "tar": "$tar"
   }
 }

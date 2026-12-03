@@ -9,15 +9,7 @@ const LEVELS = ['info', 'low', 'moderate', 'high', 'critical'];
 const FAIL_AT = 'moderate';
 
 // Each entry needs a reason and a date to revisit. Keep this list short.
-const ALLOWED = {
-  tar: {
-    reason: 'Install time only: node-gyp and sqlite3/deps/extract.js unpack the Node headers '
-      + '(checksum-verified) and the bundled SQLite source. The server never extracts tar archives. '
-      + 'The fix exists only in tar >= 8.0.2, whose stream-free API breaks node-gyp; '
-      + 'drop this entry once node-gyp/sqlite3 depend on tar 8.',
-    review: '2027-03-01'
-  }
-};
+const ALLOWED = {};
 
 function evaluate(report, allowed = ALLOWED) {
   const failures = [], accepted = [];

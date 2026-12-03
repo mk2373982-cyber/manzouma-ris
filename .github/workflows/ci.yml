@@ -29,3 +29,30 @@ jobs:
       - run: npm test
       # Fail on moderate+ advisories unless documented in scripts/check-audit.js.
       - run: npm run check:audit
+
+  install-compatibility:
+    name: install (${{ matrix.os }}, Node ${{ matrix.node-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node-version: ['22.12.0', '24', '26']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+      - run: npm ci
+      - run: node --test tests/tar-install-compat.test.js
+      - name: Verify SQLite native binding
+        run: node -e "const db = new (require('sqlite3').Database)(':memory:'); db.get('SELECT 1 AS ok', (err, row) => { if (err || row.ok !== 1) process.exitCode = 1; db.close(); });"
+      - name: Exercise native source-build fallback
+        if: matrix.node-version == '24'
+        run: npm rebuild sqlite3 --build-from-source
+      - name: Verify source-built SQLite
+        if: matrix.node-version == '24'
+        run: node -e "const db = new (require('sqlite3').Database)(':memory:'); db.get('SELECT 1 AS ok', (err, row) => { if (err || row.ok !== 1) process.exitCode = 1; db.close(); });"
+      - run: npm run check:audit

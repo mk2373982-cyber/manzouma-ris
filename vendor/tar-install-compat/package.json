@@ -1,0 +1,9 @@
+{
+  "name": "@manzouma/tar-install-compat",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Narrow tar 7 extraction adapter for sqlite3/node-gyp using the patched tar 8 engine",
+  "main": "index.js",
+  "engines": { "node": ">=22.12.0" },
+  "dependencies": { "tar-engine": "npm:tar@8.1.0" }
+}
