@@ -1,5 +1,5 @@
 // Regression tests for the hardening pass: request errors, security headers,
-// manager PIN storage, forced password change, session-bound event streams,
+// manager PIN storage, admin-managed passwords, session-bound event streams,
 // HL7/DICOM export, path handling, status workflow, login throttling, shutdown
 // and PDF rendering outside the SQLite write lock.
 const { test } = require('node:test');
@@ -90,7 +90,7 @@ test('manager PIN is stored hashed, never accepted from the URL, and changes are
   assert.ok(receptionId);
 });
 
-test('default admin can use the system immediately and optionally change the password', { timeout: 30000 }, async t => {
+test('default admin can enter immediately and manage passwords only through admin accounts', { timeout: 30000 }, async t => {
   const { call, base } = await startTestServer(t, { DEFAULT_ADMIN_PASSWORD: '' });
   const login = await call('/api/login', { method: 'POST', body: { username: 'admin', password: 'admin123' } });
   const admin = login.cookie;
@@ -105,13 +105,15 @@ test('default admin can use the system immediately and optionally change the pas
   assert.equal(loginPage.headers.get('location'), '/admin.html');
   await loginPage.body?.cancel();
   const changePage = await globalThis.fetch(base + '/login.html?change=1', { headers: { cookie: admin }, redirect: 'manual' });
-  assert.equal(changePage.status, 200);
+  assert.equal(changePage.status, 302);
+  assert.equal(changePage.headers.get('location'), '/admin.html');
   await changePage.body?.cancel();
 
-  await call('/api/me/password', { cookie: admin, method: 'POST', expected: 403, body: { current_password: 'wrong-one', new_password: 'n3w-strong-pass' } });
-  await call('/api/me/password', { cookie: admin, method: 'POST', expected: 400, body: { current_password: 'admin123', new_password: 'short' } });
-  await call('/api/me/password', { cookie: admin, method: 'POST', expected: 400, body: { current_password: 'admin123', new_password: 'ADMIN123' } });
-  await call('/api/me/password', { cookie: admin, method: 'POST', body: { current_password: 'admin123', new_password: 'n3w-strong-pass' } });
+  const adminId = (await call('/api/users', { cookie: admin })).data[0].id;
+  await call('/api/me/password', { cookie: admin, method: 'POST', expected: 403, body: { current_password: 'admin123', new_password: 'n3w-strong-pass' } });
+  await call(`/api/users/${adminId}/password`, { cookie: admin, method: 'PUT', expected: 400, body: { password: 'short' } });
+  await call(`/api/users/${adminId}/password`, { cookie: admin, method: 'PUT', expected: 400, body: { password: 'ADMIN123' } });
+  await call(`/api/users/${adminId}/password`, { cookie: admin, method: 'PUT', body: { password: 'n3w-strong-pass' } });
   assert.equal((await call('/api/me', { cookie: admin })).data.user.must_change_password, false);
   await call('/api/users', { cookie: admin });
   await call('/api/login', { method: 'POST', expected: 401, body: { username: 'admin', password: 'admin123' } });
@@ -119,48 +121,31 @@ test('default admin can use the system immediately and optionally change the pas
     body: { username: 'weakuser', role: 'reception', full_name: 'Weak', password: 'seven77' } });
 });
 
-test('login page changes the password only when explicitly requested', { timeout: 30000 }, async t => {
+test('login page never exposes self-service password changes, including the old query URL', { timeout: 30000 }, async t => {
   const { call, base } = await startTestServer(t, { DEFAULT_ADMIN_PASSWORD: '' });
   const html = fs.readFileSync(path.join(root, 'public', 'login.html'), 'utf8');
-  const virtualConsole = new VirtualConsole(); // jsdom cannot navigate; ignore "not implemented" notices
-  const dom = new JSDOM(html, { url: base + '/login.html?change=1', runScripts: 'outside-only', pretendToBeVisual: true, virtualConsole });
-  const win = dom.window, errors = [], calls = [];
+  const dom = new JSDOM(html, { url: base + '/login.html?change=1', runScripts: 'outside-only', pretendToBeVisual: true, virtualConsole: new VirtualConsole() });
+  t.after(() => dom.window.close());
+  const win = dom.window, calls = [], errors = [];
   let cookie = '';
   win.addEventListener('error', event => errors.push(event.error || event.message));
   win.fetch = async (url, options = {}) => {
     const response = await fetch(new URL(url, base), { ...options, headers: { ...options.headers, ...(cookie ? { cookie } : {}) } });
-    const setCookie = response.headers.get('set-cookie');
-    if (setCookie) cookie = setCookie.split(';')[0];
+    const value = response.headers.get('set-cookie');
+    if (value) cookie = value.split(';')[0];
     calls.push({ url: String(url), status: response.status });
     return response;
   };
-  win.EventSource = class { addEventListener() {} close() {} };
-  t.after(() => dom.window.close());
   runPageScripts(win, html);
-  const waitFor = async predicate => {
-    for (let i = 0; i < 150; i++) { if (predicate()) return; await sleep(30); }
-    throw new Error('UI operation timed out');
-  };
-  const doc = win.document;
-  await waitFor(() => calls.some(call => call.url.includes('/api/me')));
-  doc.getElementById('username').value = 'admin';
-  doc.getElementById('password').value = 'admin123';
-  doc.getElementById('loginForm').dispatchEvent(new win.Event('submit', { bubbles: true, cancelable: true }));
-  await waitFor(() => !doc.getElementById('changePasswordForm').classList.contains('hidden'));
-  assert.ok(doc.getElementById('loginForm').classList.contains('hidden'));
-  assert.equal(doc.getElementById('currentPassword').value, 'admin123');
-
-  doc.getElementById('newPassword').value = 'n3w-strong-pass';
-  doc.getElementById('confirmNewPassword').value = 'mismatch-pass';
-  doc.getElementById('changePasswordForm').dispatchEvent(new win.Event('submit', { bubbles: true, cancelable: true }));
-  assert.match(doc.getElementById('loginErrorBox').textContent, /غير مطابق/);
-  assert.ok(!calls.some(call => call.url.includes('/api/me/password')));
-
-  doc.getElementById('confirmNewPassword').value = 'n3w-strong-pass';
-  doc.getElementById('changePasswordForm').dispatchEvent(new win.Event('submit', { bubbles: true, cancelable: true }));
-  await waitFor(() => calls.some(call => call.url.includes('/api/me/password')));
-  assert.equal(calls.find(call => call.url.includes('/api/me/password')).status, 200);
-  assert.equal((await call('/api/me', { cookie })).data.user.must_change_password, false);
+  for (let i = 0; i < 100 && !calls.some(item => item.url === '/api/me'); i++) await sleep(20);
+  win.document.getElementById('username').value = 'admin';
+  win.document.getElementById('password').value = 'admin123';
+  win.document.getElementById('loginForm').dispatchEvent(new win.Event('submit', { bubbles:true, cancelable:true }));
+  for (let i = 0; i < 100 && !cookie; i++) await sleep(20);
+  assert.ok(cookie);
+  assert.equal(win.document.getElementById('changePasswordForm'), null);
+  assert.ok(!calls.some(item => item.url === '/api/me/password'));
+  await call('/api/users', { cookie });
   assert.deepEqual(errors, []);
 });
 
@@ -189,7 +174,7 @@ test('normal login ignores legacy forced-change flags and does not open the chan
   assert.ok(cookie);
   const user = (await call('/api/me', { cookie })).data.user;
   assert.equal(user.must_change_password, false);
-  assert.equal(win.document.getElementById('changePasswordForm').classList.contains('hidden'), true);
+  assert.equal(win.document.getElementById('changePasswordForm'), null);
   assert.ok(!calls.some(item => item.url === '/api/me/password'));
   await call('/api/users', { cookie });
   const page = await globalThis.fetch(base + '/admin.html', { headers:{ cookie }, redirect:'manual' });

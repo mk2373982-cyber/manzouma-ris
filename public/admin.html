@@ -906,7 +906,7 @@
           <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
             <div>
               <h2 class="font-display text-base font-bold text-[#0B1F3A]">حسابات الموظفين والصلاحيات</h2>
-              <p class="text-xs text-slate-500 mt-0.5">تحكم فوري في حسابات الإدارة والأطباء والاستقبال وتغيير كلمات المرور</p>
+              <p class="text-xs text-slate-500 mt-0.5">تغيير كلمات المرور من الإدارة فقط، مع تفعيل الحسابات وتعطيلها أو حذفها</p>
             </div>
             <div class="flex items-center gap-3 text-xs text-slate-500 tabular-nums">
               <span id="adminUsersCount" class="font-mono font-bold text-[#0B1F3A]">0 مستخدم</span>
@@ -916,6 +916,7 @@
             </div>
           </div>
 
+          <p class="text-xs text-slate-600">الحذف نهائي للحسابات غير المرتبطة بسجلات فقط. الحسابات ذات السجل الطبي أو المالي أو سجل المراجعة تُعطّل للحفاظ على البيانات. لا يمكن حذف حسابك الحالي.</p>
           <div class="overflow-x-auto">
             <table class="w-full text-right border-collapse">
               <thead>
@@ -2217,7 +2218,7 @@
                 ${statusText}
               </td>
               <td class="py-3 px-3 text-left whitespace-nowrap">
-                <div class="flex items-center justify-end gap-3">
+                <div class="flex flex-wrap items-center justify-end gap-3">
                   <button type="button" data-user-pwd="${u.id}" class="text-xs font-bold text-teal-700 hover:underline">
                     تغيير كلمة المرور
                   </button>
@@ -2225,6 +2226,7 @@
                     <button type="button" data-user-toggle="${u.id}" class="text-xs font-bold ${isActive ? 'text-rose-600' : 'text-emerald-700'} hover:underline">
                       ${isActive ? 'تعطيل الحساب' : 'تفعيل الحساب'}
                     </button>
+                    <button type="button" data-user-delete="${u.id}" class="text-xs font-bold text-rose-700 hover:underline">حذف الحساب نهائياً</button>
                   ` : ''}
                 </div>
               </td>
@@ -2259,6 +2261,30 @@
         if (pwdBtn) {
           const target = userState.usersMap.get(pwdBtn.dataset.userPwd);
           if (target) openChangePasswordModal(target);
+          return;
+        }
+
+        const deleteBtn = e.target.closest('button[data-user-delete]');
+        if (deleteBtn) {
+          const target = userState.usersMap.get(deleteBtn.dataset.userDelete);
+          if (!target || deleteBtn.disabled) return;
+          deleteBtn.disabled = true;
+          try {
+            const ok = await RIS.showConfirmModal({
+              title: 'حذف حساب نهائياً',
+              message: `هل تريد حذف حساب "${target.full_name}" (@${target.username}) نهائياً؟ لا يمكن التراجع. ستنتهي جلساته وتُحذف رسائل واتساب المؤجلة الخاصة به. سيُرفض الحذف إذا كان مرتبطاً بسجلات طبية أو مالية أو سجل مراجعة.`,
+              confirmLabel: 'حذف الحساب نهائياً',
+              dangerous: true
+            });
+            if (!ok) return;
+            const result = await RIS.apiFetch(`/api/users/${encodeURIComponent(target.id)}`, { method: 'DELETE' });
+            RIS.showToast(result.message || 'تم حذف الحساب', 'success');
+            await loadUsers();
+          } catch (err) {
+            RIS.showToast(err.message || 'تعذر حذف الحساب', 'error');
+          } finally {
+            deleteBtn.disabled = false;
+          }
           return;
         }
 
