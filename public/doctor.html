@@ -538,7 +538,7 @@
         <div class="flex flex-wrap items-center gap-2">
           <label class="doc-sig-field" title="الاسم الذي يظهر في توقيع التقرير">
             <span>اسم الطبيب في التوقيع</span>
-            <input type="text" id="doctorSignatureInput" readonly aria-label="اسم الطبيب في التوقيع" placeholder="Dr. Consultant Radiologist" dir="auto">
+            <input type="text" id="doctorSignatureInput" maxlength="160" disabled aria-label="اسم الطبيب في التوقيع" placeholder="Dr. Consultant Radiologist" dir="auto">
           </label>
           <details class="workflow-more"><summary>خيارات إضافية</summary><div class="workflow-more-body">
           <button type="button" id="insertSignatureBtn" disabled class="doc-action-btn is-sign">
@@ -653,6 +653,7 @@
         savedEditorRange: null,
         selectedStudyDocuments: [],
         signatureInserted: false,
+        signatureDrafts: new Map(),
         tplEditingId: null,
         sidePanelOpen: localStorage.getItem('ris_doc_side_panel') !== null
           ? localStorage.getItem('ris_doc_side_panel') === '1'
@@ -842,7 +843,7 @@
 
         const nextDefaultDoctor = cfg.default_doctor_name || 'Dr. Consultant Radiologist';
         els.doctorSignatureInput.placeholder = nextDefaultDoctor;
-        const savedLocalDoctor = localStorage.getItem('ris_doctor_name');
+        const savedLocalDoctor = savedSignatureName();
         const currentInputVal = els.doctorSignatureInput.value.trim();
         // Never overwrite a name the doctor typed or the signed-in doctor's own name.
         const signedInName = state.currentUser && state.currentUser.role === 'doctor' ? state.currentUser.full_name : '';
@@ -870,7 +871,7 @@
 
       function currentSignatureName() {
         const study = state.studiesMap.get(String(state.selectedStudyId));
-        return (study?.status === 'completed' && study.signed_by_name) || state.currentUser?.full_name || state.currentUser?.username || '';
+        return study?.status === 'completed' ? (study.signed_by_name || '') : els.doctorSignatureInput.value.trim();
       }
 
       // Signature + digital stamp: shown only after "إدراج توقيع الطبيب" or final approval
@@ -976,16 +977,22 @@
         applyReadingRoomTheme(!document.body.classList.contains('reading-room-dark'));
       });
 
-      // Persist Consultant Signature Name (defaults to center_settings.default_doctor_name)
-      const savedDocName = localStorage.getItem('ris_doctor_name');
-      els.doctorSignatureInput.value = savedDocName || RIS.getCenterSettings().default_doctor_name || 'Dr. Consultant Radiologist';
+      // Remember a display name per authenticated account, never across doctors
+      // sharing a browser. Ignore the older shared ris_doctor_name preference.
+      function savedSignatureName() {
+        if (!state.currentUser) return '';
+        try { return localStorage.getItem(`ris_doctor_name:${state.currentUser.id}`) || ''; } catch (_) { return ''; }
+      }
       els.doctorSignatureInput?.addEventListener('input', () => {
-        const val = els.doctorSignatureInput.value.trim();
-        if (!val || val === lastAppliedDefaultDoctor) {
-          localStorage.removeItem('ris_doctor_name');
-        } else {
-          localStorage.setItem('ris_doctor_name', val);
-        }
+        const study = state.studiesMap.get(String(state.selectedStudyId));
+        if (!state.currentUser || !study || ['completed', 'cancelled'].includes(study.status)) return;
+        const value = els.doctorSignatureInput.value.trim();
+        state.signatureDrafts.set(String(study.id), value);
+        try {
+          const key = `ris_doctor_name:${state.currentUser.id}`;
+          if (value) localStorage.setItem(key, value);
+          else localStorage.removeItem(key);
+        } catch (_) { /* Signature editing still works if storage is disabled. */ }
         renderPaperSignature();
       });
 
@@ -1219,7 +1226,9 @@
         els.noStudySelectedState.classList.add('hidden');
         els.selectedStudyHeader.classList.remove('hidden');
 
-        els.doctorSignatureInput.value = (study.status === 'completed' && study.signed_by_name) || state.currentUser?.full_name || '';
+        els.doctorSignatureInput.value = ['completed', 'cancelled'].includes(study.status)
+          ? (study.signed_by_name || '')
+          : (state.signatureDrafts.get(String(study.id)) ?? (study.signed_by_name || savedSignatureName() || state.currentUser?.full_name || state.currentUser?.username || ''));
         els.hdrPatientName.textContent = study.full_name;
         els.hdrPatientCaseId.textContent = `Case ID: ${study.patient_code || study.patient_id || '—'}`;
         els.hdrAccession.textContent = study.accession_number;
@@ -1241,6 +1250,7 @@
 
         els.insertSignatureBtn.disabled = false;
         const locked = study.status === 'completed' || study.status === 'cancelled';
+        els.doctorSignatureInput.disabled = locked;
         els.reportEditor.contentEditable = locked ? 'false' : 'true';
         els.saveDraftBtn.disabled = locked;
         els.importDocxBtn.disabled = locked;
@@ -2153,7 +2163,7 @@
         els.saveDraftBtn.disabled = true;
 
         try {
-          const body = { report_text: sanitized, status: targetStatus, expected_report_text: state.editorBaseline };
+          const body = { report_text: sanitized, status: targetStatus, expected_report_text: state.editorBaseline, signature_name: currentSignatureName() };
           const updated = await RIS.apiFetch(`/api/studies/${state.selectedStudyId}/report`, {
             method: 'PUT',
             body
@@ -2186,6 +2196,7 @@
         current: () => state.studiesMap.get(String(state.selectedStudyId)),
         html: getSerializedReportHtml,
         baseline: () => state.editorBaseline,
+        signature: currentSignatureName,
         exportWord: () => els.templateWordBtn.click(),
         onApproved: async updated => {
           state.studiesMap.set(String(updated.id), updated);
@@ -2749,6 +2760,7 @@
               renderPaperSignature();
               renderDocStudyDocuments([]);
               els.insertSignatureBtn.disabled = true;
+              els.doctorSignatureInput.disabled = true;
               els.saveDraftBtn.disabled = true;
               els.printReportBtn.disabled = true;
               els.previewReportPagesBtn.disabled = true;
@@ -2815,7 +2827,7 @@
 
         // Pre-fill doctor signature with signed-in doctor's name if not customized yet
         if (els.doctorSignatureInput) {
-          els.doctorSignatureInput.value = user.full_name;
+          els.doctorSignatureInput.value = savedSignatureName() || user.full_name || user.username || '';
         }
         renderPaperSignature();
 

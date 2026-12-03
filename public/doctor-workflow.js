@@ -1,7 +1,7 @@
 /* global RIS */
 (function () {
   'use strict';
-  function create({ current, html, baseline, exportWord, onApproved }) {
+  function create({ current, html, baseline, signature = () => undefined, exportWord, onApproved }) {
     let busy = false;
     let lastFocus = null;
     function dialog(title, body, wide = false) {
@@ -43,6 +43,8 @@
       if (study.status === 'completed') { RIS.openApprovedPrint(study); return; }
       if (study.status === 'cancelled') return;
       const report = html();
+      const signatureName = signature();
+      if (signatureName !== undefined && !signatureName.trim()) return RIS.showToast('اكتب اسم الطبيب في التوقيع أولاً.', 'warning');
       if (!document.getElementById('reportEditor').textContent.trim()) return RIS.showToast('اكتب التقرير أو ارفع ملف Word أولاً.', 'warning');
       const { overlay, close } = dialog('المراجعة النهائية للملف الموحد', `<div class="workflow-review-info"><strong>${RIS.escapeHtml(study.full_name)} · ملف ${RIS.escapeHtml(study.patient_code)}</strong><span data-summary>جاري تجهيز التقرير والصور ومرفقات PDF…</span></div>
         <div class="workflow-preview"><p data-loading role="status">جاري تجهيز نسخة واحدة للمراجعة والأرشفة والطباعة…</p><iframe title="معاينة التقرير والمرفقات" hidden></iframe></div>
@@ -53,7 +55,7 @@
       let prepared;
       busy = true;
       try {
-        prepared = await RIS.apiFetch(`/api/studies/${study.id}/report-review`, { method: 'POST', body: { report_text: report, expected_report_text: baseline() } });
+        prepared = await RIS.apiFetch(`/api/studies/${study.id}/report-review`, { method: 'POST', body: { report_text: report, expected_report_text: baseline(), signature_name: signatureName } });
         if (!overlay.isConnected) return;
         const frame = overlay.querySelector('iframe');
         frame.src = prepared.url;
@@ -67,14 +69,14 @@
       check.addEventListener('change', () => { approve.disabled = !check.checked; });
       approve.addEventListener('click', async () => {
         if (!prepared || busy || !check.checked) return;
-        if (current()?.id !== study.id || html() !== report) { error.textContent = 'تغير التقرير؛ أغلق النافذة وأعد المعاينة.'; approve.disabled = true; return; }
+        if (current()?.id !== study.id || html() !== report || signature() !== signatureName) { error.textContent = 'تغير التقرير أو اسم التوقيع؛ أغلق النافذة وأعد المعاينة.'; approve.disabled = true; return; }
         // Reserve a tab during the gesture; never lose a successful archive to a popup blocker.
         const printWindow = window.open('about:blank', '_blank');
         if (printWindow) { printWindow.opener = null; printWindow.document.title = 'جاري حفظ النسخة المعتمدة'; }
         busy = true; approve.disabled = true; check.disabled = true;
         approve.textContent = 'جاري الاعتماد والحفظ الآمن…';
         try {
-          const updated = await RIS.apiFetch(`/api/studies/${study.id}/report`, { method: 'PUT', body: { status: 'completed', report_text: report, expected_report_text: baseline(), review_id: prepared.id } });
+          const updated = await RIS.apiFetch(`/api/studies/${study.id}/report`, { method: 'PUT', body: { status: 'completed', report_text: report, expected_report_text: baseline(), review_id: prepared.id, signature_name: signatureName } });
           if (printWindow) printWindow.location.replace(RIS.approvedPrintUrl(updated));
           await onApproved(updated);
           busy = false; close();

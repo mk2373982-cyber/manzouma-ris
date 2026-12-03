@@ -93,6 +93,29 @@ test('real doctor UI offers editor choice and reviews, approves and opens the sa
     w.document.querySelector('[data-editor="system"]').click();
     const editor = w.document.getElementById('reportEditor');
     editor.innerHTML = '<p>Reviewed normal examination.</p>';
+    const signature = w.document.getElementById('doctorSignatureInput');
+    assert.equal(signature.disabled, false);
+    assert.equal(signature.readOnly, false);
+    signature.value = 'Dr. Draft Name';
+    signature.dispatchEvent(new w.Event('input', { bubbles: true }));
+    w.document.getElementById('saveDraftBtn').click();
+    await waitFor(() => !w.document.getElementById('saveDraftBtn').disabled);
+    signature.value = 'د. أحمد محمد';
+    signature.dispatchEvent(new w.Event('input', { bubbles: true }));
+    // Polling/realtime refresh must not overwrite a name being edited with the
+    // older signature saved on the study row.
+    const originalFetch = w.fetch;
+    const refreshed = new Promise(resolve => {
+      w.fetch = async (url, options) => {
+        const response = await originalFetch(url, options);
+        if (url === '/api/studies') w.setTimeout(resolve, 50);
+        return response;
+      };
+    });
+    w.document.getElementById('topRefreshBtn').click();
+    await refreshed;
+    w.fetch = originalFetch;
+    assert.equal(signature.value, 'د. أحمد محمد');
     w.document.getElementById('approveReportBtn').click();
     await waitFor(() => w.document.querySelector('[data-reviewed]:not(:disabled)'));
     const frame = w.document.querySelector('#risWorkflowDialog iframe');
@@ -104,6 +127,9 @@ test('real doctor UI offers editor choice and reviews, approves and opens the sa
     await waitFor(() => opened.length === 1 && !w.document.getElementById('risWorkflowDialog'));
     const final = (await call(`/api/studies/${study.id}`,{cookie:rec})).data;
     assert.equal(final.status,'completed');
+    assert.equal(final.signed_by_name,'د. أحمد محمد');
+    assert.equal(signature.disabled,true);
+    assert.equal(signature.value,'د. أحمد محمد');
     assert.match(opened[0], /^\/approved-print.html\?study=/);
     assert.ok(opened[0].includes(final.approved_pdf_revision));
     assert.equal((await fetch(base+opened[0],{headers:{cookie:rec}})).status,200);
