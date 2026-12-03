@@ -16,7 +16,7 @@ async function printPage({status=200,pages=3,broken=false}={}) {
   w.HTMLCanvasElement.prototype.getContext=()=>({});
   w.print=()=>{assert.equal(rendered.length,pages);prints++;};
   w.testPdfjs={GlobalWorkerOptions:{},getDocument:()=>({promise:Promise.resolve({numPages:pages,
-    getPage:async number=>({getViewport:({scale})=>({width:595*scale,height:842*scale}),cleanup(){},render(){return {promise:broken && number===2 ? Promise.reject(new Error('damaged PDF')) : Promise.resolve().then(()=>rendered.push(number))};}}),
+    getPage:async number=>({getViewport:({scale})=>({width:595*scale,height:842*scale}),cleanup(){},render({canvasContext}){assert.equal(canvasContext.direction,'ltr');assert.equal(w.document.querySelectorAll('canvas')[number-1].dir,'ltr');return {promise:broken && number===2 ? Promise.reject(new Error('damaged PDF')) : Promise.resolve().then(()=>rendered.push(number))};}}),
     destroy:async()=>{destroyed=true;}
   })})};
   const requests=[];
@@ -34,7 +34,9 @@ test('approved print renders every page from the archived PDF before opening pri
   const result=await printPage();
   try {
     assert.equal(result.prints,1); assert.equal(result.destroyed,true);
+    assert.equal(result.w.document.documentElement.dir,'rtl');
     assert.equal(result.w.document.querySelectorAll('canvas').length,3);
+    assert.ok([...result.w.document.querySelectorAll('canvas')].every(canvas=>canvas.dir==='ltr'));
     assert.equal(result.w.document.getElementById('printButton').disabled,false);
     assert.equal(result.requests[1],`/api/studies/7/approved-pdf?v=${revision}`);
     assert.equal(result.w.document.getElementById('pdfLink').getAttribute('href'),'/api/studies/7/comprehensive-pdf');
