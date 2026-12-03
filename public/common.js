@@ -229,14 +229,6 @@
         const nextUrl = `${window.location.pathname}${window.location.search}`;
         window.location.replace(`/login.html?next=${encodeURIComponent(nextUrl)}`);
       }
-      if (
-        response.status === 403 &&
-        data?.code === 'PASSWORD_CHANGE_REQUIRED' &&
-        typeof window !== 'undefined' &&
-        !window.location.pathname.endsWith('/login.html')
-      ) {
-        window.location.replace('/login.html?change=1');
-      }
       const msg = (isJson && data && data.error) ? data.error : `خطأ من الخادم (${response.status})`;
       const err = new Error(msg);
       err.status = response.status;
@@ -3583,6 +3575,7 @@
           class="shrink-0 whitespace-nowrap rounded-lg border border-green-200 bg-green-50 px-2 py-1.5 text-xs font-bold text-green-800">
           واتساب مؤجل
         </button>
+        <a href="/login.html?change=1" class="px-3 py-1.5 text-xs font-bold text-teal-800 whitespace-nowrap" title="تغيير كلمة مرور حسابك اختيارياً">تغيير كلمة المرور</a>
         <button
           type="button"
           id="risLogoutBtn"
