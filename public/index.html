@@ -769,7 +769,7 @@
               <svg class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z"/>
               </svg>
-              <span>إرسال للمريض (WhatsApp)</span>
+              <span>مشاركة عبر واتساب</span>
             </button>
 
             <!-- Download Unified Case PDF (Report Page 1 + Study Images Pages) -->
@@ -1597,9 +1597,9 @@
               <td class="py-3.5 px-3.5 whitespace-nowrap text-left">
                 <div class="flex items-center justify-end gap-1.5">
                   ${sendControlHtml}
-                  <button type="button" data-action="whatsapp" data-id="${s.id}" class="px-2.5 py-1.5 text-xs font-bold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200/80 rounded-lg transition-colors whitespace-nowrap" title="${s.whatsapp_sent_at ? `تم الإرسال عبر واتساب عند ${RIS.escapeHtml(RIS.formatDateTime(s.whatsapp_sent_at))} — إرسال مجدد` : 'إرسال للمريض عبر واتساب'}">
-                    واتساب
-                    ${s.whatsapp_sent_at ? `<span class="block text-[9px] font-bold text-emerald-700 leading-tight mt-0.5">تم الإرسال · ${RIS.escapeHtml(formatWaSentTime(s.whatsapp_sent_at))}</span>` : ''}
+                  <button type="button" data-action="whatsapp" data-id="${s.id}" class="px-2.5 py-1.5 text-xs font-bold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200/80 rounded-lg transition-colors whitespace-nowrap" title="اختيار فحص معتمد ومشاركته مع المريض أو الطبيب عبر واتساب ويب">
+                    مشاركة واتساب
+                    ${s.whatsapp_sent_at ? `<span class="block text-[9px] font-bold text-emerald-700 leading-tight mt-0.5">فتح محادثة · ${RIS.escapeHtml(formatWaSentTime(s.whatsapp_sent_at))}</span>` : ''}
                   </button>
                   ${isCompleted
                     ? `<button type="button" data-action="report" data-id="${s.id}" class="btn-atelier-primary px-3 py-1.5 text-xs font-bold whitespace-nowrap">طباعة التقرير</button>`
@@ -1746,22 +1746,7 @@
 
       function openWhatsAppForStudy(study) {
         if (!study) return;
-        if (study.status === 'completed') {
-          void RIS.openApprovedRecipientModal(study, { onRecorded: () => loadStudies(true) });
-          return;
-        }
-        RIS.openSelectiveWhatsAppModal({
-          patientId: study.patient_id,
-          focusStudyId: study.id,
-          fallbackStudy: study,
-          onPhoneUpdated: async (newPhone) => {
-            study.phone = newPhone;
-            if (String(state.activeFolderStudyId) === String(study.id)) {
-              syncFolderModalHeader(study);
-            }
-            await loadStudies(true);
-          }
-        });
+        void RIS.openApprovedRecipientModal(study, { onRecorded: () => loadStudies(true) });
       }
 
       // ─── Table Event Delegation ─────────────────────────────────────────────
@@ -1788,7 +1773,8 @@
         } else if (action === 'receipt') {
           RIS.previewThermalReceipt(study, btn.dataset.queue);
         } else if (action === 'report') {
-          RIS.previewA4Report(study);
+          if (study.status === 'completed' && study.comprehensive_pdf_url) RIS.openApprovedPrint(study);
+          else RIS.previewA4Report(study);
         } else if (action === 'start') {
           try {
             await RIS.apiFetch(`/api/studies/${study.id}/status`, {
@@ -2632,7 +2618,8 @@
           RIS.showToast('لم يتم كتابة التقرير الطبي لهذه الحالة بعد', 'warning');
           return;
         }
-        RIS.previewA4Report(study);
+        if (study.status === 'completed' && study.comprehensive_pdf_url) RIS.openApprovedPrint(study);
+        else RIS.previewA4Report(study);
       });
 
       let reportApprovedTimer = null;
@@ -2705,6 +2692,7 @@
           study = fresh;
         } catch (_) {}
         if (!study) return;
+        if (study.status === 'completed' && study.comprehensive_pdf_url) { RIS.openApprovedPrint(study); return; }
         RIS.openPrintExportModal({
           title: 'طباعة / تصدير ملف الحالة الموحد',
           studies: [study],
@@ -2747,6 +2735,7 @@
           study = fresh;
         } catch (_) {}
         if (!study) return;
+        if (study.status === 'completed' && study.comprehensive_pdf_url) { RIS.openApprovedPrint(study); return; }
         RIS.openPrintExportModal({
           title: 'تصدير / طباعة ملف الحالة الموحد',
           studies: [study],
@@ -2994,28 +2983,7 @@
         return row;
       }
 
-      function buildReferringDoctorMessage(study) {
-        const cfg = RIS.getCenterSettings();
-        const st = RIS.statusMeta(study.status);
-        const doctor = String(study.referring_doctor || '').trim();
-        const greetingName = /^(د\.|د |dr)/i.test(doctor) ? doctor : `د. ${doctor}`;
-        const lines = [
-          `السلام عليكم ${greetingName}`,
-          `تحية طيبة من ${cfg.center_name_ar || cfg.center_name_en || 'المركز'}.`,
-          '',
-          `• اسم المريض: ${study.full_name || '—'}`,
-          `• نوع الفحص: ${study.study_name || '—'}${study.modality ? ` (${study.modality})` : ''}`,
-          `• كود الحالة: ${study.patient_code || study.patient_id || '—'}${study.accession_number ? ` · رقم الفحص: ${study.accession_number}` : ''}`,
-          `• حالة التقرير: ${st.label || st.shortLabel || study.status}`
-        ];
-        if (study.status === 'completed') {
-          lines.push('', 'التقرير معتمد وجاهز، ويمكن إرسال نسخة PDF عند الطلب.');
-        }
-        if (cfg.phones) lines.push('', `للتواصل: ${cfg.phones}`);
-        return lines.join('\n');
-      }
-
-      // Compact time-only formatter for the WhatsApp "sent" badge.
+      // Time of a sharing/chat-opening attempt; never proof of delivery.
       function formatWaSentTime(isoString) {
         if (!isoString) return '';
         const normalized = String(isoString).includes('T') ? String(isoString) : String(isoString).replace(' ', 'T') + 'Z';
@@ -3064,10 +3032,6 @@
       els.folderRefDocSaveBtn?.addEventListener('click', async () => {
         const study = state.studiesMap.get(String(state.activeFolderStudyId));
         if (!study || !study.referring_doctor) return;
-        if (study.status === 'completed') {
-          await RIS.openApprovedRecipientModal(study, { initialRecipient:'doctor', onRecorded: () => loadStudies(true) });
-          return;
-        }
         const phone = els.folderRefDocPhoneInput.value.trim();
         if (!RIS.formatWhatsAppPhone(phone)) {
           RIS.showToast('أدخل رقم واتساب صحيح للطبيب المعالج', 'warning');
@@ -3090,123 +3054,20 @@
         const study = state.studiesMap.get(String(state.activeFolderStudyId));
         if (!study || !study.referring_doctor) return;
         const phone = els.folderRefDocPhoneInput.value.trim();
-        if (!RIS.formatWhatsAppPhone(phone)) {
-          RIS.showToast('أدخل رقم واتساب الطبيب المعالج أولاً (يُحفظ تلقائياً)', 'warning');
-          els.folderRefDocPhoneInput.focus();
-          return;
-        }
         els.folderRefDocWaBtn.disabled = true;
         try {
-          await RIS.deliverReportViaWhatsApp({ phone, message: buildReferringDoctorMessage(study), studies: [study] });
-        } catch (error) {
-          RIS.showToast(error.message, 'error');
-          return;
-        } finally {
-          els.folderRefDocWaBtn.disabled = false;
-        }
-        const key = String(study.referring_doctor).trim().toLowerCase();
-        if (RIS.formatWhatsAppPhone(referringPhoneCache.get(key) || '') !== RIS.formatWhatsAppPhone(phone)) {
-          saveReferringDoctorPhone(study.referring_doctor, phone)
-            .then(() => { els.folderRefDocHint.textContent = `الرقم المحفوظ: ${RIS.formatWhatsAppPhone(phone)}`; })
-            .catch((err) => RIS.showToast(err.message, 'warning'));
-        }
+          if (phone && RIS.formatWhatsAppPhone(referringPhoneCache.get(String(study.referring_doctor).trim().toLowerCase()) || '') !== RIS.formatWhatsAppPhone(phone)) {
+            await saveReferringDoctorPhone(study.referring_doctor, phone);
+          }
+          await openReferringDoctorWaModal(study);
+        } catch (error) { RIS.showToast(error.message, 'warning'); }
+        finally { els.folderRefDocWaBtn.disabled = false; }
       });
 
-      // Table row button → compact dialog with phone field + editable message
-      async function openReferringDoctorWaModal(study) {
-        if (study.status === 'completed') {
-          return RIS.openApprovedRecipientModal(study, { initialRecipient:'doctor', onRecorded: () => loadStudies(true) });
-        }
-        const doctor = String(study.referring_doctor || '').trim();
-        if (!doctor) {
-          RIS.showToast('لا يوجد طبيب معالج مسجل لهذه الحالة', 'warning');
-          return;
-        }
-        document.getElementById('waRefDocModal')?.remove();
-        const overlay = document.createElement('div');
-        overlay.id = 'waRefDocModal';
-        overlay.className = 'fixed inset-0 z-50 bg-slate-900/55 flex items-center justify-center p-4';
-        overlay.setAttribute('role', 'dialog');
-        overlay.setAttribute('aria-modal', 'true');
-        overlay.innerHTML = `
-          <div class="bg-white w-full max-w-lg rounded-2xl shadow-2xl overflow-hidden" style="border:1.5px solid #94A3B8">
-            <div class="px-5 py-3.5 flex items-center justify-between gap-3" style="background:#F0FDF4;border-bottom:1.5px solid #86EFAC">
-              <div class="min-w-0">
-                <div class="font-display text-base font-extrabold" style="color:#0F172A">واتساب للطبيب المعالج</div>
-                <div class="text-xs font-semibold truncate" style="color:#334155">${RIS.escapeHtml(doctor)} · ${RIS.escapeHtml(study.full_name || '')}</div>
-              </div>
-              <button type="button" data-wa-close class="w-8 h-8 rounded-lg bg-white font-bold" style="border:1.5px solid #94A3B8;color:#1E293B" aria-label="إغلاق"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true" style="display:block;margin:auto"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
-            </div>
-            <div class="p-5 space-y-3.5">
-              <div>
-                <label for="waRefPhone" class="block text-xs font-extrabold" style="color:#1E293B">رقم واتساب الطبيب</label>
-                <div class="mt-1 flex items-center gap-2">
-                  <input type="tel" id="waRefPhone" dir="ltr" inputmode="tel" placeholder="01xxxxxxxxx" class="flex-1 rounded-lg px-3 py-2 text-sm font-mono bg-white focus:outline-none" style="border:1.5px solid #475569;color:#0F172A">
-                  <label class="flex items-center gap-1.5 text-[11px] font-bold whitespace-nowrap" style="color:#334155"><input type="checkbox" id="waRefSave" checked> حفظ الرقم</label>
-                </div>
-                <span id="waRefHint" class="block mt-1 text-[11px] font-semibold" style="color:#475569">جاري البحث عن رقم محفوظ...</span>
-              </div>
-              <div>
-                <label for="waRefMsg" class="block text-xs font-extrabold" style="color:#1E293B">نص الرسالة</label>
-                <textarea id="waRefMsg" rows="8" dir="rtl" class="mt-1 w-full rounded-lg px-3 py-2 text-sm bg-white focus:outline-none" style="border:1.5px solid #475569;color:#0F172A"></textarea>
-              </div>
-            </div>
-            <div class="px-5 py-3.5 flex items-center justify-end gap-2" style="background:#F8FAFC;border-top:1.5px solid #CBD5E1">
-              <button type="button" data-wa-close class="px-4 py-2 rounded-lg bg-white text-sm font-bold" style="border:1.5px solid #94A3B8;color:#1E293B">إلغاء</button>
-              <button type="button" id="waRefSend" class="btn-wa-referring is-lg"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12.04 2C6.58 2 2.13 6.45 2.13 11.91c0 1.75.46 3.45 1.32 4.95L2.05 22l5.25-1.38c1.45.79 3.08 1.21 4.74 1.21 5.46 0 9.91-4.45 9.91-9.91C21.95 6.45 17.5 2 12.04 2zm5.8 14.03c-.25.69-1.45 1.32-2 1.37-.51.05-1.15.26-3.87-.81-3.27-1.29-5.36-4.63-5.52-4.85-.16-.21-1.32-1.76-1.32-3.36s.84-2.38 1.13-2.71c.3-.32.65-.4.86-.4l.62.01c.2.01.47-.08.73.56.27.65.92 2.25 1 2.41.08.16.13.35.03.56-.11.21-.16.35-.32.54-.16.19-.34.42-.48.56-.16.16-.33.34-.14.66.19.32.84 1.39 1.81 2.25 1.24 1.11 2.29 1.45 2.61 1.61.32.16.51.13.7-.08.19-.21.81-.94 1.02-1.27.21-.32.43-.27.73-.16.3.11 1.89.89 2.21 1.05.32.16.54.24.62.37.08.14.08.79-.17 1.49z"/></svg> فتح واتساب وإرسال</button>
-            </div>
-          </div>`;
-        document.body.appendChild(overlay);
-        const phoneInput = overlay.querySelector('#waRefPhone');
-        const hint = overlay.querySelector('#waRefHint');
-        const msg = overlay.querySelector('#waRefMsg');
-        const saveChk = overlay.querySelector('#waRefSave');
-        msg.value = buildReferringDoctorMessage(study);
-        const onKey = (ev) => { if (ev.key === 'Escape') close(); };
-        const close = () => { overlay.remove(); document.removeEventListener('keydown', onKey); };
-        document.addEventListener('keydown', onKey);
-        overlay.addEventListener('click', (ev) => { if (ev.target === overlay || ev.target.closest('[data-wa-close]')) close(); });
-        phoneInput.addEventListener('input', () => {
-          formatEgyptianPhoneLive(phoneInput);
-          const wa = RIS.formatWhatsAppPhone(phoneInput.value);
-          hint.textContent = wa ? `سيتم الإرسال إلى: wa.me/${wa}` : 'أدخل رقماً صحيحاً (مثال: 01012345678)';
-        });
-        let savedPhone = '';
-        overlay.querySelector('#waRefSend')?.addEventListener('click', async (event) => {
-          const phone = phoneInput.value.trim();
-          if (!RIS.formatWhatsAppPhone(phone)) {
-            hint.textContent = 'رقم غير صالح — أدخل رقم واتساب الطبيب أولاً.';
-            phoneInput.focus();
-            return;
-          }
-          const button = event.currentTarget;
-          button.disabled = true;
-          try {
-            await RIS.deliverReportViaWhatsApp({ phone, message: msg.value.trim() || buildReferringDoctorMessage(study), studies: [study] });
-          } catch (error) {
-            hint.textContent = error.message;
-            return;
-          } finally {
-            button.disabled = false;
-          }
-          if (saveChk.checked && RIS.formatWhatsAppPhone(phone) !== RIS.formatWhatsAppPhone(savedPhone)) {
-            saveReferringDoctorPhone(doctor, phone)
-              .then(() => RIS.showToast(`تم حفظ رقم واتساب ${doctor}`, 'success', 2200))
-              .catch((err) => RIS.showToast(err.message, 'warning'));
-          }
-          close();
-        });
-        phoneInput.focus();
-        try {
-          savedPhone = await getReferringDoctorPhone(doctor);
-          if (!document.body.contains(overlay)) return;
-          if (!phoneInput.value) phoneInput.value = savedPhone;
-          hint.textContent = savedPhone
-            ? `الرقم المحفوظ: ${RIS.formatWhatsAppPhone(savedPhone)}`
-            : 'لا يوجد رقم محفوظ لهذا الطبيب — أدخله وسيُحفظ تلقائياً.';
-        } catch (_) {
-          hint.textContent = 'تعذر تحميل الرقم المحفوظ — يمكنك إدخاله يدوياً.';
-        }
+      // All entry points use the same archive-first sharing dialog.
+      function openReferringDoctorWaModal(study) {
+        if (!study) return;
+        return RIS.openApprovedRecipientModal(study, { initialRecipient:'doctor', onRecorded: () => loadStudies(true) });
       }
 
       // ─── Detect Preferred LAN Origin for WhatsApp Share Links ───────────────

@@ -119,7 +119,7 @@ test('API, permissions, audit, approvals, expenses and realtime', { timeout: 600
       await waitFor(() => w.document.querySelector(`[data-action="request-change"][data-id="${study.id}"]`));
       let printed = false, whatsapp = false;
       w.RIS.previewThermalReceipt = () => { printed = true; };
-      w.RIS.openSelectiveWhatsAppModal = () => { whatsapp = true; };
+      w.RIS.openApprovedRecipientModal = () => { whatsapp = true; };
       w.document.querySelector(`[data-action="receipt"][data-id="${study.id}"]`).click();
       w.document.querySelector(`[data-action="whatsapp"][data-id="${study.id}"]`).click();
       assert.ok(printed && whatsapp);

@@ -142,10 +142,13 @@ test('recipient selector prepares the approved file, doctor number and initiatio
     assert.match(modal.querySelector('[data-message]').value,/Dr Ref/);
     modal.querySelector('[data-send]').click();
     await new Promise(resolve => setTimeout(resolve,30));
-    assert.match(opened[0], /^https:\/\/wa\.me\/201012345678\?text=/);
-    assert.equal(downloads[0],'Test_Patient-CT_head.pdf');
+    assert.match(opened[0], /^https:\/\/web\.whatsapp\.com\/send\?phone=201012345678&text=/);
+    assert.equal(downloads[0],'Test_Patient-CT_head-1.pdf');
     const logged = calls.find(item => item.url.endsWith('/deliveries') && item.options.method === 'POST');
     assert.deepEqual(JSON.parse(logged.options.body),{sent_to:'doctor',phone:'201012345678',revision:'revision'});
+    assert.ok(w.document.getElementById('risApprovedRecipient'));
+    assert.match(modal.querySelector('[data-hint]').textContent,/لم يتم تأكيد/);
+    modal.querySelector('[data-close]').click();
     assert.equal(w.document.getElementById('risApprovedRecipient'),null);
   } finally { dom.window.close(); }
 });

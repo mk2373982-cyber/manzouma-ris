@@ -189,6 +189,10 @@
         </div>
       </div>
 
+      <div id="wordWorkflowGuide" class="workflow-word-guide" hidden>
+        <strong>العمل في Word:</strong> نزّل DOCX ← افتحه وعدله في Word ← احفظه ← ارفعه من «رفع ملف الوورد بعد الحفظ» ← أضف المرفقات وراجع الملف الموحد.
+        <span>Word برنامج خارجي؛ الحفظ فيه وحده لا يحدّث أرشيف السيرفر.</span>
+      </div>
       <!-- Word Ribbon Toolbar + Templates -->
       <div class="doc-toolbar-wrap doc-surface-sub">
           <div id="doctorReportToolbar" class="flex items-center gap-2 flex-wrap w-full">
@@ -208,7 +212,7 @@
               </div>
 
               <button type="button" id="templateBuiltInBtn" class="doc-tpl-btn is-primary">التعديل في محرر النظام</button>
-              <button type="button" id="templateWordBtn" class="doc-tpl-btn">التعديل في برنامج Word</button>
+              <button type="button" id="templateWordBtn" class="doc-tpl-btn">تنزيل DOCX / المتابعة في Word</button>
               <span class="hidden sm:inline-block w-px h-5 bg-slate-200"></span>
 
               <div class="flex items-center gap-1">
@@ -486,7 +490,7 @@
             <!-- Smart WhatsApp delivery: native file share on mobile, download + wa.me on desktop -->
             <button type="button" id="docWhatsAppBtn" class="w-full flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-55 disabled:cursor-not-allowed text-white text-xs font-bold shadow-sm transition-colors whitespace-nowrap">
               <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12.04 2C6.58 2 2.13 6.45 2.13 11.91c0 1.75.46 3.45 1.32 4.95L2.05 22l5.25-1.38c1.45.79 3.08 1.21 4.74 1.21 5.46 0 9.91-4.45 9.91-9.91C21.95 6.45 17.5 2 12.04 2zm5.8 14.03c-.25.69-1.45 1.32-2 1.37-.51.05-1.15.26-3.87-.81-3.27-1.29-5.36-4.63-5.52-4.85-.16-.21-1.32-1.76-1.32-3.36s.84-2.38 1.13-2.71c.3-.32.65-.4.86-.4l.62.01c.2.01.47-.08.73.56.27.65.92 2.25 1 2.41.08.16.13.35.03.56-.11.21-.16.35-.32.54-.16.19-.34.42-.48.56-.16.16-.33.34-.14.66.19.32.84 1.39 1.81 2.25 1.24 1.11 2.29 1.45 2.61 1.61.32.16.51.13.7-.08.19-.21.81-.94 1.02-1.27.21-.32.43-.27.73-.16.3.11 1.89.89 2.21 1.05.32.16.54.24.62.37.08.14.08.79-.17 1.49z"/></svg>
-              إرسال التقرير عبر واتساب للمريض
+              مشاركة عبر واتساب
             </button>
 
             <!-- Upload Progress Bar -->
@@ -526,6 +530,9 @@
         </aside>
       </div>
 
+      <nav class="workflow-steps" aria-label="مراحل التقرير">
+        <span><b>١</b> كتابة التقرير</span><span><b>٢</b> الصور والمرفقات</span><span><b>٣</b> مراجعة واعتماد وطباعة</span><small>نسخة موحدة محفوظة في ملف المريض</small>
+      </nav>
       <!-- Bottom Action Bar -->
       <div class="doc-actionbar doc-surface-sub">
         <div class="flex flex-wrap items-center gap-2">
@@ -533,23 +540,26 @@
             <span>اسم الطبيب في التوقيع</span>
             <input type="text" id="doctorSignatureInput" readonly aria-label="اسم الطبيب في التوقيع" placeholder="Dr. Consultant Radiologist" dir="auto">
           </label>
+          <details class="workflow-more"><summary>خيارات إضافية</summary><div class="workflow-more-body">
           <button type="button" id="insertSignatureBtn" disabled class="doc-action-btn is-sign">
             <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M15.232 5.232l3.536 3.536M9 13l6.232-6.232a2.5 2.5 0 113.536 3.536L12.536 16.536 8 18l1-5z"/><path stroke-linecap="round" d="M4 21h16"/></svg>
             <span id="insertSignatureLabel">إدراج توقيع الطبيب</span>
           </button>
           <span class="w-px h-6 bg-slate-300 mx-0.5"></span>
-          <button type="button" id="saveDraftBtn" disabled class="doc-action-btn">حفظ كمسودة</button>
-          <button type="button" id="previewReportPagesBtn" disabled class="doc-action-btn">معاينة صفحات التقرير</button>
+
+          <button type="button" id="previewReportPagesBtn" disabled class="doc-action-btn">معاينة المحرر فقط (غير معتمدة)</button>
           <button type="button" id="printReportBtn" disabled class="doc-action-btn">طباعة التقرير</button>
-          <button type="button" id="downloadCasePdfBtn" disabled class="doc-action-btn is-navy">تحميل ملف الحالة (PDF واحد)</button>
-          <button type="button" id="unifiedPreviewBtn" disabled class="doc-action-btn">طباعة / معاينة الملف الموحد</button>
-          <a id="unifiedPreviewLink" target="_blank" rel="noopener" class="doc-action-btn hidden">فتح الملف المحفوظ</a>
-          <button type="button" id="retryApprovedPdfBtn" class="doc-action-btn hidden">إعادة تجهيز الملف المعتمد</button>
+          <button type="button" id="downloadCasePdfBtn" disabled class="doc-action-btn is-navy">مراجعة وتصدير الملف الموحد</button>
+          <button type="button" id="retryApprovedPdfBtn" hidden class="doc-action-btn hidden">إعادة تجهيز الملف المعتمد</button>
+          </div></details>
+          <button type="button" id="saveDraftBtn" disabled class="doc-action-btn">حفظ مسودة</button>
+          <button type="button" id="unifiedPreviewBtn" disabled class="doc-action-btn is-navy">معاينة الملف الموحد</button>
+          <a id="unifiedPreviewLink" target="_blank" rel="noopener" class="doc-action-btn hidden">فتح النسخة المحفوظة</a>
         </div>
 
-        <p class="text-xs text-amber-800" role="note">قبل الاعتماد، افتح معاينة الملف الموحد وراجع كل الصفحات والنص العربي والمرفقات بصرياً؛ قد يختلف تنسيق Word واتجاه النص في التحويل. لا تعتمد الملف إذا لم يطابق الأصل.</p>
+        <p class="text-xs text-amber-800" role="note">راجع التقرير والصور وملفات PDF في معاينة واحدة. النسخة التي تعتمدها هي نفسها التي تُحفظ للاستقبال والطباعة. راجع تنسيق Word والعربي قبل التأكيد.</p>
         <button type="button" id="approveReportBtn" disabled class="doc-approve-btn">
-          اعتماد وتوقيع التقرير نهائياً
+          مراجعة واعتماد وحفظ وطباعة
         </button>
       </div>
     </section>
@@ -614,6 +624,7 @@
   <script src="common.js"></script>
   <script src="print-engine.js"></script>
   <script src="print-ui.js"></script>
+  <script src="doctor-workflow.js"></script>
 
   <script>
     (function () {
@@ -1243,7 +1254,7 @@
         syncApprovedPdfButton();
 
         // Activate Side Images Gallery & History Tabs
-        els.docFolderPathLabel.textContent = study.folder_path || `uploads/patient_${study.patient_id}/study_${study.id}`;
+        els.docFolderPathLabel.textContent = study.folder_path || `uploads/patient_${study.patient_id}_study_${study.id}`;
         const initialCount = Number(study.image_count) || state.selectedStudyImages.length || 0;
         els.docImagesCountLabel.textContent = `${initialCount} صورة`;
         els.docTabImagesCount.textContent = String(initialCount + (Number(study.document_count) || state.selectedStudyDocuments.length || 0));
@@ -1440,6 +1451,9 @@
       }
 
       function selectStudy(studyId) {
+        if (state.selectedStudyId && String(state.selectedStudyId) !== String(studyId) && getSerializedReportHtml() !== state.editorBaseline
+          && !window.confirm('توجد تعديلات غير محفوظة. احفظ المسودة أولاً، أو اضغط موافق لترك التعديلات والانتقال للحالة الأخرى.')) return;
+        document.getElementById('wordWorkflowGuide').hidden = true;
         const study = state.studiesMap.get(String(studyId));
         if (!study) return;
         state.selectedStudyId = study.id;
@@ -1469,6 +1483,7 @@
           els.reviewAlertBanner.classList.add('hidden');
         }
         requestAnimationFrame(updatePaperScale);
+        workflow.choose(study);
       }
 
       // ─── Doctor Unified Instant Search & Case ID Open ───────────────────────
@@ -1895,11 +1910,12 @@
       });
       els.templateWordBtn?.addEventListener('click', async () => {
         const id = els.reportTemplateSelector.value;
-        if (!state.selectedStudyId || !id) return RIS.showToast('اختر الحالة والقالب أولاً.', 'warning');
+        if (!state.selectedStudyId) return RIS.showToast('اختر الحالة أولاً.', 'warning');
         els.templateWordBtn.disabled = true;
+        document.getElementById('wordWorkflowGuide').hidden = false;
         try {
           const blob = await RIS.apiFetch(`/api/studies/${state.selectedStudyId}/word-template`, {
-            method:'POST', body:{template_id:Number(id)}, responseType:'blob'
+            method:'POST', body: id && !els.reportEditor.textContent.trim() ? {template_id:Number(id)} : {report_text:getSerializedReportHtml()}, responseType:'blob'
           });
           const url = URL.createObjectURL(blob), link = document.createElement('a');
           link.href = url; link.download = `report-${state.selectedStudyId}.docx`; link.click();
@@ -2077,6 +2093,9 @@
       });
 
       // Keep scale height and page overflow warning updated while doctor types
+      window.addEventListener('beforeunload', event => {
+        if (state.selectedStudyId && getSerializedReportHtml() !== state.editorBaseline) { event.preventDefault(); event.returnValue = ''; }
+      });
       els.reportEditor?.addEventListener('input', () => {
         requestAnimationFrame(updatePaperScale);
       });
@@ -2110,8 +2129,10 @@
       function syncApprovedPdfButton() {
         const study = state.studiesMap.get(String(state.selectedStudyId));
         const url = study?.comprehensive_pdf_url || study?.draft_pdf_url;
+        els.unifiedPreviewLink.textContent = study?.status === 'completed' ? 'فتح / طباعة النسخة المعتمدة' : 'فتح آخر مسودة محفوظة';
+        els.unifiedPreviewBtn.textContent = study?.status === 'completed' ? 'معاينة النسخة المعتمدة' : 'معاينة الملف الموحد';
         els.unifiedPreviewLink.classList.toggle('hidden', !url);
-        if (url) els.unifiedPreviewLink.href = url;
+        if (url) els.unifiedPreviewLink.href = study?.status === 'completed' ? RIS.approvedPrintUrl(study) : url;
         else els.unifiedPreviewLink.removeAttribute('href');
         els.retryApprovedPdfBtn.classList.add('hidden');
       }
@@ -2161,103 +2182,31 @@
       }
 
       els.saveDraftBtn?.addEventListener('click', () => persistReport('in_progress'));
-      els.approveReportBtn?.addEventListener('click', () => persistReport('completed'));
-      els.unifiedPreviewBtn?.addEventListener('click', async () => {
-        const study = state.studiesMap.get(String(state.selectedStudyId));
-        if (!study) return;
-        if (study.status === 'completed' && study.comprehensive_pdf_url) {
-          window.open(study.comprehensive_pdf_url, '_blank', 'noopener'); return;
+      const workflow = window.RISDoctorWorkflow.create({
+        current: () => state.studiesMap.get(String(state.selectedStudyId)),
+        html: getSerializedReportHtml,
+        baseline: () => state.editorBaseline,
+        exportWord: () => els.templateWordBtn.click(),
+        onApproved: async updated => {
+          state.studiesMap.set(String(updated.id), updated);
+          if (String(state.selectedStudyId) === String(updated.id)) {
+            state.editorBaseline = updated.report_text || '';
+            state.signatureInserted = true;
+            populateA4FromStudy(updated);
+            renderPaperSignature();
+          }
+          await loadStudies(true);
         }
-        els.unifiedPreviewBtn.disabled = true;
-        try {
-          const pdf = await RIS.apiFetch(`/api/studies/${study.id}/report-preview`, {
-            method:'POST', body:{report_text:getSerializedReportHtml()}, responseType:'blob'
-          });
-          RIS.openPdfBlob(pdf, `${study.patient_code || study.id}-preview.pdf`);
-          RIS.showToast('هذه معاينة غير معتمدة؛ راجع التقرير والمرفقات قبل التوقيع.', 'info');
-        } catch (error) { RIS.showToast(error.message, 'error'); }
-        finally { els.unifiedPreviewBtn.disabled = false; }
       });
+      els.approveReportBtn?.addEventListener('click', workflow.review);
+      els.unifiedPreviewBtn?.addEventListener('click', workflow.review);
       els.previewReportPagesBtn?.addEventListener('click', () => {
         const study = buildLiveStudyPayload();
         if (study) RIS.previewA4Report(study, currentSignatureName());
       });
-      // Direct A4 Print: prints ONLY the clean Alamal Scan A4 paper (zero toolbars/sidebars)
-      els.printReportBtn?.addEventListener('click', () => {
-        const liveStudy = buildLiveStudyPayload();
-        if (!liveStudy) return;
-        RIS.openPrintExportModal({
-          title: 'طباعة / تصدير التقرير الطبي',
-          studies: [liveStudy],
-          defaultContent: 'report',
-          onConfirm: async ({ content, action }) => {
-            els.printReportBtn.disabled = true;
-            try {
-              const result = await RIS.compileCasePdf(liveStudy, {
-                content,
-                images: state.selectedStudyImages,
-                documents: state.selectedStudyDocuments,
-                doctorName: currentSignatureName()
-              });
-              if (action === 'print') {
-                RIS.openPdfBlob(result.blob, result.filename);
-                RIS.showToast(`تم فتح الملف للطباعة (${result.pageCount} صفحة)`, 'success', 3500);
-              } else {
-                await RIS.saveCompiledPdf(liveStudy.id, result.blob, result.filename);
-                RIS.showToast(`تم حفظ الملف في أرشيف المريض: ${result.filename}`, 'success', 4000);
-                await loadStudies(true);
-                if (String(state.selectedStudyId) === String(liveStudy.id)) await loadSelectedStudyImages(liveStudy.id, true);
-              }
-            } catch (error) {
-              RIS.showToast(error.message, 'error');
-            } finally {
-              els.printReportBtn.disabled = false;
-            }
-          }
-        });
-      });
-
-      // Single Unified Case PDF (Page 1: Alamal Scan Report + Pages 2+: Attached Study Images)
-      els.downloadCasePdfBtn?.addEventListener('click', () => {
-        const liveStudy = buildLiveStudyPayload();
-        if (!liveStudy) return;
-        RIS.openPrintExportModal({
-          title: 'تصدير / طباعة ملف الحالة الموحد',
-          studies: [liveStudy],
-          defaultContent: 'all',
-          onConfirm: async ({ content, action }) => {
-            const originalLabel = els.downloadCasePdfBtn.textContent;
-            els.downloadCasePdfBtn.disabled = true;
-            els.downloadCasePdfBtn.textContent = 'جاري التجهيز...';
-            try {
-              const imagesForPdf =
-                state.selectedStudyImages.length > 0 || Number(liveStudy.image_count || 0) === 0
-                  ? state.selectedStudyImages
-                  : undefined;
-              const result = await RIS.compileCasePdf(liveStudy, {
-                content,
-                images: imagesForPdf,
-                documents: state.selectedStudyDocuments,
-                doctorName: currentSignatureName()
-              });
-              if (action === 'print') {
-                RIS.openPdfBlob(result.blob, result.filename);
-                RIS.showToast(`تم فتح ملف الحالة الموحد للطباعة (${result.pageCount} صفحة)`, 'success', 4000);
-              } else {
-                await RIS.saveCompiledPdf(liveStudy.id, result.blob, result.filename);
-                RIS.showToast(`تم حفظ ملف الحالة في أرشيف المريض: ${result.filename}`, 'success', 4500);
-                await loadStudies(true);
-                if (String(state.selectedStudyId) === String(liveStudy.id)) await loadSelectedStudyImages(liveStudy.id, true);
-              }
-            } catch (err) {
-              RIS.showToast(err.message || 'تعذر إنشاء ملف PDF المجمّع', 'error');
-            } finally {
-              els.downloadCasePdfBtn.disabled = false;
-              els.downloadCasePdfBtn.textContent = originalLabel;
-            }
-          }
-        });
-      });
+      // Every final print/export uses the reviewed server artifact, never a second renderer.
+      els.printReportBtn?.addEventListener('click', workflow.review);
+      els.downloadCasePdfBtn?.addEventListener('click', workflow.review);
 
       // ─── Worklist Filters & Selection ───────────────────────────────────────
 
@@ -2329,30 +2278,7 @@
       });
 
       // Unified Case PDF button: generate & open (report + images + attached PDFs) for printing.
-      els.docPrintUnifiedBtn?.addEventListener('click', async () => {
-        if (!state.selectedStudyId) {
-          RIS.showToast('اختر حالة أولاً قبل طباعة الملف الموحد', 'warning');
-          return;
-        }
-        const liveStudy = buildLiveStudyPayload();
-        if (!liveStudy) return;
-        const originalLabel = els.docPrintUnifiedBtn.textContent;
-        els.docPrintUnifiedBtn.disabled = true;
-        try {
-          const result = await RIS.openUnifiedCasePdf(liveStudy, {
-            images: state.selectedStudyImages,
-            documents: state.selectedStudyDocuments,
-            doctorName: currentSignatureName(),
-            onProgress: (msg) => { els.docPrintUnifiedBtn.textContent = msg; }
-          });
-          RIS.showToast(`تم فتح ملف PDF الموحد (${result.pageCount} صفحة: تقرير + صور + مرفقات) جاهزاً للطباعة`, 'success', 4500);
-        } catch (err) {
-          RIS.showToast(err.message || 'تعذر إنشاء ملف PDF الموحد', 'error');
-        } finally {
-          els.docPrintUnifiedBtn.disabled = false;
-          els.docPrintUnifiedBtn.textContent = originalLabel;
-        }
-      });
+      els.docPrintUnifiedBtn?.addEventListener('click', workflow.review);
 
       // Smart WhatsApp delivery from the doctor screen: opens the selective send
       // modal (unified logic in common.js) for the currently selected study.
@@ -2362,14 +2288,11 @@
           RIS.showToast('اختر حالة أولاً قبل إرسال الواتساب للمريض', 'warning');
           return;
         }
-        RIS.openSelectiveWhatsAppModal({
-          patientId: study.patient_id,
-          focusStudyId: study.id,
-          fallbackStudy: study,
-          onPhoneUpdated: async () => {
-            await loadStudies(true);
-          }
-        });
+        if (study.status === 'completed') {
+          void RIS.openApprovedRecipientModal(study, { onRecorded: () => loadStudies(true) });
+          return;
+        }
+        RIS.showToast('اعتمد الملف بعد المراجعة أولاً لإرساله للمريض.', 'warning');
       });
 
       els.docDropzone?.addEventListener('click', () => {

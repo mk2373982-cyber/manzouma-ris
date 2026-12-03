@@ -19,6 +19,7 @@ const { createEventBus } = require('./lib/realtime');
 const { sanitizeHtml, escapeHtmlServer, cleanText } = require('./lib/sanitize');
 const { parseNonNegativeNumber, parsePositiveId, isValidDateString, getTodayDateString, getMonthPrefixString } = require('./lib/validation');
 const registerWorklistRoutes = require('./routes/worklist');
+const whatsappCloud = require('./lib/whatsapp-cloud');
 
 const app = express();
 // Direct LAN connections must not trust client-supplied forwarding headers.
@@ -538,7 +539,7 @@ function releaseRequest(req) {
 app.use((req, res, next) => {
   if (maintenanceInProgress) return res.status(503).json({ error: 'النظام قيد النسخ أو الاستعادة؛ أعد المحاولة بعد اكتمال العملية.' });
   const p = req.path;
-  const dynamic = p.startsWith('/api/') || p === '/' || ['/index.html', '/doctor.html', '/admin.html', '/login.html',
+  const dynamic = p.startsWith('/api/') || p === '/integrations/whatsapp' || p === '/' || ['/index.html', '/doctor.html', '/admin.html', '/login.html', '/approved-print.html',
     '/manifest.json', '/manifest.webmanifest', '/favicon.ico'].includes(p) || p.startsWith('/verify/') || p.startsWith('/app-icon-');
   if (dynamic) {
     req.maintenanceToken = {};
@@ -576,6 +577,8 @@ app.use('/api', (_req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');
   next();
 });
+// Signed callbacks participate in maintenance draining but precede JSON parsing.
+whatsappCloud.registerWebhook(app, db);
 // Check origin/session proof before accepting or parsing mutation bodies.
 app.use('/api', verifySameOriginMutation);
 app.use(express.json({ limit: '5mb' }));
@@ -803,6 +806,7 @@ app.get('/login.html', async (req, res) => {
 });
 
 app.get(['/', '/index.html'], (req, res) => serveProtectedHtml(req, res, 'index.html', ['reception', 'admin']));
+app.get('/approved-print.html', (req, res) => serveProtectedHtml(req, res, 'approved-print.html', ['doctor', 'reception', 'admin']));
 app.get('/doctor.html', (req, res) => serveProtectedHtml(req, res, 'doctor.html', ['doctor', 'admin']));
 app.get('/admin.html', (req, res) => serveProtectedHtml(req, res, 'admin.html', ['admin']));
 
@@ -3121,6 +3125,22 @@ function writeReportPdf(study, revision, kind, bytes) {
   }
 }
 
+// The same source fingerprint binds review, approval and the immutable archive.
+const reviewedReportBytes = require('./lib/report-review')({
+  app, db, requireRoles, lock: studyMutationLock, reportStudy,
+  assertAuthor: assertReportAuthor, sanitizeHtml, render: renderUnifiedReport,
+  directory: getStudyUploadDir, financeFail,
+  source: async (study, signer) => {
+    const dir = getStudyUploadDir(study.patient_id, study.id);
+    const media = [...listStudyImages(study, true), ...listStudyDocuments(study, true)].map(item => {
+      const file = path.join(dir.fullPath, item.display_path || item.filename);
+      const stat = fs.statSync(file);
+      return [item.filename, stat.size, stat.mtimeMs];
+    });
+    return crypto.createHash('sha256').update(JSON.stringify([study, signer, await db.getCenterSettings(), media])).digest('hex');
+  }
+});
+
 app.put('/api/studies/:id/report', requireAuth, studyMutationLock, async (req, res) => {
   try {
     const id = parsePositiveId(req.params.id);
@@ -3153,8 +3173,10 @@ app.put('/api/studies/:id/report', requireAuth, studyMutationLock, async (req, r
       assertReportUpdate(snapshot);
       const revision = targetStatus === 'completed' ? crypto.randomUUID() : null;
       if (revision) {
-        const merged = await renderUnifiedReport(snapshot, sanitizedReport, signedByName);
-        writtenPdf = writeReportPdf(snapshot, revision, 'approved', merged.bytes);
+        const bytes = req.body.review_id
+          ? await reviewedReportBytes(snapshot, sanitizedReport, req.user, req.body.review_id)
+          : (await renderUnifiedReport(snapshot, sanitizedReport, signedByName)).bytes;
+        writtenPdf = writeReportPdf(snapshot, revision, 'approved', bytes);
       }
       updated = await db.withTransaction(async tx => {
         const existing = await reportStudy(tx, id);
@@ -3237,15 +3259,16 @@ app.post('/api/studies/:id/report-preview', requireRoles('doctor', 'admin'), stu
 // demographics; the Office header is separate from the editable report body.
 app.post('/api/studies/:id/word-template', requireRoles('doctor', 'admin'), studyMutationLock, async (req, res) => {
   try {
-    const id = parsePositiveId(req.params.id), templateId = parsePositiveId(req.body?.template_id);
-    if (!id || !templateId) throw financeError(400, 'اختر فحصاً وقالباً صالحين.');
+    const id = parsePositiveId(req.params.id), templateId = req.body?.template_id ? parsePositiveId(req.body.template_id) : null;
+    if (!id || (req.body?.template_id && !templateId)) throw financeError(400, 'اختر فحصاً وقالباً صالحين.');
     const study = await reportStudy(db, id);
     if (!study) throw financeError(404, 'الفحص غير موجود.');
     assertReportAuthor(study, req.user);
     if (['completed', 'cancelled'].includes(study.status) || study.signed_at) throw financeError(409, 'التقرير مقفل.');
-    const template = await db.get('SELECT * FROM report_templates WHERE id=?', [templateId]);
-    if (!template) throw financeError(404, 'القالب غير موجود.');
-    const bytes = await reportDocuments.makeDocx(study, await db.getCenterSettings(), sanitizeHtml(template.template_body));
+    const template = templateId ? await db.get('SELECT * FROM report_templates WHERE id=?', [templateId]) : null;
+    if (templateId && !template) throw financeError(404, 'القالب غير موجود.');
+    const html = template ? template.template_body : (req.body?.report_text ?? study.report_text);
+    const bytes = await reportDocuments.makeDocx(study, await db.getCenterSettings(), sanitizeHtml(html || '<p></p>'));
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
     res.setHeader('Content-Disposition', `attachment; filename="report-${id}.docx"`);
     res.setHeader('Cache-Control', 'no-store');
@@ -4500,6 +4523,8 @@ app.get('/api/referring-doctors', requireRoles('reception', 'admin'), async (req
 });
 
 registerWhatsAppOutbox(app, { db, requireAuth, uploadsDir: UPLOADS_DIR, broadcastEvent });
+whatsappCloud.registerRoutes(app, { db, requireRoles, lock: studyMutationLock, reportStudy,
+  assertAuthor: assertReportAuthor, getPdf: getComprehensivePdfPath, financeFail, broadcastEvent });
 
 // This records an operator's initiation, not proof that WhatsApp transmitted or
 // delivered the file. WhatsApp's wa.me interface supplies no delivery receipt.
