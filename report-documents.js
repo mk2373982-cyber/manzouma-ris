@@ -8,6 +8,7 @@ const { promisify } = require('node:util');
 const { pathToFileURL } = require('node:url');
 const { PassThrough } = require('node:stream');
 const yauzl = require('yauzl');
+const { WordImportError } = require('./lib/word-import-error');
 const mammoth = require('mammoth');
 const { Document, Header, Footer, Paragraph, TextRun, Table, TableRow, TableCell, Packer } = require('docx');
 const PDFDocument = require('pdfkit');
@@ -80,19 +81,24 @@ async function makeDocx(study, settings, html, signer = '', assets = null) {
 // Validate central directory and actual decompressed sizes before passing any bytes
 // to the DOCX parser. Reject encryption, macros, duplicates and oversized entries.
 async function validateDocx(buffer) {
-  if (!Buffer.isBuffer(buffer) || buffer.length < 4 || buffer.length > 10 * 1024 * 1024) throw new Error('Invalid Word file size');
+  if (!Buffer.isBuffer(buffer) || buffer.length < 4) throw new WordImportError('WORD_INVALID_ARCHIVE');
+  if (buffer.length > 10 * 1024 * 1024) throw new WordImportError('WORD_SIZE_LIMIT');
   const zip = await new Promise((resolve, reject) => yauzl.fromBuffer(buffer, { lazyEntries: true, autoClose: false, strictFileNames: true }, (err, z) => err ? reject(err) : resolve(z)));
   try {
     await new Promise((resolve, reject) => {
       const names = new Set(); let count = 0, total = 0, found = false, done = false;
       const fail = error => { if (!done) { done = true; reject(error); } };
       zip.on('error', fail);
-      zip.on('end', () => { if (!done) { done = true; found ? resolve() : reject(new Error('Missing Word document')); } });
+      zip.on('end', () => { if (!done) { done = true; found ? resolve() : reject(new WordImportError('WORD_INVALID_ARCHIVE')); } });
       zip.on('entry', entry => {
         const name = entry.fileName;
+        // Word can add opaque printer DEVMODE data when saving a document.
+        // It is bounded and ignored, never interpreted or handed to Office.
+        // Do not exempt other .bin files (macros, OLE objects, ActiveX, etc.).
+        const printerSettings = /^word\/printerSettings\/printerSettings[0-9]+\.bin$/.test(name);
         if (++count > 2000 || names.has(name) || name.startsWith('/') || name.includes('\\') || name.split('/').includes('..') ||
-            (entry.generalPurposeBitFlag & 1) || /(?:vbaProject|\.bin$|\.exe$)/i.test(name) || entry.uncompressedSize > 12 * 1024 * 1024 ||
-            (total += entry.uncompressedSize) > 40 * 1024 * 1024) return fail(new Error('Unsafe Word archive'));
+            (entry.generalPurposeBitFlag & 1) || (/vbaProject|\.exe$/i.test(name) || (/\.bin$/i.test(name) && !printerSettings)) || entry.uncompressedSize > 12 * 1024 * 1024 ||
+            (total += entry.uncompressedSize) > 40 * 1024 * 1024) return fail(new WordImportError('WORD_UNSAFE_ARCHIVE'));
         names.add(name); if (name === 'word/document.xml') found = true;
         if (name.endsWith('/')) return zip.readEntry();
         zip.openReadStream(entry, (err, stream) => {
@@ -110,8 +116,12 @@ async function validateDocx(buffer) {
             const xml = inspect ? Buffer.concat(chunks).toString('utf8') : '';
             // Do not silently omit figures, equations, fields or linked objects
             // from a clinical report when reconstructing sanitized Office content.
-            if ((name === 'word/document.xml' && /<(?:w:(?:drawing|pict|object|sym|instrText)|m:oMath)\b/i.test(xml)) ||
-                (name.endsWith('.rels') && /\bTargetMode\s*=\s*["']External["']/i.test(xml))) return fail(new Error('Unsupported Word content'));
+            if (name === 'word/document.xml') {
+              if (/<w:(?:drawing|pict|object)\b/i.test(xml)) return fail(new WordImportError('WORD_BODY_IMAGES'));
+              if (/<w:(?:instrText|fldSimple)\b/i.test(xml)) return fail(new WordImportError('WORD_BODY_FIELDS'));
+              if (/<(?:w:sym|m:oMath)\b/i.test(xml)) return fail(new WordImportError('WORD_BODY_EQUATIONS'));
+            }
+            if (name.endsWith('.rels') && /\bTargetMode\s*=\s*["']External["']/i.test(xml)) return fail(new WordImportError('WORD_EXTERNAL_LINKS'));
             zip.readEntry();
           });
         });
@@ -121,12 +131,18 @@ async function validateDocx(buffer) {
   } finally { zip.close(); }
 }
 async function importDocx(buffer, sanitizeHtml) {
-  await validateDocx(buffer);
-  // Images are deliberately ignored: study images have a separate managed workflow.
-  const result = await mammoth.convertToHtml({ buffer }, { convertImage: mammoth.images.imgElement(() => ({ src: '' })) });
-  const html = sanitizeHtml(result.value);
-  if (!plainText(html).replace(/[\s\u200b-\u200d\ufeff]/g, '')) throw new Error('Word document contains no report text');
-  return html;
+  try {
+    await validateDocx(buffer);
+    // Images are deliberately ignored: study images have a separate managed workflow.
+    const result = await mammoth.convertToHtml({ buffer }, { convertImage: mammoth.images.imgElement(() => ({ src: '' })) });
+    const html = sanitizeHtml(result.value);
+    if (!plainText(html).replace(/[\s\u200b-\u200d\ufeff]/g, '')) throw new WordImportError('WORD_EMPTY_REPORT');
+    return html;
+  } catch (error) {
+    if (error instanceof WordImportError) throw error;
+    // Never expose XML, report text, filesystem paths or parser internals.
+    throw new WordImportError('WORD_INVALID_ARCHIVE');
+  }
 }
 
 // PDFKit/fontkit shapes Arabic, but PDFKit alone lays out words in logical

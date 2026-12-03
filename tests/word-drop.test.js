@@ -83,7 +83,7 @@ test('doctor accepts Word drops in editor, import button and attachment zone thr
     drop('reportEditor', [new File(['not a ZIP'], 'invalid.docx')]);
     await waitFor(() => !w.document.getElementById('importDocxBtn').disabled);
     assert.equal(countImports(), before + 1);
-    assert.match(toasts.at(-1)[0], /غير صالح/);
+    assert.match(toasts.at(-1)[0], /تعذر قراءة/);
     assert.equal(editor.innerHTML, original);
     assert.deepEqual(errors, []);
   } finally { w.close(); }
