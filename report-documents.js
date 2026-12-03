@@ -292,8 +292,10 @@ async function renderReport(study, settings, html, signer, qrPath, logoPath, let
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'ris-word-render-'));
   try {
     const input = path.join(dir, 'report.docx');
-    await fsp.writeFile(input, await makeDocx(study, settings, html, signer, { logo: logoPath, qr: qrPath, letterhead: letterheadPath }), { mode: 0o600 });
     try {
+      // Word generation is part of the optional Office path too. Its failure
+      // must not prevent the independent server PDF renderer from being tried.
+      await fsp.writeFile(input, await makeDocx(study, settings, html, signer, { logo: logoPath, qr: qrPath, letterhead: letterheadPath }), { mode: 0o600 });
       const profile = pathToFileURL(path.join(dir, 'profile')).href;
       await execFileAsync(process.env.RIS_SOFFICE_PATH || 'soffice', [`-env:UserInstallation=${profile}`, '--headless', '--convert-to', 'pdf', '--outdir', dir, input], { timeout: 20000, maxBuffer: 1024 * 1024, windowsHide: true });
       const pdf = await fsp.readFile(path.join(dir, 'report.pdf'));
