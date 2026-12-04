@@ -9,6 +9,15 @@ const { evaluate, ALLOWED } = require('../scripts/check-audit');
 
 const advisory = { title: 'example', severity: 'high' };
 
+test('jsdom stays on the tested version compatible with the minimum Node release', () => {
+  const manifest = require('../package.json');
+  const installed = require('jsdom/package.json');
+  // jsdom 31 requires Node 22.22.2+, while the application supports 22.12.0;
+  // it also changes CSS behavior used by the browser simulation tests.
+  assert.equal(manifest.devDependencies.jsdom, '26.1.0');
+  assert.equal(installed.version, '26.1.0');
+});
+
 test('audit gate fails on new advisories, accepts documented ones and flags stale exceptions', () => {
   const report = { vulnerabilities: {
     tar: { severity: 'high', range: '<=8.0.1', via: [advisory] },
