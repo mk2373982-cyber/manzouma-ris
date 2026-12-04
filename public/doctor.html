@@ -2067,6 +2067,9 @@
       // ─── Import from Word (.docx) ────────────────────────────────────────────
       // Both file selection and dropping DOCX use the same server-side importer.
       let wordImportBusy = false;
+      // An interrupted network or stalled server must not leave the editor locked
+      // indefinitely. A timeout cannot prove whether the server saved the draft.
+      const WORD_IMPORT_TIMEOUT_MS = 120000;
 
       async function importDocxIntoEditor(file) {
         if (wordImportBusy) return RIS.showToast('جاري استيراد ملف Word؛ انتظر اكتماله.', 'warning');
@@ -2087,7 +2090,20 @@
             return;
           }
           const form = new FormData(); form.append('document', file);
-          const result = await RIS.apiFetch(`/api/studies/${studyId}/word-import`, {method:'POST', body:form});
+          const controller = new AbortController();
+          let timer;
+          let result;
+          try {
+            result = await Promise.race([
+              RIS.apiFetch(`/api/studies/${studyId}/word-import`, {method:'POST', body:form, signal:controller.signal}),
+              new Promise((_, reject) => {
+                timer = setTimeout(() => {
+                  controller.abort();
+                  reject(new Error('استغرق استيراد Word وقتاً طويلاً وانقطع الانتظار. قد يكون الخادم حفظ المسودة؛ أعد تحميل الحالة وتحقق من التقرير قبل إعادة المحاولة.'));
+                }, WORD_IMPORT_TIMEOUT_MS);
+              })
+            ]);
+          } finally { clearTimeout(timer); }
           state.studiesMap.set(String(studyId), result.study);
           if (String(state.selectedStudyId) === String(studyId)) {
             state.editorBaseline = result.study.report_text || '';

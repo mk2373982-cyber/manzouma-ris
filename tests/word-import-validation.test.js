@@ -103,3 +103,52 @@ test('Word import endpoint accepts printer settings and reports precise safe err
     assert.equal(await auditCount(), 1);
   }
 });
+
+test('disconnected Word import does not overwrite the draft before a retry', { timeout: 30000 }, async t => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-word-disconnect-'));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const marker = path.join(temp, 'render-started');
+  const preload = path.join(temp, 'slow-render.cjs');
+  const modulePath = path.resolve(__dirname, '../report-documents.js');
+  fs.writeFileSync(preload, `const fs = require('node:fs');
+    const documents = require(${JSON.stringify(modulePath)});
+    const original = documents.renderReport;
+    documents.renderReport = async (...args) => {
+      if (!fs.existsSync(${JSON.stringify(marker)})) {
+        fs.writeFileSync(${JSON.stringify(marker)}, 'started');
+        await new Promise(resolve => setTimeout(resolve, 1000));
+      }
+      return original(...args);
+    };`);
+  const { base, login, call, all } = await startTestServer(t, {
+    RIS_SOFFICE_PATH: '/nonexistent/soffice', NODE_OPTIONS: `--require="${preload}"`
+  });
+  const cookie = await login('admin', 'testadmin');
+  const created = (await call('/api/studies', { cookie, method: 'POST', expected: 201,
+    body: { ...study, price: 0, paid_amount: 0 } })).data;
+  const url = `${base}/api/studies/${created.id}/word-import`;
+  const formFor = bytes => {
+    const form = new FormData();
+    form.append('document', new Blob([bytes]), 'report.docx');
+    return form;
+  };
+  const abortedDoc = await makeDocx(study, {}, '<p>Cancelled import</p>', '', {});
+  const retryDoc = await makeDocx(study, {}, '<p>Retry succeeds</p>', '', {});
+  const controller = new AbortController();
+  const first = fetch(url, { method: 'POST', headers: { cookie }, body: formFor(abortedDoc), signal: controller.signal });
+  first.catch(() => {});
+  const deadline = Date.now() + 10000;
+  while (!fs.existsSync(marker) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.ok(fs.existsSync(marker), 'first import reached PDF rendering');
+  controller.abort();
+  await assert.rejects(first, error => error.name === 'AbortError');
+  const retry = await fetch(url, { method: 'POST', headers: { cookie }, body: formFor(retryDoc) });
+  assert.equal(retry.status, 200, retry.status === 200 ? '' : await retry.text());
+  const saved = (await retry.json()).study;
+  assert.match(saved.report_text, /Retry succeeds/);
+  assert.doesNotMatch(saved.report_text, /Cancelled import/);
+  assert.equal((await all("SELECT id FROM study_audit_logs WHERE study_id=? AND reason='word_import'", [created.id])).length, 1);
+});
