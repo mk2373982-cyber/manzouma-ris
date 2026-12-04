@@ -119,7 +119,7 @@ async function validateDocx(buffer) {
             if (name === 'word/document.xml') {
               if (/<w:(?:drawing|pict|object)\b/i.test(xml)) return fail(new WordImportError('WORD_BODY_IMAGES'));
               if (/<w:(?:instrText|fldSimple)\b/i.test(xml)) return fail(new WordImportError('WORD_BODY_FIELDS'));
-              if (/<(?:w:sym|m:oMath)\b/i.test(xml)) return fail(new WordImportError('WORD_BODY_EQUATIONS'));
+              if (/<m:oMath\b/i.test(xml)) return fail(new WordImportError('WORD_BODY_EQUATIONS'));
             }
             if (name.endsWith('.rels') && /\bTargetMode\s*=\s*["']External["']/i.test(xml)) return fail(new WordImportError('WORD_EXTERNAL_LINKS'));
             zip.readEntry();
@@ -133,8 +133,19 @@ async function validateDocx(buffer) {
 async function importDocx(buffer, sanitizeHtml) {
   try {
     await validateDocx(buffer);
-    // Images are deliberately ignored: study images have a separate managed workflow.
-    const result = await mammoth.convertToHtml({ buffer }, { convertImage: mammoth.images.imgElement(() => ({ src: '' })) });
+    // Page and column breaks may occur inside a paragraph. Mammoth otherwise
+    // removes them and can join separate clinical words or numbers together.
+    // Embedded style maps are untrusted and could deliberately discard text.
+    const result = await mammoth.convertToHtml({ buffer }, {
+      convertImage: mammoth.images.imgElement(() => ({ src: '' })),
+      includeEmbeddedStyleMap: false,
+      styleMap: ["br[type='page'] => br", "br[type='column'] => br"]
+    });
+    // Common Word symbol-font glyphs (for example ± and bullets) are mapped by
+    // Mammoth. An unmappable symbol must not silently disappear from a report.
+    if (result.messages.some(message => /w:sym element with an unsupported character/.test(message.message || ''))) {
+      throw new WordImportError('WORD_BODY_EQUATIONS');
+    }
     const html = sanitizeHtml(result.value);
     if (!plainText(html).replace(/[\s\u200b-\u200d\ufeff]/g, '')) throw new WordImportError('WORD_EMPTY_REPORT');
     return html;
