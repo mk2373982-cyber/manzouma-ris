@@ -5,6 +5,11 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # jsdom 31 requires newer Node than our supported minimum and changes
+    # DOM/layout behavior; revisit this when the minimum and tests are updated.
+    ignore:
+      - dependency-name: jsdom
+        update-types: [version-update:semver-major]
     groups:
       minor-and-patch:
         update-types: [minor, patch]
