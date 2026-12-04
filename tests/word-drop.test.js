@@ -85,6 +85,28 @@ test('doctor accepts Word drops in editor, import button and attachment zone thr
     assert.equal(countImports(), before + 1);
     assert.match(toasts.at(-1)[0], /تعذر قراءة/);
     assert.equal(editor.innerHTML, original);
+
+    // A stalled upload must not hold the button forever or silently replace the
+    // editor. The server might have committed, so the warning asks for a reload.
+    const originalApiFetch = w.RIS.apiFetch;
+    const originalSetTimeout = w.setTimeout;
+    let cancelled = false;
+    w.setTimeout = (fn, delay, ...args) => originalSetTimeout(fn, delay === 120000 ? 1 : delay, ...args);
+    w.RIS.apiFetch = (url, options) => {
+      if (!String(url).endsWith('/word-import')) return originalApiFetch(url, options);
+      return new Promise((_resolve, reject) => options.signal.addEventListener('abort', () => {
+        cancelled = true;
+        reject(new Error('aborted'));
+      }));
+    };
+    drop('reportEditor', [new File(['stalled'], 'slow.docx')]);
+    await waitFor(() => toasts.some(([message]) => /انقطع الانتظار/.test(message)));
+    assert.equal(cancelled, true);
+    assert.equal(w.document.getElementById('importDocxBtn').disabled, false);
+    assert.equal(editor.innerHTML, original);
+    assert.match(toasts.at(-1)[0], /أعد تحميل الحالة/);
+    w.RIS.apiFetch = originalApiFetch;
+    w.setTimeout = originalSetTimeout;
     assert.deepEqual(errors, []);
   } finally { w.close(); }
 });

@@ -3306,16 +3306,24 @@ app.post('/api/studies/:id/word-import', requireRoles('doctor', 'admin'), studyM
       if (denied) throw denied;
       assertReportAuthor(study, req.user);
     };
+    // Do not start or commit an import after the uploading client has gone away.
+    // A disconnect racing an in-flight database commit still has an unknown result.
+    const assertConnected = () => {
+      if (req.aborted || res.destroyed) throw financeError(499, 'انقطع الاتصال أثناء استيراد Word.');
+    };
     // Render before the write transaction (see PUT /report), then re-validate.
+    assertConnected();
     const snapshot = await reportStudy(db, id);
     assertImportAllowed(snapshot);
     const revision = crypto.randomUUID();
     const merged = await renderUnifiedReport(snapshot, html, '');
+    assertConnected();
     written = writeReportPdf(snapshot, revision, 'draft', merged.bytes);
     const result = await db.withTransaction(async tx => {
       const study = await reportStudy(tx, id);
       assertImportAllowed(study);
       assertStudyUnchanged(snapshot, study);
+      assertConnected();
       await tx.run("UPDATE studies SET report_text=?, status='in_progress', signed_by_name='', signed_at=NULL, draft_pdf_revision=? WHERE id=?", [html, revision, id]);
       await db.createAuditLog({ study_id: id, action_type: 'edit', old_values: JSON.stringify({status: study.status}),
         new_values: JSON.stringify({status:'in_progress', word_import: true, renderer:merged.renderer}), reason:'word_import', changed_by:req.user.id }, tx);
