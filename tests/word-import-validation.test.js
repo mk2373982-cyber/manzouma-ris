@@ -39,6 +39,16 @@ test('Word saved printer settings are ignored without losing clinical text or ta
   assert.match(await importDocx(withPrinterSettings(original), sanitizeHtml), /<table>/);
 });
 
+test('Word page breaks and supported symbol fonts keep clinical text and symbols', async () => {
+  const original = await baseDocx();
+  const document = addBody(original, '<w:p><w:r><w:t>Before</w:t><w:br w:type="page"/><w:t>After</w:t><w:br w:type="column"/><w:t>Result </w:t><w:sym w:font="Symbol" w:char="F0B1"/><w:t> 5</w:t></w:r></w:p>');
+  const html = await importDocx(document, sanitizeHtml);
+  assert.match(html, /Before<br\s*\/?>(?:After)/);
+  assert.match(html, /After<br\s*\/?>(?:Result)/);
+  assert.match(html, /Result ± 5/);
+  assert.match(html, /Clinical findings/);
+});
+
 test('Word validation identifies unsupported content and still rejects unsafe binaries', async () => {
   const original = await baseDocx();
   const cases = [
@@ -49,6 +59,7 @@ test('Word validation identifies unsupported content and still rejects unsafe bi
     ['WORD_BODY_FIELDS', addBody(original, '<w:p><w:r><w:instrText>DATE</w:instrText></w:r></w:p>')],
     ['WORD_BODY_FIELDS', addBody(original, '<w:p><w:fldSimple w:instr="PAGE"><w:r><w:t>1</w:t></w:r></w:fldSimple></w:p>')],
     ['WORD_BODY_EQUATIONS', addBody(original, '<w:p><m:oMath/></w:p>')],
+    ['WORD_BODY_EQUATIONS', addBody(original, '<w:p><w:r><w:sym w:font="Unknown" w:char="F0B1"/></w:r></w:p>')],
     ['WORD_EXTERNAL_LINKS', edited(original, zip => {
       zip['word/_rels/header1.xml.rels'] = strToU8('<Relationships><Relationship TargetMode="External" Target="https://example.com/private"/></Relationships>');
     })]
@@ -151,4 +162,38 @@ test('disconnected Word import does not overwrite the draft before a retry', { t
   assert.match(saved.report_text, /Retry succeeds/);
   assert.doesNotMatch(saved.report_text, /Cancelled import/);
   assert.equal((await all("SELECT id FROM study_audit_logs WHERE study_id=? AND reason='word_import'", [created.id])).length, 1);
+});
+
+test('multi-page Word imports all text and creates a complete multi-page draft', { timeout: 60000 }, async t => {
+  const { PDFDocument } = require('pdf-lib');
+  const { base, login, call } = await startTestServer(t, { RIS_SOFFICE_PATH: '/nonexistent/soffice' });
+  const cookie = await login('admin', 'testadmin');
+  const created = (await call('/api/studies', { cookie, method: 'POST', expected: 201,
+    body: { ...study, price: 0, paid_amount: 0 } })).data;
+  const entries = Array.from({ length: 90 }, (_, i) => `Finding${String(i + 1).padStart(3, '0')}`);
+  const paragraphs = entries.map(marker => `<p>${marker}: normal findings and no acute abnormality.</p>`).join('');
+  const original = await makeDocx(study, { print_mode: 'preprinted_paper' }, paragraphs, '', {});
+  const document = addBody(original, '<w:p><w:r><w:t>BeforeBreak</w:t><w:br w:type="page"/><w:t>AfterBreak</w:t><w:sym w:font="Symbol" w:char="F0B1"/></w:r></w:p>');
+  const form = new FormData();
+  form.append('document', new Blob([document]), 'multi-page.docx');
+  const response = await fetch(`${base}/api/studies/${created.id}/word-import`, { method: 'POST', headers: { cookie }, body: form });
+  assert.equal(response.status, 200, response.status === 200 ? '' : await response.text());
+  const saved = (await response.json()).study;
+  assert.match(saved.report_text, /BeforeBreak<br\s*\/?>(?:AfterBreak)±/);
+  for (const marker of entries) assert.ok(saved.report_text.includes(marker), `missing ${marker} from draft`);
+  const draft = await fetch(base + saved.draft_pdf_url, { headers: { cookie } });
+  assert.equal(draft.status, 200);
+  const bytes = Buffer.from(await draft.arrayBuffer());
+  assert.ok((await PDFDocument.load(bytes)).getPageCount() > 1);
+  const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  const pdf = await pdfjs.getDocument({ data: new Uint8Array(bytes) }).promise;
+  try {
+    const pages = [];
+    for (let i = 1; i <= pdf.numPages; i++) pages.push((await (await pdf.getPage(i)).getTextContent()).items.map(item => item.str).join(' '));
+    const text = pages.join('\n');
+    for (const marker of entries) assert.ok(text.includes(marker), `missing ${marker} from PDF`);
+    assert.match(text, /BeforeBreak/);
+    assert.match(text, /AfterBreak/);
+    assert.match(text, /±/);
+  } finally { await pdf.destroy(); }
 });
