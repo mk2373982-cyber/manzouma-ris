@@ -697,19 +697,16 @@ body.reading-room-dark .word-desk-canvas {
   position: absolute;
   left: -10px;
   right: -10px;
-  height: 16px;
-  /* Transparent gap separates the upper page from the lower page. */
-  background:
-    linear-gradient(to bottom,
-      rgba(15, 23, 42, 0.16) 0px,
-      rgba(15, 23, 42, 0.16) 1px,
-      transparent 1px,
-      transparent 16px);
-  /* Soft shadow above the gap simulates the upper page's lifted bottom edge. */
-  box-shadow: 0 -6px 10px -4px rgba(15, 23, 42, 0.22), 0 2px 6px rgba(15, 23, 42, 0.06);
+  /* Thin solid page-edge line. Kept thin so it sits inside the paragraph
+     gap and never covers a paragraph's text — a thick divider landing on a
+     paragraph boundary looks broken. */
+  height: 3px;
+  background: linear-gradient(to bottom, rgba(15, 23, 42, 0.28) 0px, rgba(15, 23, 42, 0.16) 100%);
+  /* Subtle lift above the line simulates the upper page's bottom edge. */
+  box-shadow: 0 -3px 6px -2px rgba(15, 23, 42, 0.18);
   display: flex;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-end;
   pointer-events: none;
 }
 
@@ -723,19 +720,21 @@ body.reading-room-dark .word-desk-canvas {
 }
 
 .live-page-break-label {
-  position: relative;
-  transform: translateY(-50%);
+  position: absolute;
+  right: -2px;
+  top: -14px;
   background: #ffffff;
   color: #0f766e;
   border: 1px solid #99f6e4;
-  padding: 2px 12px;
+  padding: 2px 10px;
   border-radius: 999px;
   font-family: 'Cairo Variable', 'IBM Plex Sans Arabic', sans-serif;
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 700;
   direction: rtl;
   white-space: nowrap;
   box-shadow: 0 2px 8px rgba(15, 23, 42, 0.14);
+  pointer-events: none;
 }
 
 /* Automatic Multi-Page Numbering Bar (only rendered when totalPages > 1) */

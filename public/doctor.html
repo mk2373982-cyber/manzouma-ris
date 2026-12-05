@@ -935,11 +935,46 @@
         const totalPages = Math.ceil(totalH / pageHeightPx);
         const safePx = pageHeightPx || 1123;
 
-        // Stacked-page separator at the start of every page from page 2 onward.
-        // The 16px divider is centred on the page boundary so the gap straddles
-        // the upper page's bottom edge and the lower page's top edge.
+        // Snap each separator to a clean block boundary (between paragraphs) so
+        // the divider never slices through a paragraph's text — that is what made
+        // the pre-preview live editor look broken. The real A4 pagination is done
+        // by the preview (print-ui.js paginate); these separators are a visual aid.
+        // The sheet sits inside a scaled wrapper, so getBoundingClientRect() returns
+        // scaled offsets — divide by the scale factor to get the sheet's own
+        // (unscaled) coordinate space, which matches how line.style.top is set.
+        const editor = els.reportEditor;
+        const sheet = els.liveAlamalA4Sheet;
+        const sheetRect = sheet.getBoundingClientRect();
+        const sheetScale = (sheetRect.height && sheet.offsetHeight) ? (sheetRect.height / sheet.offsetHeight) : 1;
+        const blocks = [];
+        if (editor && editor.children.length) {
+          for (const child of editor.children) {
+            const r = child.getBoundingClientRect();
+            blocks.push({ top: Math.round((r.top - sheetRect.top) / sheetScale), bottom: Math.round((r.bottom - sheetRect.top) / sheetScale) });
+          }
+          blocks.sort((a, b) => a.top - b.top);
+        }
+
+        const snapped = [];
         for (let p = 2; p <= totalPages; p++) {
-          const top = (p - 1) * safePx - 8;
+          let target = (p - 1) * safePx;
+          // If target falls inside a paragraph, snap it to the BOTTOM of that
+          // paragraph so the divider sits in the inter-paragraph gap (which is
+          // ~7px) and never covers a paragraph's text.
+          for (let i = 0; i < blocks.length; i++) {
+            const b = blocks[i];
+            if (target > b.top + 2 && target < b.bottom - 2) {
+              target = b.bottom;
+              break;
+            }
+          }
+          snapped.push({ top: target, p });
+        }
+
+        // Stacked-page separator at the start of every page from page 2 onward.
+        // A thin line sits right at the paragraph boundary so it never covers a
+        // paragraph's text; the page-number label is pinned to the right margin.
+        for (const { top, p } of snapped) {
           const line = document.createElement('div');
           line.className = 'live-page-break-line';
           line.style.top = `${top}px`;
