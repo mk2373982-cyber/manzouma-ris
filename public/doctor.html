@@ -935,15 +935,17 @@
         const totalPages = Math.ceil(totalH / pageHeightPx);
         const safePx = pageHeightPx || 1123;
 
-        // Dashed separator line at the start of every page from page 2 onward.
+        // Stacked-page separator at the start of every page from page 2 onward.
+        // The 16px divider is centred on the page boundary so the gap straddles
+        // the upper page's bottom edge and the lower page's top edge.
         for (let p = 2; p <= totalPages; p++) {
-          const top = (p - 1) * safePx;
+          const top = (p - 1) * safePx - 8;
           const line = document.createElement('div');
           line.className = 'live-page-break-line';
           line.style.top = `${top}px`;
           const label = document.createElement('span');
           label.className = 'live-page-break-label';
-          label.textContent = `— صفحة ${p} —`;
+          label.textContent = `صفحة ${p}`;
           line.appendChild(label);
           overlay.appendChild(line);
         }

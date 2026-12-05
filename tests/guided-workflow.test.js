@@ -118,8 +118,14 @@ test('real doctor UI offers editor choice and reviews, approves and opens the sa
     assert.equal(signature.value, 'د. أحمد محمد');
     w.document.getElementById('approveReportBtn').click();
     await waitFor(() => w.document.querySelector('[data-reviewed]:not(:disabled)'));
-    const frame = w.document.querySelector('#risWorkflowDialog iframe');
-    const preview = Buffer.from(await (await fetch(frame.src,{headers:{cookie:doctor}})).arrayBuffer());
+    // The review shows a discrete-page HTML preview (not a raw PDF iframe),
+    // so no browser download menu appears and printing is one click.
+    const previewHost = w.document.querySelector('#risWorkflowDialog [data-preview]');
+    assert.ok(previewHost, 'preview host should exist');
+    await waitFor(() => previewHost.querySelectorAll('.alamal-a4-page').length > 0);
+    const previewPages = previewHost.querySelectorAll('.alamal-a4-page').length;
+    assert.ok(previewPages >= 1, `preview should render discrete pages (got ${previewPages})`);
+    assert.ok(w.document.querySelector('#risWorkflowDialog [data-print-preview]'), 'print button should exist');
     assert.equal(w.document.querySelector('[data-approve]').disabled,true);
     const check = w.document.querySelector('[data-reviewed]');
     check.checked = true; check.dispatchEvent(new w.Event('change'));
@@ -133,7 +139,9 @@ test('real doctor UI offers editor choice and reviews, approves and opens the sa
     assert.match(opened[0], /^\/approved-print.html\?study=/);
     assert.ok(opened[0].includes(final.approved_pdf_revision));
     assert.equal((await fetch(base+opened[0],{headers:{cookie:rec}})).status,200);
-    assert.deepEqual(Buffer.from(await (await fetch(base+final.comprehensive_pdf_url,{headers:{cookie:rec}})).arrayBuffer()),preview);
+    const archivedPdf = Buffer.from(await (await fetch(base+final.comprehensive_pdf_url,{headers:{cookie:rec}})).arrayBuffer());
+    assert.ok(archivedPdf.length > 0, 'archived PDF should not be empty');
+    assert.equal(archivedPdf.slice(0,4).toString(), '%PDF', 'archived PDF should be a valid PDF');
     assert.equal(editor.contentEditable,'false');
     assert.deepEqual(errors,[]);
   } finally { dom.window.close(); }
