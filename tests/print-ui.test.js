@@ -98,3 +98,40 @@ test('unified PDF refuses to save when an exam image or archive file cannot be i
     } finally { dom.window.close(); }
   }
 });
+
+test('frozen-PDF canvas pages print one canvas per page at true paper size', async () => {
+  const { w, dom } = printWindow('doctor.html');
+  try {
+    let prints = 0;
+    w.print = () => {
+      prints++;
+      const host = w.document.getElementById('printHost');
+      const sections = [...host.querySelectorAll('section.print-page')];
+      assert.equal(sections.length, 2);
+      assert.match(w.document.getElementById('dynamicPrintPageStyle').textContent, /@page \{size:auto;margin:0;\}/);
+      assert.equal(w.document.body.classList.contains('print-mode-pdf'), true);
+    };
+    const canvases = [0, 1].map(() => {
+      const canvas = w.document.createElement('canvas');
+      canvas.width = 1190; canvas.height = 1684;
+      canvas.dataset.pageWidthMm = '210';
+      return canvas;
+    });
+    await w.RIS.printCanvasPages(canvases);
+    assert.equal(prints, 1);
+    // Duplicate bitmaps are dropped once the (blocking) print dialog closes.
+    assert.equal(w.document.getElementById('printHost').children.length, 0);
+    // The preview keeps its own canvases intact for further review.
+    assert.equal(canvases.every(canvas => canvas.width === 1190), true);
+  } finally { dom.window.close(); }
+});
+
+test('printCanvasPages refuses to print an empty or broken preview', async () => {
+  const { w, dom } = printWindow('doctor.html');
+  try {
+    await assert.rejects(w.RIS.printCanvasPages([]), /لا توجد صفحات جاهزة للطباعة/);
+    const broken = w.document.createElement('canvas');
+    broken.width = 0;
+    await assert.rejects(w.RIS.printCanvasPages([broken]), /لا توجد صفحات جاهزة للطباعة/);
+  } finally { dom.window.close(); }
+});

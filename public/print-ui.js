@@ -90,6 +90,11 @@
       #printHost .alamal-a4-document {gap:0!important;display:block!important;}
       #printHost .configured-receipt {margin:0!important;max-width:none!important;}
       #printHost .configured-thermal .thermal-receipt-sheet {width:100%!important;padding:0!important;}
+      /* Frozen-PDF canvas pages (review/approved preview): one canvas per physical
+         page, printed exactly like approved-print.html prints the archived file. */
+      body.print-mode-pdf #printHost .print-page {width:var(--page-width,210mm);max-width:100%;margin:0 auto;background:#fff;break-inside:avoid!important;break-after:page!important;page-break-after:always!important;}
+      body.print-mode-pdf #printHost .print-page:last-child {break-after:auto!important;page-break-after:auto!important;}
+      body.print-mode-pdf #printHost .print-page canvas {display:block;width:100%;height:auto;}
     }
   `;
   document.head.appendChild(style);
@@ -234,7 +239,7 @@
     host.innerHTML = html;
     const receiptEl = host.querySelector('[data-receipt-size]'), sheet = host.querySelector('[data-report-size]');
     let pageRule, className;
-    document.body.classList.remove('print-mode-receipt','print-mode-receipt-58','print-mode-receipt-a4','print-mode-receipt-a5','print-mode-report','print-mode-report-a5');
+    document.body.classList.remove('print-mode-receipt','print-mode-receipt-58','print-mode-receipt-a4','print-mode-receipt-a5','print-mode-report','print-mode-report-a5','print-mode-pdf');
     if (mode === 'receipt') {
       const size = receiptEl?.dataset.receiptSize || settings().receipt_paper_size;
       // printHost is display:none on screen, so measure on a visible off-screen stage.
@@ -254,6 +259,43 @@
     pageStyle.textContent = `@page {size:${pageRule};margin:0;}`;
     await ready(host);
     window.print();
+  }
+  // Print rasterized PDF pages (canvases from RIS.renderPdfPages) exactly as they
+  // will appear on paper — same approach as approved-print.html: one canvas per
+  // section, @page margin 0, section width = the PDF's physical page width.
+  // The preview keeps its canvases: each one is copied (drawImage) because
+  // cloneNode does not duplicate bitmap content.
+  async function printCanvasPages(canvases) {
+    if (!Array.isArray(canvases) || !canvases.length || canvases.some(canvas => !canvas || !canvas.width)) {
+      throw new Error('لا توجد صفحات جاهزة للطباعة؛ أعد فتح المعاينة.');
+    }
+    const host = document.getElementById('printHost') || Object.assign(document.createElement('div'),{id:'printHost'});
+    if (!host.isConnected) document.body.appendChild(host);
+    host.innerHTML = '';
+    document.body.classList.remove('print-mode-receipt','print-mode-receipt-58','print-mode-receipt-a4','print-mode-receipt-a5','print-mode-report','print-mode-report-a5','print-mode-pdf');
+    document.body.classList.add('print-mode-pdf');
+    for (const source of canvases) {
+      const section = document.createElement('section');
+      section.className = 'print-page';
+      const widthMm = Number(source.dataset?.pageWidthMm) || 210;
+      section.style.setProperty('--page-width', widthMm + 'mm');
+      const copy = document.createElement('canvas');
+      copy.dir = 'ltr';
+      copy.width = source.width;
+      copy.height = source.height;
+      const context = copy.getContext('2d');
+      if (context) { context.direction = 'ltr'; context.drawImage(source, 0, 0); }
+      section.appendChild(copy);
+      host.appendChild(section);
+    }
+    let pageStyle = document.getElementById('dynamicPrintPageStyle');
+    if (!pageStyle) {pageStyle = document.createElement('style');pageStyle.id='dynamicPrintPageStyle';document.head.appendChild(pageStyle);}
+    pageStyle.textContent = `@page {size:auto;margin:0;}`;
+    await ready(host);
+    window.print();
+    // window.print() blocks until the dialog closes: drop the canvas copies so a
+    // long medical file does not keep duplicate bitmaps alive after printing.
+    host.innerHTML = '';
   }
   let previewRevision = 0, closeCurrentPreview = null;
   async function preview(html, title, mode, share = null) {
@@ -367,6 +409,7 @@
   RIS.buildA4ReportHtml = (study,doctor='',override) => reportShell(study,doctor,override).outerHTML;
   RIS.previewA4Report = previewReport;
   RIS.executePrint = execute;
+  RIS.printCanvasPages = printCanvasPages;
   RIS.printConfiguredReport = printReport;
   RIS.generateUnifiedCasePdf = (study,options) => pdf([study],options);
   RIS.generateMultiStudyCasePdf = pdf;

@@ -56,30 +56,61 @@
       const printPreviewBtn = overlay.querySelector('[data-print-preview]');
       let prepared;
       let previewHtml = '';
+      let previewMode = 'html';
+      let previewCanvases = null;
       busy = true;
       try {
         prepared = await RIS.apiFetch(`/api/studies/${study.id}/report-review`, { method: 'POST', body: { report_text: report, expected_report_text: baseline(), signature_name: signatureName } });
         if (!overlay.isConnected) return;
-        // Render a discrete-page HTML preview (like Word) instead of a raw PDF
-        // iframe, so the browser does not pop a download menu and printing is one click.
-        // The approval still commits the frozen server PDF via review_id, so the
-        // displayed HTML is a visual review only and does not affect archive integrity.
+        // WYSIWYG review: show the frozen review PDF itself (report pages + exam
+        // image pages + attached PDF pages, with the server fonts and signature),
+        // page by page via pdf.js. These are the exact bytes that approval archives
+        // and every printer prints, so what the doctor reviews is what comes out of
+        // the printer — not a second HTML re-rendering of the report. The discrete
+        // HTML pages below remain only as a fallback when the PDF viewer cannot run,
+        // so the dialog still works and printing stays one click.
         try {
-          if (typeof RIS.paginateConfiguredReport === 'function') {
-            const pages = await RIS.paginateConfiguredReport(study, signatureName);
-            previewHtml = `<div class="alamal-a4-document">${pages.map((p) => p.outerHTML).join('')}</div>`;
-          } else {
-            previewHtml = RIS.buildA4ReportHtml(study, signatureName);
+          if (typeof RIS.renderPdfPages === 'function' && prepared.url) {
+            const loading = overlay.querySelector('[data-loading]');
+            previewCanvases = await RIS.renderPdfPages(prepared.url, { onPage: (canvas, number, total) => {
+              if (!overlay.isConnected) return;
+              const section = document.createElement('section');
+              section.className = 'print-page';
+              section.style.setProperty('--page-width', `${canvas.dataset.pageWidthMm || 210}mm`);
+              section.appendChild(canvas);
+              previewHost.appendChild(section);
+              if (loading && !loading.hidden) loading.textContent = `جاري تجهيز صفحة المعاينة ${number} من ${total}…`;
+            } });
+            if (!previewCanvases.length) throw new Error('النسخة المعتمدة بلا صفحات.');
+            previewMode = 'pdf';
           }
         } catch (_) {
-          // Layout measurement unavailable (e.g. headless test env): fall back to
-          // a single-sheet HTML preview so the dialog still works and printing is possible.
-          previewHtml = RIS.buildA4ReportHtml(study, signatureName);
+          // PDF viewing unavailable (old browser, blocked module worker) or the
+          // file could not be rendered: clear partial pages and fall back below.
+          previewCanvases = null;
+          previewMode = 'html';
+          previewHost.innerHTML = '';
         }
-        previewHost.innerHTML = previewHtml;
+        if (previewMode !== 'pdf') {
+          try {
+            if (typeof RIS.paginateConfiguredReport === 'function') {
+              const pages = await RIS.paginateConfiguredReport(study, signatureName);
+              previewHtml = `<div class="alamal-a4-document">${pages.map((p) => p.outerHTML).join('')}</div>`;
+            } else {
+              previewHtml = RIS.buildA4ReportHtml(study, signatureName);
+            }
+          } catch (_) {
+            // Layout measurement unavailable (e.g. headless test env): fall back to
+            // a single-sheet HTML preview so the dialog still works and printing is possible.
+            previewHtml = RIS.buildA4ReportHtml(study, signatureName);
+          }
+          previewHost.innerHTML = previewHtml;
+        }
         overlay.querySelector('[data-loading]').hidden = true;
         printPreviewBtn.hidden = false;
-        overlay.querySelector('[data-summary]').textContent = `${prepared.page_count} صفحة · التقرير + الصور + PDF · نسخة للمراجعة قبل الاعتماد`;
+        overlay.querySelector('[data-summary]').textContent = previewMode === 'pdf'
+          ? `${prepared.page_count} صفحة · نسخة الاعتماد نفسها (التقرير والصور والمرفقات) — المعاينة مطابقة تماماً لما سيُطبع`
+          : `${prepared.page_count} صفحة · التقرير + الصور + PDF · نسخة للمراجعة قبل الاعتماد`;
         check.disabled = false;
       } catch (err) {
         error.textContent = err.message || 'تعذر تجهيز المعاينة النهائية.';
@@ -88,6 +119,14 @@
       }
       finally { busy = false; }
       printPreviewBtn.addEventListener('click', () => {
+        if (previewMode === 'pdf' && previewCanvases && previewCanvases.length) {
+          if (typeof RIS.printCanvasPages === 'function') {
+            RIS.printCanvasPages(previewCanvases).catch(err => RIS.showToast(err && err.message ? err.message : 'تعذر الطباعة.', 'error'));
+          } else {
+            RIS.showToast?.('مكوّن الطباعة غير متاح؛ حدّث الصفحة (Ctrl+F5) ثم أعد المحاولة.', 'warning');
+          }
+          return;
+        }
         if (!previewHtml) return;
         RIS.executePrint(previewHtml, 'report');
       });
