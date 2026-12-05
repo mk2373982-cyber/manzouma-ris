@@ -17,10 +17,16 @@ function syncDir(dir) {
   try { const fd = fs.openSync(dir, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); } }
   catch (err) { if (process.platform !== 'win32') throw err; }
 }
+function syncFile(file) {
+  // Windows denies FlushFileBuffers on a read-only handle (EPERM), so file
+  // fsync cannot be required there; on Unix restore durability depends on it.
+  try { const fd = fs.openSync(file, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); } }
+  catch (err) { if (process.platform !== 'win32') throw err; }
+}
 function writeJournal(file, value) {
   const temp = `${file}.tmp`;
   fs.writeFileSync(temp, JSON.stringify(value), { mode: 0o600 });
-  const fd = fs.openSync(temp, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  syncFile(temp);
   fs.renameSync(temp, file); syncDir(path.dirname(file));
 }
 function safeRemove(file) { fs.rmSync(file, { recursive: true, force: true }); }
@@ -30,8 +36,7 @@ function syncTree(target) {
     for (const entry of fs.readdirSync(target)) syncTree(path.join(target, entry));
     syncDir(target);
   } else if (stat.isFile()) {
-    const fd = fs.openSync(target, 'r');
-    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    syncFile(target);
   } else throw new Error('Unsafe staged restore file');
 }
 function validateTargets(targets) {
@@ -104,4 +109,4 @@ function recover(targets) {
     }
   }
 }
-module.exports = { prepare, begin, commit, rollback, finish, cleanupStaging, recover, validateTargets, syncDir };
+module.exports = { prepare, begin, commit, rollback, finish, cleanupStaging, recover, validateTargets, syncDir, syncFile };

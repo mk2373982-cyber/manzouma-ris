@@ -135,7 +135,10 @@ test('disconnected Word import does not overwrite the draft before a retry', { t
       return original(...args);
     };`);
   const { base, login, call, all } = await startTestServer(t, {
-    RIS_SOFFICE_PATH: '/nonexistent/soffice', NODE_OPTIONS: `--require="${preload}"`
+    RIS_SOFFICE_PATH: '/nonexistent/soffice',
+    // NODE_OPTIONS parses backslashes as escapes inside quotes, so a Windows
+    // require path must be forwarded-slash (require accepts both forms).
+    NODE_OPTIONS: `--require="${preload.replace(/\\/g, '/')}"`,
   });
   const cookie = await login('admin', 'testadmin');
   const created = (await call('/api/studies', { cookie, method: 'POST', expected: 201,
