@@ -175,6 +175,8 @@ async function createSchemaTables() {
       modality TEXT NOT NULL CHECK(modality IN ('X-Ray', 'CT', 'MRI', 'US')),
       study_name TEXT NOT NULL,
       price REAL NOT NULL DEFAULT 0,
+      original_price REAL NOT NULL DEFAULT 0,
+      discount_amount REAL NOT NULL DEFAULT 0,
       paid_amount REAL NOT NULL DEFAULT 0,
       remaining_amount REAL NOT NULL DEFAULT 0,
       payment_method TEXT NOT NULL DEFAULT 'Cash' CHECK(payment_method IN ('Cash', 'InstaPay', 'Vodafone Cash', 'Insurance')),
@@ -411,6 +413,14 @@ async function createExtensionTablesIfNeeded() {
     await run('ALTER TABLE studies ADD COLUMN approved_pdf_revision TEXT');
   }
   if (!studyCols.has('draft_pdf_revision')) await run('ALTER TABLE studies ADD COLUMN draft_pdf_revision TEXT');
+  if (!studyCols.has('original_price')) {
+    console.log('Migrating studies table to add original_price...');
+    await run('ALTER TABLE studies ADD COLUMN original_price REAL NOT NULL DEFAULT 0');
+  }
+  if (!studyCols.has('discount_amount')) {
+    console.log('Migrating studies table to add discount_amount...');
+    await run('ALTER TABLE studies ADD COLUMN discount_amount REAL NOT NULL DEFAULT 0');
+  }
 }
 
 async function migrateCenterSettingsFacilityTypeIfNeeded() {
@@ -446,14 +456,14 @@ async function migrateStudiesStatusConstraintIfNeeded() {
   const oldCols = new Set((await all(`PRAGMA table_info(studies)`)).map(c => c.name));
   const columns = [
     'id', 'accession_number', 'patient_id', 'modality', 'study_name', 'price',
-    'paid_amount', 'remaining_amount', 'payment_method', 'status', 'report_text',
+    'original_price', 'discount_amount', 'paid_amount', 'remaining_amount', 'payment_method', 'status', 'report_text',
     'technician_notes', 'collected_by', 'assigned_doctor_id', 'sent_to_doctor_at',
     'cancel_reason', 'cancelled_at', 'refund_amount', 'scheduled_date',
     'signed_by_name', 'signed_at', 'whatsapp_sent_at', 'created_at'
   ];
   const statuses = ['in_review', 'ready_for_review', 'cancelled', 'rescheduled'];
   if (statuses.every(status => meta.sql.includes("'" + status + "'")) && columns.every(c => oldCols.has(c))) return;
-  const defaults = {cancel_reason: "''", signed_by_name: "''", refund_amount: '0'};
+  const defaults = {cancel_reason: "''", signed_by_name: "''", refund_amount: '0', original_price: '0', discount_amount: '0'};
   await run('PRAGMA foreign_keys = OFF');
   await run('PRAGMA legacy_alter_table = ON');
   try {

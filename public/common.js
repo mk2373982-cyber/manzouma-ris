@@ -697,6 +697,16 @@
         <div class="receipt-divider"></div>
 
         <table style="width:100%; border-collapse:collapse; font-size:12px;">
+          ${Number(study.discount_amount) > 0
+            ? `<tr>
+            <td style="padding:2px 0;">السعر الأصلي:</td>
+            <td style="padding:2px 0; text-align:left; font-weight:600; color:#475569;" class="font-mono">${escapeHtml(formatCurrency(Number(study.original_price ?? price) || 0))}</td>
+          </tr>
+          <tr>
+            <td style="padding:2px 0; color:#b45309;">الخصم:</td>
+            <td style="padding:2px 0; text-align:left; font-weight:700; color:#b45309;" class="font-mono">−${escapeHtml(formatCurrency(Number(study.discount_amount) || 0))}</td>
+          </tr>`
+            : ''}
           <tr>
             <td style="padding:2px 0;">إجمالي التكلفة:</td>
             <td style="padding:2px 0; text-align:left; font-weight:600;" class="font-mono">${escapeHtml(formatCurrency(price))}</td>
