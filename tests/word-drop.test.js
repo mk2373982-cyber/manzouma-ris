@@ -19,6 +19,11 @@ test('doctor accepts Word drops in editor, import button and attachment zone thr
   const w = dom.window, errors = [], toasts = [], requests = [];
   w.addEventListener('error', event => errors.push(String(event.error || event.message)));
   w.FormData = FormData;
+  // w.fetch forwards to Node's real fetch, whose AbortSignal brand check (strict
+  // on newer undici) rejects signals created by the jsdom realm. The page scripts
+  // must therefore create controllers Node understands, Windows included.
+  w.AbortController = AbortController;
+  w.AbortSignal = AbortSignal;
   w.fetch = (url, options = {}) => {
     if ((options.method || 'GET').toUpperCase() !== 'GET') requests.push(String(url));
     return fetch(new URL(url, base), { ...options, headers: { ...options.headers, cookie } });

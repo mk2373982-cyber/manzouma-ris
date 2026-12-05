@@ -138,7 +138,10 @@ test('image attachments retain exact originals, serve labelled derivatives and s
     await json(`/api/studies/${study.id}`, { cookie: admin, method: 'DELETE', body: {} });
     assert.equal(fs.existsSync(studyDir), false);
   } finally {
-    child.kill(); await closed; fs.rmSync(temp, { recursive: true, force: true });
+    child.kill(); await closed;
+    // Windows releases the child's file locks slightly after 'close'; retried
+    // removal avoids a spurious EPERM on the temp tree.
+    fs.rmSync(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -331,8 +334,26 @@ test('full backup and restore roll back database, originals, previews and brandi
     assert.equal(fs.existsSync(path.join(temp, '.ris-full-restore-journal.json')), false);
     assert.equal(fs.readdirSync(temp).some(name => /^\.ris-(restore|previous)-/.test(name)), false);
   } finally {
-    child.kill(); await closed; fs.rmSync(temp, { recursive: true, force: true });
+    child.kill(); await closed;
+    // Same Windows lock-release lag as the images test above.
+    fs.rmSync(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
+});
+
+test('restore fsync helpers keep Unix durability and tolerate the Windows limitation', () => {
+  const restore = require('../full-restore');
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-fsync-helpers-'));
+  try {
+    const file = path.join(temp, 'staged');
+    fs.writeFileSync(file, 'x');
+    // Existing files and directories sync without throwing.
+    restore.syncFile(file);
+    restore.syncDir(temp);
+    // On Unix a sync failure must propagate (never weaken durability); the
+    // Windows-only tolerance is the catch that ignores EPERM on win32 alone.
+    assert.throws(() => restore.syncFile(path.join(temp, 'missing')), /ENOENT/);
+    assert.throws(() => restore.syncDir(path.join(temp, 'missing')), /ENOENT/);
+  } finally { fs.rmSync(temp, { recursive: true, force: true }); }
 });
 
 test('full restore journal recovers interrupted swaps and preserves committed swaps', async () => {

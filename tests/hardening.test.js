@@ -319,6 +319,9 @@ test('login attempts are also limited per client address', { timeout: 60000 }, a
 });
 
 test('report approval renders outside the SQLite write lock and rejects stale renders', { timeout: 90000 }, async t => {
+  // execFile cannot launch shebang shell scripts on Windows (and Node refuses
+  // .cmd/.bat without a shell), so a slow-soffice stub only exists on POSIX.
+  if (process.platform === 'win32') { t.skip('soffice stub requires a POSIX shell'); return; }
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-slow-soffice-'));
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
   const soffice = path.join(temp, 'soffice');
@@ -379,7 +382,11 @@ test('server shuts down cleanly on SIGTERM and explains a busy port', { timeout:
   }
   assert.ok(ready, output);
   child.kill('SIGTERM');
-  assert.equal(await exited, 0, output);
+  // POSIX reports a graceful exit 0; Windows maps SIGTERM to TerminateProcess,
+  // which yields a null exit code — the shutdown proof stays the logged message.
+  const exitCode = await exited;
+  assert.ok(exitCode === 0 || (process.platform === 'win32' && exitCode === null),
+    `exit code ${exitCode}: ${output}`);
   assert.match(output, /SIGTERM received/);
 });
 
