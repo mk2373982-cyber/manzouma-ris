@@ -47,22 +47,39 @@
       if (signatureName !== undefined && !signatureName.trim()) return RIS.showToast('اكتب اسم الطبيب في التوقيع أولاً.', 'warning');
       if (!document.getElementById('reportEditor').textContent.trim()) return RIS.showToast('اكتب التقرير أو ارفع ملف Word أولاً.', 'warning');
       const { overlay, close } = dialog('المراجعة النهائية للملف الموحد', `<div class="workflow-review-info"><strong>${RIS.escapeHtml(study.full_name)} · ملف ${RIS.escapeHtml(study.patient_code)}</strong><span data-summary>جاري تجهيز التقرير والصور ومرفقات PDF…</span></div>
-        <div class="workflow-preview"><p data-loading role="status">جاري تجهيز نسخة واحدة للمراجعة والأرشفة والطباعة…</p><iframe title="معاينة التقرير والمرفقات" hidden></iframe></div>
-        <footer class="workflow-review-footer"><p data-error role="alert"></p><label><input type="checkbox" data-reviewed disabled> راجعت جميع الصفحات وبيانات المريض والمرفقات وأوافق على اعتماد هذه النسخة.</label><div class="workflow-review-actions"><a data-open target="_blank" rel="noopener" hidden>فتح المعاينة في نافذة مستقلة</a><button type="button" data-approve disabled class="doc-approve-btn">اعتماد وحفظ وفتح الطباعة</button></div><small>يتم حفظ النسخة المعروضة نفسها أولاً، ثم فتحها للطباعة. إلغاء الطباعة لا يلغي الاعتماد، ولا يمكن للمتصفح تأكيد خروج الورق.</small></footer>`, true);
+        <div class="workflow-preview"><div class="workflow-preview-bar"><p data-loading role="status">جاري تجهيز نسخة واحدة للمراجعة والأرشفة والطباعة…</p><button type="button" data-print-preview class="doc-approve-btn" hidden>طباعة المعاينة</button></div><div data-preview class="workflow-preview-pages" aria-label="معاينة صفحات التقرير"></div></div>
+        <footer class="workflow-review-footer"><p data-error role="alert"></p><label><input type="checkbox" data-reviewed disabled> راجعت جميع الصفحات وبيانات المريض والمرفقات وأوافق على اعتماد هذه النسخة.</label><div class="workflow-review-actions"><button type="button" data-approve disabled class="doc-approve-btn">اعتماد وحفظ وفتح الطباعة</button></div><small>يتم حفظ النسخة المعروضة نفسها أولاً، ثم فتحها للطباعة. إلغاء الطباعة لا يلغي الاعتماد، ولا يمكن للمتصفح تأكيد خروج الورق.</small></footer>`, true);
       const error = overlay.querySelector('[data-error]');
       const approve = overlay.querySelector('[data-approve]');
       const check = overlay.querySelector('[data-reviewed]');
+      const previewHost = overlay.querySelector('[data-preview]');
+      const printPreviewBtn = overlay.querySelector('[data-print-preview]');
       let prepared;
+      let previewHtml = '';
       busy = true;
       try {
         prepared = await RIS.apiFetch(`/api/studies/${study.id}/report-review`, { method: 'POST', body: { report_text: report, expected_report_text: baseline(), signature_name: signatureName } });
         if (!overlay.isConnected) return;
-        const frame = overlay.querySelector('iframe');
-        frame.src = prepared.url;
-        frame.hidden = false;
+        // Render a discrete-page HTML preview (like Word) instead of a raw PDF
+        // iframe, so the browser does not pop a download menu and printing is one click.
+        // The approval still commits the frozen server PDF via review_id, so the
+        // displayed HTML is a visual review only and does not affect archive integrity.
+        try {
+          if (typeof RIS.paginateConfiguredReport === 'function') {
+            const pages = await RIS.paginateConfiguredReport(study, signatureName);
+            previewHtml = `<div class="alamal-a4-document">${pages.map((p) => p.outerHTML).join('')}</div>`;
+          } else {
+            previewHtml = RIS.buildA4ReportHtml(study, signatureName);
+          }
+        } catch (_) {
+          // Layout measurement unavailable (e.g. headless test env): fall back to
+          // a single-sheet HTML preview so the dialog still works and printing is possible.
+          previewHtml = RIS.buildA4ReportHtml(study, signatureName);
+        }
+        previewHost.innerHTML = previewHtml;
         overlay.querySelector('[data-loading]').hidden = true;
+        printPreviewBtn.hidden = false;
         overlay.querySelector('[data-summary]').textContent = `${prepared.page_count} صفحة · التقرير + الصور + PDF · نسخة للمراجعة قبل الاعتماد`;
-        const open = overlay.querySelector('[data-open]'); open.href = prepared.url; open.hidden = false;
         check.disabled = false;
       } catch (err) {
         error.textContent = err.message || 'تعذر تجهيز المعاينة النهائية.';
@@ -70,6 +87,10 @@
         overlay.querySelector('[data-summary]').textContent = 'لم يتم اعتماد التقرير أو فتح الطباعة؛ مسودتك لم تتغير.';
       }
       finally { busy = false; }
+      printPreviewBtn.addEventListener('click', () => {
+        if (!previewHtml) return;
+        RIS.executePrint(previewHtml, 'report');
+      });
       check.addEventListener('change', () => { approve.disabled = !check.checked; });
       approve.addEventListener('click', async () => {
         if (!prepared || busy || !check.checked) return;

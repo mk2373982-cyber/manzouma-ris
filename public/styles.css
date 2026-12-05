@@ -681,7 +681,11 @@ body.reading-room-dark .word-desk-canvas {
   height: 210mm;
 }
 
-/* Visual Dashed Page-Break Indicators inside Live Doctor Editor */
+/* Visual Page-Break Separators inside Live Doctor Editor
+   Each separator renders a stacked-page edge: a clear gap between pages,
+   a drop shadow under the upper page's bottom edge, a solid page-edge line,
+   and a centred page-number label — so a long report reads as discrete A4
+   pages like Word rather than one continuous unbounded sheet. */
 .live-page-break-overlay {
   position: absolute;
   inset: 0;
@@ -691,28 +695,47 @@ body.reading-room-dark .word-desk-canvas {
 
 .live-page-break-line {
   position: absolute;
-  left: -8px;
-  right: -8px;
-  border-top: 2px dashed #0d9488;
+  left: -10px;
+  right: -10px;
+  height: 16px;
+  /* Transparent gap separates the upper page from the lower page. */
+  background:
+    linear-gradient(to bottom,
+      rgba(15, 23, 42, 0.16) 0px,
+      rgba(15, 23, 42, 0.16) 1px,
+      transparent 1px,
+      transparent 16px);
+  /* Soft shadow above the gap simulates the upper page's lifted bottom edge. */
+  box-shadow: 0 -6px 10px -4px rgba(15, 23, 42, 0.22), 0 2px 6px rgba(15, 23, 42, 0.06);
   display: flex;
   align-items: center;
   justify-content: center;
   pointer-events: none;
 }
 
+.live-page-break-line::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 1px;
+  border-top: 1px solid rgba(15, 23, 42, 0.22);
+}
+
 .live-page-break-label {
+  position: relative;
   transform: translateY(-50%);
-  background: #f0fdfa;
+  background: #ffffff;
   color: #0f766e;
   border: 1px solid #99f6e4;
   padding: 2px 12px;
-  border-radius: 6px;
+  border-radius: 999px;
   font-family: 'Cairo Variable', 'IBM Plex Sans Arabic', sans-serif;
   font-size: 11px;
   font-weight: 700;
   direction: rtl;
   white-space: nowrap;
-  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.14);
 }
 
 /* Automatic Multi-Page Numbering Bar (only rendered when totalPages > 1) */
@@ -2502,8 +2525,11 @@ body.doctor-workstation #risToastContainer {
 .workflow-note { padding:0 24px 24px; font-size:12px; color:#475569; }
 .workflow-wide { width:min(1200px,100%); height:94vh; display:flex; flex-direction:column; overflow:hidden; }
 .workflow-review-info { padding:10px 20px; display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; font-size:12px; background:#edf7f5; }
-.workflow-preview { flex:1; min-height:120px; background:#dbe3eb; display:grid; place-items:center; }
-.workflow-preview iframe { width:100%; height:100%; border:0; }
+.workflow-preview { flex:1; min-height:120px; background:#dbe3eb; display:flex; flex-direction:column; overflow:hidden; }
+.workflow-preview-bar { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:8px 14px; background:#eef4f8; border-bottom:1px solid #cbd5e1; flex-wrap:wrap; }
+.workflow-preview-bar p { margin:0; font-size:12px; color:#475569; }
+.workflow-preview-pages { flex:1; overflow:auto; padding:18px; display:flex; flex-direction:column; align-items:center; gap:18px; }
+.workflow-preview-pages .alamal-a4-document { gap:18px; }
 .workflow-review-footer { padding:14px 20px; display:grid; gap:8px; font-size:13px; }
 .workflow-review-footer small { color:#64748b; font-size:11px; }
 .workflow-review-footer [role=alert] { color:#b91c1c; }
