@@ -20,6 +20,7 @@ test('attachment PDF canvases and drawing contexts stay LTR inside an Arabic RTL
   w.testPdfjs = { GlobalWorkerOptions: {}, getDocument: () => ({
     promise: Promise.resolve({ numPages: 2, getPage: async number => ({
       getViewport: () => ({ width: 595, height: 842 }),
+      cleanup() {},
       render: ({ canvasContext }) => {
         assert.equal(canvasContext.direction, 'ltr');
         assert.equal(canvasContext.canvas.dir, 'ltr');

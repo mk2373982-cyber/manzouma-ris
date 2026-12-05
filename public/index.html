@@ -1144,7 +1144,6 @@
       }
 
       function updateFinancialDisplay() {
-        const originalVal = Math.max(0, Number(els.originalPrice.value) || 0);
         const discountVal = Math.max(0, Number(els.discountAmount.value) || 0);
         const priceVal = netPrice();
         const paidVal = els.paidAmount.value === '' ? 0 : Math.max(0, Number(els.paidAmount.value) || 0);

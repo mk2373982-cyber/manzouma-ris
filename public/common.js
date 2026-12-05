@@ -1754,13 +1754,26 @@
     return generateMultiStudyCasePdf([study], options);
   }
 
-  async function renderPdfPages(rawUrl) {
+  // Renders a server PDF page-by-page into LTR canvases. Accepts two trusted,
+  // same-origin document kinds: study attachment PDFs and the frozen report
+  // review/approval PDF (/api/studies/:id/report-review/:review.pdf) — the very
+  // bytes that approval archives and every printer prints, so a preview built
+  // from this function is guaranteed to match the printed output.
+  // options.onPage(canvas, number, total) fires after each page for progressive UIs.
+  async function renderPdfPages(rawUrl, options = {}) {
     const url = new URL(rawUrl, location.origin);
     const attachment = /^\/api\/(studies|patients)\/(\d+)\/(images|archives)\/([^/]+)$/.exec(url.pathname);
-    if (url.origin !== location.origin || !attachment) throw new Error('رابط مرفق PDF غير صالح.');
-    const [, resource, id, kind, filename] = attachment;
-    const endpoint = kind === 'images' ? 'document-content' : 'archive-content';
-    const response = await fetch(`/api/${resource}/${id}/${endpoint}?file=${filename}`, { redirect: 'error' });
+    const review = /^\/api\/studies\/(\d+)\/report-review\/([a-f0-9-]{36})\.pdf$/.exec(url.pathname);
+    if (url.origin !== location.origin || (!attachment && !review)) throw new Error('رابط مرفق PDF غير صالح.');
+    let endpoint;
+    if (attachment) {
+      const [, resource, id, kind, filename] = attachment;
+      const content = kind === 'images' ? 'document-content' : 'archive-content';
+      endpoint = `/api/${resource}/${id}/${content}?file=${filename}`;
+    } else {
+      endpoint = url.pathname + url.search;
+    }
+    const response = await fetch(endpoint, { redirect: 'error' });
     if (response.status !== 200) throw new Error('تعذر تحميل ملف PDF المرفق من خادم المركز.');
     const pdfjs = await import('/vendor/pdfjs/pdf.min.mjs');
     pdfjs.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.min.mjs';
@@ -1774,9 +1787,12 @@
     try {
       const pdf = await task.promise;
       const canvases = [];
+      // Same resolution bound as approved-print: very large medical files render
+      // slightly coarser so a huge study cannot exhaust browser memory.
+      const scale = pdf.numPages > 30 ? 1.5 : 2;
       for (let number = 1; number <= pdf.numPages; number++) {
         const page = await pdf.getPage(number);
-        const viewport = page.getViewport({ scale: 2 });
+        const viewport = page.getViewport({ scale });
         const canvas = document.createElement('canvas');
         // PDF.js consumes positioned glyphs, not an RTL paragraph. Isolate the
         // canvas from the Arabic UI to avoid a second browser bidi pass.
@@ -1786,7 +1802,15 @@
         const context = canvas.getContext('2d');
         context.direction = 'ltr';
         await page.render({ canvasContext: context, viewport, background: '#ffffff' }).promise;
+        // Physical page width in mm (viewport at scale 1: points → mm) so the
+        // caller can lay out true-size print/preview pages for any paper size.
+        const baseViewport = page.getViewport({ scale: 1 });
+        canvas.dataset.pageWidthMm = String(Math.round((baseViewport.width / 72) * 25.4 * 100) / 100);
+        page.cleanup();
         canvases.push(canvas);
+        if (typeof options.onPage === 'function') {
+          try { options.onPage(canvas, number, pdf.numPages); } catch (_) {}
+        }
       }
       return canvases;
     } finally {
