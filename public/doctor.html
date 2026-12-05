@@ -407,6 +407,9 @@
                 <div id="paperCustomBgSlot"></div>
                 <div id="paperWatermarkSlot"></div>
 
+                <!-- Visual page-break separators for the live editor (multi-page preview) -->
+                <div id="livePageBreakOverlay" class="live-page-break-overlay" aria-hidden="true"></div>
+
                 <div id="a4InnerContainer" class="alamal-a4-inner">
                   <div id="paperHeaderSlot"></div>
                   <div id="paperMetaSlot"></div>
@@ -732,6 +735,7 @@
         paperScaleOuter: document.getElementById('paperScaleOuter'),
         paperScaleInner: document.getElementById('paperScaleInner'),
         liveAlamalA4Sheet: document.getElementById('liveAlamalA4Sheet'),
+        livePageBreakOverlay: document.getElementById('livePageBreakOverlay'),
         paperCustomBgSlot: document.getElementById('paperCustomBgSlot'),
         paperWatermarkSlot: document.getElementById('paperWatermarkSlot'),
         a4InnerContainer: document.getElementById('a4InnerContainer'),
@@ -913,7 +917,46 @@
         const isOverflowing = actualHeight > maxHeight + 4;
         els.liveAlamalA4Sheet.classList.toggle('is-overflowing', isOverflowing);
         els.pageOverflowBanner.classList.toggle('hidden', !isOverflowing);
-        if (isOverflowing) els.pageOverflowDetails.textContent = `يمتد التقرير لأكثر من صفحة ${paper}. سيتم تقسيم النص تلقائياً عند الطباعة وتصدير PDF دون اقتصاص؛ المعاينة التحريرية متصلة.`;
+        if (isOverflowing) els.pageOverflowDetails.textContent = `يمتد التقرير لأكثر من صفحة ${paper}. تم تقسيم العرض إلى صفحات بصرية متتابعة؛ سيتم تقسيم النص تلقائياً عند الطباعة وتصدير PDF دون اقتصاص.`;
+        renderLivePageBreaks(paper, maxHeight, actualHeight);
+      }
+
+      // Render visual page-break separators across the live editor sheet so a
+      // long report is visibly split into multiple A4/A5 pages instead of
+      // appearing as one continuous unbounded sheet. Uses the pre-defined
+      // .live-page-break-overlay / .live-page-break-line / .live-page-break-label
+      // / .a4-page-number-bar CSS classes (previously unused dead CSS).
+      function renderLivePageBreaks(paper, pageHeightPx, totalH) {
+        const overlay = els.livePageBreakOverlay;
+        if (!overlay) return;
+        overlay.innerHTML = '';
+        if (totalH <= pageHeightPx + 4) return; // single page — no separators needed
+
+        const totalPages = Math.ceil(totalH / pageHeightPx);
+        const safePx = pageHeightPx || 1123;
+
+        // Dashed separator line at the start of every page from page 2 onward.
+        for (let p = 2; p <= totalPages; p++) {
+          const top = (p - 1) * safePx;
+          const line = document.createElement('div');
+          line.className = 'live-page-break-line';
+          line.style.top = `${top}px`;
+          const label = document.createElement('span');
+          label.className = 'live-page-break-label';
+          label.textContent = `— صفحة ${p} —`;
+          line.appendChild(label);
+          overlay.appendChild(line);
+        }
+
+        // Footer bar summarising the total page count.
+        const bar = document.createElement('div');
+        bar.className = 'a4-page-number-bar';
+        bar.style.position = 'absolute';
+        bar.style.bottom = '2px';
+        bar.style.left = '0';
+        bar.style.right = '0';
+        bar.innerHTML = `<span>صفحة ${totalPages} من ${totalPages}</span><span>التقرير مكون من ${totalPages} صفحة</span>`;
+        overlay.appendChild(bar);
       }
 
       function updatePaperScale() {
