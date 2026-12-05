@@ -974,10 +974,17 @@
         // Stacked-page separator at the start of every page from page 2 onward.
         // A thin line sits right at the paragraph boundary so it never covers a
         // paragraph's text; the page-number label is pinned to the right margin.
+        // Counter-scale each separator by 1/sheetScale so it renders at a fixed,
+        // clearly visible size regardless of the paper's fit-scale — otherwise the
+        // sheet's CSS scale would shrink a 3px divider to ~1px and the pages would
+        // look stuck together in the live editor.
+        const counterScale = sheetScale > 0 ? (1 / sheetScale) : 1;
         for (const { top, p } of snapped) {
           const line = document.createElement('div');
           line.className = 'live-page-break-line';
           line.style.top = `${top}px`;
+          line.style.transform = `scale(${counterScale})`;
+          line.style.transformOrigin = 'top left';
           const label = document.createElement('span');
           label.className = 'live-page-break-label';
           label.textContent = `صفحة ${p}`;
