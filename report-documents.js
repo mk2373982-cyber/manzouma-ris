@@ -16,7 +16,11 @@ const bidi = require('bidi-js')();
 const LineBreaker = require('linebreak');
 const { PDFDocument: PdfLib } = require('pdf-lib');
 const { Parser, parseDocument } = require('htmlparser2');
+const { createSofficeResolver } = require('./lib/soffice-locator');
 const execFileAsync = promisify(execFile);
+// Auto-discovered once per process: RIS_SOFFICE_PATH wins, then PATH and the
+// default LibreOffice install locations (Windows installers never set PATH).
+const resolveSoffice = createSofficeResolver();
 const fontPath = require.resolve('dejavu-fonts-ttf/ttf/DejaVuSans.ttf');
 
 function plainText(html) {
@@ -324,7 +328,8 @@ async function renderReport(study, settings, html, signer, qrPath, logoPath, let
       // must not prevent the independent server PDF renderer from being tried.
       await fsp.writeFile(input, await makeDocx(study, settings, html, signer, { logo: logoPath, qr: qrPath, letterhead: letterheadPath }), { mode: 0o600 });
       const profile = pathToFileURL(path.join(dir, 'profile')).href;
-      await execFileAsync(process.env.RIS_SOFFICE_PATH || 'soffice', [`-env:UserInstallation=${profile}`, '--headless', '--convert-to', 'pdf', '--outdir', dir, input], { timeout: 20000, maxBuffer: 1024 * 1024, windowsHide: true });
+      const soffice = resolveSoffice() || 'soffice';
+      await execFileAsync(soffice, [`-env:UserInstallation=${profile}`, '--headless', '--convert-to', 'pdf', '--outdir', dir, input], { timeout: 20000, maxBuffer: 1024 * 1024, windowsHide: true });
       const pdf = await fsp.readFile(path.join(dir, 'report.pdf'));
       await PdfLib.load(pdf);
       // The clean DOCX already has repeating native stationery and its QR.
