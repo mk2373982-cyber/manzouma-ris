@@ -71,7 +71,7 @@ test('reception saves doctor name and WhatsApp through the API after resetting t
     for (const [doctor, phone] of [['د. أحمد اختبار', '01012345678'], ['د. منى اختبار', '']]) {
       el('full_name').value = 'مريض اختبار';
       el('study_name').value = 'Chest';
-      el('price').value = '100';
+      el('original_price').value = '100';
       el('paid_amount').value = '100';
       el('referring_doctor').value = doctor;
       el('referring_doctor_phone').value = phone;

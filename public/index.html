@@ -313,9 +313,20 @@
           <div class="space-y-3 pt-1">
             <div class="grid grid-cols-3 gap-3">
               <div>
-                <label for="price" class="block text-xs font-semibold text-slate-700 mb-1">التكلفة (ج.م) *</label>
-                <input type="number" id="price" min="0" step="0.01" required placeholder="0" class="atelier-input font-mono tabular-nums font-semibold">
+                <label for="original_price" class="block text-xs font-semibold text-slate-700 mb-1">السعر الأصلي (ج.م) *</label>
+                <input type="number" id="original_price" min="0" step="0.01" required placeholder="0" class="atelier-input font-mono tabular-nums font-semibold">
               </div>
+              <div>
+                <label for="discount_amount" class="block text-xs font-semibold text-slate-700 mb-1">الخصم (ج.م)</label>
+                <input type="number" id="discount_amount" min="0" step="0.01" placeholder="0" class="atelier-input font-mono tabular-nums font-semibold text-amber-700">
+              </div>
+              <div>
+                <label for="price" class="block text-xs font-semibold text-slate-700 mb-1">التكلفة بعد الخصم (ج.م)</label>
+                <input type="text" id="price" readonly value="0 ج.م" class="atelier-input font-mono font-bold text-emerald-700 tabular-nums bg-emerald-50/50 border-emerald-200/80">
+              </div>
+            </div>
+
+            <div class="grid grid-cols-2 gap-3">
               <div>
                 <div class="flex items-center justify-between mb-1">
                   <label for="paid_amount" class="block text-xs font-semibold text-slate-700">المدفوع</label>
@@ -325,7 +336,7 @@
               </div>
               <div>
                 <label for="remaining_amount_display" class="block text-xs font-semibold text-slate-700 mb-1">المتبقي</label>
-                <input type="text" id="remaining_amount_display" readonly value="0 ج.م" class="atelier-input font-mono font-bold text-emerald-700 tabular-nums bg-emerald-50/50 border-emerald-200/80">
+                <input type="text" id="remaining_amount_display" readonly value="0 ج.م" class="atelier-input font-mono font-bold text-amber-800 tabular-nums bg-amber-50 border-amber-200">
               </div>
             </div>
 
@@ -543,8 +554,16 @@
               <input type="text" id="rc_study_name" class="atelier-input" dir="rtl">
             </div>
             <div>
-              <label for="rc_price" class="block text-xs font-semibold text-slate-700 mb-1">التكلفة (ج.م)</label>
-              <input type="number" id="rc_price" min="0" step="0.01" class="atelier-input font-mono tabular-nums">
+              <label for="rc_original_price" class="block text-xs font-semibold text-slate-700 mb-1">السعر الأصلي (ج.م)</label>
+              <input type="number" id="rc_original_price" min="0" step="0.01" class="atelier-input font-mono tabular-nums">
+            </div>
+            <div>
+              <label for="rc_discount_amount" class="block text-xs font-semibold text-slate-700 mb-1">الخصم (ج.م)</label>
+              <input type="number" id="rc_discount_amount" min="0" step="0.01" class="atelier-input font-mono tabular-nums text-amber-700">
+            </div>
+            <div>
+              <label for="rc_price" class="block text-xs font-semibold text-slate-700 mb-1">التكلفة بعد الخصم (ج.م)</label>
+              <input type="text" id="rc_price" readonly class="atelier-input font-mono font-bold tabular-nums text-teal-700 bg-teal-50/60">
             </div>
             <div>
               <label for="rc_paid" class="block text-xs font-semibold text-slate-700 mb-1">المدفوع (ج.م)</label>
@@ -949,6 +968,8 @@
         modality: document.getElementById('modality'),
         studyName: document.getElementById('study_name'),
         price: document.getElementById('price'),
+        originalPrice: document.getElementById('original_price'),
+        discountAmount: document.getElementById('discount_amount'),
         paidAmount: document.getElementById('paid_amount'),
         remainingDisplay: document.getElementById('remaining_amount_display'),
         paymentMethod: document.getElementById('payment_method'),
@@ -983,6 +1004,8 @@
         rcModality: document.getElementById('rc_modality'),
         rcStudyName: document.getElementById('rc_study_name'),
         rcPrice: document.getElementById('rc_price'),
+        rcOriginalPrice: document.getElementById('rc_original_price'),
+        rcDiscountAmount: document.getElementById('rc_discount_amount'),
         rcPaid: document.getElementById('rc_paid'),
         rcPaymentMethod: document.getElementById('rc_payment_method'),
         rcScheduledDate: document.getElementById('rc_scheduled_date'),
@@ -1112,34 +1135,55 @@
         chip.addEventListener('click', () => setSelectedPaymentMethod(chip.dataset.payPick));
       });
 
-      // ─── Financial Live Auto-Calc ───────────────────────────────────────────
+      // ─── Financial Live Auto-Calc (السعر الأصلي → الخصم → التكلفة الصافية → المدفوع → المتبقي) ──
 
-      function updateRemainingDisplay() {
-        const priceVal = Math.max(0, Number(els.price.value) || 0);
+      function netPrice() {
+        const originalVal = Math.max(0, Number(els.originalPrice.value) || 0);
+        const discountVal = Math.max(0, Number(els.discountAmount.value) || 0);
+        return Math.max(0, Math.round((originalVal - discountVal) * 100) / 100);
+      }
+
+      function updateFinancialDisplay() {
+        const originalVal = Math.max(0, Number(els.originalPrice.value) || 0);
+        const discountVal = Math.max(0, Number(els.discountAmount.value) || 0);
+        const priceVal = netPrice();
         const paidVal = els.paidAmount.value === '' ? 0 : Math.max(0, Number(els.paidAmount.value) || 0);
         const rem = Math.max(0, Math.round((priceVal - paidVal) * 100) / 100);
+
+        els.price.value = RIS.formatCurrency(priceVal);
+        els.price.className = discountVal > 0
+          ? 'atelier-input font-mono font-bold text-teal-700 tabular-nums bg-teal-50/60 border-teal-200'
+          : 'atelier-input font-mono font-bold text-emerald-700 tabular-nums bg-emerald-50/50 border-emerald-200/80';
+
         els.remainingDisplay.value = RIS.formatCurrency(rem);
         els.remainingDisplay.className = rem > 0
           ? 'atelier-input font-mono font-bold text-amber-800 tabular-nums bg-amber-50 border-amber-200'
           : 'atelier-input font-mono font-bold text-emerald-700 tabular-nums bg-emerald-50/50 border-emerald-200/80';
       }
 
-      els.price?.addEventListener('input', () => {
+      els.originalPrice?.addEventListener('input', () => {
         if (els.paidAmount.dataset.manual !== '1') {
-          els.paidAmount.value = els.price.value;
+          els.paidAmount.value = netPrice();
         }
-        updateRemainingDisplay();
+        updateFinancialDisplay();
+      });
+
+      els.discountAmount?.addEventListener('input', () => {
+        if (els.paidAmount.dataset.manual !== '1') {
+          els.paidAmount.value = netPrice();
+        }
+        updateFinancialDisplay();
       });
 
       els.paidAmount?.addEventListener('input', () => {
         els.paidAmount.dataset.manual = '1';
-        updateRemainingDisplay();
+        updateFinancialDisplay();
       });
 
       els.payFullBtn?.addEventListener('click', () => {
-        els.paidAmount.value = els.price.value || '0';
+        els.paidAmount.value = netPrice() || '0';
         els.paidAmount.dataset.manual = '0';
-        updateRemainingDisplay();
+        updateFinancialDisplay();
       });
 
       // ─── Returning Patient Selection & Smart Duplicate Detection ────────────
@@ -1182,7 +1226,7 @@
         setSelectedModality('X-Ray');
         setSelectedPaymentMethod('Cash');
         els.paidAmount.dataset.manual = '0';
-        updateRemainingDisplay();
+        updateFinancialDisplay();
       }
 
       els.clearSelectedPatientBtn?.addEventListener('click', resetFormCompletely);
@@ -1306,14 +1350,15 @@
 
         setSelectedModality(preset.modality);
         els.studyName.value = preset.study_name || '';
-        els.price.value = preset.default_price ?? 0;
+        els.originalPrice.value = preset.default_price ?? 0;
+        els.discountAmount.value = '';
         if (els.paidAmount.dataset.manual !== '1') {
           els.paidAmount.value = preset.default_price ?? 0;
         }
         if (preset.default_notes) {
           els.technicianNotes.value = preset.default_notes;
         }
-        updateRemainingDisplay();
+        updateFinancialDisplay();
 
         els.quickPresetsContainer.querySelectorAll('.quick-preset-btn').forEach((b) => {
           b.classList.toggle('bg-teal-50', b === btn);
@@ -1572,6 +1617,9 @@
               </td>
               <td class="py-3.5 px-3.5 whitespace-nowrap tabular-nums">
                 <div class="text-xs text-[#0B1F3A] font-bold font-mono">${RIS.escapeHtml(RIS.formatCurrency(s.price))}</div>
+                ${Number(s.discount_amount) > 0
+                  ? `<div class="text-[11px] text-amber-700 mt-0.5">خصم ${RIS.escapeHtml(RIS.formatCurrency(s.discount_amount))} من ${RIS.escapeHtml(RIS.formatCurrency(s.original_price ?? s.price))}</div>`
+                  : ''}
                 <div class="text-[11px] text-slate-500 mt-0.5">
                   مدفوع: <span class="font-mono font-medium text-slate-700">${RIS.escapeHtml(RIS.formatCurrency(s.paid_amount))}</span>
                 </div>
@@ -1908,7 +1956,9 @@
         }
         els.rcModality.value = study.modality || 'X-Ray';
         els.rcStudyName.value = study.study_name || '';
-        els.rcPrice.value = study.price || 0;
+        els.rcOriginalPrice.value = study.original_price ?? study.price ?? 0;
+        els.rcDiscountAmount.value = study.discount_amount ?? 0;
+        els.rcPrice.value = RIS.formatCurrency(Math.max(0, Math.round((Number(study.original_price ?? study.price ?? 0) - Number(study.discount_amount ?? 0)) * 100) / 100));
         els.rcPaid.value = study.paid_amount || 0;
         els.rcPaymentMethod.value = study.payment_method || 'Cash';
         setRequestChangeType('edit');
@@ -1921,6 +1971,16 @@
       function closeRequestChangeModal() {
         els.requestChangeModal.classList.add('hidden');
       }
+
+      function updateRcNetPrice() {
+        const original = Math.max(0, Number(els.rcOriginalPrice.value) || 0);
+        const discount = Math.max(0, Number(els.rcDiscountAmount.value) || 0);
+        const net = Math.max(0, Math.round((original - discount) * 100) / 100);
+        els.rcPrice.value = RIS.formatCurrency(net);
+      }
+
+      els.rcOriginalPrice?.addEventListener('input', updateRcNetPrice);
+      els.rcDiscountAmount?.addEventListener('input', updateRcNetPrice);
 
       function syncRequestChangeMode() {
         const instant = document.querySelector('input[name="rc_mode"]:checked')?.value === 'instant';
@@ -1975,7 +2035,8 @@
                   referring_doctor: els.rcReferringDoctor.value.trim(),
                   modality: els.rcModality.value,
                   study_name: els.rcStudyName.value.trim(),
-                  price: Number(els.rcPrice.value),
+                  original_price: Number(els.rcOriginalPrice.value),
+                  discount_amount: Number(els.rcDiscountAmount.value) || 0,
                   paid_amount: Number(els.rcPaid.value),
                   expected_paid_amount: state.requestChangeSnapshot.paid,
                   expected_price: state.requestChangeSnapshot.price,
@@ -2005,7 +2066,8 @@
               body.referring_doctor = els.rcReferringDoctor.value.trim();
               body.modality = els.rcModality.value;
               body.study_name = els.rcStudyName.value.trim();
-              body.price = Number(els.rcPrice.value);
+              body.original_price = Number(els.rcOriginalPrice.value);
+              body.discount_amount = Number(els.rcDiscountAmount.value) || 0;
               body.paid_amount = Number(els.rcPaid.value);
               body.expected_paid_amount = state.requestChangeSnapshot.paid;
               body.expected_price = state.requestChangeSnapshot.price;
@@ -2165,7 +2227,9 @@
             referring_doctor: refDocName,
             modality: els.modality.value,
             study_name: els.studyName.value.trim(),
-            price: Number(els.price.value),
+            original_price: Number(els.originalPrice.value),
+            discount_amount: els.discountAmount.value !== '' ? Number(els.discountAmount.value) : 0,
+            price: netPrice(),
             paid_amount: els.paidAmount.value !== '' ? Number(els.paidAmount.value) : 0,
             payment_method: els.paymentMethod.value,
             technician_notes: els.technicianNotes.value.trim()
@@ -3187,7 +3251,7 @@
       async function bootReceptionPage() {
         const user = await RIS.initAuthGuard({ allowedRoles: ['reception', 'admin'] });
         if (!user) return;
-        updateRemainingDisplay();
+        updateFinancialDisplay();
         detectNetworkOrigin();
         // Unlock the shared Web Audio context on the first user gesture so notification chimes can play,
         // and request desktop-notification permission once.
