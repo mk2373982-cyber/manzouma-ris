@@ -114,6 +114,16 @@
               <option value="completed">المكتملة فقط</option>
             </select>
           </div>
+
+          <div id="docProviderPrivacyBanner" class="hidden px-2.5 py-1.5 rounded-lg bg-teal-950/80 border border-teal-700/60 text-[11px] font-bold text-teal-200">
+            🔒 قائمة حالاتك الخاصة فقط
+          </div>
+
+          <div id="docAdminProviderFilterWrap" class="hidden">
+            <select id="docAdminProviderFilter" aria-label="فلترة حسب الطبيب أو الأخصائي المنفذ" class="w-full border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs bg-slate-900 text-teal-200 font-semibold focus:border-teal-500 focus:outline-none">
+              <option value="">كل الأطباء والأخصائيين المنفذين</option>
+            </select>
+          </div>
         </div>
 
         <div id="worklistContainer" class="flex-1 overflow-y-auto divide-y divide-slate-800/80 ris-scroll">
@@ -290,6 +300,16 @@
           </div>
         </div>
 
+        <!-- Smart Rx Macros Bar -->
+        <div id="clinicSmartMacrosBar" class="flex flex-wrap items-center gap-2 p-2 rounded-xl bg-white border border-teal-200/80">
+          <span class="text-[11px] font-extrabold text-teal-900 whitespace-nowrap">روشتات جاهزة (Macros):</span>
+          <select id="clinicMacroSelect" class="atelier-input text-xs py-1 flex-1 min-w-[180px] bg-slate-50">
+            <option value="">— اختر روشتة جاهزة لتعبئة التشخيص والأدوية —</option>
+          </select>
+          <button type="button" id="applyClinicMacroBtn" class="px-2.5 py-1 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-[11px] font-bold">إدراج الروشتة</button>
+          <button type="button" id="saveClinicMacroBtn" class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 text-[11px] font-bold">+ حفظ كقالب روشتة</button>
+        </div>
+
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-2" dir="ltr">
           <input type="text" id="clinicVitalBp" placeholder="BP (e.g. 120/80)" class="atelier-input bg-white text-xs py-1.5 font-mono">
           <input type="text" id="clinicVitalPulse" placeholder="Pulse (bpm)" class="atelier-input bg-white text-xs py-1.5 font-mono">
@@ -349,6 +369,16 @@
               اعتماد وطباعة تقرير تطور الحالة PDF
             </button>
           </div>
+        </div>
+
+        <!-- Smart Physio Rehab Macros Bar -->
+        <div id="physioSmartMacrosBar" class="flex flex-wrap items-center gap-2 p-2 rounded-xl bg-white border border-teal-200/80">
+          <span class="text-[11px] font-extrabold text-teal-900 whitespace-nowrap">خطط تأهيل جاهزة (Macros):</span>
+          <select id="physioMacroSelect" class="atelier-input text-xs py-1 flex-1 min-w-[180px] bg-slate-50">
+            <option value="">— اختر بروتوكول تأهيل جاهز —</option>
+          </select>
+          <button type="button" id="applyPhysioMacroBtn" class="px-2.5 py-1 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-[11px] font-bold">تطبيق البروتوكول</button>
+          <button type="button" id="savePhysioMacroBtn" class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 text-[11px] font-bold">+ حفظ كخطة جاهزة</button>
         </div>
 
         <div class="grid grid-cols-1 md:grid-cols-3 gap-2.5">
@@ -1436,7 +1466,11 @@
 
       async function loadStudies(silent = false) {
         try {
-          const rows = await RIS.apiFetch('/api/studies');
+          const adminProvVal = document.getElementById('docAdminProviderFilter')?.value || '';
+          const qs = (state.currentUser && state.currentUser.role === 'admin' && adminProvVal)
+            ? `?performing_provider_id=${encodeURIComponent(adminProvVal)}`
+            : '';
+          const rows = await RIS.apiFetch('/api/studies' + qs);
           state.studies = rows;
           state.studiesMap = new Map(rows.map((r) => [String(r.id), r]));
           renderWorklist();
@@ -1496,15 +1530,35 @@
           html += '</optgroup>';
         }
         els.reportTemplateSelector.innerHTML = html;
+
+        const clinicSel = document.getElementById('clinicMacroSelect');
+        if (clinicSel) {
+          const clinicTpls = state.templates.filter((t) => t.modality === 'CLINIC');
+          clinicSel.innerHTML = '<option value="">— اختر روشتة جاهزة لتعبئة التشخيص والأدوية —</option>' +
+            clinicTpls.map((t) => `<option value="${t.id}">${RIS.escapeHtml(t.title)}</option>`).join('');
+        }
+        const physioSel = document.getElementById('physioMacroSelect');
+        if (physioSel) {
+          const physioTpls = state.templates.filter((t) => t.modality === 'PHYSIO');
+          physioSel.innerHTML = '<option value="">— اختر بروتوكول تأهيل جاهز —</option>' +
+            physioTpls.map((t) => `<option value="${t.id}">${RIS.escapeHtml(t.title)}</option>`).join('');
+        }
       }
 
       function renderWorklist() {
         const q = state.docSearch.toLowerCase();
         const myId = state.currentUser ? Number(state.currentUser.id) : null;
+        const isDoctorRole = Boolean(state.currentUser && state.currentUser.role === 'doctor');
+        const toggles = RIS.facilityMode?.getEffectiveFeatureToggles?.() || {};
         const vocab = RIS.getFacilityVocabulary();
 
         const filtered = state.studies.filter((s) => {
           if (s.status === 'cancelled' || s.status === 'rescheduled') return false;
+          if (isDoctorRole && myId) {
+            const effProv = s.performing_provider_id || s.assigned_doctor_id || null;
+            if (effProv && Number(effProv) !== myId) return false;
+            if (toggles.strict_provider_privacy && Number(effProv) !== myId) return false;
+          }
           if (state.docModalityFilter && s.modality !== state.docModalityFilter) return false;
           if (state.docStatusFilter === 'pending' && s.status === 'completed') return false;
           if (state.docStatusFilter === 'ready_for_review' && s.status !== 'in_review' && s.status !== 'ready_for_review') return false;
@@ -4017,12 +4071,156 @@
         });
       }
 
+      async function initProviderPrivacyAndMacrosUI() {
+        const user = state.currentUser;
+        if (!user) return;
+        const toggles = RIS.facilityMode?.getEffectiveFeatureToggles?.() || {};
+        const macrosEnabled = toggles.enable_smart_macros !== false;
+        document.getElementById('clinicSmartMacrosBar')?.classList.toggle('hidden', !macrosEnabled);
+        document.getElementById('physioSmartMacrosBar')?.classList.toggle('hidden', !macrosEnabled);
+
+        const privacyBanner = document.getElementById('docProviderPrivacyBanner');
+        const adminFilterWrap = document.getElementById('docAdminProviderFilterWrap');
+        const adminSelect = document.getElementById('docAdminProviderFilter');
+        if (user.role === 'doctor') {
+          if (privacyBanner) {
+            privacyBanner.textContent = `🔒 قائمة حالاتك الخاصة: ${user.full_name || user.username}`;
+            privacyBanner.classList.remove('hidden');
+          }
+          adminFilterWrap?.classList.add('hidden');
+        } else if (user.role === 'admin') {
+          privacyBanner?.classList.add('hidden');
+          adminFilterWrap?.classList.remove('hidden');
+          try {
+            const docs = await RIS.apiFetch('/api/doctors');
+            if (adminSelect && Array.isArray(docs)) {
+              adminSelect.innerHTML = '<option value="">كل الأطباء والأخصائيين المنفذين</option>' +
+                docs.map((d) => `<option value="${d.id}">${RIS.escapeHtml(d.full_name)}</option>`).join('');
+            }
+          } catch (_) { /* ignore */ }
+        }
+      }
+
+      document.getElementById('docAdminProviderFilter')?.addEventListener('change', () => loadStudies(true));
+
+      document.getElementById('applyClinicMacroBtn')?.addEventListener('click', () => {
+        const id = document.getElementById('clinicMacroSelect')?.value;
+        const tpl = id ? state.templatesMap.get(String(id)) : null;
+        if (!tpl) {
+          RIS.showToast('اختر روشتة جاهزة من القائمة أولاً', 'warning');
+          return;
+        }
+        const st = tpl.structured || {};
+        if (st.diagnosis && structuredEls.clinicDiagnosis) structuredEls.clinicDiagnosis.value = st.diagnosis;
+        if (st.clinical_notes && structuredEls.clinicNotes) structuredEls.clinicNotes.value = st.clinical_notes;
+        if (st.follow_up && structuredEls.clinicFollowUp) structuredEls.clinicFollowUp.value = st.follow_up;
+        if (Array.isArray(st.medications) && structuredEls.clinicMedsTbody) {
+          structuredEls.clinicMedsTbody.innerHTML = '';
+          st.medications.forEach((m) => appendClinicMedRow({
+            drug_name: m.drug_name || m.drug || '',
+            frequency: m.frequency || m.dose || '',
+            duration: m.duration || ''
+          }));
+        }
+        syncStructuredPanelToEditor('clinic');
+        RIS.showToast(`تم تطبيق الروشتة الجاهزة: ${tpl.title}`, 'success');
+      });
+
+      document.getElementById('saveClinicMacroBtn')?.addEventListener('click', async () => {
+        const data = collectClinicClinicalData();
+        const defaultTitle = data.diagnosis ? `روشتة: ${data.diagnosis}` : 'قالب روشتة طبية سريعة';
+        const title = window.prompt('اسم قالب الروشتة الجاهزة (Macro):', defaultTitle);
+        if (!title || !title.trim()) return;
+        const html = RIS.facilityMode ? RIS.facilityMode.buildClinicPrescriptionHtml(data) : '<p>Rx</p>';
+        try {
+          await RIS.apiFetch('/api/templates', {
+            method: 'POST',
+            body: {
+              modality: 'CLINIC',
+              title: title.trim(),
+              exam_name: data.diagnosis || '',
+              template_scope: 'personal',
+              template_body: html,
+              structured_json: {
+                diagnosis: data.diagnosis,
+                clinical_notes: data.clinical_notes || data.notes || '',
+                follow_up: data.follow_up || '',
+                medications: data.medications || []
+              }
+            }
+          });
+          RIS.showToast('تم حفظ الروشتة كقالب جاهز سريع', 'success');
+          await loadTemplates();
+        } catch (err) {
+          RIS.showToast(err.message || 'تعذر حفظ قالب الروشتة', 'error');
+        }
+      });
+
+      document.getElementById('applyPhysioMacroBtn')?.addEventListener('click', () => {
+        const id = document.getElementById('physioMacroSelect')?.value;
+        const tpl = id ? state.templatesMap.get(String(id)) : null;
+        if (!tpl) {
+          RIS.showToast('اختر بروتوكول تأهيل من القائمة أولاً', 'warning');
+          return;
+        }
+        const st = tpl.structured || {};
+        if ((st.physio_diagnosis || st.diagnosis) && structuredEls.physioDiagnosis) {
+          structuredEls.physioDiagnosis.value = st.physio_diagnosis || st.diagnosis;
+        }
+        if ((st.modalities_used || st.devices_used) && structuredEls.physioDevices) {
+          structuredEls.physioDevices.value = st.modalities_used || st.devices_used;
+        }
+        if ((st.home_program || st.exercises) && structuredEls.physioExercises) {
+          structuredEls.physioExercises.value = st.home_program || st.exercises;
+        }
+        if ((st.progress_note || st.treatment_goals || st.progress_plan) && structuredEls.physioPlan) {
+          structuredEls.physioPlan.value = st.progress_note || st.treatment_goals || st.progress_plan;
+        }
+        syncStructuredPanelToEditor('physio');
+        RIS.showToast(`تم تطبيق بروتوكول التأهيل: ${tpl.title}`, 'success');
+      });
+
+      document.getElementById('savePhysioMacroBtn')?.addEventListener('click', async () => {
+        const data = collectPhysioClinicalData();
+        const defaultTitle = data.physio_diagnosis ? `بروتوكول: ${data.physio_diagnosis}` : 'خطة تأهيل جاهزة';
+        const title = window.prompt('اسم بروتوكول / خطة التأهيل الجاهزة (Macro):', defaultTitle);
+        if (!title || !title.trim()) return;
+        const html = RIS.facilityMode ? RIS.facilityMode.buildPhysioReportHtml(data) : '<p>Physio Plan</p>';
+        try {
+          await RIS.apiFetch('/api/templates', {
+            method: 'POST',
+            body: {
+              modality: 'PHYSIO',
+              title: title.trim(),
+              exam_name: data.physio_diagnosis || '',
+              template_scope: 'personal',
+              template_body: html,
+              structured_json: {
+                physio_diagnosis: data.physio_diagnosis || '',
+                modalities_used: data.devices_used || '',
+                home_program: data.exercises || '',
+                progress_note: data.progress_plan || ''
+              }
+            }
+          });
+          RIS.showToast('تم حفظ خطة التأهيل كقالب جاهز سريع', 'success');
+          await loadTemplates();
+        } catch (err) {
+          RIS.showToast(err.message || 'تعذر حفظ خطة التأهيل', 'error');
+        }
+      });
+
       async function bootDoctorPage() {
         const user = await RIS.initAuthGuard({ allowedRoles: ['doctor', 'admin'] });
         if (!user) return;
         state.currentUser = user;
+        await RIS.loadCenterSettings().catch(() => {});
+        await initProviderPrivacyAndMacrosUI();
         syncDoctorModeUI();
-        window.addEventListener('ris:settings-updated', () => syncDoctorModeUI());
+        window.addEventListener('ris:settings-updated', () => {
+          initProviderPrivacyAndMacrosUI();
+          syncDoctorModeUI();
+        });
 
         // Pre-fill doctor signature with signed-in doctor's name if not customized yet
         if (els.doctorSignatureInput) {

@@ -221,7 +221,7 @@ async function createSchemaTables() {
       debtor_type TEXT NOT NULL DEFAULT 'patient' CHECK(debtor_type IN ('patient', 'entity')),
       contracted_entity_id INTEGER DEFAULT NULL REFERENCES contracted_entities(id) ON DELETE SET NULL,
       package_id INTEGER DEFAULT NULL REFERENCES physio_packages(id) ON DELETE SET NULL,
-      payment_method TEXT NOT NULL DEFAULT 'Cash' CHECK(payment_method IN ('Cash', 'InstaPay', 'Vodafone Cash', 'Insurance')),
+      payment_method TEXT NOT NULL DEFAULT 'Cash' CHECK(payment_method IN ('Cash', 'InstaPay', 'Card', 'Wallet', 'Vodafone Cash', 'Insurance')),
       status TEXT NOT NULL DEFAULT 'waiting' CHECK(status IN ('waiting', 'in_progress', 'in_review', 'ready_for_review', 'completed', 'cancelled', 'rescheduled')),
       report_text TEXT DEFAULT '',
       clinical_data_json TEXT NOT NULL DEFAULT '{}',
@@ -286,6 +286,7 @@ async function createSchemaTables() {
       report_paper_size TEXT NOT NULL DEFAULT 'A4' CHECK (report_paper_size IN ('A4', 'A5')),
       print_mode TEXT NOT NULL DEFAULT 'digital_letterhead' CHECK (print_mode IN ('digital_letterhead', 'preprinted_paper')),
       manager_pin TEXT NOT NULL DEFAULT '',
+      feature_toggles_json TEXT NOT NULL DEFAULT '{}',
       updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )
   `);
@@ -508,6 +509,22 @@ async function createExtensionTablesIfNeeded() {
   if (!studyCols.has('package_id')) {
     await run('ALTER TABLE studies ADD COLUMN package_id INTEGER DEFAULT NULL REFERENCES physio_packages(id) ON DELETE SET NULL');
   }
+  if (!studyCols.has('performing_provider_id')) {
+    await run('ALTER TABLE studies ADD COLUMN performing_provider_id INTEGER DEFAULT NULL REFERENCES users(id) ON DELETE SET NULL');
+  }
+  if (!studyCols.has('preset_id')) {
+    await run('ALTER TABLE studies ADD COLUMN preset_id INTEGER DEFAULT NULL REFERENCES exam_presets(id) ON DELETE SET NULL');
+  }
+  if (!studyCols.has('receipt_printed_count')) {
+    await run('ALTER TABLE studies ADD COLUMN receipt_printed_count INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!studyCols.has('receipt_printed_at')) {
+    await run('ALTER TABLE studies ADD COLUMN receipt_printed_at DATETIME DEFAULT NULL');
+  }
+  if (!studyCols.has('receipt_printed_by')) {
+    await run('ALTER TABLE studies ADD COLUMN receipt_printed_by INTEGER DEFAULT NULL REFERENCES users(id) ON DELETE SET NULL');
+  }
+  await run('UPDATE studies SET performing_provider_id = assigned_doctor_id WHERE performing_provider_id IS NULL AND assigned_doctor_id IS NOT NULL');
   await run('UPDATE studies SET total_amount = price WHERE ROUND(total_amount, 2) = 0 AND ROUND(price, 2) > 0');
   await run("UPDATE studies SET report_stage = 'final' WHERE status = 'completed' AND report_stage = 'none'");
   await run("UPDATE studies SET report_stage = 'draft' WHERE status = 'in_progress' AND report_stage = 'none'");
@@ -516,9 +533,49 @@ async function createExtensionTablesIfNeeded() {
   await run('CREATE INDEX IF NOT EXISTS idx_studies_entity ON studies(contracted_entity_id)');
   await run('CREATE INDEX IF NOT EXISTS idx_studies_package ON studies(package_id)');
   await run('CREATE INDEX IF NOT EXISTS idx_studies_remaining ON studies(remaining_amount)');
+  await run('CREATE INDEX IF NOT EXISTS idx_studies_performing_provider ON studies(performing_provider_id)');
   await run('CREATE INDEX IF NOT EXISTS idx_physio_packages_patient ON physio_packages(patient_id, status)');
   await run('CREATE INDEX IF NOT EXISTS idx_physio_packages_entity ON physio_packages(contracted_entity_id)');
   await run('CREATE INDEX IF NOT EXISTS idx_physio_packages_remaining ON physio_packages(remaining_amount)');
+
+  // Additive commission columns on exam_presets (service-level commissions)
+  const presetCols = new Set((await all('PRAGMA table_info(exam_presets)')).map((c) => c.name));
+  if (!presetCols.has('commission_percent')) {
+    await run('ALTER TABLE exam_presets ADD COLUMN commission_percent REAL DEFAULT NULL');
+  }
+  if (!presetCols.has('commission_fixed')) {
+    await run('ALTER TABLE exam_presets ADD COLUMN commission_fixed REAL DEFAULT NULL');
+  }
+  if (!presetCols.has('referring_commission_percent')) {
+    await run('ALTER TABLE exam_presets ADD COLUMN referring_commission_percent REAL DEFAULT NULL');
+  }
+  if (!presetCols.has('referring_commission_fixed')) {
+    await run('ALTER TABLE exam_presets ADD COLUMN referring_commission_fixed REAL DEFAULT NULL');
+  }
+
+  // Additive commission columns on referring_doctor_contacts
+  const refDocCols = new Set((await all('PRAGMA table_info(referring_doctor_contacts)')).map((c) => c.name));
+  if (!refDocCols.has('commission_type')) {
+    await run("ALTER TABLE referring_doctor_contacts ADD COLUMN commission_type TEXT NOT NULL DEFAULT 'percentage'");
+  }
+  if (!refDocCols.has('commission_value')) {
+    await run('ALTER TABLE referring_doctor_contacts ADD COLUMN commission_value REAL NOT NULL DEFAULT 0');
+  }
+  if (!refDocCols.has('specialty')) {
+    await run("ALTER TABLE referring_doctor_contacts ADD COLUMN specialty TEXT NOT NULL DEFAULT ''");
+  }
+
+  // Additive petty-cash / shift attribution columns on daily_expenses
+  const dailyExpCols = new Set((await all('PRAGMA table_info(daily_expenses)')).map((c) => c.name));
+  if (!dailyExpCols.has('employee_id')) {
+    await run('ALTER TABLE daily_expenses ADD COLUMN employee_id INTEGER DEFAULT NULL REFERENCES users(id) ON DELETE SET NULL');
+  }
+  if (!dailyExpCols.has('shift_id')) {
+    await run('ALTER TABLE daily_expenses ADD COLUMN shift_id INTEGER DEFAULT NULL REFERENCES finance_shifts(id) ON DELETE SET NULL');
+  }
+  if (!dailyExpCols.has('expense_kind')) {
+    await run("ALTER TABLE daily_expenses ADD COLUMN expense_kind TEXT NOT NULL DEFAULT 'petty_cash'");
+  }
 
   await run(`CREATE TABLE IF NOT EXISTS system_license (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -538,6 +595,9 @@ async function createExtensionTablesIfNeeded() {
   }
   if (!templateCols.has('owner_user_id')) {
     await run(`ALTER TABLE report_templates ADD COLUMN owner_user_id INTEGER DEFAULT NULL REFERENCES users(id) ON DELETE CASCADE`);
+  }
+  if (!templateCols.has('structured_json')) {
+    await run(`ALTER TABLE report_templates ADD COLUMN structured_json TEXT NOT NULL DEFAULT '{}'`);
   }
   await run(`CREATE INDEX IF NOT EXISTS idx_report_templates_scope_owner ON report_templates(template_scope, owner_user_id, modality)`);
 
@@ -580,7 +640,7 @@ async function migrateCenterSettingsFacilityTypeIfNeeded() {
     console.log('Migrating center_settings table to add print_mode...');
     await run(`ALTER TABLE center_settings ADD COLUMN print_mode TEXT NOT NULL DEFAULT 'digital_letterhead'`);
   }
-  for (const [name, defaultValue] of [['social_qr_mode', 'disabled'], ['social_qr_url', ''], ['social_qr_path', ''], ['social_qr_label', '']]) {
+  for (const [name, defaultValue] of [['social_qr_mode', 'disabled'], ['social_qr_url', ''], ['social_qr_path', ''], ['social_qr_label', ''], ['feature_toggles_json', '{}']]) {
     if (!colNames.has(name)) await run(`ALTER TABLE center_settings ADD COLUMN ${name} TEXT NOT NULL DEFAULT '${defaultValue}'`);
   }
 }
@@ -602,9 +662,11 @@ async function migrateStudiesStatusConstraintIfNeeded() {
   ];
   const statuses = ['in_review', 'ready_for_review', 'cancelled', 'rescheduled'];
   const modalities = ['X-Ray', 'CT', 'MRI', 'US', 'LAB', 'CLINIC', 'PHYSIO'];
+  const paymentMethods = ['Cash', 'InstaPay', 'Card', 'Wallet', 'Vodafone Cash', 'Insurance'];
   if (
     statuses.every(status => meta.sql.includes("'" + status + "'")) &&
     modalities.every(mod => meta.sql.includes("'" + mod + "'")) &&
+    paymentMethods.every(pm => meta.sql.includes("'" + pm + "'")) &&
     baseColumns.every(c => oldCols.has(c))
   ) {
     return;
@@ -804,15 +866,18 @@ async function seedCenterSettingsIfEmpty() {
 }
 
 async function getSystemLicenseState(options = null) {
-  await run(`CREATE TABLE IF NOT EXISTS system_license (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    license_key TEXT NOT NULL DEFAULT '',
-    trial_started_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    activated_at DATETIME DEFAULT NULL,
-    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-  )`);
-  await run(`INSERT OR IGNORE INTO system_license (id, license_key) VALUES (1, '')`);
-  const licRow = await get(`SELECT * FROM system_license WHERE id = 1`);
+  let licRow = await get(`SELECT * FROM system_license WHERE id = 1`).catch(() => null);
+  if (!licRow) {
+    await run(`CREATE TABLE IF NOT EXISTS system_license (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      license_key TEXT NOT NULL DEFAULT '',
+      trial_started_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      activated_at DATETIME DEFAULT NULL,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`);
+    await run(`INSERT OR IGNORE INTO system_license (id, license_key) VALUES (1, '')`);
+    licRow = await get(`SELECT * FROM system_license WHERE id = 1`);
+  }
   const countRow = await get(`SELECT COUNT(*) AS count FROM studies`);
   return licensing.resolveLicenseState({
     licenseKey: licRow ? licRow.license_key : '',
@@ -1028,21 +1093,21 @@ async function migrateFinance() {
       collected_by INTEGER REFERENCES users(id) ON DELETE RESTRICT,
       shift_id INTEGER REFERENCES finance_shifts(id) ON DELETE RESTRICT,
       amount REAL NOT NULL CHECK(amount != 0),
-      payment_method TEXT NOT NULL CHECK(payment_method IN ('Cash','InstaPay','Vodafone Cash','Insurance')),
+      payment_method TEXT NOT NULL CHECK(payment_method IN ('Cash','InstaPay','Card','Wallet','Vodafone Cash','Insurance')),
       kind TEXT NOT NULL DEFAULT 'collection' CHECK(kind IN ('collection','correction','legacy','refund','legacy_refund')),
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     )`);
     // SQLite cannot alter a CHECK constraint. Rebuild the old ledger in the
     // same transaction, preserving IDs and immutable historical movements.
     const paymentSchema = await tx.get("SELECT sql FROM sqlite_master WHERE type='table' AND name='study_payments'");
-    if (!paymentSchema.sql.includes("'legacy_refund'")) {
+    if (!paymentSchema.sql.includes("'legacy_refund'") || !paymentSchema.sql.includes("'Card'")) {
       await tx.run(`CREATE TABLE study_payments_refund_migration (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         study_id INTEGER NOT NULL REFERENCES studies(id) ON DELETE RESTRICT,
         collected_by INTEGER REFERENCES users(id) ON DELETE RESTRICT,
         shift_id INTEGER REFERENCES finance_shifts(id) ON DELETE RESTRICT,
         amount REAL NOT NULL CHECK(amount != 0),
-        payment_method TEXT NOT NULL CHECK(payment_method IN ('Cash','InstaPay','Vodafone Cash','Insurance')),
+        payment_method TEXT NOT NULL CHECK(payment_method IN ('Cash','InstaPay','Card','Wallet','Vodafone Cash','Insurance')),
         kind TEXT NOT NULL DEFAULT 'collection' CHECK(kind IN ('collection','correction','legacy','refund','legacy_refund')),
         created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
       )`);
@@ -1110,7 +1175,7 @@ async function migrateFinance() {
       study_payment_id INTEGER DEFAULT NULL UNIQUE,
       debtor_type TEXT NOT NULL DEFAULT 'patient' CHECK(debtor_type IN ('patient', 'entity')),
       amount REAL NOT NULL CHECK(amount != 0),
-      payment_method TEXT NOT NULL CHECK(payment_method IN ('Cash', 'InstaPay', 'Vodafone Cash', 'Insurance')),
+      payment_method TEXT NOT NULL CHECK(payment_method IN ('Cash', 'InstaPay', 'Card', 'Wallet', 'Vodafone Cash', 'Insurance')),
       entry_kind TEXT NOT NULL DEFAULT 'initial' CHECK(entry_kind IN ('initial', 'installment', 'entity_settlement', 'refund', 'correction', 'legacy', 'legacy_refund')),
       collected_by INTEGER REFERENCES users(id) ON DELETE RESTRICT,
       collected_by_name TEXT NOT NULL DEFAULT '',
@@ -1118,6 +1183,35 @@ async function migrateFinance() {
       notes TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     )`);
+    const ledgerSchema = await tx.get("SELECT sql FROM sqlite_master WHERE type='table' AND name='payments_ledger'");
+    if (ledgerSchema && ledgerSchema.sql && !ledgerSchema.sql.includes("'Card'")) {
+      await tx.run(`CREATE TABLE payments_ledger_method_migration (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        receipt_number TEXT UNIQUE NOT NULL,
+        study_id INTEGER DEFAULT NULL REFERENCES studies(id) ON DELETE RESTRICT,
+        package_id INTEGER DEFAULT NULL REFERENCES physio_packages(id) ON DELETE RESTRICT,
+        contracted_entity_id INTEGER DEFAULT NULL REFERENCES contracted_entities(id) ON DELETE RESTRICT,
+        study_payment_id INTEGER DEFAULT NULL UNIQUE,
+        debtor_type TEXT NOT NULL DEFAULT 'patient' CHECK(debtor_type IN ('patient', 'entity')),
+        amount REAL NOT NULL CHECK(amount != 0),
+        payment_method TEXT NOT NULL CHECK(payment_method IN ('Cash', 'InstaPay', 'Card', 'Wallet', 'Vodafone Cash', 'Insurance')),
+        entry_kind TEXT NOT NULL DEFAULT 'initial' CHECK(entry_kind IN ('initial', 'installment', 'entity_settlement', 'refund', 'correction', 'legacy', 'legacy_refund')),
+        collected_by INTEGER REFERENCES users(id) ON DELETE RESTRICT,
+        collected_by_name TEXT NOT NULL DEFAULT '',
+        shift_id INTEGER REFERENCES finance_shifts(id) ON DELETE RESTRICT,
+        notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )`);
+      await tx.run(`INSERT INTO payments_ledger_method_migration
+        (id,receipt_number,study_id,package_id,contracted_entity_id,study_payment_id,debtor_type,amount,payment_method,entry_kind,collected_by,collected_by_name,shift_id,notes,created_at)
+        SELECT id,receipt_number,study_id,package_id,contracted_entity_id,study_payment_id,debtor_type,amount,payment_method,entry_kind,collected_by,collected_by_name,shift_id,notes,created_at FROM payments_ledger`);
+      await tx.run('DROP TRIGGER IF EXISTS finance_sync_payments_ledger');
+      await tx.run('DROP TRIGGER IF EXISTS finance_immutable_payments_ledger_update');
+      await tx.run('DROP TRIGGER IF EXISTS finance_immutable_payments_ledger_delete');
+      await tx.run('DROP TRIGGER IF EXISTS finance_payments_ledger_open_shift');
+      await tx.run('DROP TABLE payments_ledger');
+      await tx.run('ALTER TABLE payments_ledger_method_migration RENAME TO payments_ledger');
+    }
     await tx.run(`CREATE INDEX IF NOT EXISTS idx_payments_ledger_study ON payments_ledger(study_id)`);
     await tx.run(`CREATE INDEX IF NOT EXISTS idx_payments_ledger_package ON payments_ledger(package_id)`);
     await tx.run(`CREATE INDEX IF NOT EXISTS idx_payments_ledger_entity ON payments_ledger(contracted_entity_id)`);
@@ -1441,11 +1535,11 @@ async function migrateManagerPinHashIfNeeded() {
   await run(`UPDATE center_settings SET manager_pin = ? WHERE id = 1`, [hashManagerPin(String(row.manager_pin).trim())]);
 }
 
-async function createExpense({ amount, category, description, recorded_by, expense_date }) {
+async function createExpense({ amount, category, description, recorded_by, expense_date, employee_id = null, shift_id = null, expense_kind = 'petty_cash' }) {
   const result = await run(
-    `INSERT INTO daily_expenses (amount, category, description, recorded_by, expense_date)
-     VALUES (?, ?, ?, ?, ?)`,
-    [amount, category, description || '', recorded_by || '', expense_date]
+    `INSERT INTO daily_expenses (amount, category, description, recorded_by, expense_date, employee_id, shift_id, expense_kind)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [amount, category, description || '', recorded_by || '', expense_date, employee_id || null, shift_id || null, expense_kind || 'petty_cash']
   );
   return get(`SELECT * FROM daily_expenses WHERE id = ?`, [result.lastID]);
 }

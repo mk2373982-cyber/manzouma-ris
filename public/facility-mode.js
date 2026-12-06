@@ -196,6 +196,143 @@
       .replace(/'/g, '&#39;');
   }
 
+  const PERFORMING_PROVIDER_LABELS = {
+    radiology: 'طبيب / أخصائي الأشعة',
+    lab: 'أخصائي السحب / التحليل',
+    clinic: 'الطبيب المعالج',
+    physio: 'أخصائي العلاج الطبيعي',
+    polyclinic: 'الطبيب / الأخصائي المنفذ'
+  };
+
+  const MODE_OPERATIONAL_PROFILES = {
+    radiology: {
+      performingProviderLabel: 'طبيب / أخصائي الأشعة',
+      templatesTitle: 'قوالب تقارير الأشعة التشخيصية (Smart Macros)',
+      commissionsSummaryAr: 'عمولات كتابة التقارير والأطباء المحولين',
+      defaultToggles: {
+        enable_provider_commissions: true,
+        enable_referring_commissions: true,
+        require_performing_provider: false,
+        strict_provider_privacy: false,
+        block_unpaid_delivery: false,
+        enable_petty_cash_shifts: true,
+        lock_after_receipt_print: true,
+        enable_smart_macros: true,
+        enable_daily_auto_backup: true
+      }
+    },
+    lab: {
+      performingProviderLabel: 'أخصائي السحب / التحليل',
+      templatesTitle: 'قوالب وتفسيرات التحاليل والباقات المعملية',
+      commissionsSummaryAr: 'عمولات التعاقدات والأطباء المحولين',
+      defaultToggles: {
+        enable_provider_commissions: true,
+        enable_referring_commissions: true,
+        require_performing_provider: false,
+        strict_provider_privacy: false,
+        block_unpaid_delivery: false,
+        enable_petty_cash_shifts: true,
+        lock_after_receipt_print: true,
+        enable_smart_macros: true,
+        enable_daily_auto_backup: true
+      }
+    },
+    clinic: {
+      performingProviderLabel: 'الطبيب المعالج',
+      templatesTitle: 'قوالب الروشتات الطبية الجاهزة (Rx Macros)',
+      commissionsSummaryAr: 'نسب الأطباء المعالجين ومتابعة حسابات المرضى',
+      defaultToggles: {
+        enable_provider_commissions: true,
+        enable_referring_commissions: false,
+        require_performing_provider: false,
+        strict_provider_privacy: true,
+        block_unpaid_delivery: false,
+        enable_petty_cash_shifts: true,
+        lock_after_receipt_print: true,
+        enable_smart_macros: true,
+        enable_daily_auto_backup: true
+      }
+    },
+    physio: {
+      performingProviderLabel: 'أخصائي العلاج الطبيعي',
+      templatesTitle: 'خطط وبروتوكولات التأهيل الجاهزة (Rehab Macros)',
+      commissionsSummaryAr: 'عمولات الأخصائيين عن الجلسات وأقساط الباقات',
+      defaultToggles: {
+        enable_provider_commissions: true,
+        enable_referring_commissions: true,
+        require_performing_provider: false,
+        strict_provider_privacy: false,
+        block_unpaid_delivery: false,
+        enable_petty_cash_shifts: true,
+        lock_after_receipt_print: true,
+        enable_smart_macros: true,
+        enable_daily_auto_backup: true
+      }
+    },
+    polyclinic: {
+      performingProviderLabel: 'الطبيب / الأخصائي المنفذ',
+      templatesTitle: 'القوالب الذكية الموحدة (أشعة · تحاليل · روشتات · تأهيل)',
+      commissionsSummaryAr: 'عمولات الأطباء والأخصائيين والأطباء المحولين لكافة الأقسام',
+      defaultToggles: {
+        enable_provider_commissions: true,
+        enable_referring_commissions: true,
+        require_performing_provider: false,
+        strict_provider_privacy: true,
+        block_unpaid_delivery: false,
+        enable_petty_cash_shifts: true,
+        lock_after_receipt_print: true,
+        enable_smart_macros: true,
+        enable_daily_auto_backup: true
+      }
+    }
+  };
+
+  function getPerformingProviderLabel(settingsOrMode, selectedModality) {
+    const cfg = getModeConfig(settingsOrMode);
+    if (cfg.mode === 'polyclinic' && selectedModality) {
+      const modMeta = MODALITY_META[selectedModality];
+      if (modMeta && PERFORMING_PROVIDER_LABELS[modMeta.dept]) {
+        return PERFORMING_PROVIDER_LABELS[modMeta.dept];
+      }
+    }
+    return PERFORMING_PROVIDER_LABELS[cfg.mode] || PERFORMING_PROVIDER_LABELS.radiology;
+  }
+
+  function getEffectiveFeatureToggles(settingsInput) {
+    const s = settingsInput || (window.RIS && window.RIS.getCenterSettings ? window.RIS.getCenterSettings() : {});
+    const cfg = getModeConfig(s);
+    const profile = MODE_OPERATIONAL_PROFILES[cfg.mode] || MODE_OPERATIONAL_PROFILES.radiology;
+    const base = Object.assign({}, profile.defaultToggles);
+    if (s && s.feature_toggles && typeof s.feature_toggles === 'object') {
+      Object.keys(s.feature_toggles).forEach((k) => {
+        if (typeof s.feature_toggles[k] === 'boolean') base[k] = s.feature_toggles[k];
+      });
+    }
+    return base;
+  }
+
+  function updatePerformingProviderFieldUI(doc, settingsInput, selectedModality) {
+    if (!doc) return;
+    const s = settingsInput || (window.RIS && window.RIS.getCenterSettings ? window.RIS.getCenterSettings() : {});
+    const toggles = getEffectiveFeatureToggles(s);
+    const labelEl = doc.getElementById('performingProviderLabel');
+    const selectEl = doc.getElementById('performing_provider_id');
+    const mod = selectedModality || (doc.querySelector('input[name="modality"]:checked') || {}).value || '';
+    const baseLabel = getPerformingProviderLabel(s, mod);
+    if (labelEl) {
+      labelEl.textContent = toggles.require_performing_provider ? `${baseLabel} *` : `${baseLabel} (اختياري)`;
+    }
+    if (selectEl) {
+      selectEl.required = Boolean(toggles.require_performing_provider);
+      const emptyOpt = selectEl.querySelector('option[value=""]');
+      if (emptyOpt) {
+        emptyOpt.textContent = toggles.require_performing_provider
+          ? `— اختر ${baseLabel} (إلزامي) —`
+          : `— قائمة الانتظار العامة / تحديد ${baseLabel} لاحقاً —`;
+      }
+    }
+  }
+
   function normalizeMode(raw) {
     const key = String(raw || '').trim().toLowerCase();
     return MODE_DEFINITIONS[key] ? key : 'radiology';
@@ -530,18 +667,32 @@
         if (casesTabBtn) casesTabBtn.click();
       }
     }
+
+    // Update Performing Provider field label & petty-cash/shift button visibility
+    updatePerformingProviderFieldUI(doc, settings);
+    const toggles = getEffectiveFeatureToggles(settings);
+    const shiftBtn = doc.getElementById('openShiftZReportModalBtn');
+    if (shiftBtn) {
+      shiftBtn.classList.toggle('hidden', toggles.enable_petty_cash_shifts === false);
+    }
   }
 
   function applyAdminModeUI(doc, settingsInput) {
     if (!doc) return;
     const settings = settingsInput || (window.RIS && window.RIS.getCenterSettings ? window.RIS.getCenterSettings() : {});
     const cfg = getModeConfig(settings);
+    const profile = MODE_OPERATIONAL_PROFILES[cfg.mode] || MODE_OPERATIONAL_PROFILES.radiology;
     renderLicenseAlertBanner(doc, settings);
 
     // Show/hide Orthanc PACS & DICOM Worklist card based on license capabilities
     const pacsSection = doc.getElementById('pacsAdminIntegrationSection');
     if (pacsSection) {
       pacsSection.classList.toggle('hidden', !cfg.capabilities.pacs);
+    }
+
+    const modeProfileSummaryEl = doc.getElementById('adminModeOperationalSummary');
+    if (modeProfileSummaryEl) {
+      modeProfileSummaryEl.textContent = `${cfg.labelAr} — ${profile.commissionsSummaryAr}`;
     }
 
     // Filter preset modality select options to match licensed modalities
@@ -563,8 +714,13 @@
     MODE_DEFINITIONS,
     MODALITY_META,
     LAB_PRESET_PANELS,
+    PERFORMING_PROVIDER_LABELS,
+    MODE_OPERATIONAL_PROFILES,
     normalizeMode,
     getModeConfig,
+    getPerformingProviderLabel,
+    getEffectiveFeatureToggles,
+    updatePerformingProviderFieldUI,
     resolveStudyDepartment,
     evaluateLabFlag,
     buildLabReportHtml,
