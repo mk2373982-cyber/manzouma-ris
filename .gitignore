@@ -24,3 +24,9 @@ node_modules/
 /.cache/
 desktop-listener/node-path.txt
 
+# Local developer-only license signing CLI & private keys (never ship to clients).
+scripts/generate-license.js
+*.private.pem
+*.priv.key
+
+

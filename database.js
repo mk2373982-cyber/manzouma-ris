@@ -1,6 +1,7 @@
 const sqlite3 = require('sqlite3').verbose();
 const path = require('path');
 const crypto = require('crypto');
+const licensing = require('./lib/licensing');
 
 const DB_PATH = path.resolve(process.env.RIS_DB_PATH || path.join(__dirname, 'radiology.db'));
 
@@ -172,7 +173,7 @@ async function createSchemaTables() {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       accession_number TEXT UNIQUE NOT NULL,
       patient_id INTEGER NOT NULL,
-      modality TEXT NOT NULL CHECK(modality IN ('X-Ray', 'CT', 'MRI', 'US')),
+      modality TEXT NOT NULL CHECK(modality IN ('X-Ray', 'CT', 'MRI', 'US', 'LAB', 'CLINIC')),
       study_name TEXT NOT NULL,
       price REAL NOT NULL DEFAULT 0,
       original_price REAL NOT NULL DEFAULT 0,
@@ -182,6 +183,7 @@ async function createSchemaTables() {
       payment_method TEXT NOT NULL DEFAULT 'Cash' CHECK(payment_method IN ('Cash', 'InstaPay', 'Vodafone Cash', 'Insurance')),
       status TEXT NOT NULL DEFAULT 'waiting' CHECK(status IN ('waiting', 'in_progress', 'in_review', 'ready_for_review', 'completed', 'cancelled', 'rescheduled')),
       report_text TEXT DEFAULT '',
+      clinical_data_json TEXT NOT NULL DEFAULT '{}',
       technician_notes TEXT DEFAULT '',
       collected_by INTEGER REFERENCES users(id) ON DELETE RESTRICT,
       assigned_doctor_id INTEGER DEFAULT NULL,
@@ -202,7 +204,7 @@ async function createSchemaTables() {
   await run(`
     CREATE TABLE IF NOT EXISTS report_templates (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      modality TEXT NOT NULL CHECK(modality IN ('X-Ray', 'CT', 'MRI', 'US')),
+      modality TEXT NOT NULL CHECK(modality IN ('X-Ray', 'CT', 'MRI', 'US', 'LAB', 'CLINIC')),
       title TEXT NOT NULL,
       template_body TEXT NOT NULL
     )
@@ -238,7 +240,7 @@ async function createSchemaTables() {
       default_doctor_name TEXT NOT NULL DEFAULT '',
       default_doctor_title TEXT NOT NULL DEFAULT '',
       receipt_footer_note TEXT NOT NULL DEFAULT '',
-      facility_type TEXT NOT NULL DEFAULT 'radiology' CHECK (facility_type IN ('radiology', 'clinic', 'lab')),
+      facility_type TEXT NOT NULL DEFAULT 'radiology' CHECK (facility_type IN ('radiology', 'clinic', 'lab', 'polyclinic')),
       receipt_paper_size TEXT NOT NULL DEFAULT 'a4_split' CHECK (receipt_paper_size IN ('a4_split', 'a5_half', 'thermal_80mm', 'thermal_58mm')),
       report_paper_size TEXT NOT NULL DEFAULT 'A4' CHECK (report_paper_size IN ('A4', 'A5')),
       print_mode TEXT NOT NULL DEFAULT 'digital_letterhead' CHECK (print_mode IN ('digital_letterhead', 'preprinted_paper')),
@@ -251,7 +253,7 @@ async function createSchemaTables() {
     CREATE TABLE IF NOT EXISTS exam_presets (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       preset_name TEXT NOT NULL,
-      modality TEXT NOT NULL CHECK(modality IN ('X-Ray', 'CT', 'MRI', 'US')),
+      modality TEXT NOT NULL CHECK(modality IN ('X-Ray', 'CT', 'MRI', 'US', 'LAB', 'CLINIC')),
       study_name TEXT NOT NULL,
       default_price REAL NOT NULL DEFAULT 0,
       default_notes TEXT DEFAULT '',
@@ -450,10 +452,22 @@ async function createExtensionTablesIfNeeded() {
   if (!studyCols.has('report_stage')) {
     await run("ALTER TABLE studies ADD COLUMN report_stage TEXT NOT NULL DEFAULT 'none'");
   }
+  if (!studyCols.has('clinical_data_json')) {
+    await run("ALTER TABLE studies ADD COLUMN clinical_data_json TEXT NOT NULL DEFAULT '{}'");
+  }
   await run("UPDATE studies SET report_stage = 'final' WHERE status = 'completed' AND report_stage = 'none'");
   await run("UPDATE studies SET report_stage = 'draft' WHERE status = 'in_progress' AND report_stage = 'none'");
   await run('CREATE INDEX IF NOT EXISTS idx_studies_uid ON studies(study_instance_uid)');
   await run('CREATE INDEX IF NOT EXISTS idx_studies_accession ON studies(accession_number)');
+
+  await run(`CREATE TABLE IF NOT EXISTS system_license (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    license_key TEXT NOT NULL DEFAULT '',
+    trial_started_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    activated_at DATETIME DEFAULT NULL,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  )`);
+  await run(`INSERT OR IGNORE INTO system_license (id, license_key) VALUES (1, '')`);
 
   const templateCols = new Set((await all(`PRAGMA table_info(report_templates)`)).map((c) => c.name));
   if (!templateCols.has('exam_name')) {
@@ -517,24 +531,53 @@ async function migrateStudiesStatusConstraintIfNeeded() {
   const meta = await get(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'studies'`);
   if (!meta || !meta.sql) return;
   const oldCols = new Set((await all(`PRAGMA table_info(studies)`)).map(c => c.name));
-  const columns = [
+  const baseColumns = [
     'id', 'accession_number', 'patient_id', 'modality', 'study_name', 'price',
     'original_price', 'discount_amount', 'paid_amount', 'remaining_amount', 'payment_method', 'status', 'report_text',
-    'technician_notes', 'collected_by', 'assigned_doctor_id', 'sent_to_doctor_at',
+    'clinical_data_json', 'technician_notes', 'collected_by', 'assigned_doctor_id', 'sent_to_doctor_at',
     'cancel_reason', 'cancelled_at', 'refund_amount', 'scheduled_date',
     'signed_by_name', 'signed_at', 'whatsapp_sent_at', 'created_at'
   ];
   const statuses = ['in_review', 'ready_for_review', 'cancelled', 'rescheduled'];
-  if (statuses.every(status => meta.sql.includes("'" + status + "'")) && columns.every(c => oldCols.has(c))) return;
-  const defaults = {cancel_reason: "''", signed_by_name: "''", refund_amount: '0', original_price: '0', discount_amount: '0'};
+  const modalities = ['X-Ray', 'CT', 'MRI', 'US', 'LAB', 'CLINIC'];
+  if (
+    statuses.every(status => meta.sql.includes("'" + status + "'")) &&
+    modalities.every(mod => meta.sql.includes("'" + mod + "'")) &&
+    baseColumns.every(c => oldCols.has(c))
+  ) {
+    return;
+  }
+  const defaults = {
+    cancel_reason: "''",
+    signed_by_name: "''",
+    refund_amount: '0',
+    original_price: '0',
+    discount_amount: '0',
+    clinical_data_json: "'{}'"
+  };
   await run('PRAGMA foreign_keys = OFF');
   await run('PRAGMA legacy_alter_table = ON');
   try {
     await run('BEGIN TRANSACTION');
+    // Drop study triggers temporarily; migrateFinance() recreates them right after.
+    await run('DROP TRIGGER IF EXISTS finance_payment_insert');
+    await run('DROP TRIGGER IF EXISTS finance_payment_update');
     await run('ALTER TABLE studies RENAME TO studies_migrate_old');
     await createSchemaTables();
-    const select = columns.map(c => oldCols.has(c) ? `"${c}"` : (defaults[c] || 'NULL'));
-    await run(`INSERT INTO studies (${columns.join(', ')}) SELECT ${select.join(', ')} FROM studies_migrate_old`);
+    // Re-add any extension columns that already existed on studies_migrate_old so no data is lost.
+    const newColsSet = new Set((await all('PRAGMA table_info(studies)')).map(c => c.name));
+    const oldColInfos = await all('PRAGMA table_info(studies_migrate_old)');
+    for (const colInfo of oldColInfos) {
+      if (!newColsSet.has(colInfo.name)) {
+        const defClause = colInfo.dflt_value !== null ? ` DEFAULT ${colInfo.dflt_value}` : '';
+        const nnClause = colInfo.notnull && colInfo.dflt_value !== null ? ' NOT NULL' : '';
+        await run(`ALTER TABLE studies ADD COLUMN "${colInfo.name}" ${colInfo.type || 'TEXT'}${nnClause}${defClause}`);
+        newColsSet.add(colInfo.name);
+      }
+    }
+    const copyCols = [...newColsSet];
+    const select = copyCols.map(c => oldCols.has(c) ? `"${c}"` : (defaults[c] || 'NULL'));
+    await run(`INSERT INTO studies (${copyCols.map(c => `"${c}"`).join(', ')}) SELECT ${select.join(', ')} FROM studies_migrate_old`);
     await run('DROP TABLE studies_migrate_old');
     await run('COMMIT');
   } catch (err) {
@@ -543,6 +586,67 @@ async function migrateStudiesStatusConstraintIfNeeded() {
   } finally {
     await run('PRAGMA legacy_alter_table = OFF');
     await run('PRAGMA foreign_keys = ON');
+  }
+}
+
+async function migrateFacilityAndTemplateConstraintsIfNeeded() {
+  const csMeta = await get(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'center_settings'`);
+  if (csMeta && csMeta.sql && csMeta.sql.includes('CHECK') && !csMeta.sql.includes("'polyclinic'")) {
+    const oldCols = new Set((await all('PRAGMA table_info(center_settings)')).map(c => c.name));
+    await run('PRAGMA foreign_keys = OFF');
+    await run('PRAGMA legacy_alter_table = ON');
+    try {
+      await run('BEGIN TRANSACTION');
+      await run('ALTER TABLE center_settings RENAME TO center_settings_migrate_old');
+      await createSchemaTables();
+      const newCols = (await all('PRAGMA table_info(center_settings)')).map(c => c.name).filter(c => oldCols.has(c));
+      if (newCols.length) {
+        const colList = newCols.map(c => `"${c}"`).join(', ');
+        await run(`INSERT INTO center_settings (${colList}) SELECT ${colList} FROM center_settings_migrate_old`);
+      }
+      await run('DROP TABLE center_settings_migrate_old');
+      await run('COMMIT');
+    } catch (err) {
+      await run('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      await run('PRAGMA legacy_alter_table = OFF');
+      await run('PRAGMA foreign_keys = ON');
+    }
+  }
+
+  for (const tableName of ['report_templates', 'exam_presets']) {
+    const meta = await get(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`, [tableName]);
+    if (!meta || !meta.sql || (meta.sql.includes("'LAB'") && meta.sql.includes("'CLINIC'"))) continue;
+    const oldColInfos = await all(`PRAGMA table_info(${tableName})`);
+    const oldCols = new Set(oldColInfos.map(c => c.name));
+    await run('PRAGMA foreign_keys = OFF');
+    await run('PRAGMA legacy_alter_table = ON');
+    try {
+      await run('BEGIN TRANSACTION');
+      await run(`ALTER TABLE ${tableName} RENAME TO ${tableName}_migrate_old`);
+      await createSchemaTables();
+      const newColsSet = new Set((await all(`PRAGMA table_info(${tableName})`)).map(c => c.name));
+      for (const colInfo of oldColInfos) {
+        if (!newColsSet.has(colInfo.name)) {
+          const defClause = colInfo.dflt_value !== null ? ` DEFAULT ${colInfo.dflt_value}` : '';
+          const nnClause = colInfo.notnull && colInfo.dflt_value !== null ? ' NOT NULL' : '';
+          await run(`ALTER TABLE ${tableName} ADD COLUMN "${colInfo.name}" ${colInfo.type || 'TEXT'}${nnClause}${defClause}`);
+          newColsSet.add(colInfo.name);
+        }
+      }
+      const copyCols = [...newColsSet].filter(c => oldCols.has(c));
+      const colList = copyCols.map(c => `"${c}"`).join(', ');
+      await run(`INSERT INTO ${tableName} (${colList}) SELECT ${colList} FROM ${tableName}_migrate_old`);
+      await run(`DROP TABLE ${tableName}_migrate_old`);
+      await run('COMMIT');
+    } catch (err) {
+      await run('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      await run('PRAGMA legacy_alter_table = OFF');
+      await run('PRAGMA foreign_keys = ON');
+    }
   }
 }
 
@@ -632,16 +736,104 @@ async function seedCenterSettingsIfEmpty() {
   }
 }
 
+async function getSystemLicenseState(options = null) {
+  await run(`CREATE TABLE IF NOT EXISTS system_license (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    license_key TEXT NOT NULL DEFAULT '',
+    trial_started_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    activated_at DATETIME DEFAULT NULL,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  )`);
+  await run(`INSERT OR IGNORE INTO system_license (id, license_key) VALUES (1, '')`);
+  const licRow = await get(`SELECT * FROM system_license WHERE id = 1`);
+  const countRow = await get(`SELECT COUNT(*) AS count FROM studies`);
+  return licensing.resolveLicenseState({
+    licenseKey: licRow ? licRow.license_key : '',
+    trialStartedAt: licRow ? licRow.trial_started_at : null,
+    studyCount: countRow ? Number(countRow.count) || 0 : 0,
+    ...(options || {})
+  });
+}
+
+async function activateLicenseKey(rawKey, options = null) {
+  const verified = licensing.verifyLicenseKey(rawKey, options);
+  if (!verified.valid) {
+    const err = new Error(verified.error || 'مفتاح الترخيص غير صالح.');
+    err.status = 400;
+    err.code = verified.code || 'LICENSE_INVALID';
+    throw err;
+  }
+  const compactKey = String(rawKey).replace(/\s+/g, '');
+  await run(`CREATE TABLE IF NOT EXISTS system_license (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    license_key TEXT NOT NULL DEFAULT '',
+    trial_started_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    activated_at DATETIME DEFAULT NULL,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  )`);
+  await run(
+    `INSERT INTO system_license (id, license_key, activated_at, updated_at)
+     VALUES (1, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+     ON CONFLICT(id) DO UPDATE SET
+       license_key = excluded.license_key,
+       activated_at = CURRENT_TIMESTAMP,
+       updated_at = CURRENT_TIMESTAMP`,
+    [compactKey]
+  );
+
+  // Mirror facility_mode into center_settings for export/display convenience,
+  // though getCenterSettings() ALWAYS re-verifies system_license.license_key.
+  await seedCenterSettingsIfEmpty();
+  const currentSettings = await get(`SELECT center_name_ar FROM center_settings WHERE id = 1`);
+  if (currentSettings && !String(currentSettings.center_name_ar || '').trim() && verified.facility_name) {
+    await run(
+      `UPDATE center_settings
+       SET facility_type = ?, center_name_ar = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id = 1`,
+      [verified.facility_mode, verified.facility_name]
+    );
+  } else {
+    await run(
+      `UPDATE center_settings
+       SET facility_type = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id = 1`,
+      [verified.facility_mode]
+    );
+  }
+
+  return getSystemLicenseState(options);
+}
+
 async function getCenterSettings() {
-  const row = await get(`SELECT * FROM center_settings WHERE id = 1`);
+  let row = await get(`SELECT * FROM center_settings WHERE id = 1`);
   if (!row) {
     await seedCenterSettingsIfEmpty();
-    const seeded = await get(`SELECT * FROM center_settings WHERE id = 1`);
-    const { manager_pin, ...safe } = { ...DEFAULT_CENTER_SETTINGS, ...(seeded || {}) };
-    return { ...safe, manager_pin_set: Boolean(manager_pin) };
+    row = await get(`SELECT * FROM center_settings WHERE id = 1`);
   }
-  const { manager_pin, ...safe } = { ...DEFAULT_CENTER_SETTINGS, ...row };
-  return { ...safe, manager_pin_set: Boolean(manager_pin) };
+  const licenseState = await getSystemLicenseState();
+  const { manager_pin, ...safe } = { ...DEFAULT_CENTER_SETTINGS, ...(row || {}) };
+  // SECURITY: Authoritative facility_mode / facility_type ALWAYS comes from
+  // cryptographically verified license state, NEVER from raw DB column edits.
+  return {
+    ...safe,
+    facility_type: licenseState.facility_mode,
+    facility_mode: licenseState.facility_mode,
+    facility_mode_label_ar: licenseState.facility_mode_label_ar,
+    facility_mode_label_en: licenseState.facility_mode_label_en,
+    facility_mode_badge_ar: licenseState.facility_mode_badge_ar,
+    allowed_modalities: licenseState.allowed_modalities,
+    capabilities: licenseState.capabilities,
+    hardware_id: licenseState.hardware_id,
+    license_status: licenseState.status,
+    license_active: licenseState.is_active,
+    license_message: licenseState.message,
+    licensed_facility_name: licenseState.licensed_facility_name,
+    license_expires_at: licenseState.expires_at,
+    license_is_lifetime: licenseState.is_lifetime,
+    license_days_remaining: licenseState.days_remaining,
+    license_trial: licenseState.trial,
+    manager_pin_set: Boolean(manager_pin)
+  };
 }
 
 function hashPassword(plainPassword) {
@@ -898,6 +1090,7 @@ async function initDatabase() {
   await migrateLegacyStudiesIfNeeded();
   await createSchemaTables();
   await migrateCenterSettingsFacilityTypeIfNeeded();
+  await migrateFacilityAndTemplateConstraintsIfNeeded();
   await migrateStudiesStatusConstraintIfNeeded();
   await migrateAuditLogsIfNeeded();
   await migrateCenterSettingsManagerPinIfNeeded();
@@ -1113,6 +1306,8 @@ module.exports = {
   get,
   all,
   getCenterSettings,
+  getSystemLicenseState,
+  activateLicenseKey,
   generatePatientCode,
   generateAccessionNumber,
   hashPassword,

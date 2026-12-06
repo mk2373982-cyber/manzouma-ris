@@ -567,7 +567,339 @@ async function fallbackReport(study, settings, html, signer, qrPath, logoPath, l
   }
   doc.end(); return done;
 }
+async function renderStructuredLabPdf(study, settings, html, signer, qrPath, logoPath, letterheadPath, clinicalData) {
+  const doc = new PDFDocument({ size: settings.report_paper_size === 'A5' ? 'A5' : 'A4', margin: 45, bufferPages: false });
+  const stream = new PassThrough();
+  const chunks = [];
+  stream.on('data', chunk => chunks.push(chunk));
+  const done = new Promise((resolve, reject) => {
+    stream.on('end', () => resolve(Buffer.concat(chunks)));
+    stream.on('error', reject);
+    doc.on('error', reject);
+  });
+  doc.pipe(stream);
+  doc.font(fontPath);
+
+  try {
+    const labSettings = { ...settings, facility_type: settings.facility_type === 'polyclinic' ? 'polyclinic' : 'lab' };
+    const layout = await require('./lib/pdf-letterhead').createPdfLetterhead(
+      doc,
+      { ...study, modality: study.modality || 'LAB' },
+      labSettings,
+      { qr: qrPath, logo: logoPath, letterhead: letterheadPath },
+      { text: fallbackText, height: fallbackHeight }
+    );
+    const paintPage = () => {
+      doc.page.margins.top = layout.bodyTop;
+      doc.page.margins.bottom = doc.page.height - layout.bodyBottom;
+      doc.page.margins.left = doc.page.margins.right = layout.side;
+      layout.paint();
+      doc.fillColor('#1e293b');
+      doc.x = layout.side;
+      doc.y = layout.bodyTop;
+    };
+    paintPage();
+    doc.on('pageAdded', paintPage);
+
+    const a5 = settings.report_paper_size === 'A5';
+    const baseFont = a5 ? 8.2 : 9.4;
+    let curY = layout.bodyTop;
+    const x0 = layout.side;
+    const w = layout.contentWidth;
+
+    if (clinicalData.sample_type) {
+      const sampleText = `Sample Type · نوع العينة: ${clinicalData.sample_type}`;
+      doc.fontSize(baseFont);
+      const sh = fallbackHeight(doc, sampleText, w - 16) + 10;
+      doc.rect(x0, curY, w, sh).fillAndStroke('#f0fdfa', '#99f6e4');
+      doc.fillColor('#0f766e').fontSize(baseFont);
+      fallbackText(doc, sampleText, x0 + 8, curY + 5, w - 16, 'right', { paginate: false });
+      curY += sh + 8;
+    }
+
+    const colFracs = [0.34, 0.16, 0.14, 0.14, 0.22];
+    const colWidths = colFracs.map(f => f * w);
+    const headers = ['Test / التحليل', 'Result / النتيجة', 'Flag', 'Unit / الوحدة', 'Ref. Range / الطبيعي'];
+
+    const drawTableHeader = (topY) => {
+      const hHeight = a5 ? 20 : 23;
+      doc.rect(x0, topY, w, hHeight).fillAndStroke('#0b1f3a', '#0b1f3a');
+      let cx = x0;
+      headers.forEach((hLabel, idx) => {
+        doc.fillColor('#ffffff').fontSize(a5 ? 7.2 : 8.2);
+        fallbackText(doc, hLabel, cx + 4, topY + 6, colWidths[idx] - 8, idx === 0 ? 'left' : 'center', { paginate: false });
+        cx += colWidths[idx];
+      });
+      return topY + hHeight;
+    };
+
+    curY = drawTableHeader(curY);
+    const rows = Array.isArray(clinicalData.lab_rows) ? clinicalData.lab_rows : [];
+
+    rows.forEach((row, rIdx) => {
+      const flag = String(row.flag || '').toLowerCase();
+      const flagLabel = flag === 'high' ? 'HIGH ↑' : flag === 'low' ? 'LOW ↓' : (row.result ? 'Normal' : '—');
+      const cells = [
+        row.test_name || '—',
+        row.result || '—',
+        flagLabel,
+        row.unit || '—',
+        row.normal_range || '—'
+      ];
+      doc.fontSize(baseFont);
+      const cellHeights = cells.map((val, idx) => fallbackHeight(doc, String(val), colWidths[idx] - 10));
+      const rowH = Math.max(a5 ? 18 : 21, Math.max(...cellHeights) + 10);
+
+      if (curY + rowH > layout.bodyBottom - 42) {
+        doc.addPage();
+        curY = drawTableHeader(layout.bodyTop);
+      }
+
+      const bg = flag === 'high'
+        ? '#fef2f2'
+        : flag === 'low'
+          ? '#fffbeb'
+          : (rIdx % 2 === 0 ? '#ffffff' : '#f8fafc');
+      const stroke = flag === 'high' ? '#fecaca' : flag === 'low' ? '#fde68a' : '#e2e8f0';
+      doc.rect(x0, curY, w, rowH).fillAndStroke(bg, stroke);
+
+      let cx = x0;
+      cells.forEach((val, idx) => {
+        const textColor = (idx === 1 || idx === 2) && flag === 'high'
+          ? '#b91c1c'
+          : (idx === 1 || idx === 2) && flag === 'low'
+            ? '#b45309'
+            : idx === 2 && flagLabel === 'Normal'
+              ? '#0f766e'
+              : '#1e293b';
+        doc.fillColor(textColor).fontSize(baseFont);
+        const align = idx === 0 ? undefined : 'center';
+        fallbackText(doc, String(val), cx + 5, curY + 5, colWidths[idx] - 10, align, { paginate: false });
+        cx += colWidths[idx];
+      });
+      curY += rowH;
+    });
+
+    const comment = String(clinicalData.lab_comment || '').trim();
+    if (comment) {
+      curY += 10;
+      doc.fontSize(baseFont);
+      const ch = fallbackHeight(doc, comment, w - 16) + 22;
+      if (curY + ch > layout.bodyBottom - 36) {
+        doc.addPage();
+        curY = layout.bodyTop;
+      }
+      doc.rect(x0, curY, w, ch).fillAndStroke('#f8fafc', '#cbd5e1');
+      doc.fillColor('#0f766e').fontSize(baseFont - 0.5);
+      fallbackText(doc, 'Interpretation & Lab Notes · التعليق الطبي والتوصيات:', x0 + 8, curY + 5, w - 16, 'right', { paginate: false });
+      doc.fillColor('#1e293b').fontSize(baseFont);
+      fallbackText(doc, comment, x0 + 8, curY + 18, w - 16, undefined, { paginate: false });
+      curY += ch;
+    }
+
+    if (signer) {
+      if (curY + 34 > layout.bodyBottom) {
+        doc.addPage();
+        curY = layout.bodyTop;
+      }
+      const sigY = Math.max(curY + 12, layout.bodyBottom - 34);
+      doc.fillColor('#1e293b').fontSize(a5 ? 9 : 10);
+      fallbackText(doc, `Signed by: ${signer}`, x0, sigY, w, 'right', { paginate: false });
+      if (settings.default_doctor_title) {
+        doc.fillColor('#475569').fontSize(a5 ? 7.5 : 8.5);
+        fallbackText(doc, settings.default_doctor_title, x0, doc.y + 2, w, 'right', { paginate: false });
+      }
+    }
+  } catch (error) {
+    doc.end();
+    await done;
+    throw error;
+  }
+  doc.end();
+  return done;
+}
+
+async function renderStructuredPrescriptionPdf(study, settings, html, signer, qrPath, logoPath, letterheadPath, clinicalData) {
+  const doc = new PDFDocument({ size: settings.report_paper_size === 'A5' ? 'A5' : 'A4', margin: 45, bufferPages: false });
+  const stream = new PassThrough();
+  const chunks = [];
+  stream.on('data', chunk => chunks.push(chunk));
+  const done = new Promise((resolve, reject) => {
+    stream.on('end', () => resolve(Buffer.concat(chunks)));
+    stream.on('error', reject);
+    doc.on('error', reject);
+  });
+  doc.pipe(stream);
+  doc.font(fontPath);
+
+  try {
+    const clinicSettings = { ...settings, facility_type: settings.facility_type === 'polyclinic' ? 'polyclinic' : 'clinic' };
+    const layout = await require('./lib/pdf-letterhead').createPdfLetterhead(
+      doc,
+      { ...study, modality: study.modality || 'CLINIC' },
+      clinicSettings,
+      { qr: qrPath, logo: logoPath, letterhead: letterheadPath },
+      { text: fallbackText, height: fallbackHeight }
+    );
+    const paintPage = () => {
+      doc.page.margins.top = layout.bodyTop;
+      doc.page.margins.bottom = doc.page.height - layout.bodyBottom;
+      doc.page.margins.left = doc.page.margins.right = layout.side;
+      layout.paint();
+      doc.fillColor('#1e293b');
+      doc.x = layout.side;
+      doc.y = layout.bodyTop;
+    };
+    paintPage();
+    doc.on('pageAdded', paintPage);
+
+    const a5 = settings.report_paper_size === 'A5';
+    const baseFont = a5 ? 8.8 : 10;
+    let curY = layout.bodyTop;
+    const x0 = layout.side;
+    const w = layout.contentWidth;
+
+    const vitals = clinicalData.vitals && typeof clinicalData.vitals === 'object' ? clinicalData.vitals : {};
+    const vitalParts = [
+      vitals.bp ? `BP: ${vitals.bp}` : '',
+      vitals.pulse ? `HR: ${vitals.pulse} bpm` : '',
+      vitals.temp ? `Temp: ${vitals.temp} °C` : '',
+      vitals.weight ? `Wt: ${vitals.weight} kg` : '',
+      vitals.spo2 ? `SpO2: ${vitals.spo2}%` : ''
+    ].filter(Boolean);
+
+    if (vitalParts.length) {
+      const vLine = `Vitals · العلامات الحيوية:   ${vitalParts.join('   |   ')}`;
+      doc.fontSize(baseFont - 0.8);
+      const vh = fallbackHeight(doc, vLine, w - 16) + 10;
+      doc.rect(x0, curY, w, vh).fillAndStroke('#f8fafc', '#cbd5e1');
+      doc.fillColor('#334155').fontSize(baseFont - 0.8);
+      fallbackText(doc, vLine, x0 + 8, curY + 5, w - 16, 'left', { paginate: false });
+      curY += vh + 7;
+    }
+
+    const complaint = String(clinicalData.chief_complaint || '').trim();
+    const diagnosis = String(clinicalData.diagnosis || '').trim();
+    if (complaint || diagnosis) {
+      const diagLines = [
+        complaint ? `الشكوى (Chief Complaint): ${complaint}` : '',
+        diagnosis ? `التشخيص الطبي (Diagnosis): ${diagnosis}` : ''
+      ].filter(Boolean).join('\n');
+      doc.fontSize(baseFont);
+      const dh = fallbackHeight(doc, diagLines, w - 18) + 12;
+      doc.rect(x0, curY, w, dh).fillAndStroke('#f0fdfa', '#99f6e4');
+      doc.fillColor('#0f172a').fontSize(baseFont);
+      fallbackText(doc, diagLines, x0 + 9, curY + 6, w - 18, undefined, { paginate: false });
+      curY += dh + 10;
+    }
+
+    // Iconic Rx Prescription Banner
+    const rxBannerH = a5 ? 22 : 25;
+    doc.rect(x0, curY, w, rxBannerH).fillAndStroke('#0b1f3a', '#0b1f3a');
+    doc.fillColor('#ffffff').fontSize(a5 ? 10 : 11.5);
+    fallbackText(doc, 'Rx   —   MEDICAL PRESCRIPTION · الروشتة الطبية والعلاج الموصوف', x0 + 10, curY + 6, w - 20, 'left', { paginate: false });
+    curY += rxBannerH + 8;
+
+    const meds = Array.isArray(clinicalData.medications) ? clinicalData.medications : [];
+    meds.forEach((med, idx) => {
+      const titleLine = `${idx + 1}. ${med.drug_name || 'Medication'}${med.dosage ? '  —  ' + med.dosage : ''}`;
+      const detailParts = [
+        med.frequency ? `الجرعة والاستعمال: ${med.frequency}` : '',
+        med.duration ? `المدة: ${med.duration}` : '',
+        med.notes ? `ملاحظات: ${med.notes}` : ''
+      ].filter(Boolean).join('   ·   ');
+
+      doc.fontSize(baseFont + 0.5);
+      const tH = fallbackHeight(doc, titleLine, w - 20);
+      doc.fontSize(baseFont - 0.5);
+      const dH = detailParts ? fallbackHeight(doc, detailParts, w - 20) + 3 : 0;
+      const boxH = tH + dH + 12;
+
+      if (curY + boxH > layout.bodyBottom - 40) {
+        doc.addPage();
+        curY = layout.bodyTop;
+      }
+
+      doc.rect(x0, curY, w, boxH).fillAndStroke(idx % 2 === 0 ? '#ffffff' : '#f8fafc', '#cbd5e1');
+      doc.fillColor('#0b1f3a').fontSize(baseFont + 0.5);
+      fallbackText(doc, titleLine, x0 + 10, curY + 5, w - 20, 'left', { paginate: false });
+      if (detailParts) {
+        doc.fillColor('#334155').fontSize(baseFont - 0.5);
+        fallbackText(doc, detailParts, x0 + 10, curY + 6 + tH + 2, w - 20, undefined, { paginate: false });
+      }
+      curY += boxH + 5;
+    });
+
+    const notesAndFollowUp = [
+      clinicalData.clinical_notes ? `تعليمات وملاحظات الطبيب: ${clinicalData.clinical_notes}` : '',
+      clinicalData.follow_up ? `موعد الاستشارة / المتابعة القادمة: ${clinicalData.follow_up}` : ''
+    ].filter(Boolean).join('\n');
+
+    if (notesAndFollowUp) {
+      curY += 4;
+      doc.fontSize(baseFont - 0.3);
+      const nh = fallbackHeight(doc, notesAndFollowUp, w - 16) + 12;
+      if (curY + nh > layout.bodyBottom - 36) {
+        doc.addPage();
+        curY = layout.bodyTop;
+      }
+      doc.rect(x0, curY, w, nh).fillAndStroke('#fffbeb', '#fde68a');
+      doc.fillColor('#1e293b').fontSize(baseFont - 0.3);
+      fallbackText(doc, notesAndFollowUp, x0 + 8, curY + 6, w - 16, undefined, { paginate: false });
+      curY += nh;
+    }
+
+    if (signer) {
+      if (curY + 34 > layout.bodyBottom) {
+        doc.addPage();
+        curY = layout.bodyTop;
+      }
+      const sigY = Math.max(curY + 12, layout.bodyBottom - 34);
+      doc.fillColor('#1e293b').fontSize(a5 ? 9 : 10);
+      fallbackText(doc, `Signed by: ${signer}`, x0, sigY, w, 'right', { paginate: false });
+      if (settings.default_doctor_title) {
+        doc.fillColor('#475569').fontSize(a5 ? 7.5 : 8.5);
+        fallbackText(doc, settings.default_doctor_title, x0, doc.y + 2, w, 'right', { paginate: false });
+      }
+    }
+  } catch (error) {
+    doc.end();
+    await done;
+    throw error;
+  }
+  doc.end();
+  return done;
+}
+
 async function renderReport(study, settings, html, signer, qrPath, logoPath, letterheadPath, options = null) {
+  const clinicalData = options && options.clinicalData && typeof options.clinicalData === 'object'
+    ? options.clinicalData
+    : null;
+  const effectiveMode = String((settings && (settings.facility_mode || settings.facility_type)) || 'radiology').toLowerCase();
+  const studyMod = String((study && study.modality) || '').toUpperCase();
+
+  const isLabCase = studyMod === 'LAB' || effectiveMode === 'lab' || (clinicalData && clinicalData.department === 'lab');
+  if (isLabCase && clinicalData && Array.isArray(clinicalData.lab_rows) && clinicalData.lab_rows.length > 0) {
+    return {
+      bytes: await renderStructuredLabPdf(study, settings, html, signer, qrPath, logoPath, letterheadPath, clinicalData),
+      renderer: 'lab-pdf'
+    };
+  }
+
+  const isClinicCase = studyMod === 'CLINIC' || effectiveMode === 'clinic' || (clinicalData && clinicalData.department === 'clinic');
+  if (
+    isClinicCase &&
+    clinicalData &&
+    ((Array.isArray(clinicalData.medications) && clinicalData.medications.length > 0) ||
+      Boolean(clinicalData.diagnosis) ||
+      Boolean(clinicalData.chief_complaint))
+  ) {
+    return {
+      bytes: await renderStructuredPrescriptionPdf(study, settings, html, signer, qrPath, logoPath, letterheadPath, clinicalData),
+      renderer: 'prescription-pdf'
+    };
+  }
+
   // Do not hand untrusted uploaded Office data to LibreOffice. Rebuild a clean
   // DOCX from sanitized text in a private directory with a disposable profile.
   const typography = parseReportTypography(html, options);

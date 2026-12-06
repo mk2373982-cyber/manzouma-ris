@@ -272,13 +272,31 @@
     const botM = Number(merged.bottom_margin_mm);
     merged.top_margin_mm = Number.isFinite(topM) ? Math.max(0, Math.min(120, topM)) : DEFAULT_CENTER_SETTINGS.top_margin_mm;
     merged.bottom_margin_mm = Number.isFinite(botM) ? Math.max(0, Math.min(120, botM)) : DEFAULT_CENTER_SETTINGS.bottom_margin_mm;
-    const ft = String(merged.facility_type || 'radiology').trim().toLowerCase();
-    merged.facility_type = ['radiology', 'clinic', 'lab'].includes(ft) ? ft : 'radiology';
+    const rawMode = String(merged.facility_mode || merged.facility_type || 'radiology').trim().toLowerCase();
+    const validMode = ['radiology', 'clinic', 'lab', 'polyclinic'].includes(rawMode) ? rawMode : 'radiology';
+    merged.facility_type = validMode;
+    merged.facility_mode = validMode;
     return merged;
   }
 
   function getFacilityVocabulary(settingsOverride) {
     const s = getCenterSettings(settingsOverride);
+    if (s.facility_type === 'polyclinic') {
+      return {
+        facilityType: 'polyclinic',
+        facilityLabel: 'مجمع طبي شامل',
+        sendButtonLabel: 'إرسال للقسم المختص',
+        resendButtonLabel: 'إعادة إرسال للقسم المختص',
+        specialistTitle: 'الطبيب / الأخصائي',
+        specialistPickerTitle: 'تحديد الطبيب أو أخصائي القسم المستلم',
+        serviceNoun: 'الخدمة الطبية',
+        servicePlural: 'الفحوصات والتحاليل والكشوفات',
+        documentNoun: 'التقرير الطبي المعتمد',
+        documentEnTitle: 'COMPREHENSIVE MEDICAL REPORT',
+        centerEnSubtitle: 'Comprehensive Medical Polyclinic',
+        doctorPortalTitle: 'بوابة المجمع الطبي — الأشعة · المعمل · العيادات والروشتة'
+      };
+    }
     if (s.facility_type === 'clinic') {
       return {
         facilityType: 'clinic',
@@ -1134,6 +1152,14 @@
       }
       if (typeof handlers.onSettingsUpdated === 'function') {
         handlers.onSettingsUpdated(data);
+      }
+    });
+    bind('license:updated', (data) => {
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('ris:license-updated', { detail: data || {} }));
+      }
+      if (typeof handlers.onLicenseUpdated === 'function') {
+        handlers.onLicenseUpdated(data);
       }
     });
 
