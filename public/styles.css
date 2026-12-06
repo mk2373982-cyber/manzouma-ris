@@ -681,6 +681,27 @@ body.reading-room-dark .word-desk-canvas {
   height: 210mm;
 }
 
+.alamal-a4-sheet.is-live-editor.is-overflowing {
+  border-color: #dc2626;
+  box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.28), 0 18px 45px -16px rgba(15, 23, 42, 0.35);
+}
+
+.alamal-a4-sheet.is-live-editor.is-single-page-ok {
+  border-color: #0d9488;
+}
+
+.alamal-a4-sheet .report-editor[data-single-page="1"] p,
+.alamal-a4-sheet .report-rendered [data-single-page="1"] p {
+  margin-bottom: 3px;
+}
+
+.alamal-a4-sheet .report-editor[data-single-page="1"] h2,
+.alamal-a4-sheet .report-editor[data-single-page="1"] h3,
+.alamal-a4-sheet .report-rendered [data-single-page="1"] h2,
+.alamal-a4-sheet .report-rendered [data-single-page="1"] h3 {
+  margin: 7px 0 3px;
+}
+
 /* Visual Page-Break Separators inside Live Doctor Editor
    Each separator renders a stacked-page edge: a clear gap between pages,
    a drop shadow under the upper page's bottom edge, a solid page-edge line,

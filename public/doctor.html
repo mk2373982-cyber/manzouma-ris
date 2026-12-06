@@ -259,7 +259,16 @@
                 </select>
 
                 <select id="wordFontSize" aria-label="Font Size" title="حجم الخط (pt)" class="doc-input h-[29px] border border-slate-200 rounded-md px-1.5 text-xs bg-white text-slate-800 font-mono focus:border-[#006794] focus:outline-none">
+                  <option value="7pt">7pt</option>
+                  <option value="7.5pt">7.5pt</option>
+                  <option value="8pt">8pt</option>
+                  <option value="8.5pt">8.5pt</option>
+                  <option value="9pt">9pt</option>
+                  <option value="9.5pt">9.5pt</option>
+                  <option value="10pt">10pt</option>
+                  <option value="10.5pt">10.5pt</option>
                   <option value="11pt">11pt</option>
+                  <option value="11.5pt">11.5pt</option>
                   <option value="12pt" selected>12pt</option>
                   <option value="13pt">13pt</option>
                   <option value="14pt">14pt</option>
@@ -354,7 +363,13 @@
                 <span class="text-[10.5px] font-bold text-slate-500 doc-text-muted select-none">↕</span>
                 <select id="wordLineHeight" aria-label="تباعد السطور" title="تباعد السطور (Line Height)" class="doc-input h-[29px] border border-slate-200 rounded-md px-1.5 text-xs bg-white text-slate-800 font-mono focus:border-[#006794] focus:outline-none">
                   <option value="1.0">1.0</option>
+                  <option value="1.05">1.05</option>
+                  <option value="1.08">1.08</option>
+                  <option value="1.12">1.12</option>
                   <option value="1.15">1.15</option>
+                  <option value="1.2">1.2</option>
+                  <option value="1.25">1.25</option>
+                  <option value="1.35">1.35</option>
                   <option value="1.5" selected>1.5</option>
                   <option value="2.0">2.0</option>
                 </select>
@@ -372,32 +387,55 @@
 
               <span class="w-px h-4 bg-slate-200"></span>
 
-              <!-- Clear Formatting & Clear Text & Zoom Fit -->
-              <div class="flex items-center gap-1 mr-auto">
+              <!-- Clear Formatting, Direct Attachment Upload, Single-Page Fit Guard & Zoom Fit -->
+              <div class="flex flex-wrap items-center gap-1.5 mr-auto">
+                <span id="singlePageFitStatusBadge" class="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-teal-200 bg-teal-50 text-teal-800 text-[11px] font-bold whitespace-nowrap" title="مراقب حدود الصفحة الأولى (A4)">
+                  ✓ صفحة A4 واحدة
+                </span>
+                <button type="button" id="toolbarAutoFitBtn" class="px-2.5 py-1 rounded-md bg-teal-700 hover:bg-teal-800 text-white text-[11px] font-bold transition-colors whitespace-nowrap" title="ضبط حجم الخط وتباعد الأسطر تلقائياً ليخرج التقرير في صفحة A4 واحدة فقط">
+                  ضبط تلقائي في صفحة واحدة
+                </button>
+                <button type="button" id="editorAttachFilesBtn" class="px-2.5 py-1 rounded-md bg-[#0f3b68] hover:bg-[#164e87] text-white text-[11px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap" title="رفع وإرفاق صور (JPG/PNG) أو ملفات PDF لدمجها مع التقرير">
+                  <svg class="w-3.5 h-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2"><path stroke-linecap="round" stroke-linejoin="round" d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13"/></svg>
+                  <span>إرفاق صور / PDF (<span id="editorAttachCountBadge" class="font-mono">0</span>)</span>
+                </button>
                 <button type="button" id="clearFormatBtn" title="مسح التنسيق من النص المحدد أو النص المنسوخ (Clear Formatting)" class="word-toolbar-btn text-[11px] !text-amber-800 hover:!bg-amber-50 whitespace-nowrap">مسح التنسيق</button>
                 <button type="button" id="clearEditorBtn" title="مسح محتوى التقرير بالكامل" class="word-toolbar-btn text-[11px] !text-red-600 hover:!bg-red-50 whitespace-nowrap">مسح</button>
-                <button type="button" id="toggleSidePanelBtn" class="word-toolbar-btn text-[11px] shrink-0 whitespace-nowrap" title="إظهار/إخفاء لوحة صور الفحص والمرفقات">الصور والمرفقات (<span id="sidePanelCountBadge" class="font-mono">0</span>)</button>
+                <button type="button" id="toggleSidePanelBtn" class="word-toolbar-btn text-[11px] shrink-0 whitespace-nowrap" title="إظهار/إخفاء لوحة صور الفحص والمرفقات">معرض المرفقات (<span id="sidePanelCountBadge" class="font-mono">0</span>)</button>
                 <button type="button" id="togglePaperZoomBtn" class="word-toolbar-btn text-[11px] font-mono shrink-0" title="تبديل عرض الورقة بين ملاءمة الشاشة والحجم الكامل">ملاءمة A4</button>
               </div>
             </div>
           </div>
         </div>
 
+      <div id="editorAttachmentsStrip" class="hidden px-3.5 py-1.5 bg-sky-50 border-b border-sky-200 text-sky-950 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+        <div class="flex items-center gap-2">
+          <span class="inline-flex items-center justify-center w-5 h-5 rounded-full bg-[#0f3b68] text-white font-bold text-[11px] shrink-0">📎</span>
+          <span id="editorAttachmentsSummary" class="font-semibold">لا توجد مرفقات مضافة بعد.</span>
+        </div>
+        <div class="flex items-center gap-1.5">
+          <button type="button" id="stripOpenGalleryBtn" class="px-2 py-0.5 rounded border border-sky-300 bg-white hover:bg-sky-100 text-[#0f3b68] font-bold text-[11px] whitespace-nowrap">عرض المرفقات</button>
+          <button type="button" id="stripAddMoreFilesBtn" class="px-2 py-0.5 rounded bg-[#0f3b68] hover:bg-[#164e87] text-white font-bold text-[11px] whitespace-nowrap">+ إرفاق المزيد</button>
+        </div>
+      </div>
 
-      <div id="pageOverflowBanner" class="hidden px-3.5 py-2 bg-red-50 border-b border-red-200 text-red-900 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+      <div id="pageOverflowBanner" class="hidden px-3.5 py-2 bg-red-50 border-b border-red-200 text-red-900 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0" role="alert">
           <div class="flex items-center gap-2">
             <span class="inline-flex items-center justify-center w-5 h-5 rounded-full bg-red-600 text-white font-bold text-[11px] shrink-0">!</span>
             <div>
-              <span class="font-extrabold">التقرير متعدد الصفحات:</span>
-              <span id="pageOverflowDetails">تجاوز التقرير مساحة الصفحة الواحدة — سيتم تقسيمه تلقائياً إلى صفحات عند الطباعة وتصدير PDF.</span>
+              <span class="font-extrabold">تنبيه حدود الصفحة الواحدة:</span>
+              <span id="pageOverflowDetails">تجاوز محتوى التقرير حدود ورقة A4 الواحدة — اضغط «ضبط تلقائي في صفحة واحدة» لملاءمة الخط وتباعد الأسطر دون ترحيل لصفحة ثانية.</span>
             </div>
           </div>
           <div class="flex items-center gap-1.5 shrink-0">
-            <button type="button" id="quickFitLineHeightBtn" class="px-2.5 py-1 rounded-md bg-white hover:bg-red-100 border border-red-300 text-red-900 font-bold text-[11px] transition-colors whitespace-nowrap">
-              تباعد السطور 1.15
+            <button type="button" id="autoFitSinglePageBtn" class="px-3 py-1 rounded-md bg-red-600 hover:bg-red-700 text-white font-extrabold text-[11px] shadow-sm transition-colors whitespace-nowrap">
+              ضبط تلقائي في صفحة واحدة
             </button>
-            <button type="button" id="quickFitFontSizeBtn" class="px-2.5 py-1 rounded-md bg-red-600 hover:bg-red-700 text-white font-bold text-[11px] transition-colors whitespace-nowrap">
-              تصغير الخط 11pt
+            <button type="button" id="quickFitLineHeightBtn" class="px-2.5 py-1 rounded-md bg-white hover:bg-red-100 border border-red-300 text-red-900 font-bold text-[11px] transition-colors whitespace-nowrap">
+              تباعد 1.15
+            </button>
+            <button type="button" id="quickFitFontSizeBtn" class="px-2.5 py-1 rounded-md bg-white hover:bg-red-100 border border-red-300 text-red-900 font-bold text-[11px] transition-colors whitespace-nowrap">
+              خط 10pt
             </button>
           </div>
         </div>
@@ -468,7 +506,7 @@
             </button>
             <span id="docFolderPathLabel" class="hidden" dir="ltr"></span>
           </div>
-          <input type="file" id="docImageFileInput" accept="image/*,.pdf,application/pdf" multiple class="hidden">
+          <input type="file" id="docImageFileInput" accept="image/jpeg,image/png,image/*,.pdf,application/pdf" multiple class="hidden">
         </div>
 
         <div class="flex-1 overflow-y-auto p-3 space-y-3 ris-scroll">
@@ -558,17 +596,23 @@
             <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M15.232 5.232l3.536 3.536M9 13l6.232-6.232a2.5 2.5 0 113.536 3.536L12.536 16.536 8 18l1-5z"/><path stroke-linecap="round" d="M4 21h16"/></svg>
             <span id="insertSignatureLabel">إدراج توقيع الطبيب</span>
           </button>
+          <button type="button" id="bottomAttachFilesBtn" disabled class="doc-action-btn" title="رفع وإرفاق صور (JPG/PNG) أو ملفات PDF لهذه الحالة">
+            إرفاق صور / PDF
+          </button>
           <button type="button" id="saveDraftBtn" disabled class="doc-action-btn">حفظ مسودة</button>
           <a id="unifiedPreviewLink" target="_blank" rel="noopener" class="doc-action-btn hidden">طباعة PDF</a>
         </div>
 
-        <p class="text-xs text-amber-800" role="note">راجع التقرير والصور وملفات PDF في معاينة واحدة قبل الاعتماد النهائي.</p>
-        <div class="flex items-center gap-2">
+        <p class="text-xs text-slate-600" role="note">يُعتمد التقرير في صفحة A4 واحدة بالترويسة والتوقيع مع دمج كافة الصور وملفات PDF المرفقة تلقائياً وإدراجه في الواتساب.</p>
+        <div class="flex flex-wrap items-center gap-2">
           <button type="button" id="bottomPrintPdfBtn" class="hidden doc-approve-btn !bg-emerald-600 hover:!bg-emerald-700">
             طباعة PDF
           </button>
-          <button type="button" id="approveReportBtn" disabled class="doc-approve-btn">
-            مراجعة واعتماد وحفظ وطباعة
+          <button type="button" id="approveReportBtn" disabled class="doc-action-btn font-bold">
+            مراجعة ومعاينة قبل الاعتماد
+          </button>
+          <button type="button" id="directFinalizeReportBtn" disabled class="doc-approve-btn !bg-emerald-600 hover:!bg-emerald-700">
+            اعتماد التقرير (Final)
           </button>
         </div>
       </div>
@@ -741,6 +785,16 @@
 
         pageOverflowBanner: document.getElementById('pageOverflowBanner'),
         pageOverflowDetails: document.getElementById('pageOverflowDetails'),
+        autoFitSinglePageBtn: document.getElementById('autoFitSinglePageBtn'),
+        toolbarAutoFitBtn: document.getElementById('toolbarAutoFitBtn'),
+        singlePageFitStatusBadge: document.getElementById('singlePageFitStatusBadge'),
+        editorAttachFilesBtn: document.getElementById('editorAttachFilesBtn'),
+        editorAttachCountBadge: document.getElementById('editorAttachCountBadge'),
+        editorAttachmentsStrip: document.getElementById('editorAttachmentsStrip'),
+        editorAttachmentsSummary: document.getElementById('editorAttachmentsSummary'),
+        stripOpenGalleryBtn: document.getElementById('stripOpenGalleryBtn'),
+        stripAddMoreFilesBtn: document.getElementById('stripAddMoreFilesBtn'),
+        bottomAttachFilesBtn: document.getElementById('bottomAttachFilesBtn'),
         quickFitLineHeightBtn: document.getElementById('quickFitLineHeightBtn'),
         quickFitFontSizeBtn: document.getElementById('quickFitFontSizeBtn'),
 
@@ -790,6 +844,7 @@
 
         saveDraftBtn: document.getElementById('saveDraftBtn'),
         approveReportBtn: document.getElementById('approveReportBtn'),
+        directFinalizeReportBtn: document.getElementById('directFinalizeReportBtn'),
 
         docTabImagesCount: document.getElementById('docTabImagesCount'),
         docTabHistoryCount: document.getElementById('docTabHistoryCount'),
@@ -920,17 +975,122 @@
         applyDoctorStationery(ev.detail);
       });
 
-      // ─── Responsive A4 Paper Auto-Fit Scaling & Page Overflow Protection ───
+      // ─── Responsive A4 Paper Auto-Fit Scaling & Single-Page Fit Guard ──────
+
+      function readCurrentEditorFontPt() {
+        const raw = (els.reportEditor?.style?.fontSize || els.wordFontSize?.value || '12pt').trim();
+        const m = /^(\d+(?:\.\d+)?)\s*(pt|px)?$/i.exec(raw);
+        if (!m) return 12;
+        const n = Number(m[1]);
+        const unit = (m[2] || 'pt').toLowerCase();
+        return unit === 'px' ? n * 0.75 : n;
+      }
+
+      function readCurrentEditorLineHeight() {
+        const raw = (els.reportEditor?.style?.lineHeight || els.wordLineHeight?.value || '1.5').trim();
+        const n = Number(raw);
+        return Number.isFinite(n) && n > 0 ? n : 1.5;
+      }
+
+      // Mirrors lib/pdf-letterhead.js & report-documents.js Page-1 budget in PDF points
+      // so the Single-Page Fit Guard and «ضبط تلقائي في صفحة واحدة» match the server PDF engine.
+      function estimateServerPageOneMetrics(fontPtOverride = null, lineHeightOverride = null) {
+        const cfg = RIS.getCenterSettings();
+        const isA5 = cfg.report_paper_size === 'A5';
+        const pageWidthPt = isA5 ? 419.53 : 595.28;
+        const pageHeightPt = isA5 ? 595.28 : 841.89;
+        const contentWidthPt = pageWidthPt - 90; // side = 45pt on both sides
+        const mmToPt = (mmVal) => mmVal * 72 / 25.4;
+
+        const preprinted = cfg.print_mode === 'preprinted_paper';
+        const custom = !preprinted && Boolean(cfg.use_custom_letterhead && cfg.letterhead_path);
+        const topMm = Number.isFinite(Number(cfg.top_margin_mm)) ? Math.min(80, Math.max(0, Number(cfg.top_margin_mm))) : 42;
+        const bottomMm = Number.isFinite(Number(cfg.bottom_margin_mm)) ? Math.min(80, Math.max(0, Number(cfg.bottom_margin_mm))) : 28;
+
+        const bodyTopPt = (preprinted || custom)
+          ? mmToPt(topMm) + (isA5 ? 88 : 104)
+          : (isA5 ? 182 : 210);
+        const footerReservePt = (preprinted || custom)
+          ? Math.max(mmToPt(bottomMm), RIS.getReportQrSource(null, cfg) ? 88 : 38)
+          : Math.max(mmToPt(bottomMm), 96);
+        const bodyBottomPt = pageHeightPt - footerReservePt;
+        const availableBodyPt = Math.max(100, bodyBottomPt - bodyTopPt);
+
+        const fontPt = Number.isFinite(fontPtOverride) ? fontPtOverride : readCurrentEditorFontPt();
+        const lineHeight = Number.isFinite(lineHeightOverride) ? lineHeightOverride : readCurrentEditorLineHeight();
+        const singlePageActive = els.reportEditor?.getAttribute('data-single-page') === '1';
+
+        // Extract logical paragraphs/lines from #reportEditor matching reportDocuments.plainText
+        const rawHtml = els.reportEditor?.innerHTML || '';
+        const textWithBreaks = rawHtml
+          .replace(/<br\s*\/?>/gi, '\n')
+          .replace(/<\/(?:p|div|li|tr|h1|h2|h3|h4)>/gi, '\n')
+          .replace(/<\/(?:td|th)>/gi, '  ')
+          .replace(/<[^>]+>/g, '')
+          .replace(/&nbsp;/gi, ' ')
+          .replace(/\r/g, '')
+          .replace(/\n{3,}/g, '\n\n')
+          .trim();
+
+        if (!textWithBreaks) {
+          return { availableBodyPt, usedPt: 0, usageRatio: 0, serverOverflow: false };
+        }
+
+        const charsPerLine = Math.max(24, Math.floor(contentWidthPt / (fontPt * 0.54)));
+        const paragraphs = textWithBreaks.split('\n');
+        let wrappedLines = 0;
+        for (const para of paragraphs) {
+          const len = para.trim().length;
+          wrappedLines += len === 0 ? 1 : Math.max(1, Math.ceil(len / charsPerLine));
+        }
+        const tableRows = els.reportEditor ? els.reportEditor.querySelectorAll('tr').length : 0;
+        const extraBlockPt = singlePageActive ? 0 : (paragraphs.length * 1.6 + tableRows * 4);
+        const sigName = currentSignatureName();
+        const sigReservePt = sigName ? Math.max(26, Math.min(44, fontPt * 3.4)) : 0;
+        const usedPt = wrappedLines * (fontPt * lineHeight) + extraBlockPt + sigReservePt;
+        const usageRatio = usedPt / availableBodyPt;
+
+        return {
+          availableBodyPt,
+          usedPt,
+          usageRatio,
+          serverOverflow: usedPt > availableBodyPt - 4
+        };
+      }
 
       function checkPageOverflow() {
         const paper = RIS.getCenterSettings().report_paper_size === 'A5' ? 'A5' : 'A4';
         const maxHeight = (paper === 'A5' ? 210 : 297) * 96 / 25.4;
-        const actualHeight = els.liveAlamalA4Sheet.scrollHeight || maxHeight;
-        const isOverflowing = actualHeight > maxHeight + 4;
+        const rawScrollH = els.liveAlamalA4Sheet.scrollHeight || 0;
+        const actualHeight = rawScrollH > 0 ? rawScrollH : maxHeight;
+        const domOverflow = rawScrollH > maxHeight + 4;
+        const serverMetrics = estimateServerPageOneMetrics();
+        const isOverflowing = domOverflow || serverMetrics.serverOverflow;
+        const domRatio = rawScrollH > 0 ? rawScrollH / maxHeight : 0;
+        const pct = Math.min(250, Math.round(Math.max(domRatio, serverMetrics.usageRatio) * 100));
+
         els.liveAlamalA4Sheet.classList.toggle('is-overflowing', isOverflowing);
+        els.liveAlamalA4Sheet.classList.toggle('is-single-page-ok', !isOverflowing && Boolean(state.selectedStudyId));
         els.pageOverflowBanner.classList.toggle('hidden', !isOverflowing);
-        if (isOverflowing) els.pageOverflowDetails.textContent = `يمتد التقرير لأكثر من صفحة ${paper}. تم تقسيم العرض إلى صفحات بصرية متتابعة؛ سيتم تقسيم النص تلقائياً عند الطباعة وتصدير PDF دون اقتصاص.`;
-        renderLivePageBreaks(paper, maxHeight, actualHeight);
+
+        if (els.singlePageFitStatusBadge) {
+          if (isOverflowing) {
+            els.singlePageFitStatusBadge.className = 'inline-flex items-center gap-1 px-2 py-1 rounded-md border border-red-300 bg-red-50 text-red-800 text-[11px] font-extrabold whitespace-nowrap';
+            els.singlePageFitStatusBadge.textContent = `⚠ تجاوز حدود صفحة ${paper} (${pct}%)`;
+          } else {
+            const fitted = els.reportEditor?.getAttribute('data-single-page') === '1';
+            els.singlePageFitStatusBadge.className = 'inline-flex items-center gap-1 px-2 py-1 rounded-md border border-teal-200 bg-teal-50 text-teal-800 text-[11px] font-bold whitespace-nowrap';
+            els.singlePageFitStatusBadge.textContent = fitted
+              ? `✓ مضبوط في صفحة ${paper} واحدة (${Math.max(1, Math.min(100, pct))}%)`
+              : `✓ ضمن صفحة ${paper} واحدة${pct > 0 ? ` (${Math.min(100, pct)}%)` : ''}`;
+          }
+        }
+
+        if (isOverflowing) {
+          els.pageOverflowDetails.textContent = `تجاوز محتوى التقرير حدود ورقة ${paper} الواحدة (${pct}%) — اضغط «ضبط تلقائي في صفحة واحدة» لملاءمة حجم الخط وتباعد الأسطر مع محرك الطباعة دون ترحيل أي سطر لصفحة ثانية.`;
+        }
+        renderLivePageBreaks(paper, maxHeight, isOverflowing ? Math.max(actualHeight, maxHeight * Math.max(1.08, serverMetrics.usageRatio)) : maxHeight);
+        return !isOverflowing;
       }
 
       // Render visual page-break separators across the live editor sheet so a
@@ -1344,6 +1504,20 @@
         }
         els.approveReportBtn.disabled = locked;
         els.approveReportBtn.classList.toggle('hidden', isCompleted);
+        if (els.directFinalizeReportBtn) {
+          els.directFinalizeReportBtn.disabled = locked;
+          els.directFinalizeReportBtn.classList.toggle('hidden', isCompleted);
+        }
+        if (els.editorAttachFilesBtn) {
+          els.editorAttachFilesBtn.disabled = locked;
+        }
+        if (els.bottomAttachFilesBtn) {
+          els.bottomAttachFilesBtn.disabled = locked;
+          els.bottomAttachFilesBtn.classList.toggle('hidden', isCompleted);
+        }
+        if (els.toolbarAutoFitBtn) {
+          els.toolbarAutoFitBtn.disabled = locked;
+        }
         syncApprovedPdfButton();
 
         // Activate Side Images Gallery & History Tabs
@@ -1385,9 +1559,22 @@
       }
 
       function updateSidePanelBadge() {
-        const total = state.selectedStudyImages.length + state.selectedStudyDocuments.length;
+        const imgCount = state.selectedStudyImages.length;
+        const docCount = state.selectedStudyDocuments.length;
+        const total = imgCount + docCount;
         if (els.sidePanelCountBadge) els.sidePanelCountBadge.textContent = String(total);
+        if (els.editorAttachCountBadge) els.editorAttachCountBadge.textContent = String(total);
         if (els.docTabImagesCount) els.docTabImagesCount.textContent = String(total);
+        if (els.editorAttachmentsStrip && els.editorAttachmentsSummary) {
+          const hasStudy = Boolean(state.selectedStudyId);
+          els.editorAttachmentsStrip.classList.toggle('hidden', !hasStudy || total === 0);
+          if (total > 0) {
+            const parts = [];
+            if (imgCount > 0) parts.push(`${imgCount} صورة`);
+            if (docCount > 0) parts.push(`${docCount} ملف PDF`);
+            els.editorAttachmentsSummary.textContent = `مرفقات الحالة الجاهزة للدمج (${parts.join(' + ')}) — ستُدمج تلقائياً كصفحات تالية في ملف الـ PDF النهائي عند الاعتماد.`;
+          }
+        }
       }
 
       function renderDocStudyImages(images, documents) {
@@ -1543,27 +1730,61 @@
         }
       }
 
+      function hydrateEditorFromSavedHtml(rawHtml) {
+        els.reportEditor.removeAttribute('style');
+        els.reportEditor.removeAttribute('dir');
+        els.reportEditor.removeAttribute('data-single-page');
+        const sanitized = RIS.sanitizeReportHtml(rawHtml || '');
+        if (!sanitized) {
+          els.reportEditor.innerHTML = '';
+          return;
+        }
+        const probe = document.createElement('div');
+        probe.innerHTML = sanitized;
+        if (probe.children.length === 1 && probe.firstElementChild.tagName === 'DIV') {
+          const rootDiv = probe.firstElementChild;
+          const st = rootDiv.getAttribute('style');
+          const dr = rootDiv.getAttribute('dir');
+          const sp = rootDiv.getAttribute('data-single-page');
+          if (st || dr || sp === '1') {
+            if (st) els.reportEditor.setAttribute('style', st);
+            if (dr) els.reportEditor.setAttribute('dir', dr);
+            if (sp === '1') els.reportEditor.setAttribute('data-single-page', '1');
+            els.reportEditor.innerHTML = rootDiv.innerHTML;
+            if (els.reportEditor.style.fontSize && els.wordFontSize) {
+              els.wordFontSize.value = els.reportEditor.style.fontSize;
+            }
+            if (els.reportEditor.style.lineHeight && els.wordLineHeight) {
+              els.wordLineHeight.value = els.reportEditor.style.lineHeight;
+            }
+            return;
+          }
+        }
+        els.reportEditor.innerHTML = sanitized;
+      }
+
       function selectStudy(studyId) {
         if (state.selectedStudyId && String(state.selectedStudyId) !== String(studyId) && getSerializedReportHtml() !== state.editorBaseline
           && !window.confirm('توجد تعديلات غير محفوظة. احفظ المسودة أولاً، أو اضغط موافق لترك التعديلات والانتقال للحالة الأخرى.')) return;
         const study = state.studiesMap.get(String(studyId));
         if (!study) return;
         state.selectedStudyId = study.id;
-        state.editorBaseline = study.report_text || '';
         state.selectedStudyImages = [];
         state.patientPriorStudies = [];
-        state.signatureInserted = study.status === 'completed';
+        // Show the doctor signature block in its real position on the A4 sheet
+        state.signatureInserted = true;
         renderDocStudyDocuments([]);
         if (study.status === 'completed' && study.signed_by_name) {
           els.doctorSignatureInput.value = study.signed_by_name;
+        } else if (state.signatureDrafts.has(String(study.id))) {
+          els.doctorSignatureInput.value = state.signatureDrafts.get(String(study.id));
         }
         els.docPriorHistoryAlertBar.classList.add('hidden');
         els.docTabHistoryCount.textContent = '0';
         populateA4FromStudy(study);
-        els.reportEditor.removeAttribute('style');
-        els.reportEditor.removeAttribute('dir');
-        els.reportEditor.innerHTML = RIS.sanitizeReportHtml(study.report_text || '');
-        const firstDir = els.reportEditor.querySelector('[dir]')?.getAttribute('dir') || 'ltr';
+        hydrateEditorFromSavedHtml(study.report_text || '');
+        state.editorBaseline = getSerializedReportHtml();
+        const firstDir = els.reportEditor.getAttribute('dir') || els.reportEditor.querySelector('[dir]')?.getAttribute('dir') || 'ltr';
         els.dirLtrBtn.classList.toggle('is-active', firstDir !== 'rtl');
         els.dirRtlBtn.classList.toggle('is-active', firstDir === 'rtl');
         populateTemplatesDropdown(study.modality);
@@ -1887,15 +2108,90 @@
         applyLineHeight(els.wordLineHeight.value);
       });
 
+      // Programmatic Single-Page Auto-Fit matching server report-documents.js
+      function autoFitReportToSinglePage({ silent = false } = {}) {
+        if (!els.reportEditor || !els.reportEditor.textContent.trim()) {
+          if (!silent) RIS.showToast('اكتب نص التقرير أولاً لضبطه في صفحة واحدة.', 'warning');
+          return { fontPt: 12, lineHeight: 1.5 };
+        }
+        const paper = RIS.getCenterSettings().report_paper_size === 'A5' ? 'A5' : 'A4';
+        const maxDomH = (paper === 'A5' ? 210 : 297) * 96 / 25.4;
+
+        els.reportEditor.setAttribute('data-single-page', '1');
+        // Clear conflicting per-node fontSize/lineHeight overrides so uniform fit takes effect
+        els.reportEditor.querySelectorAll('*').forEach((node) => {
+          if (node.style) {
+            node.style.removeProperty('font-size');
+            node.style.removeProperty('line-height');
+          }
+        });
+
+        const steps = [
+          [12, 1.35],
+          [11.5, 1.3],
+          [11, 1.25],
+          [10.5, 1.2],
+          [10, 1.15],
+          [9.5, 1.12],
+          [9, 1.08],
+          [8.5, 1.05],
+          [8, 1.05],
+          [7.5, 1.0],
+          [7, 1.0]
+        ];
+
+        let chosen = steps[steps.length - 1];
+        for (const [fPt, lh] of steps) {
+          els.reportEditor.style.fontSize = `${fPt}pt`;
+          els.reportEditor.style.lineHeight = String(lh);
+          const rawDomH = els.liveAlamalA4Sheet.scrollHeight || 0;
+          const domFits = rawDomH === 0 || rawDomH <= maxDomH;
+          const srv = estimateServerPageOneMetrics(fPt, lh);
+          if (domFits && !srv.serverOverflow) {
+            chosen = [fPt, lh];
+            break;
+          }
+        }
+
+        const [finalPt, finalLh] = chosen;
+        els.reportEditor.style.fontSize = `${finalPt}pt`;
+        els.reportEditor.style.lineHeight = String(finalLh);
+        if (els.wordFontSize) els.wordFontSize.value = `${finalPt}pt`;
+        if (els.wordLineHeight) els.wordLineHeight.value = String(finalLh);
+
+        updatePaperScale();
+        checkPageOverflow();
+        if (!silent) {
+          RIS.showToast(`تم ضبط التقرير تلقائياً في صفحة ${paper} واحدة (الخط ${finalPt}pt · التباعد ${finalLh}) ✓`, 'success', 3200);
+        }
+        return { fontPt: finalPt, lineHeight: finalLh };
+      }
+
+      function ensureSinglePageFitBeforeFinalize({ silent = true } = {}) {
+        if (!els.reportEditor || !els.reportEditor.textContent.trim()) return;
+        const fitsNow = checkPageOverflow();
+        if (!fitsNow) {
+          autoFitReportToSinglePage({ silent });
+        } else {
+          els.reportEditor.setAttribute('data-single-page', '1');
+          checkPageOverflow();
+        }
+      }
+
+      els.autoFitSinglePageBtn?.addEventListener('click', () => autoFitReportToSinglePage({ silent: false }));
+      els.toolbarAutoFitBtn?.addEventListener('click', () => autoFitReportToSinglePage({ silent: false }));
+
       // Overflow Banner 1-Click Quick-Fit Buttons
       els.quickFitLineHeightBtn?.addEventListener('click', () => {
         applyLineHeight('1.15');
+        checkPageOverflow();
         RIS.showToast('تم تقليل تباعد السطور إلى 1.15 لملاءمة صفحة A4 واحدة', 'info', 2200);
       });
 
       els.quickFitFontSizeBtn?.addEventListener('click', () => {
-        applyWordFontSize('11pt', true);
-        RIS.showToast('تم ضبط حجم الخط إلى 11pt لملاءمة صفحة A4 واحدة', 'info', 2200);
+        applyWordFontSize('10pt', true);
+        checkPageOverflow();
+        RIS.showToast('تم ضبط حجم الخط إلى 10pt لملاءمة صفحة A4 واحدة', 'info', 2200);
       });
 
       // Quick Medical Headings Insertion (Bold + Underline at cursor)
@@ -2292,8 +2588,8 @@
           } finally { clearTimeout(timer); }
           state.studiesMap.set(String(studyId), result.study);
           if (String(state.selectedStudyId) === String(studyId)) {
-            state.editorBaseline = result.study.report_text || '';
-            els.reportEditor.innerHTML = RIS.sanitizeReportHtml(result.study.report_text || '');
+            hydrateEditorFromSavedHtml(result.study.report_text || '');
+            state.editorBaseline = getSerializedReportHtml();
             populateA4FromStudy(result.study);
           }
           RIS.showToast(result.renderer === 'fallback'
@@ -2311,6 +2607,7 @@
         if (state.selectedStudyId && getSerializedReportHtml() !== state.editorBaseline) { event.preventDefault(); event.returnValue = ''; }
       });
       els.reportEditor?.addEventListener('input', () => {
+        checkPageOverflow();
         requestAnimationFrame(updatePaperScale);
       });
 
@@ -2321,10 +2618,12 @@
         if (!inner.trim()) return '';
         const edStyle = els.reportEditor.getAttribute('style') || '';
         const edDir = els.reportEditor.getAttribute('dir') || '';
-        if (edStyle || edDir) {
+        const singlePage = els.reportEditor.getAttribute('data-single-page') === '1';
+        if (edStyle || edDir || singlePage) {
+          const spAttr = singlePage ? ' data-single-page="1"' : '';
           const dirAttr = edDir ? ` dir="${RIS.escapeHtml(edDir)}"` : '';
           const styleAttr = edStyle ? ` style="${RIS.escapeHtml(edStyle)}"` : '';
-          return RIS.sanitizeReportHtml(`<div${dirAttr}${styleAttr}>${inner}</div>`);
+          return RIS.sanitizeReportHtml(`<div${spAttr}${dirAttr}${styleAttr}>${inner}</div>`);
         }
         return RIS.sanitizeReportHtml(inner);
       }
@@ -2364,7 +2663,8 @@
           });
           state.studiesMap.set(String(updated.id), updated);
           if (String(state.selectedStudyId) === String(updated.id)) {
-            state.editorBaseline = updated.report_text || '';
+            hydrateEditorFromSavedHtml(updated.report_text || '');
+            state.editorBaseline = getSerializedReportHtml();
             if (updated.status === 'completed') state.signatureInserted = true;
             populateA4FromStudy(updated);
             renderPaperSignature();
@@ -2391,13 +2691,15 @@
         html: getSerializedReportHtml,
         baseline: () => state.editorBaseline,
         signature: currentSignatureName,
+        ensureSinglePageFit: ensureSinglePageFitBeforeFinalize,
         openDirectWord: (opts) => launchZeroDownloadWord(opts),
         onSystemEditor: (opts) => focusSystemReportEditor(opts),
         getTemplates: () => state.templates,
         onApproved: async updated => {
           state.studiesMap.set(String(updated.id), updated);
           if (String(state.selectedStudyId) === String(updated.id)) {
-            state.editorBaseline = updated.report_text || '';
+            hydrateEditorFromSavedHtml(updated.report_text || '');
+            state.editorBaseline = getSerializedReportHtml();
             state.signatureInserted = true;
             populateA4FromStudy(updated);
             renderPaperSignature();
@@ -2406,6 +2708,7 @@
         }
       });
       els.approveReportBtn?.addEventListener('click', workflow.review);
+      els.directFinalizeReportBtn?.addEventListener('click', workflow.finalizeDirect);
       els.docQueueOutboxBtn?.addEventListener('click', async () => {
         const study = state.studiesMap.get(String(state.selectedStudyId));
         if (!study) return;
@@ -2482,8 +2785,26 @@
         }
       }
 
-      els.docPickImagesBtn?.addEventListener('click', () => {
-        if (state.selectedStudyId) els.docImageFileInput.click();
+      function triggerAttachmentPicker() {
+        if (!state.selectedStudyId) {
+          RIS.showToast('اختر الحالة أولاً لإرفاق الصور أو ملفات PDF.', 'warning');
+          return;
+        }
+        const study = state.studiesMap.get(String(state.selectedStudyId));
+        if (study && ['completed', 'cancelled'].includes(study.status)) {
+          RIS.showToast('الحالة معتمدة أو ملغاة؛ لا يمكن تعديل المرفقات.', 'warning');
+          return;
+        }
+        els.docImageFileInput?.click();
+      }
+
+      els.docPickImagesBtn?.addEventListener('click', triggerAttachmentPicker);
+      els.editorAttachFilesBtn?.addEventListener('click', triggerAttachmentPicker);
+      els.bottomAttachFilesBtn?.addEventListener('click', triggerAttachmentPicker);
+      els.stripAddMoreFilesBtn?.addEventListener('click', triggerAttachmentPicker);
+      els.stripOpenGalleryBtn?.addEventListener('click', () => {
+        setSidePanelOpen(true);
+        setActiveSideTab('images');
       });
 
       // Unified Case PDF button: opens approved PDF print view directly once finalized.
@@ -2968,8 +3289,8 @@
             if (data && String(data.study_id) === String(state.selectedStudyId) && data.source === 'word_listener') {
               const fresh = state.studiesMap.get(String(data.study_id));
               if (fresh) {
-                els.reportEditor.innerHTML = RIS.sanitizeReportHtml(fresh.report_text || '');
-                state.editorBaseline = fresh.report_text || '';
+                hydrateEditorFromSavedHtml(fresh.report_text || '');
+                state.editorBaseline = getSerializedReportHtml();
                 populateA4FromStudy(fresh);
                 RIS.showToast('تمت مزامنة حفظ Word (Ctrl+S) تلقائياً مع السيرفر ✓', 'success', 2800);
               }
@@ -3010,6 +3331,8 @@
               els.doctorSignatureInput.disabled = true;
               els.saveDraftBtn.disabled = true;
               els.approveReportBtn.disabled = true;
+              if (els.directFinalizeReportBtn) els.directFinalizeReportBtn.disabled = true;
+              if (els.bottomAttachFilesBtn) els.bottomAttachFilesBtn.disabled = true;
               els.hdrPrintPdfBtn?.classList.add('hidden');
               els.bottomPrintPdfBtn?.classList.add('hidden');
             }
@@ -3076,8 +3399,8 @@
             if (data && String(data.study_id) === String(state.selectedStudyId)) {
               const fresh = state.studiesMap.get(String(data.study_id));
               if (fresh) {
-                els.reportEditor.innerHTML = RIS.sanitizeReportHtml(fresh.report_text || '');
-                state.editorBaseline = fresh.report_text || '';
+                hydrateEditorFromSavedHtml(fresh.report_text || '');
+                state.editorBaseline = getSerializedReportHtml();
                 state.signatureInserted = true;
                 populateA4FromStudy(fresh);
                 renderPaperSignature();

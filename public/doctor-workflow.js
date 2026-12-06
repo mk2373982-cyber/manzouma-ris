@@ -1,7 +1,17 @@
 /* global RIS */
 (function () {
   'use strict';
-  function create({ current, html, baseline, signature = () => undefined, openDirectWord, onSystemEditor, getTemplates = () => [], onApproved }) {
+  function create({
+    current,
+    html,
+    baseline,
+    signature = () => undefined,
+    ensureSinglePageFit = null,
+    openDirectWord,
+    onSystemEditor,
+    getTemplates = () => [],
+    onApproved
+  }) {
     let busy = false;
     let lastFocus = null;
     function dialog(title, body, wide = false) {
@@ -66,6 +76,65 @@
         }
       });
     }
+    async function finalizeDirect() {
+      const study = current();
+      if (!study) return RIS.showToast('اختر الحالة أولاً قبل الاعتماد النهائي.', 'warning');
+      if (busy) return;
+      if (study.status === 'completed') { RIS.openApprovedPrint(study); return; }
+      if (study.status === 'cancelled') return;
+      const signatureName = signature();
+      if (signatureName !== undefined && !signatureName.trim()) {
+        return RIS.showToast('اكتب اسم الطبيب في التوقيع أولاً.', 'warning');
+      }
+      const editorEl = document.getElementById('reportEditor');
+      if (!editorEl || !editorEl.textContent.trim()) {
+        return RIS.showToast('اكتب التقرير أو أدرج قالباً أولاً.', 'warning');
+      }
+      if (typeof ensureSinglePageFit === 'function') {
+        ensureSinglePageFit({ silent: true });
+      }
+      const report = html();
+      const finalizeBtn = document.getElementById('directFinalizeReportBtn');
+      const approveBtn = document.getElementById('approveReportBtn');
+      const saveBtn = document.getElementById('saveDraftBtn');
+      busy = true;
+      if (finalizeBtn) finalizeBtn.disabled = true;
+      if (approveBtn) approveBtn.disabled = true;
+      if (saveBtn) saveBtn.disabled = true;
+      try {
+        const updated = await RIS.apiFetch(`/api/studies/${study.id}/report`, {
+          method: 'PUT',
+          body: {
+            status: 'completed',
+            report_text: report,
+            expected_report_text: baseline(),
+            signature_name: signatureName,
+            single_page_fit: true,
+            auto_queue_whatsapp: true
+          }
+        });
+        await onApproved(updated);
+        const waQueued = Boolean(updated && updated.whatsapp_outbox && updated.whatsapp_outbox.queued);
+        RIS.showToast(
+          waQueued
+            ? 'تم اعتماد التقرير النهائي في صفحة واحدة ودمج المرفقات وإدراجه في صندوق واتساب ✓'
+            : 'تم اعتماد التقرير النهائي في صفحة واحدة ودمج الصور وملفات PDF المرفقة بنجاح ✓',
+          'success',
+          6500
+        );
+        return updated;
+      } catch (err) {
+        RIS.showToast(err.message || 'تعذر اعتماد التقرير النهائي.', 'error');
+        return null;
+      } finally {
+        busy = false;
+        const locked = current()?.status === 'completed' || current()?.status === 'cancelled';
+        if (finalizeBtn) finalizeBtn.disabled = locked;
+        if (approveBtn) approveBtn.disabled = locked;
+        if (saveBtn) saveBtn.disabled = locked;
+      }
+    }
+
     async function review() {
       const study = current();
       if (!study || busy) return;
@@ -77,7 +146,7 @@
       if (!document.getElementById('reportEditor').textContent.trim()) return RIS.showToast('اكتب التقرير أو ارفع ملف Word أولاً.', 'warning');
       const { overlay, close } = dialog('المراجعة النهائية للملف الموحد', `<div class="workflow-review-info"><strong>${RIS.escapeHtml(study.full_name)} · ملف ${RIS.escapeHtml(study.patient_code)}</strong><span data-summary>جاري تجهيز التقرير والصور ومرفقات PDF…</span></div>
         <div class="workflow-preview"><div class="workflow-preview-bar"><p data-loading role="status">جاري تجهيز نسخة واحدة للمراجعة والأرشفة والطباعة…</p><button type="button" data-print-preview class="doc-approve-btn" hidden>طباعة المعاينة</button></div><div data-preview class="workflow-preview-pages" aria-label="معاينة صفحات التقرير"></div></div>
-        <footer class="workflow-review-footer"><p data-error role="alert"></p><label><input type="checkbox" data-reviewed disabled> راجعت جميع الصفحات وبيانات المريض والمرفقات وأوافق على اعتماد هذه النسخة.</label>${study.phone ? '<label><input type="checkbox" data-auto-outbox disabled> إضافة ملف PDF النهائي تلقائياً لصندوق واتساب للمريض فور الاعتماد.</label>' : ''}<div class="workflow-review-actions"><button type="button" data-approve disabled class="doc-approve-btn">اعتماد وحفظ وفتح الطباعة</button></div><small>يتم حفظ النسخة المعروضة نفسها أولاً على السيرفر كمرجع وحيد (PDF)، ثم فتحها للطباعة الفورية. إلغاء الطباعة لا يلغي الاعتماد.</small></footer>`, true);
+        <footer class="workflow-review-footer"><p data-error role="alert"></p><label><input type="checkbox" data-reviewed disabled> راجعت جميع الصفحات وبيانات المريض والمرفقات وأوافق على اعتماد هذه النسخة.</label>${study.phone ? '<label><input type="checkbox" data-auto-outbox checked disabled> إضافة ملف PDF النهائي تلقائياً لصندوق واتساب للمريض فور الاعتماد.</label>' : ''}<div class="workflow-review-actions"><button type="button" data-approve disabled class="doc-approve-btn">اعتماد وحفظ وفتح الطباعة</button></div><small>يتم حفظ النسخة المعروضة نفسها أولاً على السيرفر كمرجع وحيد (PDF)، ثم فتحها للطباعة الفورية. إلغاء الطباعة لا يلغي الاعتماد.</small></footer>`, true);
       const error = overlay.querySelector('[data-error]');
       const approve = overlay.querySelector('[data-approve]');
       const check = overlay.querySelector('[data-reviewed]');
@@ -122,17 +191,18 @@
           previewHost.innerHTML = '';
         }
         if (previewMode !== 'pdf') {
+          const previewStudy = { ...study, report_text: report };
           try {
             if (typeof RIS.paginateConfiguredReport === 'function') {
-              const pages = await RIS.paginateConfiguredReport(study, signatureName);
+              const pages = await RIS.paginateConfiguredReport(previewStudy, signatureName);
               previewHtml = `<div class="alamal-a4-document">${pages.map((p) => p.outerHTML).join('')}</div>`;
             } else {
-              previewHtml = RIS.buildA4ReportHtml(study, signatureName);
+              previewHtml = RIS.buildA4ReportHtml(previewStudy, signatureName);
             }
           } catch (_) {
             // Layout measurement unavailable (e.g. headless test env): fall back to
             // a single-sheet HTML preview so the dialog still works and printing is possible.
-            previewHtml = RIS.buildA4ReportHtml(study, signatureName);
+            previewHtml = RIS.buildA4ReportHtml(previewStudy, signatureName);
           }
           previewHost.innerHTML = previewHtml;
         }
@@ -187,7 +257,7 @@
         } finally { busy = false; }
       });
     }
-    return { choose, review };
+    return { choose, review, finalizeDirect };
   }
   window.RISDoctorWorkflow = { create };
 })();

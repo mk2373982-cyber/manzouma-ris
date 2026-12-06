@@ -113,6 +113,9 @@
       if (rawDir && ALLOWED_DIR.has(rawDir)) {
         attrs += ` dir="${rawDir}"`;
       }
+      if (node.getAttribute('data-single-page') === '1') {
+        attrs += ' data-single-page="1"';
+      }
       if (lower === 'font') {
         const face = (node.getAttribute('face') || '').trim();
         if (face && /^[a-zA-Z0-9\s,'"-]{1,60}$/.test(face)) {

@@ -3177,7 +3177,7 @@ function assertStudyUnchanged(snapshot, current) {
     throw financeError(409, 'تغيرت بيانات الفحص أثناء تجهيز الملف الموحد؛ أعد تحميل الحالة وحاول مرة أخرى.');
   }
 }
-async function renderUnifiedReport(study, html, signer) {
+async function renderUnifiedReport(study, html, signer, options = null) {
   const settings = await db.getCenterSettings();
   const dir = getStudyUploadDir(study.patient_id, study.id);
   const images = listStudyImages(study, true).map(img => {
@@ -3191,7 +3191,7 @@ async function renderUnifiedReport(study, html, signer) {
   if (settings.social_qr_mode !== 'disabled' && (!qr || !fs.existsSync(qr))) throw financeError(409, 'رمز التواصل المهيأ غير متاح؛ تحقق من إعدادات المركز.');
   const letterhead = settings.use_custom_letterhead && settings.print_mode !== 'preprinted_paper'
     ? resolvePublicAssetFile(settings.letterhead_path) : null;
-  const rendered = await reportDocuments.renderReport(study, settings, html, signer, qr, resolvePublicAssetFile(settings.logo_path), letterhead);
+  const rendered = await reportDocuments.renderReport(study, settings, html, signer, qr, resolvePublicAssetFile(settings.logo_path), letterhead, options);
   return { bytes: await reportDocuments.mergeAttachments(rendered.bytes, images, documents), renderer: rendered.renderer };
 }
 function writeReportPdf(study, revision, kind, bytes) {
@@ -3266,7 +3266,7 @@ app.put('/api/studies/:id/report', requireAuth, studyMutationLock, async (req, r
       if (revision) {
         const bytes = req.body.review_id
           ? await reviewedReportBytes(snapshot, sanitizedReport, req.user, req.body.review_id, signedByName)
-          : (await renderUnifiedReport(snapshot, sanitizedReport, signedByName)).bytes;
+          : (await renderUnifiedReport(snapshot, sanitizedReport, signedByName, req.body.single_page_fit ? { singlePageFit: true } : null)).bytes;
         writtenPdf = writeReportPdf(snapshot, revision, 'approved', bytes);
         finalPdfRelativePath = buildFinalPdfRelativePath(snapshot, revision);
       }
