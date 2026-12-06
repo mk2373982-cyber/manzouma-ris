@@ -42,48 +42,133 @@ function details(study, settings) {
     `Examination: ${study.study_name || ''} (${study.modality || ''})`].filter(Boolean);
 }
 
-function htmlBlocks(html) {
+function parseStyleProp(styleAttr, propName) {
+  if (!styleAttr || typeof styleAttr !== 'string') return '';
+  const regex = new RegExp(`(?:^|;)\\s*${propName}\\s*:\\s*([^;]+)`, 'i');
+  const match = regex.exec(styleAttr);
+  return match ? match[1].trim() : '';
+}
+
+function parseCssFontSizePt(raw) {
+  if (!raw) return null;
+  const match = /^(\d+(?:\.\d+)?)\s*(pt|px)?$/i.exec(raw.trim());
+  if (!match) return null;
+  const val = Number(match[1]);
+  if (!Number.isFinite(val) || val <= 0) return null;
+  const unit = (match[2] || 'pt').toLowerCase();
+  const pt = unit === 'px' ? val * 0.75 : val;
+  return Math.max(5.5, Math.min(24, pt));
+}
+
+function parseCssLineHeight(raw, refFontPt = 11) {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const val = Number(trimmed);
+    return Number.isFinite(val) && val > 0 ? Math.max(0.95, Math.min(3, val)) : null;
+  }
+  const unitMatch = /^(\d+(?:\.\d+)?)\s*(pt|px|%)/i.exec(trimmed);
+  if (!unitMatch) return null;
+  const val = Number(unitMatch[1]);
+  const unit = unitMatch[2].toLowerCase();
+  if (!Number.isFinite(val) || val <= 0) return null;
+  const ratio = unit === '%' ? val / 100 : (unit === 'px' ? (val * 0.75) / refFontPt : val / refFontPt);
+  return Math.max(0.95, Math.min(3, ratio));
+}
+
+function parseReportTypography(html, options = null) {
+  const root = parseDocument(html || '');
+  let singlePageFit = Boolean(options && options.singlePageFit);
+  let fontSizePt = options && Number.isFinite(options.fontSizePt) ? options.fontSizePt : null;
+  let lineHeight = options && Number.isFinite(options.lineHeight) ? options.lineHeight : null;
+
+  function inspectNode(node, depth = 0) {
+    if (!node || depth > 2) return;
+    if (node.attribs) {
+      if (node.attribs['data-single-page'] === '1') singlePageFit = true;
+      const style = node.attribs.style || '';
+      if (style && depth <= 1) {
+        if (fontSizePt === null) {
+          const parsedSize = parseCssFontSizePt(parseStyleProp(style, 'font-size'));
+          if (parsedSize !== null) fontSizePt = parsedSize;
+        }
+        if (lineHeight === null) {
+          const parsedLh = parseCssLineHeight(parseStyleProp(style, 'line-height'), fontSizePt || 11);
+          if (parsedLh !== null) lineHeight = parsedLh;
+        }
+      }
+    }
+    for (const child of node.children || []) inspectNode(child, depth + 1);
+  }
+  for (const child of root.children || []) inspectNode(child, 0);
+  return { singlePageFit, fontSizePt, lineHeight };
+}
+
+function htmlBlocks(html, typography = null) {
   const root = parseDocument(html || '');
   const blocks = [];
+  const defaultHalfPt = typography && Number.isFinite(typography.fontSizePt)
+    ? Math.max(11, Math.min(48, Math.round(typography.fontSizePt * 2)))
+    : undefined;
+  const defaultLineTwips = typography && Number.isFinite(typography.lineHeight)
+    ? Math.max(220, Math.min(720, Math.round(typography.lineHeight * 240)))
+    : undefined;
+  const singlePage = Boolean(typography && typography.singlePageFit);
+
   function runs(node, style = {}) {
     if (node.type === 'text') return [new TextRun({ text: node.data, ...style })];
     if (node.name === 'br') return [new TextRun({ text: '', break: 1 })];
     const next = { ...style };
-    if (['b', 'strong'].includes(node.name)) next.bold = true;
+    if (['b', 'strong', 'h1', 'h2', 'h3', 'h4', 'th'].includes(node.name)) next.bold = true;
     if (['i', 'em'].includes(node.name)) next.italics = true;
     if (node.name === 'u') next.underline = {};
+    const nodeStyle = node.attribs && node.attribs.style;
+    if (nodeStyle) {
+      const inlinePt = parseCssFontSizePt(parseStyleProp(nodeStyle, 'font-size'));
+      if (inlinePt !== null) next.size = Math.max(11, Math.min(48, Math.round(inlinePt * 2)));
+    }
     return (node.children || []).flatMap(child => runs(child, next));
   }
+  const baseRunStyle = defaultHalfPt ? { size: defaultHalfPt } : {};
+  const paraSpacing = (defaultLineTwips || singlePage)
+    ? {
+        spacing: {
+          ...(defaultLineTwips ? { line: defaultLineTwips } : {}),
+          after: singlePage ? Math.max(18, Math.round((defaultHalfPt || 20) * 1.5)) : 110
+        }
+      }
+    : {};
   function walk(node) {
     if (node.name === 'table') {
       const rows = [];
       function collectRows(item) {
         if (item.name === 'tr') {
           const cells = (item.children || []).filter(cell => ['td', 'th'].includes(cell.name));
-          if (cells.length) rows.push(new TableRow({ children: cells.map(cell => new TableCell({ children: [new Paragraph({ children: runs(cell) })] })) }));
+          if (cells.length) rows.push(new TableRow({ children: cells.map(cell => new TableCell({ children: [new Paragraph({ ...paraSpacing, children: runs(cell, baseRunStyle) })] })) }));
         } else (item.children || []).forEach(collectRows);
       }
       collectRows(node);
       if (rows.length) blocks.push(new Table({ rows }));
     } else if (['p', 'li', 'h1', 'h2', 'h3', 'h4'].includes(node.name)) {
-      blocks.push(new Paragraph({ children: runs(node) }));
+      blocks.push(new Paragraph({ ...paraSpacing, children: runs(node, baseRunStyle) }));
     } else if (node.type === 'text' && node.data.trim()) {
-      blocks.push(new Paragraph({ children: runs(node) }));
+      blocks.push(new Paragraph({ ...paraSpacing, children: runs(node, baseRunStyle) }));
     } else (node.children || []).forEach(walk);
   }
   (root.children || []).forEach(walk);
   return blocks.length ? blocks : [new Paragraph(' ')];
 }
-async function makeDocx(study, settings, html, signer = '', assets = null, customProps = null) {
+async function makeDocx(study, settings, html, signer = '', assets = null, customProps = null, typographyOverride = null) {
   const { makeBrandedWord, normalizeCustomProperties } = require('./lib/word-letterhead');
-  if (assets) return makeBrandedWord(study, settings, htmlBlocks(html), signer, assets, customProps);
+  const typography = typographyOverride || parseReportTypography(html);
+  if (assets) return makeBrandedWord(study, settings, htmlBlocks(html, typography), signer, assets, customProps, typography);
   const customProperties = normalizeCustomProperties(customProps);
   const header = details(study, settings).map(text => new Paragraph({ children: [new TextRun({ text, bold: true })] }));
   const footer = signer ? [new Paragraph({ children: [new TextRun({ text: `Signed by: ${signer}`, bold: true })] })] : [];
   return Packer.toBuffer(new Document({
     ...(customProperties.length ? { customProperties } : {}),
     sections: [{ headers: { default: new Header({ children: header }) },
-      footers: { default: new Footer({ children: footer }) }, children: htmlBlocks(html) }]
+      footers: { default: new Footer({ children: footer }) }, children: htmlBlocks(html, typography) }]
   }));
 }
 
@@ -312,19 +397,20 @@ function wrapFallbackParagraph(doc, text, width, embedding) {
   return lines;
 }
 
-function fallbackHeight(doc, value, width) {
+function fallbackHeight(doc, value, width, lineStep = null) {
+  const step = lineStep || doc.currentLineHeight(true);
   return String(value || '').split('\n').reduce((total, text) => total +
-    wrapFallbackParagraph(doc, text, width, text ? bidi.getEmbeddingLevels(text) : null).length * doc.currentLineHeight(true), 0);
+    wrapFallbackParagraph(doc, text, width, text ? bidi.getEmbeddingLevels(text) : null).length * step, 0);
 }
 
-function fallbackText(doc, value, x, y, width, alignment, { paginate = true } = {}) {
+function fallbackText(doc, value, x, y, width, alignment, { paginate = true, lineStep = null } = {}) {
   const paragraphs = String(value || '').replace(/\r\n?|[\u2028\u2029]/g, '\n').replace(/\t/g, '    ').split('\n');
   doc.x = x; doc.y = y;
   for (const text of paragraphs) {
     const embedding = text ? bidi.getEmbeddingLevels(text) : null;
     const rtl = Boolean(embedding?.paragraphs[0]?.level & 1);
     for (const [start, end] of wrapFallbackParagraph(doc, text, width, embedding)) {
-      const height = doc.currentLineHeight(true);
+      const height = lineStep || doc.currentLineHeight(true);
       if (paginate && doc.y + height > doc.page.height - doc.page.margins.bottom) {
         doc.addPage(); doc.y = doc.page.margins.top;
       }
@@ -345,12 +431,70 @@ function fallbackText(doc, value, x, y, width, alignment, { paginate = true } = 
   }
 }
 
-async function fallbackReport(study, settings, html, signer, qrPath, logoPath, letterheadPath) {
+function fitSinglePageMetrics(doc, bodyText, signer, doctorTitle, contentWidth, availableHeight, preferredFontPt, preferredLineHeight) {
+  const startFont = Number.isFinite(preferredFontPt) ? Math.min(14, Math.max(5.5, preferredFontPt)) : 11;
+  const startLh = Number.isFinite(preferredLineHeight) ? Math.min(1.8, Math.max(1.0, preferredLineHeight)) : 1.32;
+  const candidates = [{ fontPt: startFont, lh: startLh }];
+  for (let f = Math.min(startFont, 11); f >= 5.0; f = Math.round((f - 0.5) * 10) / 10) {
+    const lh = f >= 10.5 ? Math.min(startLh, 1.26)
+      : f >= 9.5 ? Math.min(startLh, 1.18)
+        : f >= 8.5 ? Math.min(startLh, 1.12)
+          : f >= 7.0 ? 1.06
+            : 1.01;
+    candidates.push({ fontPt: f, lh });
+  }
+
+  function measureAt(fontPt, lh) {
+    doc.fontSize(fontPt);
+    const lineStep = fontPt * lh;
+    const bodyH = fallbackHeight(doc, bodyText, contentWidth, lineStep);
+    const sigFontPt = Math.max(6.5, Math.min(10.5, fontPt));
+    const titleFontPt = Math.max(6, Math.min(8.5, sigFontPt - 1.5));
+    let sigTotalH = 0;
+    let sigGap = 0;
+    let sigMainH = 0;
+    let sigTitleH = 0;
+    if (signer) {
+      sigGap = Math.max(5, Math.min(14, fontPt * 0.85));
+      doc.fontSize(sigFontPt);
+      sigMainH = fallbackHeight(doc, `Signed by: ${signer}`, contentWidth, sigFontPt * 1.18);
+      if (doctorTitle) {
+        doc.fontSize(titleFontPt);
+        sigTitleH = 2 + fallbackHeight(doc, doctorTitle, contentWidth, titleFontPt * 1.15);
+      }
+      sigTotalH = sigGap + sigMainH + sigTitleH;
+    }
+    return { fontPt, lh, lineStep, bodyH, sigGap, sigFontPt, titleFontPt, sigMainH, sigTitleH, totalH: bodyH + sigTotalH };
+  }
+
+  let chosen = null;
+  for (const cand of candidates) {
+    const m = measureAt(cand.fontPt, cand.lh);
+    if (m.totalH <= availableHeight - 2) {
+      chosen = m;
+      break;
+    }
+    chosen = m;
+  }
+  // Extreme dense text safeguard: scale font & lineStep proportionally if still exceeding availableHeight
+  if (chosen && chosen.totalH > availableHeight - 2 && chosen.totalH > 0) {
+    const ratio = Math.max(0.45, (availableHeight - 4) / chosen.totalH);
+    chosen = measureAt(Math.max(4.0, chosen.fontPt * ratio), 1.0);
+    if (chosen.totalH > availableHeight - 2 && chosen.bodyH > 0) {
+      const remainingForBody = Math.max(24, availableHeight - 4 - (chosen.totalH - chosen.bodyH));
+      chosen.lineStep = Math.max(3.8, chosen.lineStep * (remainingForBody / chosen.bodyH));
+    }
+  }
+  return chosen;
+}
+
+async function fallbackReport(study, settings, html, signer, qrPath, logoPath, letterheadPath, options = null) {
   const doc = new PDFDocument({ size: settings.report_paper_size === 'A5' ? 'A5' : 'A4', margin: 45, bufferPages: false });
   const stream = new PassThrough(); const chunks = [];
   stream.on('data', chunk => chunks.push(chunk));
   const done = new Promise((resolve, reject) => { stream.on('end', () => resolve(Buffer.concat(chunks))); stream.on('error', reject); doc.on('error', reject); });
   doc.pipe(stream); doc.font(fontPath);
+  const typography = parseReportTypography(html, options);
   try {
     const layout = await require('./lib/pdf-letterhead').createPdfLetterhead(doc, study, settings,
       { qr: qrPath, logo: logoPath, letterhead: letterheadPath }, { text: fallbackText, height: fallbackHeight });
@@ -363,14 +507,58 @@ async function fallbackReport(study, settings, html, signer, qrPath, logoPath, l
       doc.x = layout.side; doc.y = layout.bodyTop;
     };
     paintPage(); doc.on('pageAdded', paintPage);
-    doc.fillColor('#1e293b').fontSize(11);
-    fallbackText(doc, plainText(html), layout.side, layout.bodyTop, layout.contentWidth);
-    if (signer) {
-      doc.moveDown(2).fontSize(11);
-      fallbackText(doc, `Signed by: ${signer}`, layout.side, doc.y, layout.contentWidth, 'right');
-      if (settings.default_doctor_title) {
-        doc.fontSize(9);
-        fallbackText(doc, settings.default_doctor_title, layout.side, doc.y + 4, layout.contentWidth, 'right');
+    const bodyPlain = plainText(html);
+    if (typography.singlePageFit) {
+      const availableH = Math.max(72, layout.bodyBottom - layout.bodyTop);
+      const fit = fitSinglePageMetrics(
+        doc,
+        bodyPlain,
+        signer,
+        settings.default_doctor_title,
+        layout.contentWidth,
+        availableH,
+        typography.fontSizePt,
+        typography.lineHeight
+      );
+      doc.fillColor('#1e293b').fontSize(fit.fontPt);
+      fallbackText(doc, bodyPlain, layout.side, layout.bodyTop, layout.contentWidth, undefined, {
+        paginate: false,
+        lineStep: fit.lineStep
+      });
+      if (signer) {
+        const sigBlockH = fit.sigMainH + fit.sigTitleH;
+        const sigStartY = Math.min(
+          layout.bodyBottom - sigBlockH - 1,
+          Math.max(doc.y + fit.sigGap, layout.bodyBottom - sigBlockH - 6)
+        );
+        doc.fillColor('#1e293b').fontSize(fit.sigFontPt);
+        fallbackText(doc, `Signed by: ${signer}`, layout.side, sigStartY, layout.contentWidth, 'right', {
+          paginate: false,
+          lineStep: fit.sigFontPt * 1.18
+        });
+        if (settings.default_doctor_title) {
+          doc.fontSize(fit.titleFontPt);
+          fallbackText(doc, settings.default_doctor_title, layout.side, doc.y + 2, layout.contentWidth, 'right', {
+            paginate: false,
+            lineStep: fit.titleFontPt * 1.15
+          });
+        }
+      }
+    } else {
+      const baseFontPt = typography.fontSizePt || 11;
+      const customLineStep = typography.lineHeight ? baseFontPt * typography.lineHeight : null;
+      doc.fillColor('#1e293b').fontSize(baseFontPt);
+      fallbackText(doc, bodyPlain, layout.side, layout.bodyTop, layout.contentWidth, undefined, {
+        paginate: true,
+        lineStep: customLineStep
+      });
+      if (signer) {
+        doc.moveDown(2).fontSize(Math.min(11, baseFontPt));
+        fallbackText(doc, `Signed by: ${signer}`, layout.side, doc.y, layout.contentWidth, 'right');
+        if (settings.default_doctor_title) {
+          doc.fontSize(9);
+          fallbackText(doc, settings.default_doctor_title, layout.side, doc.y + 4, layout.contentWidth, 'right');
+        }
       }
     }
   } catch (error) {
@@ -379,21 +567,36 @@ async function fallbackReport(study, settings, html, signer, qrPath, logoPath, l
   }
   doc.end(); return done;
 }
-async function renderReport(study, settings, html, signer, qrPath, logoPath, letterheadPath) {
+async function renderReport(study, settings, html, signer, qrPath, logoPath, letterheadPath, options = null) {
   // Do not hand untrusted uploaded Office data to LibreOffice. Rebuild a clean
   // DOCX from sanitized text in a private directory with a disposable profile.
+  const typography = parseReportTypography(html, options);
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'ris-word-render-'));
   try {
     const input = path.join(dir, 'report.docx');
     try {
       // Word generation is part of the optional Office path too. Its failure
       // must not prevent the independent server PDF renderer from being tried.
-      await fsp.writeFile(input, await makeDocx(study, settings, html, signer, { logo: logoPath, qr: qrPath, letterhead: letterheadPath }), { mode: 0o600 });
+      await fsp.writeFile(input, await makeDocx(study, settings, html, signer, { logo: logoPath, qr: qrPath, letterhead: letterheadPath }, null, typography), { mode: 0o600 });
       const profile = pathToFileURL(path.join(dir, 'profile')).href;
       const soffice = resolveSoffice() || 'soffice';
       await execFileAsync(soffice, [`-env:UserInstallation=${profile}`, '--headless', '--convert-to', 'pdf', '--outdir', dir, input], { timeout: 20000, maxBuffer: 1024 * 1024, windowsHide: true });
-      const pdf = await fsp.readFile(path.join(dir, 'report.pdf'));
-      await PdfLib.load(pdf);
+      let pdf = await fsp.readFile(path.join(dir, 'report.pdf'));
+      let loaded = await PdfLib.load(pdf);
+      if (typography.singlePageFit && loaded.getPageCount() > 1) {
+        const tighter = {
+          singlePageFit: true,
+          fontSizePt: Math.max(6, (typography.fontSizePt || 10) * 0.82),
+          lineHeight: 1.04
+        };
+        await fsp.writeFile(input, await makeDocx(study, settings, html, signer, { logo: logoPath, qr: qrPath, letterhead: letterheadPath }, null, tighter), { mode: 0o600 });
+        await execFileAsync(soffice, [`-env:UserInstallation=${profile}`, '--headless', '--convert-to', 'pdf', '--outdir', dir, input], { timeout: 20000, maxBuffer: 1024 * 1024, windowsHide: true });
+        pdf = await fsp.readFile(path.join(dir, 'report.pdf'));
+        loaded = await PdfLib.load(pdf);
+        if (loaded.getPageCount() > 1) {
+          return { bytes: await fallbackReport(study, settings, html, signer, qrPath, logoPath, letterheadPath, { ...options, singlePageFit: true }), renderer: 'fallback' };
+        }
+      }
       // The clean DOCX already has repeating native stationery and its QR.
       // Do not prepend a second, empty cover or duplicate the signer/contact data.
       return { bytes: Buffer.from(pdf), renderer: 'libreoffice' };
@@ -401,26 +604,27 @@ async function renderReport(study, settings, html, signer, qrPath, logoPath, let
       // Keep the reason so "why was the fallback renderer used?" can be answered.
       const reason = error && error.code === 'ENOENT' ? 'LibreOffice (soffice) not found' : (error && error.message) || String(error);
       console.warn(`LibreOffice conversion unavailable; using fallback PDF renderer: ${String(reason).slice(0, 300)}`);
-      return { bytes: await fallbackReport(study, settings, html, signer, qrPath, logoPath, letterheadPath), renderer: 'fallback' };
+      return { bytes: await fallbackReport(study, settings, html, signer, qrPath, logoPath, letterheadPath, options), renderer: 'fallback' };
     }
   } finally { await fsp.rm(dir, { recursive: true, force: true }); }
 }
-async function mergeAttachments(report, images, documents) {
+async function mergeAttachments(report, images = [], documents = []) {
   const output = await PdfLib.create();
   const source = await PdfLib.load(report);
   for (const page of await output.copyPages(source, source.getPageIndices())) output.addPage(page);
   for (const image of images) {
-    // Images passed by the caller are validated, server-generated WebP previews.
+    // Supports JPG, PNG, and server-generated WebP previews seamlessly.
     const sharp = require('sharp');
-    const bytes = await sharp(image).jpeg({ quality: 90 }).toBuffer();
+    const bytes = await sharp(image).rotate().jpeg({ quality: 92 }).toBuffer();
     const embedded = await output.embedJpg(bytes); const page = output.addPage([595.28, 841.89]);
     const scaled = embedded.scaleToFit(515, 760);
     page.drawImage(embedded, { x: (595.28 - scaled.width) / 2, y: (841.89 - scaled.height) / 2, width: scaled.width, height: scaled.height });
   }
   for (const document of documents) {
-    const pdf = await PdfLib.load(await fsp.readFile(document));
+    const rawPdf = Buffer.isBuffer(document) ? document : await fsp.readFile(document);
+    const pdf = await PdfLib.load(rawPdf);
     for (const page of await output.copyPages(pdf, pdf.getPageIndices())) output.addPage(page);
   }
   return Buffer.from(await output.save());
 }
-module.exports = { makeDocx, importDocx, renderReport, mergeAttachments, plainText, readDocxCustomProperties };
+module.exports = { makeDocx, importDocx, renderReport, mergeAttachments, plainText, readDocxCustomProperties, parseReportTypography };
