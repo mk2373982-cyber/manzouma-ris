@@ -57,8 +57,9 @@ fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 fs.mkdirSync(BRANDING_DIR, { recursive: true });
 
 const ALLOWED_ROLES = ['admin', 'reception', 'doctor'];
-const ALLOWED_FACILITY_TYPES = ['radiology', 'clinic', 'lab'];
-const ALLOWED_MODALITIES = ['X-Ray', 'CT', 'MRI', 'US'];
+const ALLOWED_FACILITY_TYPES = ['radiology', 'clinic', 'lab', 'polyclinic'];
+const ALLOWED_MODALITIES = ['X-Ray', 'CT', 'MRI', 'US', 'LAB', 'CLINIC'];
+const RADIOLOGY_MODALITIES = ['X-Ray', 'CT', 'MRI', 'US'];
 const ALLOWED_PAYMENT_METHODS = ['Cash', 'InstaPay', 'Vodafone Cash', 'Insurance'];
 const ALLOWED_STATUSES = ['waiting', 'in_progress', 'in_review', 'ready_for_review', 'completed', 'cancelled', 'rescheduled'];
 const ALLOWED_EXPENSE_CATEGORIES = ['مستلزمات طبية', 'أفلام وورق', 'ضيافة وبوفيه', 'صيانة', 'نثريات أخرى'];
@@ -1092,6 +1093,113 @@ function sanitizeTemplate(template) {
   };
 }
 
+function parseClinicalDataJson(raw) {
+  if (!raw) return {};
+  if (typeof raw === 'object' && !Array.isArray(raw)) return raw;
+  if (typeof raw !== 'string') return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function evaluateLabRowFlag(resultRaw, rangeRaw) {
+  const resMatch = /-?\d+(?:\.\d+)?/.exec(String(resultRaw || '').replace(/,/g, '.'));
+  if (!resMatch) return '';
+  const val = Number(resMatch[0]);
+  if (!Number.isFinite(val)) return '';
+  const rangeStr = String(rangeRaw || '').replace(/,/g, '.').trim();
+  if (!rangeStr) return '';
+
+  const betweenMatch = /(-?\d+(?:\.\d+)?)\s*(?:[-–—~]|to|إلى)\s*(-?\d+(?:\.\d+)?)/i.exec(rangeStr);
+  if (betweenMatch) {
+    const low = Number(betweenMatch[1]);
+    const high = Number(betweenMatch[2]);
+    if (Number.isFinite(low) && Number.isFinite(high)) {
+      const min = Math.min(low, high);
+      const max = Math.max(low, high);
+      if (val > max) return 'high';
+      if (val < min) return 'low';
+      return 'normal';
+    }
+  }
+  const ltMatch = /^(?:<=?|<)\s*(-?\d+(?:\.\d+)?)/.exec(rangeStr);
+  if (ltMatch) {
+    const max = Number(ltMatch[1]);
+    if (Number.isFinite(max)) return val > max ? 'high' : 'normal';
+  }
+  const gtMatch = /^(?:>=?|>)\s*(-?\d+(?:\.\d+)?)/.exec(rangeStr);
+  if (gtMatch) {
+    const min = Number(gtMatch[1]);
+    if (Number.isFinite(min)) return val < min ? 'low' : 'normal';
+  }
+  return '';
+}
+
+function sanitizeClinicalDataJson(rawInput, fallbackJson = '{}') {
+  if (rawInput === undefined) {
+    return typeof fallbackJson === 'string' && fallbackJson.trim() ? fallbackJson : '{}';
+  }
+  const src = typeof rawInput === 'string' ? parseClinicalDataJson(rawInput) : (rawInput && typeof rawInput === 'object' ? rawInput : {});
+  const out = {};
+
+  const dept = cleanText(src.department || '', 20).toLowerCase();
+  if (['radiology', 'lab', 'clinic'].includes(dept)) out.department = dept;
+
+  if (src.sample_type !== undefined) out.sample_type = cleanText(src.sample_type, 120);
+  if (src.lab_comment !== undefined) out.lab_comment = cleanText(src.lab_comment, 1200);
+  if (Array.isArray(src.lab_rows)) {
+    out.lab_rows = src.lab_rows
+      .slice(0, 80)
+      .map(row => {
+        if (!row || typeof row !== 'object') return null;
+        const test_name = cleanText(row.test_name, 160);
+        const result = cleanText(row.result, 80);
+        const unit = cleanText(row.unit, 60);
+        const normal_range = cleanText(row.normal_range, 100);
+        if (!test_name && !result && !unit && !normal_range) return null;
+        const computedFlag = evaluateLabRowFlag(result, normal_range);
+        const rawFlag = cleanText(row.flag || '', 12).toLowerCase();
+        const flag = computedFlag || (['normal', 'high', 'low'].includes(rawFlag) ? rawFlag : '');
+        return { test_name, result, unit, normal_range, flag };
+      })
+      .filter(Boolean);
+  }
+
+  if (src.chief_complaint !== undefined) out.chief_complaint = cleanText(src.chief_complaint, 500);
+  if (src.diagnosis !== undefined) out.diagnosis = cleanText(src.diagnosis, 600);
+  if (src.follow_up !== undefined) out.follow_up = cleanText(src.follow_up, 300);
+  if (src.clinical_notes !== undefined) out.clinical_notes = cleanText(src.clinical_notes, 1200);
+  if (src.vitals && typeof src.vitals === 'object') {
+    out.vitals = {
+      bp: cleanText(src.vitals.bp, 30),
+      pulse: cleanText(src.vitals.pulse, 30),
+      temp: cleanText(src.vitals.temp, 30),
+      weight: cleanText(src.vitals.weight, 30),
+      spo2: cleanText(src.vitals.spo2, 30)
+    };
+  }
+  if (Array.isArray(src.medications)) {
+    out.medications = src.medications
+      .slice(0, 30)
+      .map(med => {
+        if (!med || typeof med !== 'object') return null;
+        const drug_name = cleanText(med.drug_name, 160);
+        const dosage = cleanText(med.dosage, 120);
+        const frequency = cleanText(med.frequency, 140);
+        const duration = cleanText(med.duration, 80);
+        const notes = cleanText(med.notes, 200);
+        if (!drug_name && !dosage && !frequency && !duration) return null;
+        return { drug_name, dosage, frequency, duration, notes };
+      })
+      .filter(Boolean);
+  }
+
+  return JSON.stringify(out);
+}
+
 function attachStudyFolderMeta(study) {
   if (!study) return study;
   const info = getStudyUploadDir(study.patient_id, study.id);
@@ -1107,6 +1215,7 @@ function attachStudyFolderMeta(study) {
   const pacsStatus = study.pacs_status || 'none';
   return {
     ...sanitizeStudyReport(study),
+    clinical_data: parseClinicalDataJson(study.clinical_data_json),
     study_instance_uid: resolvedUid,
     pacs_status: pacsStatus,
     images_ready: pacsStatus === 'Images Ready',
@@ -1658,6 +1767,60 @@ function removeOldBrandingFileIfManaged(assetUrl) {
   }
 }
 
+app.get('/api/license/status', requireAuth, async (_req, res) => {
+  try {
+    const license = await db.getSystemLicenseState();
+    res.json(license);
+  } catch (err) {
+    console.error('GET /api/license/status error:', err);
+    res.status(500).json({ error: 'تعذر قراءة حالة ترخيص المنظومة.' });
+  }
+});
+
+app.post('/api/license/activate', requireRoles('admin'), async (req, res) => {
+  try {
+    const rawKey = typeof req.body?.license_key === 'string' ? req.body.license_key.trim() : '';
+    if (!rawKey) {
+      return res.status(400).json({
+        error: 'يرجى لصق مفتاح التفعيل (License Key) أولاً.',
+        code: 'LICENSE_MISSING'
+      });
+    }
+    const license = await db.activateLicenseKey(rawKey);
+    await db.createAuditLog({
+      study_id: null,
+      action_type: 'edit',
+      old_values: '{}',
+      new_values: JSON.stringify({
+        event: 'license_activated',
+        hardware_id: license.hardware_id,
+        facility_mode: license.facility_mode,
+        licensed_facility_name: license.licensed_facility_name,
+        expires_at: license.expires_at
+      }),
+      reason: 'license_activated',
+      changed_by: req.user.id,
+      approved_by: req.user.id
+    });
+    const settings = await db.getCenterSettings();
+    broadcastEvent('license:updated', license);
+    broadcastEvent('settings:updated', settings);
+    res.json({
+      message: `تم التحقق من التوقيع الرقمي وتفعيل النظام بوضع (${license.facility_mode_label_ar}) بنجاح!`,
+      license,
+      settings
+    });
+  } catch (err) {
+    const current = await db.getSystemLicenseState().catch(() => null);
+    const status = err && Number.isInteger(err.status) ? err.status : 400;
+    res.status(status).json({
+      error: err.message || 'فشل التحقق من مفتاح الترخيص.',
+      code: err.code || 'LICENSE_INVALID',
+      hardware_id: current ? current.hardware_id : undefined
+    });
+  }
+});
+
 app.get('/api/settings', async (_req, res) => {
   try {
     const settings = await db.getCenterSettings();
@@ -1758,12 +1921,26 @@ app.post(
         use_custom_letterhead = 0;
       }
 
-      const rawFacilityType = body.facility_type !== undefined
-        ? cleanText(body.facility_type, 30).toLowerCase()
-        : (current.facility_type || 'radiology');
-      const facility_type = ALLOWED_FACILITY_TYPES.includes(rawFacilityType)
-        ? rawFacilityType
-        : (ALLOWED_FACILITY_TYPES.includes(current.facility_type) ? current.facility_type : 'radiology');
+      // SECURITY: Block any attempt to modify facility_mode / facility_type via HTTP settings.
+      // The sole trusted source of facility_mode is a verified Ed25519 license_key.
+      if (body.facility_mode !== undefined) {
+        return res.status(403).json({
+          error: 'لا يمكن تعديل نوع المنشأة يدوياً؛ نوع المنشأة مقفل ومرتبط حصرياً بمفتاح الترخيص المشفر (License Key).',
+          code: 'FACILITY_MODE_LOCKED'
+        });
+      }
+      if (body.facility_type !== undefined) {
+        const attemptedMode = cleanText(body.facility_type, 30).toLowerCase();
+        if (attemptedMode && attemptedMode !== current.facility_mode) {
+          return res.status(403).json({
+            error: 'لا يمكن تعديل نوع المنشأة يدوياً؛ نوع المنشأة مقفل ومرتبط حصرياً بمفتاح الترخيص المشفر (License Key).',
+            code: 'FACILITY_MODE_LOCKED'
+          });
+        }
+      }
+      const facility_type = ALLOWED_FACILITY_TYPES.includes(current.facility_mode)
+        ? current.facility_mode
+        : 'radiology';
 
       const rawReceiptPaperSize = body.receipt_paper_size !== undefined
         ? cleanText(body.receipt_paper_size, 30).toLowerCase()
@@ -2691,10 +2868,26 @@ app.delete('/api/presets/:id', requireRoles('admin'), async (req, res) => {
 
 app.post('/api/studies', requireRoles('reception', 'admin'), async (req, res) => {
   try {
+    const licenseState = await db.getSystemLicenseState();
+    if (!licenseState.is_active) {
+      return res.status(403).json({
+        error: licenseState.message || 'يلزم تفعيل ترخيص المنظومة على هذا الجهاز للمتابعة.',
+        code: 'LICENSE_REQUIRED',
+        hardware_id: licenseState.hardware_id,
+        license_status: licenseState.status
+      });
+    }
     const modality = req.body.modality;
     if (!ALLOWED_MODALITIES.includes(modality)) {
-      return res.status(400).json({ error: 'نوع الجهاز غير صالح (X-Ray, CT, MRI, US).' });
+      return res.status(400).json({ error: 'نوع القسم / الجهاز غير صالح.' });
     }
+    if (!licenseState.allowed_modalities.includes(modality)) {
+      return res.status(403).json({
+        error: `القسم (${modality}) غير متاح ضمن ترخيص المنشأة الحالي (${licenseState.facility_mode_label_ar}).`,
+        code: 'MODALITY_NOT_LICENSED'
+      });
+    }
+    const study_clinical_data_json = sanitizeClinicalDataJson(req.body.clinical_data, '{}');
     const study_name = cleanText(req.body.study_name, 200);
     if (!study_name) {
       return res.status(400).json({ error: 'اسم الفحص مطلوب.' });
@@ -2793,8 +2986,8 @@ app.post('/api/studies', requireRoles('reception', 'admin'), async (req, res) =>
       const studyResult = await tx.run(
         `INSERT INTO studies (
           accession_number, patient_id, modality, study_name, price, original_price, discount_amount, paid_amount,
-          remaining_amount, payment_method, status, report_text, technician_notes, collected_by
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', '', ?, ?)`,
+          remaining_amount, payment_method, status, report_text, clinical_data_json, technician_notes, collected_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', '', ?, ?, ?)`,
         [
           accession_number,
           patientId,
@@ -2806,6 +2999,7 @@ app.post('/api/studies', requireRoles('reception', 'admin'), async (req, res) =>
           paid_amount,
           remaining_amount,
           payment_method,
+          study_clinical_data_json,
           technician_notes,
           paid_amount > 0 ? req.user.id : null
         ]
@@ -2866,7 +3060,11 @@ app.post('/api/studies', requireRoles('reception', 'admin'), async (req, res) =>
 
     // Automatic DICOM Modality Worklist (MWL) push to Orthanc PACS for CT, MRI, X-Ray, US
     const pacsCfg = pacsService.getConfig();
-    if (pacsCfg.orthancUrl || pacsCfg.mwlDir) {
+    if (
+      licenseState.capabilities.pacs &&
+      RADIOLOGY_MODALITIES.includes(createdStudy.modality) &&
+      (pacsCfg.orthancUrl || pacsCfg.mwlDir)
+    ) {
       try {
         const settings = await db.getCenterSettings();
         const mwlResult = await pacsService.pushModalityWorklist(createdStudy, settings);
@@ -3191,7 +3389,11 @@ async function renderUnifiedReport(study, html, signer, options = null) {
   if (settings.social_qr_mode !== 'disabled' && (!qr || !fs.existsSync(qr))) throw financeError(409, 'رمز التواصل المهيأ غير متاح؛ تحقق من إعدادات المركز.');
   const letterhead = settings.use_custom_letterhead && settings.print_mode !== 'preprinted_paper'
     ? resolvePublicAssetFile(settings.letterhead_path) : null;
-  const rendered = await reportDocuments.renderReport(study, settings, html, signer, qr, resolvePublicAssetFile(settings.logo_path), letterhead, options);
+  const effectiveOptions = {
+    ...(options || {}),
+    clinicalData: (options && options.clinicalData) || parseClinicalDataJson(study.clinical_data_json)
+  };
+  const rendered = await reportDocuments.renderReport(study, settings, html, signer, qr, resolvePublicAssetFile(settings.logo_path), letterhead, effectiveOptions);
   return { bytes: await reportDocuments.mergeAttachments(rendered.bytes, images, documents), renderer: rendered.renderer };
 }
 function writeReportPdf(study, revision, kind, bytes) {
@@ -3233,6 +3435,15 @@ let whatsAppOutbox = null;
 
 app.put('/api/studies/:id/report', requireAuth, studyMutationLock, async (req, res) => {
   try {
+    const licenseState = await db.getSystemLicenseState();
+    if (!licenseState.is_active) {
+      return res.status(403).json({
+        error: licenseState.message || 'يلزم تفعيل ترخيص المنظومة على هذا الجهاز للمتابعة.',
+        code: 'LICENSE_REQUIRED',
+        hardware_id: licenseState.hardware_id,
+        license_status: licenseState.status
+      });
+    }
     const id = parsePositiveId(req.params.id);
     if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
 
@@ -3262,11 +3473,17 @@ app.put('/api/studies/:id/report', requireAuth, studyMutationLock, async (req, r
       // The transaction then re-validates and commits only if nothing changed.
       const snapshot = await reportStudy(db, id);
       assertReportUpdate(snapshot);
+      const nextClinicalDataJson = sanitizeClinicalDataJson(req.body.clinical_data, snapshot.clinical_data_json);
+      const parsedNextClinicalData = parseClinicalDataJson(nextClinicalDataJson);
+      const renderOpts = {
+        ...(req.body.single_page_fit ? { singlePageFit: true } : {}),
+        clinicalData: parsedNextClinicalData
+      };
       const revision = targetStatus === 'completed' ? crypto.randomUUID() : null;
       if (revision) {
         const bytes = req.body.review_id
           ? await reviewedReportBytes(snapshot, sanitizedReport, req.user, req.body.review_id, signedByName)
-          : (await renderUnifiedReport(snapshot, sanitizedReport, signedByName, req.body.single_page_fit ? { singlePageFit: true } : null)).bytes;
+          : (await renderUnifiedReport(snapshot, sanitizedReport, signedByName, renderOpts)).bytes;
         writtenPdf = writeReportPdf(snapshot, revision, 'approved', bytes);
         finalPdfRelativePath = buildFinalPdfRelativePath(snapshot, revision);
       }
@@ -3274,13 +3491,14 @@ app.put('/api/studies/:id/report', requireAuth, studyMutationLock, async (req, r
         const existing = await reportStudy(tx, id);
         assertReportUpdate(existing);
         assertStudyUnchanged(snapshot, existing);
-    await tx.run(
-          `UPDATE studies SET report_text = ?, status = ?, report_stage = ?, signed_by_name = ?,
+        await tx.run(
+          `UPDATE studies SET report_text = ?, clinical_data_json = ?, status = ?, report_stage = ?, signed_by_name = ?,
             signed_at = CASE WHEN ? IS NULL THEN NULL ELSE CURRENT_TIMESTAMP END,
             approved_pdf_revision = ?, final_pdf_path = ?,
             draft_pdf_revision = NULL, assigned_doctor_id = CASE WHEN ? = 'completed' AND assigned_doctor_id IS NULL AND ? = 'doctor' THEN ? ELSE assigned_doctor_id END WHERE id = ?`,
           [
             sanitizedReport,
+            nextClinicalDataJson,
             targetStatus,
             targetStatus === 'completed' ? 'final' : (req.body.report_stage === 'partial' ? 'partial' : (targetStatus === 'in_progress' ? 'draft' : 'none')),
             signedByName,
@@ -3373,7 +3591,10 @@ app.post('/api/studies/:id/report-preview', requireRoles('doctor', 'admin'), stu
     if (!study) throw financeError(404, 'الفحص غير موجود.');
     assertReportAuthor(study, req.user);
     if (['completed', 'cancelled'].includes(study.status) || study.signed_at) throw financeError(409, 'التقرير مقفل.');
-    const merged = await renderUnifiedReport(study, html, 'PREVIEW - NOT APPROVED');
+    const previewClinicalData = req.body?.clinical_data !== undefined
+      ? parseClinicalDataJson(sanitizeClinicalDataJson(req.body.clinical_data, study.clinical_data_json))
+      : parseClinicalDataJson(study.clinical_data_json);
+    const merged = await renderUnifiedReport(study, html, 'PREVIEW - NOT APPROVED', { clinicalData: previewClinicalData });
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Report-Renderer', merged.renderer);
     res.type('application/pdf').send(merged.bytes);
@@ -3593,6 +3814,20 @@ app.post('/api/studies/:id/word-template', requireRoles('doctor', 'admin'), stud
 // Zero-Download Word Workflow: mint a case-scoped ephemeral token for desktop-listener
 app.post('/api/studies/:id/word-launch-token', requireRoles('doctor', 'admin'), studyMutationLock, async (req, res) => {
   try {
+    const licenseState = await db.getSystemLicenseState();
+    if (!licenseState.is_active) {
+      return res.status(403).json({
+        error: licenseState.message || 'يلزم تفعيل ترخيص المنظومة على هذا الجهاز.',
+        code: 'LICENSE_REQUIRED',
+        hardware_id: licenseState.hardware_id
+      });
+    }
+    if (!licenseState.capabilities.wordCompanion) {
+      return res.status(403).json({
+        error: 'فتح التقارير عبر Microsoft Word متاح فقط في ترخيص مراكز الأشعة أو المجمع الطبي الشامل.',
+        code: 'CAPABILITY_NOT_LICENSED'
+      });
+    }
     const id = parsePositiveId(req.params.id);
     const rawTpl = req.body?.template_id;
     const templateId = rawTpl !== undefined && rawTpl !== null && rawTpl !== '' ? parsePositiveId(rawTpl) : null;

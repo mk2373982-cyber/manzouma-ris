@@ -6,6 +6,8 @@
     html,
     baseline,
     signature = () => undefined,
+    clinicalData = null,
+    syncBeforeReview = null,
     ensureSinglePageFit = null,
     openDirectWord,
     onSystemEditor,
@@ -40,6 +42,13 @@
     }
     function choose(study) {
       if (!study || ['completed', 'cancelled'].includes(study.status)) return;
+      const modUpper = String(study.modality || '').toUpperCase();
+      const modeCfg = window.RISFacilityMode
+        ? window.RISFacilityMode.getModeConfig(window.RIS && window.RIS.getCenterSettings ? window.RIS.getCenterSettings() : null)
+        : null;
+      if (modUpper === 'LAB' || modUpper === 'CLINIC' || (modeCfg && !modeCfg.capabilities.wordCompanion)) {
+        return;
+      }
       const templates = Array.isArray(getTemplates()) ? getTemplates() : [];
       const matching = templates.filter(t => t.modality === study.modality);
       const others = templates.filter(t => t.modality !== study.modality);
@@ -102,16 +111,21 @@
       if (approveBtn) approveBtn.disabled = true;
       if (saveBtn) saveBtn.disabled = true;
       try {
+        const finalizePayload = {
+          status: 'completed',
+          report_text: report,
+          expected_report_text: baseline(),
+          signature_name: signatureName,
+          single_page_fit: true,
+          auto_queue_whatsapp: true
+        };
+        if (typeof clinicalData === 'function') {
+          const cd = clinicalData();
+          if (cd !== undefined) finalizePayload.clinical_data = cd;
+        }
         const updated = await RIS.apiFetch(`/api/studies/${study.id}/report`, {
           method: 'PUT',
-          body: {
-            status: 'completed',
-            report_text: report,
-            expected_report_text: baseline(),
-            signature_name: signatureName,
-            single_page_fit: true,
-            auto_queue_whatsapp: true
-          }
+          body: finalizePayload
         });
         await onApproved(updated);
         const waQueued = Boolean(updated && updated.whatsapp_outbox && updated.whatsapp_outbox.queued);
@@ -140,10 +154,13 @@
       if (!study || busy) return;
       if (study.status === 'completed') { RIS.openApprovedPrint(study); return; }
       if (study.status === 'cancelled') return;
-      const report = html();
       const signatureName = signature();
       if (signatureName !== undefined && !signatureName.trim()) return RIS.showToast('اكتب اسم الطبيب في التوقيع أولاً.', 'warning');
       if (!document.getElementById('reportEditor').textContent.trim()) return RIS.showToast('اكتب التقرير أو ارفع ملف Word أولاً.', 'warning');
+      if (typeof syncBeforeReview === 'function') {
+        await syncBeforeReview();
+      }
+      const latestReport = html();
       const { overlay, close } = dialog('المراجعة النهائية للملف الموحد', `<div class="workflow-review-info"><strong>${RIS.escapeHtml(study.full_name)} · ملف ${RIS.escapeHtml(study.patient_code)}</strong><span data-summary>جاري تجهيز التقرير والصور ومرفقات PDF…</span></div>
         <div class="workflow-preview"><div class="workflow-preview-bar"><p data-loading role="status">جاري تجهيز نسخة واحدة للمراجعة والأرشفة والطباعة…</p><button type="button" data-print-preview class="doc-approve-btn" hidden>طباعة المعاينة</button></div><div data-preview class="workflow-preview-pages" aria-label="معاينة صفحات التقرير"></div></div>
         <footer class="workflow-review-footer"><p data-error role="alert"></p><label><input type="checkbox" data-reviewed disabled> راجعت جميع الصفحات وبيانات المريض والمرفقات وأوافق على اعتماد هذه النسخة.</label>${study.phone ? '<label><input type="checkbox" data-auto-outbox checked disabled> إضافة ملف PDF النهائي تلقائياً لصندوق واتساب للمريض فور الاعتماد.</label>' : ''}<div class="workflow-review-actions"><button type="button" data-approve disabled class="doc-approve-btn">اعتماد وحفظ وفتح الطباعة</button></div><small>يتم حفظ النسخة المعروضة نفسها أولاً على السيرفر كمرجع وحيد (PDF)، ثم فتحها للطباعة الفورية. إلغاء الطباعة لا يلغي الاعتماد.</small></footer>`, true);
@@ -159,7 +176,7 @@
       let previewCanvases = null;
       busy = true;
       try {
-        prepared = await RIS.apiFetch(`/api/studies/${study.id}/report-review`, { method: 'POST', body: { report_text: report, expected_report_text: baseline(), signature_name: signatureName } });
+        prepared = await RIS.apiFetch(`/api/studies/${study.id}/report-review`, { method: 'POST', body: { report_text: latestReport, expected_report_text: baseline(), signature_name: signatureName } });
         if (!overlay.isConnected) return;
         // WYSIWYG review: show the frozen review PDF itself (report pages + exam
         // image pages + attached PDF pages, with the server fonts and signature),
@@ -191,7 +208,7 @@
           previewHost.innerHTML = '';
         }
         if (previewMode !== 'pdf') {
-          const previewStudy = { ...study, report_text: report };
+          const previewStudy = { ...study, report_text: latestReport };
           try {
             if (typeof RIS.paginateConfiguredReport === 'function') {
               const pages = await RIS.paginateConfiguredReport(previewStudy, signatureName);
@@ -234,7 +251,7 @@
       check.addEventListener('change', () => { approve.disabled = !check.checked; });
       approve.addEventListener('click', async () => {
         if (!prepared || busy || !check.checked) return;
-        if (current()?.id !== study.id || html() !== report || signature() !== signatureName) { error.textContent = 'تغير التقرير أو اسم التوقيع؛ أغلق النافذة وأعد المعاينة.'; approve.disabled = true; return; }
+        if (current()?.id !== study.id || html() !== latestReport || signature() !== signatureName) { error.textContent = 'تغير التقرير أو اسم التوقيع؛ أغلق النافذة وأعد المعاينة.'; approve.disabled = true; return; }
         // Reserve a tab during the gesture; never lose a successful archive to a popup blocker.
         const printWindow = window.open('about:blank', '_blank');
         if (printWindow) { printWindow.opener = null; printWindow.document.title = 'جاري حفظ النسخة المعتمدة'; }
@@ -242,7 +259,7 @@
         if (autoOutbox) autoOutbox.disabled = true;
         approve.textContent = 'جاري الاعتماد والحفظ الآمن…';
         try {
-          const putBody = { status: 'completed', report_text: report, expected_report_text: baseline(), review_id: prepared.id, signature_name: signatureName };
+          const putBody = { status: 'completed', report_text: latestReport, expected_report_text: baseline(), review_id: prepared.id, signature_name: signatureName };
           if (autoOutbox && autoOutbox.checked) putBody.auto_queue_whatsapp = true;
           const updated = await RIS.apiFetch(`/api/studies/${study.id}/report`, { method: 'PUT', body: putBody });
           if (printWindow) printWindow.location.replace(RIS.approvedPrintUrl(updated));

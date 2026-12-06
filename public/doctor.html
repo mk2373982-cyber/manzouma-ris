@@ -95,12 +95,14 @@
             <div id="docCaseLookupResults" class="hidden absolute left-0 right-0 top-full mt-1 bg-[#0E1E36] border border-slate-700 rounded-xl shadow-2xl max-h-64 overflow-y-auto z-30 divide-y divide-slate-800 ris-scroll"></div>
           </form>
 
-          <div class="grid grid-cols-5 gap-1 p-1 bg-slate-900/90 rounded-xl border border-slate-800">
+          <div id="docModFilterGroup" class="grid grid-cols-5 gap-1 p-1 bg-slate-900/90 rounded-xl border border-slate-800">
             <button type="button" data-doc-mod="" class="doc-mod-btn py-1 text-[11px] font-bold rounded-lg bg-teal-600 text-white">الكل</button>
             <button type="button" data-doc-mod="X-Ray" class="doc-mod-btn py-1 text-[11px] font-medium rounded-lg text-slate-400 hover:text-white">X-Ray</button>
             <button type="button" data-doc-mod="CT" class="doc-mod-btn py-1 text-[11px] font-medium rounded-lg text-slate-400 hover:text-white">CT</button>
             <button type="button" data-doc-mod="MRI" class="doc-mod-btn py-1 text-[11px] font-medium rounded-lg text-slate-400 hover:text-white">MRI</button>
             <button type="button" data-doc-mod="US" class="doc-mod-btn py-1 text-[11px] font-medium rounded-lg text-slate-400 hover:text-white">US</button>
+            <button type="button" data-doc-mod="LAB" class="doc-mod-btn hidden py-1 text-[11px] font-medium rounded-lg text-slate-400 hover:text-white">LAB</button>
+            <button type="button" data-doc-mod="CLINIC" class="doc-mod-btn hidden py-1 text-[11px] font-medium rounded-lg text-slate-400 hover:text-white">CLINIC</button>
           </div>
 
           <div>
@@ -206,8 +208,130 @@
         </div>
       </div>
 
+      <!-- Polyclinic Unified Department Switcher (visible when facility_mode === 'polyclinic') -->
+      <div id="polyclinicDeptTabs" class="hidden px-4 py-2 bg-[#0b1f3a] border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+        <div class="flex items-center gap-2 text-slate-300 font-bold">
+          <span class="w-2 h-2 rounded-full bg-teal-400"></span>
+          <span>المجمع الطبي الشامل — اختر مساحة العمل الإكلينيكية:</span>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="أقسام المجمع الطبي">
+          <button type="button" data-dept-switch="radiology" class="px-3 py-1 rounded-lg font-bold bg-teal-600 text-white transition-colors">
+            الأشعة التشخيصية و PACS
+          </button>
+          <button type="button" data-dept-switch="lab" class="px-3 py-1 rounded-lg font-bold bg-slate-800 text-slate-300 hover:text-white transition-colors">
+            معمل التحاليل الطبية
+          </button>
+          <button type="button" data-dept-switch="clinic" class="px-3 py-1 rounded-lg font-bold bg-slate-800 text-slate-300 hover:text-white transition-colors">
+            العيادة والروشتة الطبية (Rx)
+          </button>
+        </div>
+      </div>
+
+      <!-- Structured Medical Laboratory Results Studio (active in 'lab' or polyclinic LAB cases) -->
+      <div id="labStructuredPanel" class="hidden px-4 py-3 bg-slate-50 border-b border-slate-300 space-y-3 shrink-0" dir="rtl">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 class="font-display text-sm font-extrabold text-[#0B1F3A]">محرر نتائج التحاليل الطبية الرقمية (Laboratory Results Table)</h3>
+            <p class="text-[11px] text-slate-500">أدخل النتائج الرقمية والمعدلات الطبيعية ليتم تمييز القيم غير الطبيعية (High ↑ / Low ↓) وتحديث تقرير A4 تلقائياً</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button type="button" data-lab-panel="cbc" class="px-2.5 py-1 rounded-lg bg-teal-50 hover:bg-teal-100 border border-teal-200 text-teal-900 text-[11px] font-bold">+ صورة دم CBC</button>
+            <button type="button" data-lab-panel="liver" class="px-2.5 py-1 rounded-lg bg-teal-50 hover:bg-teal-100 border border-teal-200 text-teal-900 text-[11px] font-bold">+ وظائف كبد</button>
+            <button type="button" data-lab-panel="kidney" class="px-2.5 py-1 rounded-lg bg-teal-50 hover:bg-teal-100 border border-teal-200 text-teal-900 text-[11px] font-bold">+ وظائف كلى</button>
+            <button type="button" data-lab-panel="glucose_lipid" class="px-2.5 py-1 rounded-lg bg-teal-50 hover:bg-teal-100 border border-teal-200 text-teal-900 text-[11px] font-bold">+ سكر ودهون</button>
+            <button type="button" id="addLabRowBtn" class="px-3 py-1 rounded-lg bg-[#0B1F3A] hover:bg-slate-800 text-white text-[11px] font-extrabold">+ إضافة تحليل</button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+          <div>
+            <label for="labSampleTypeInput" class="block text-[11px] font-bold text-slate-700 mb-0.5">نوع العينة (Sample Type)</label>
+            <input type="text" id="labSampleTypeInput" placeholder="مثال: Whole Blood (EDTA) / Fasting Serum" class="atelier-input bg-white text-xs py-1.5">
+          </div>
+          <div class="md:col-span-2">
+            <label for="labCommentInput" class="block text-[11px] font-bold text-slate-700 mb-0.5">التعليق المعملي والتوصيات الطبية (Interpretation)</label>
+            <input type="text" id="labCommentInput" placeholder="مثال: يُنصح بمتابعة الهيموجلوبين بعد 4 أسابيع..." class="atelier-input bg-white text-xs py-1.5">
+          </div>
+        </div>
+
+        <div class="overflow-x-auto max-h-52 overflow-y-auto rounded-xl border border-slate-200 bg-white ris-scroll">
+          <table class="w-full text-xs border-collapse" dir="ltr">
+            <thead class="sticky top-0 bg-[#0B1F3A] text-white font-bold">
+              <tr>
+                <th class="py-2 px-2.5 text-left">Test / اسم التحليل</th>
+                <th class="py-2 px-2 text-center w-28">Result / النتيجة</th>
+                <th class="py-2 px-2 text-center w-24">Flag</th>
+                <th class="py-2 px-2 text-center w-28">Unit / الوحدة</th>
+                <th class="py-2 px-2 text-center w-40">Normal Range / الطبيعي</th>
+                <th class="py-2 px-2 text-center w-10">×</th>
+              </tr>
+            </thead>
+            <tbody id="labRowsTbody" class="divide-y divide-slate-100"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Structured Clinic Examination & Medical Prescription (Rx) Studio -->
+      <div id="clinicPrescriptionPanel" class="hidden px-4 py-3 bg-slate-50 border-b border-slate-300 space-y-3 shrink-0" dir="rtl">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 class="font-display text-sm font-extrabold text-[#0B1F3A]">شاشة الكشف الإكلينيكي والتشخيص والروشتة الطبية (Rx Prescription)</h3>
+            <p class="text-[11px] text-slate-500">سجل العلامات الحيوية والتشخيص والأدوية والجرعات لإصدار الروشتة الطبية الرسمية بصيغة PDF</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" id="addClinicMedBtn" class="px-3 py-1.5 rounded-lg bg-[#0B1F3A] hover:bg-slate-800 text-white text-xs font-extrabold">+ إضافة دواء (Rx)</button>
+            <button type="button" id="printPrescriptionPdfBtn" class="px-3.5 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-extrabold shadow-sm">
+              اعتماد وطباعة الروشتة الطبية PDF
+            </button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2" dir="ltr">
+          <input type="text" id="clinicVitalBp" placeholder="BP (e.g. 120/80)" class="atelier-input bg-white text-xs py-1.5 font-mono">
+          <input type="text" id="clinicVitalPulse" placeholder="Pulse (bpm)" class="atelier-input bg-white text-xs py-1.5 font-mono">
+          <input type="text" id="clinicVitalTemp" placeholder="Temp (°C)" class="atelier-input bg-white text-xs py-1.5 font-mono">
+          <input type="text" id="clinicVitalWeight" placeholder="Weight (kg)" class="atelier-input bg-white text-xs py-1.5 font-mono">
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+          <div>
+            <label for="clinicComplaintInput" class="block text-[11px] font-bold text-slate-700 mb-0.5">الشكوى الرئيسية والفحص الإكلينيكي</label>
+            <input type="text" id="clinicComplaintInput" placeholder="مثال: التهاب حاد بالحلق وارتفاع في الحرارة منذ يومين" class="atelier-input bg-white text-xs py-1.5">
+          </div>
+          <div>
+            <label for="clinicDiagnosisInput" class="block text-[11px] font-bold text-slate-700 mb-0.5">التشخيص الطبي (Diagnosis)</label>
+            <input type="text" id="clinicDiagnosisInput" placeholder="مثال: Acute Bacterial Tonsillitis" class="atelier-input bg-white text-xs py-1.5">
+          </div>
+        </div>
+
+        <div class="overflow-x-auto max-h-48 overflow-y-auto rounded-xl border border-slate-200 bg-white ris-scroll">
+          <table class="w-full text-xs border-collapse">
+            <thead class="sticky top-0 bg-[#0B1F3A] text-white font-bold">
+              <tr>
+                <th class="py-2 px-2.5 text-left" dir="ltr">Rx Medication / اسم الدواء والتركيز</th>
+                <th class="py-2 px-2.5 text-right">الجرعة وطريقة الاستعمال</th>
+                <th class="py-2 px-2 text-center w-28">المدة</th>
+                <th class="py-2 px-2 text-center w-10">×</th>
+              </tr>
+            </thead>
+            <tbody id="clinicMedsTbody" class="divide-y divide-slate-100"></tbody>
+          </table>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+          <div>
+            <label for="clinicNotesInput" class="block text-[11px] font-bold text-slate-700 mb-0.5">تعليمات ونصائح للمريض</label>
+            <input type="text" id="clinicNotesInput" placeholder="مثال: راحة تامة مع شرب سوائل دافئة والالتزام بموعد المضاد الحيوي" class="atelier-input bg-white text-xs py-1.5">
+          </div>
+          <div>
+            <label for="clinicFollowUpInput" class="block text-[11px] font-bold text-slate-700 mb-0.5">موعد الاستشارة / المتابعة القادمة</label>
+            <input type="text" id="clinicFollowUpInput" placeholder="مثال: استشارة بعد 7 أيام" class="atelier-input bg-white text-xs py-1.5">
+          </div>
+        </div>
+      </div>
+
       <!-- Word Ribbon Toolbar + Templates -->
-      <div class="doc-toolbar-wrap doc-surface-sub">
+      <div id="doctorReportToolbarWrap" class="doc-toolbar-wrap doc-surface-sub">
           <div id="doctorReportToolbar" class="flex items-center gap-2 flex-wrap w-full">
             <!-- Row 1: Templates + Undo/Redo + Fonts + Basic Formatting + Colors -->
             <div class="flex flex-wrap items-center gap-1.5 w-full">
@@ -3430,6 +3554,18 @@
 
         setInterval(() => {
           if (!document.hidden) loadStudies(true);
+        }, 15000);
+        loadStudies();
+        loadTemplates();
+        initRealtimeSync();
+      }
+
+      bootDoctorPage();
+    })();
+  </script>
+</body>
+</html>
+ument.hidden) loadStudies(true);
         }, 15000);
         loadStudies();
         loadTemplates();

@@ -1,0 +1,537 @@
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const { JSDOM } = require('jsdom');
+const pdfjsLib = require('pdfjs-dist/legacy/build/pdf.mjs');
+
+const licensing = require('../lib/licensing');
+const { startTestServer } = require('./helpers/server');
+const { runPageScripts } = require('./helpers/page');
+const fetch = require('./helpers/fetch');
+
+const ROOT_DIR = path.resolve(__dirname, '..');
+
+function makeEd25519KeyPair() {
+  return crypto.generateKeyPairSync('ed25519', {
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
+  });
+}
+
+async function extractPdfText(pdfBytes) {
+  const doc = await pdfjsLib.getDocument({
+    data: new Uint8Array(pdfBytes),
+    disableWorker: true,
+    useSystemFonts: false
+  }).promise;
+  try {
+    const pages = [];
+    for (let i = 1; i <= doc.numPages; i += 1) {
+      const page = await doc.getPage(i);
+      const tc = await page.getTextContent();
+      pages.push(tc.items.map((it) => it.str).join(' '));
+    }
+    return { numPages: doc.numPages, text: pages.join('\n') };
+  } finally {
+    await doc.destroy();
+  }
+}
+
+test('licensing architecture keeps private keys out of server code and gitignore protects CLI', () => {
+  const licensingSource = fs.readFileSync(path.join(ROOT_DIR, 'lib/licensing.js'), 'utf8');
+  assert.match(licensingSource, /-----BEGIN PUBLIC KEY-----/);
+  assert.doesNotMatch(licensingSource, /BEGIN PRIVATE KEY/);
+
+  const gitignore = fs.readFileSync(path.join(ROOT_DIR, '.gitignore'), 'utf8');
+  assert.match(gitignore, /^scripts\/generate-license\.js$/m);
+
+  const hwA = licensing.computeHardwareId({
+    motherboardUuid: 'UUID-BOARD-1111',
+    processorId: 'CPU-INTEL-9999',
+    hostname: 'clinic-server-01'
+  });
+  const hwA2 = licensing.computeHardwareId({
+    motherboardUuid: 'UUID-BOARD-1111',
+    processorId: 'CPU-INTEL-9999',
+    hostname: 'clinic-server-01'
+  });
+  const hwB = licensing.computeHardwareId({
+    motherboardUuid: 'UUID-BOARD-2222',
+    processorId: 'CPU-INTEL-9999',
+    hostname: 'clinic-server-01'
+  });
+
+  assert.match(hwA, /^MK-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}$/);
+  assert.equal(hwA, hwA2, 'Hardware ID must be deterministic for identical machine identity');
+  assert.notEqual(hwA, hwB, 'Hardware ID must change when hardware probe differs');
+});
+
+test('Ed25519 license verifier rejects forgery, payload tampering, wrong hardware_id, and expired keys', () => {
+  const devKeys = makeEd25519KeyPair();
+  const attackerKeys = makeEd25519KeyPair();
+  const serverHwId = 'MK-1A2B-3C4D-5E6F';
+
+  const validKey = licensing.signLicensePayload(
+    {
+      hardware_id: serverHwId,
+      facility_name: 'معمل النخبة للتحاليل',
+      facility_mode: 'lab',
+      expires_at: '2028-12-31'
+    },
+    devKeys.privateKey
+  );
+
+  const ok = licensing.verifyLicenseKey(validKey, {
+    expectedHardwareId: serverHwId,
+    publicKeyPem: devKeys.publicKey,
+    nowMs: Date.parse('2026-12-06T00:00:00Z')
+  });
+  assert.equal(ok.valid, true);
+  assert.equal(ok.facility_mode, 'lab');
+  assert.equal(ok.facility_name, 'معمل النخبة للتحاليل');
+
+  // 1. Forged signature signed by attacker private key
+  const forgedKey = licensing.signLicensePayload(
+    {
+      hardware_id: serverHwId,
+      facility_name: 'مركز مزيف',
+      facility_mode: 'polyclinic',
+      expires_at: 'lifetime'
+    },
+    attackerKeys.privateKey
+  );
+  const forgedRes = licensing.verifyLicenseKey(forgedKey, {
+    expectedHardwareId: serverHwId,
+    publicKeyPem: devKeys.publicKey
+  });
+  assert.equal(forgedRes.valid, false);
+  assert.equal(forgedRes.code, 'LICENSE_INVALID_SIGNATURE');
+
+  // 2. Payload tampering (swapping lab -> polyclinic while keeping original signature)
+  const parts = validKey.split('.');
+  const decodedPayload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+  decodedPayload.facility_mode = 'polyclinic';
+  const tamperedPayloadB64 = Buffer.from(JSON.stringify(decodedPayload), 'utf8').toString('base64url');
+  const tamperedKey = `${parts[0]}.${tamperedPayloadB64}.${parts[2]}`;
+  const tamperedRes = licensing.verifyLicenseKey(tamperedKey, {
+    expectedHardwareId: serverHwId,
+    publicKeyPem: devKeys.publicKey
+  });
+  assert.equal(tamperedRes.valid, false);
+  assert.equal(tamperedRes.code, 'LICENSE_INVALID_SIGNATURE');
+
+  // 3. Hardware mismatch (valid developer signature, but issued for another PC)
+  const otherMachineRes = licensing.verifyLicenseKey(validKey, {
+    expectedHardwareId: 'MK-FFFF-0000-AAAA',
+    publicKeyPem: devKeys.publicKey,
+    nowMs: Date.parse('2026-12-06T00:00:00Z')
+  });
+  assert.equal(otherMachineRes.valid, false);
+  assert.equal(otherMachineRes.code, 'LICENSE_HARDWARE_MISMATCH');
+
+  // 4. Expired key
+  const expiredRes = licensing.verifyLicenseKey(validKey, {
+    expectedHardwareId: serverHwId,
+    publicKeyPem: devKeys.publicKey,
+    nowMs: Date.parse('2029-01-02T00:00:00Z')
+  });
+  assert.equal(expiredRes.valid, false);
+  assert.equal(expiredRes.code, 'LICENSE_EXPIRED');
+});
+
+test('server blocks HTTP settings tampering, DB column edits, forged/foreign keys, and enforces trial limits', { timeout: 60000 }, async (t) => {
+  const devKeys = makeEd25519KeyPair();
+  const attackerKeys = makeEd25519KeyPair();
+
+  const env = await startTestServer(t, {
+    RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey,
+    RIS_TRIAL_MAX_STUDIES: '1'
+  });
+
+  const admin = await env.login('admin', 'testadmin');
+  await env.call('/api/users', {
+    cookie: admin,
+    method: 'POST',
+    expected: 201,
+    body: { username: 'rec1', full_name: 'موظف الاستقبال', role: 'reception', password: 'testpass' }
+  });
+  const reception = await env.login('rec1', 'testpass');
+
+  const licStatus = (await env.call('/api/license/status', { cookie: admin })).data;
+  assert.equal(licStatus.status, 'trial');
+  assert.equal(licStatus.is_active, true);
+  assert.equal(licStatus.facility_mode, 'radiology');
+  assert.match(licStatus.hardware_id, /^MK-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}$/);
+
+  // 1. Block modifying facility_mode or facility_type via POST /api/settings
+  const tamperMode = await env.call('/api/settings', {
+    cookie: admin,
+    method: 'POST',
+    expected: 403,
+    body: { facility_mode: 'polyclinic', center_name_ar: 'محاولة تلاعب' }
+  });
+  assert.equal(tamperMode.data.code, 'FACILITY_MODE_LOCKED');
+
+  const tamperType = await env.call('/api/settings', {
+    cookie: admin,
+    method: 'POST',
+    expected: 403,
+    body: { facility_type: 'lab', center_name_ar: 'محاولة تلاعب 2' }
+  });
+  assert.equal(tamperType.data.code, 'FACILITY_MODE_LOCKED');
+
+  // 2. Even direct SQLite modification of center_settings.facility_type is ignored!
+  await env.run("UPDATE center_settings SET facility_type = 'polyclinic' WHERE id = 1");
+  const afterSqlEdit = (await env.call('/api/settings')).data;
+  assert.equal(afterSqlEdit.facility_mode, 'radiology');
+  assert.equal(afterSqlEdit.facility_type, 'radiology');
+
+  // 3. Reception cannot activate license keys
+  await env.call('/api/license/activate', {
+    cookie: reception,
+    method: 'POST',
+    expected: 403,
+    body: { license_key: 'MRIS1.fake.fake' }
+  });
+
+  // 4. Forged key and foreign-machine key are rejected by POST /api/license/activate
+  const forged = licensing.signLicensePayload(
+    {
+      hardware_id: licStatus.hardware_id,
+      facility_name: 'معمل مزور',
+      facility_mode: 'lab',
+      expires_at: 'lifetime'
+    },
+    attackerKeys.privateKey
+  );
+  const forgedResp = await env.call('/api/license/activate', {
+    cookie: admin,
+    method: 'POST',
+    expected: 400,
+    body: { license_key: forged }
+  });
+  assert.equal(forgedResp.data.code, 'LICENSE_INVALID_SIGNATURE');
+
+  const otherPcHw = licStatus.hardware_id === 'MK-AAAA-BBBB-CCCC' ? 'MK-1111-2222-3333' : 'MK-AAAA-BBBB-CCCC';
+  const wrongMachineKey = licensing.signLicensePayload(
+    {
+      hardware_id: otherPcHw,
+      facility_name: 'معمل جهاز آخر',
+      facility_mode: 'lab',
+      expires_at: 'lifetime'
+    },
+    devKeys.privateKey
+  );
+  const wrongMachineResp = await env.call('/api/license/activate', {
+    cookie: admin,
+    method: 'POST',
+    expected: 400,
+    body: { license_key: wrongMachineKey }
+  });
+  assert.equal(wrongMachineResp.data.code, 'LICENSE_HARDWARE_MISMATCH');
+
+  // 5. Trial grace limit enforcement (RIS_TRIAL_MAX_STUDIES = 1)
+  await env.call('/api/studies', {
+    cookie: reception,
+    method: 'POST',
+    expected: 201,
+    body: {
+      full_name: 'مريض الفترة التجريبية',
+      age: 35,
+      gender: 'ذكر',
+      modality: 'X-Ray',
+      study_name: 'Chest X-Ray',
+      price: 200,
+      paid_amount: 200
+    }
+  });
+
+  // Second study exceeds trial limit of 1 -> locked until activated!
+  const blockedTrial = await env.call('/api/studies', {
+    cookie: reception,
+    method: 'POST',
+    expected: 403,
+    body: {
+      full_name: 'مريض بعد انتهاء التجربة',
+      age: 40,
+      gender: 'ذكر',
+      modality: 'X-Ray',
+      study_name: 'Knee X-Ray',
+      price: 200,
+      paid_amount: 200
+    }
+  });
+  assert.equal(blockedTrial.data.code, 'LICENSE_REQUIRED');
+  assert.equal(blockedTrial.data.hardware_id, licStatus.hardware_id);
+});
+
+test('valid license activation dynamically switches Lab, Clinic (Rx PDF), and Polyclinic modes end-to-end', { timeout: 90000 }, async (t) => {
+  const devKeys = makeEd25519KeyPair();
+  const env = await startTestServer(t, {
+    RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey
+  });
+
+  const admin = await env.login('admin', 'testadmin');
+  await env.call('/api/users', {
+    cookie: admin,
+    method: 'POST',
+    expected: 201,
+    body: { username: 'doc1', full_name: 'د. سارة المختبر والعيادة', role: 'doctor', password: 'testpass' }
+  });
+  const doctor = await env.login('doc1', 'testpass');
+
+  const hwid = (await env.call('/api/license/status', { cookie: admin })).data.hardware_id;
+
+  // ── 1. Activate LAB Mode License ───────────────────────────────────────────
+  const labKey = licensing.signLicensePayload(
+    {
+      hardware_id: hwid,
+      facility_name: 'معمل الشفاء للتحاليل الطبية',
+      facility_mode: 'lab',
+      expires_at: '2029-12-31'
+    },
+    devKeys.privateKey
+  );
+  const labActivation = await env.call('/api/license/activate', {
+    cookie: admin,
+    method: 'POST',
+    body: { license_key: labKey }
+  });
+  assert.equal(labActivation.data.license.facility_mode, 'lab');
+  assert.equal(labActivation.data.settings.facility_mode, 'lab');
+  assert.equal(labActivation.data.settings.center_name_ar, 'معمل الشفاء للتحاليل الطبية');
+
+  // Radiology modality is blocked in lab mode
+  const radBlocked = await env.call('/api/studies', {
+    cookie: admin,
+    method: 'POST',
+    expected: 403,
+    body: { full_name: 'مريض أشعة غير مسموح', modality: 'CT', study_name: 'CT Brain', price: 400, paid_amount: 400 }
+  });
+  assert.equal(radBlocked.data.code, 'MODALITY_NOT_LICENSED');
+
+  // Register LAB case
+  const labStudy = (await env.call('/api/studies', {
+    cookie: admin,
+    method: 'POST',
+    expected: 201,
+    body: {
+      full_name: 'محمود عبد الله',
+      age: 44,
+      gender: 'ذكر',
+      modality: 'LAB',
+      study_name: 'Complete Blood Count (CBC)',
+      price: 180,
+      paid_amount: 180
+    }
+  })).data;
+
+  // Word launch token is blocked in lab mode
+  const wordBlocked = await env.call(`/api/studies/${labStudy.id}/word-launch-token`, {
+    cookie: doctor,
+    method: 'POST',
+    expected: 403,
+    body: {}
+  });
+  assert.equal(wordBlocked.data.code, 'CAPABILITY_NOT_LICENSED');
+
+  // Finalize structured numeric Lab Report with abnormal Low & High values
+  const labClinicalData = {
+    department: 'lab',
+    sample_type: 'Whole Blood (EDTA)',
+    lab_comment: 'Microcytic anemia with mild leukocytosis.',
+    lab_rows: [
+      { test_name: 'Hemoglobin (Hb)', result: '9.1', unit: 'g/dL', normal_range: '12.0 - 16.0' },
+      { test_name: 'WBCs Count', result: '14.8', unit: '10^3/uL', normal_range: '4.0 - 11.0' },
+      { test_name: 'Platelets', result: '260', unit: '10^3/uL', normal_range: '150 - 450' }
+    ]
+  };
+  const finalizedLab = (await env.call(`/api/studies/${labStudy.id}/report`, {
+    cookie: doctor,
+    method: 'PUT',
+    body: {
+      status: 'completed',
+      report_text: '<p>CBC Results</p>',
+      clinical_data: labClinicalData,
+      signature_name: 'Dr. Sara Lab Specialist'
+    }
+  })).data;
+  assert.equal(finalizedLab.status, 'completed');
+  assert.equal(finalizedLab.clinical_data.lab_rows[0].flag, 'low');
+  assert.equal(finalizedLab.clinical_data.lab_rows[1].flag, 'high');
+  assert.equal(finalizedLab.clinical_data.lab_rows[2].flag, 'normal');
+
+  const labPdfResp = await fetch(`${env.base}${finalizedLab.final_pdf_url}`, { headers: { cookie: doctor } });
+  assert.equal(labPdfResp.status, 200);
+  const labPdfParsed = await extractPdfText(await labPdfResp.arrayBuffer());
+  assert.match(labPdfParsed.text, /LABORATORY REPORT/);
+  assert.match(labPdfParsed.text, /Hemoglobin/);
+  assert.match(labPdfParsed.text, /LOW/);
+  assert.match(labPdfParsed.text, /HIGH/);
+
+  // ── 2. Upgrade License to CLINIC Mode & Generate Official Prescription PDF ─
+  const clinicKey = licensing.signLicensePayload(
+    {
+      hardware_id: hwid,
+      facility_name: 'عيادة النور التخصصية',
+      facility_mode: 'clinic',
+      expires_at: 'lifetime'
+    },
+    devKeys.privateKey
+  );
+  const clinicActivation = await env.call('/api/license/activate', {
+    cookie: admin,
+    method: 'POST',
+    body: { license_key: clinicKey }
+  });
+  assert.equal(clinicActivation.data.license.facility_mode, 'clinic');
+  assert.equal(clinicActivation.data.license.is_lifetime, true);
+
+  const clinicStudy = (await env.call('/api/studies', {
+    cookie: admin,
+    method: 'POST',
+    expected: 201,
+    body: {
+      full_name: 'فاطمة حسن علي',
+      age: 29,
+      gender: 'أنثى',
+      modality: 'CLINIC',
+      study_name: 'كشف باطنة واستشارة',
+      price: 250,
+      paid_amount: 250
+    }
+  })).data;
+
+  const rxClinicalData = {
+    department: 'clinic',
+    vitals: { bp: '125/80', pulse: '78', temp: '38.2', weight: '68' },
+    chief_complaint: 'Sore throat and fever for 2 days',
+    diagnosis: 'Acute Bacterial Pharyngitis',
+    medications: [
+      { drug_name: 'Augmentin 1g Tablets', dosage: '1000mg', frequency: 'Every 12 hours after meals', duration: '7 Days' },
+      { drug_name: 'Panadol Advance 500mg', dosage: '500mg', frequency: 'Every 8 hours as needed', duration: '5 Days' }
+    ],
+    clinical_notes: 'Warm fluids and rest.',
+    follow_up: 'After 1 week'
+  };
+
+  const finalizedClinic = (await env.call(`/api/studies/${clinicStudy.id}/report`, {
+    cookie: doctor,
+    method: 'PUT',
+    body: {
+      status: 'completed',
+      report_text: '<p>Medical Prescription</p>',
+      clinical_data: rxClinicalData,
+      signature_name: 'Dr. Sara Consultant'
+    }
+  })).data;
+  assert.equal(finalizedClinic.status, 'completed');
+  assert.equal(finalizedClinic.clinical_data.medications.length, 2);
+
+  const rxPdfResp = await fetch(`${env.base}${finalizedClinic.final_pdf_url}`, { headers: { cookie: doctor } });
+  assert.equal(rxPdfResp.status, 200);
+  const rxPdfParsed = await extractPdfText(await rxPdfResp.arrayBuffer());
+  assert.match(rxPdfParsed.text, /MEDICAL PRESCRIPTION/);
+  assert.match(rxPdfParsed.text, /Augmentin 1g Tablets/);
+  assert.match(rxPdfParsed.text, /Acute Bacterial Pharyngitis/);
+
+  // ── 3. Upgrade License to POLYCLINIC Mode (All 3 Departments Active) ───────
+  const polyKey = licensing.signLicensePayload(
+    {
+      hardware_id: hwid,
+      facility_name: 'مجمع الشفاء الطبي المتكامل',
+      facility_mode: 'polyclinic',
+      expires_at: 'lifetime'
+    },
+    devKeys.privateKey
+  );
+  const polyActivation = await env.call('/api/license/activate', {
+    cookie: admin,
+    method: 'POST',
+    body: { license_key: polyKey }
+  });
+  assert.equal(polyActivation.data.license.facility_mode, 'polyclinic');
+  assert.deepEqual(
+    polyActivation.data.license.allowed_modalities,
+    ['X-Ray', 'CT', 'MRI', 'US', 'LAB', 'CLINIC']
+  );
+
+  for (const [mod, name] of [['MRI', 'MRI Brain'], ['LAB', 'Lipid Profile'], ['CLINIC', 'Cardiology Consultation']]) {
+    const created = await env.call('/api/studies', {
+      cookie: admin,
+      method: 'POST',
+      expected: 201,
+      body: { full_name: `مريض مجمع ${mod}`, modality: mod, study_name: name, price: 300, paid_amount: 300 }
+    });
+    assert.equal(created.data.modality, mod);
+  }
+});
+
+test('UI transforms dynamically across Admin License Card, Reception, and Doctor Workstation for all 4 modes', () => {
+  const adminHtml = fs.readFileSync(path.join(ROOT_DIR, 'public/admin.html'), 'utf8');
+  assert.doesNotMatch(adminHtml, /id="set_facility_type"/, 'Editable facility_type select must be removed from admin.html');
+  assert.match(adminHtml, /id="licenseSystemCard"/);
+  assert.match(adminHtml, /ترخيص النظام ونوع المنشأة/);
+  assert.match(adminHtml, /نسخ البصمة/);
+  assert.match(adminHtml, /مفتاح التفعيل \/ الترقية \(License Key\)/);
+
+  // Verify Reception & Doctor UI transformations via facility-mode.js in JSDOM
+  const indexHtml = fs.readFileSync(path.join(ROOT_DIR, 'public/index.html'), 'utf8');
+  const indexDom = new JSDOM(indexHtml, { url: 'http://localhost:3000/index.html', runScripts: 'outside-only' });
+  runPageScripts(indexDom.window, indexHtml, {
+    only: (s) => s.src === 'common.js' || s.src === 'facility-mode.js'
+  });
+
+  const fm = indexDom.window.RISFacilityMode;
+  const iDoc = indexDom.window.document;
+
+  // LAB mode in Reception: only LAB tile shown, study_name label transformed to lab test
+  fm.applyReceptionModeUI(iDoc, { facility_mode: 'lab', license_active: true });
+  assert.equal(iDoc.querySelector('[data-modality-pick="LAB"]').classList.contains('hidden'), false);
+  assert.equal(iDoc.querySelector('[data-modality-pick="CT"]').classList.contains('hidden'), true);
+  assert.match(iDoc.querySelector('label[for="study_name"]').textContent, /التحليل/);
+
+  // CLINIC mode in Reception: only CLINIC tile shown, study_name label transformed to consultation
+  fm.applyReceptionModeUI(iDoc, { facility_mode: 'clinic', license_active: true });
+  assert.equal(iDoc.querySelector('[data-modality-pick="CLINIC"]').classList.contains('hidden'), false);
+  assert.equal(iDoc.querySelector('[data-modality-pick="LAB"]').classList.contains('hidden'), true);
+  assert.match(iDoc.querySelector('label[for="study_name"]').textContent, /الكشف/);
+
+  // POLYCLINIC mode in Reception: all 6 tiles visible together
+  fm.applyReceptionModeUI(iDoc, { facility_mode: 'polyclinic', license_active: true });
+  for (const mod of ['X-Ray', 'CT', 'MRI', 'US', 'LAB', 'CLINIC']) {
+    assert.equal(iDoc.querySelector(`[data-modality-pick="${mod}"]`).classList.contains('hidden'), false, `${mod} visible in polyclinic`);
+  }
+
+  // Verify Lab High/Low auto-flagging & HTML builders
+  assert.equal(fm.evaluateLabFlag('17.4', '12.0 - 16.0'), 'high');
+  assert.equal(fm.evaluateLabFlag('8.9', '12.0 - 16.0'), 'low');
+  assert.equal(fm.evaluateLabFlag('14.2', '12.0 - 16.0'), 'normal');
+
+  const labHtml = fm.buildLabReportHtml({
+    sample_type: 'EDTA Blood',
+    lab_rows: [{ test_name: 'Hb', result: '8.5', unit: 'g/dL', normal_range: '12 - 16' }]
+  });
+  assert.match(labHtml, /LOW ↓/);
+  assert.match(labHtml, /EDTA Blood/);
+
+  const rxHtml = fm.buildClinicPrescriptionHtml({
+    diagnosis: 'Acute Bronchitis',
+    medications: [{ drug_name: 'Azithromycin 500mg', frequency: 'Once daily', duration: '3 Days' }]
+  });
+  assert.match(rxHtml, /الروشتة الطبية/);
+  assert.match(rxHtml, /Azithromycin 500mg/);
+
+  indexDom.window.close();
+
+  // Verify Doctor Workstation UI mode adaptation (radiology vs lab vs clinic vs polyclinic)
+  const doctorHtml = fs.readFileSync(path.join(ROOT_DIR, 'public/doctor.html'), 'utf8');
+  assert.match(doctorHtml, /id="polyclinicDeptTabs"/);
+  assert.match(doctorHtml, /id="labStructuredPanel"/);
+  assert.match(doctorHtml, /id="clinicPrescriptionPanel"/);
+  assert.match(doctorHtml, /id="printPrescriptionPdfBtn"/);
+});
