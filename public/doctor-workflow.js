@@ -43,11 +43,15 @@
     function choose(study) {
       if (!study || ['completed', 'cancelled'].includes(study.status)) return;
       const modUpper = String(study.modality || '').toUpperCase();
-      const modeCfg = window.RISFacilityMode
-        ? window.RISFacilityMode.getModeConfig(window.RIS && window.RIS.getCenterSettings ? window.RIS.getCenterSettings() : null)
-        : null;
-      if (modUpper === 'LAB' || modUpper === 'CLINIC' || modUpper === 'PHYSIO' || (modeCfg && !modeCfg.capabilities.wordCompanion)) {
+      if (modUpper === 'LAB' || modUpper === 'CLINIC' || modUpper === 'PHYSIO') {
         return;
+      }
+      const settings = window.RIS && window.RIS.getCenterSettings ? window.RIS.getCenterSettings() : null;
+      if (window.RISFacilityMode && typeof window.RISFacilityMode.isWordHelperAllowed === 'function') {
+        if (!window.RISFacilityMode.isWordHelperAllowed(settings, study)) {
+          document.getElementById('reportEditor')?.focus();
+          return;
+        }
       }
       const templates = Array.isArray(getTemplates()) ? getTemplates() : [];
       const matching = templates.filter(t => t.modality === study.modality);

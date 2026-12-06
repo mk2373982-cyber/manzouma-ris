@@ -1,8 +1,30 @@
 # Manzouma RIS — Silent Zero-Download Word Listener & Hybrid Docked Companion
 
-يتيح هذا المكوّن للطبيب كتابة واعتماد التقرير الطبي مباشرة داخل **Microsoft Word 2016 / 2019 / 2021 / 365** بضغطة زر واحدة (**Write Report / كتابة التقرير Word المباشر**) من شاشة الطبيب (`doctor.html`) سواء داخل الشبكة المحلية للمركز (`LAN 192.168.x.x`) أو عن بُعد، مع تشغيل صامت بدون نافذة CMD سوداء، وبوضع **هجين (Hybrid Mode)** يعمل فوراً على نسخ **Word 2016** التقليدية دون أي شهادات SSL أو تعقيدات تثبيت إضافات Office.
+يتيح هذا المكوّن للطبيب كتابة واعتماد التقرير الطبي مباشرة داخل **Microsoft Word 2016 / 2019 / 2021 / 365** بضغطة زر واحدة (**الفتح في الوورد**) من شاشة الطبيب (`doctor.html`) سواء داخل الشبكة المحلية للمركز (`LAN 192.168.x.x`) أو عن بُعد، مع تشغيل صامت بدون نافذة CMD سوداء، وبوضع **هجين (Hybrid Mode)** يعمل فوراً على نسخ **Word 2016** التقليدية دون أي شهادات SSL أو تعقيدات تثبيت إضافات Office.
 
-## 1. تثبيت التشغيل الصامت لبروتوكول `manzouma://` (خطوة واحدة فقط)
+## 0. حزمة التثبيت المستقلة للعملاء بدون Node.js (`Zero-Code Windows Installer`)
+
+لشحن برنامج تثبيت جاهز بنقرة مزدوجة (`Next -> Install -> Finish`) لأجهزة الأطباء دون الحاجة لتثبيت Node.js أو كتابة أي أوامر:
+
+1. **بناء الملف التنفيذي المجمّع (`Manzouma-Word-Helper.exe`):**
+   ```bash
+   cd desktop-listener
+   npm install
+   npm run build:word-helper
+   ```
+   ينتج في `desktop-listener/dist/Manzouma-Word-Helper.exe` (Windows x64 شامل محرك التشغيل و`listener.js` و`com-bridge.js`) مع حفظ كافة الملفات المؤقتة والسجلات تلقائياً داخل `%LOCALAPPDATA%\ManzoumaWordHelper` (`sessions/` و`logs/word-helper.log`) ليعمل بصلاحيات المستخدم العادي دون تعارض مع `C:\Program Files\`.
+
+2. **بناء مثبّت الويندوز القياسي (`Manzouma-Word-Setup.exe`) عبر Inno Setup 6 المجاني:**
+   ```bash
+   iscc desktop-listener/installer/setup.iss
+   ```
+   ينتج الملف `desktop-listener/dist/Manzouma-Word-Setup.exe` الذي يقوم تلقائياً بـ:
+   - تثبيت البرنامج في `C:\Program Files\Manzouma Word Helper\`.
+   - تسجيل بروتوكول الويندوز `manzouma://` في الـ Registry تلقائياً.
+   - إضافة البرنامج إلى بدء التشغيل التلقائي (`Windows Startup`) ليعمل في صمت تام (Hidden / System Tray) بدون أي نافذة موجه أوامر (`CMD`).
+   - توفير إلغاء تثبيت رسمي (`Uninstall`) من لوحة تحكم الويندوز وقائمة ابدأ.
+
+## 1. وضع التطوير (تشغيل مباشر عبر Node.js)
 
 1. تأكد من تثبيت **Node.js 20+** و **Microsoft Word (2016 أو أحدث)** على جهاز الطبيب.
 2. انسخ مجلد `desktop-listener` إلى جهاز الطبيب في مسار ثابت (مثلاً `C:\ManzoumaRIS\desktop-listener`).

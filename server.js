@@ -129,6 +129,13 @@ const FEATURE_TOGGLE_CATALOG = Object.freeze([
     defaultFor: () => true
   },
   {
+    key: 'enable_word_helper',
+    label_ar: 'تفعيل مساعد الكتابة المباشرة في Microsoft Word (Word Helper)',
+    desc_ar: 'إظهار زر الفتح في الوورد ومربع اختيار المسار للأطباء؛ عند إيقافه يُستخدم محرر المتصفح المدمج فقط دون أي نوافذ اختيار.',
+    modes: ['radiology', 'polyclinic'],
+    defaultFor: (m) => m === 'radiology' || m === 'polyclinic'
+  },
+  {
     key: 'enable_smart_macros',
     label_ar: 'تفعيل القوالب الذكية الجاهزة السريعة (Smart Macros)',
     desc_ar: 'إتاحة حفظ واستدعاء القوالب الجاهزة السريعة داخل محررات التقارير والروشتات وخطط التأهيل.',

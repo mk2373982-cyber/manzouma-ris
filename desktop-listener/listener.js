@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 'use strict';
 
-const fs = require('node:fs');
-const fsp = require('node:fs/promises');
-const path = require('node:path');
-const os = require('node:os');
-const crypto = require('node:crypto');
-const { spawn, execFileSync } = require('node:child_process');
+const fs = require('fs');
+const fsp = require('fs/promises');
+const path = require('path');
+const os = require('os');
+const http = require('http');
+const crypto = require('crypto');
+const { spawn, execFileSync } = require('child_process');
 const {
   DEFAULT_BRIDGE_PORT,
   DEFAULT_SIDEBAR_WIDTH,
@@ -16,7 +17,99 @@ const {
   defaultLaunchCompanionWindow
 } = require('./com-bridge');
 
+const APP_VERSION = '1.0.0';
+const APP_FOLDER_NAME = 'ManzoumaWordHelper';
+const DEFAULT_DAEMON_PORT = 54320;
+const MAX_LOG_BYTES = 2 * 1024 * 1024;
 const DOCX_MAGIC = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
+
+/**
+ * Resolves the user-writable %LOCALAPPDATA%\ManzoumaWordHelper directory so the
+ * packaged executable installed inside C:\Program Files\Manzouma Word Helper\
+ * never writes temporary .docx files, companion browser profiles, or logs into
+ * read-only Program Files.
+ */
+function resolveAppDataDir(customBaseDir = '', env = process.env, platform = process.platform) {
+  const explicit = String(customBaseDir || env.MANZOUMA_APPDATA_DIR || '').trim();
+  if (explicit) return path.resolve(explicit);
+
+  const localAppData = String(env.LOCALAPPDATA || env.LocalAppData || '').trim();
+  if (localAppData) {
+    return path.join(localAppData, APP_FOLDER_NAME);
+  }
+  if (platform === 'win32') {
+    return path.join(os.homedir(), 'AppData', 'Local', APP_FOLDER_NAME);
+  }
+  return path.join(os.tmpdir(), APP_FOLDER_NAME);
+}
+
+function resolveAppPaths(customBaseDir = '', env = process.env, platform = process.platform) {
+  const appDataDir = resolveAppDataDir(customBaseDir, env, platform);
+  const sessionsDir = path.join(appDataDir, 'sessions');
+  const logsDir = path.join(appDataDir, 'logs');
+  const logFilePath = path.join(logsDir, 'word-helper.log');
+  const daemonStateFile = path.join(appDataDir, 'daemon-state.json');
+
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  fs.mkdirSync(logsDir, { recursive: true });
+
+  return {
+    appDataDir,
+    sessionsDir,
+    logsDir,
+    logFilePath,
+    daemonStateFile
+  };
+}
+
+function formatLogEntry(level, args) {
+  const stamp = new Date().toISOString();
+  const message = args
+    .map((item) => {
+      if (item instanceof Error) return item.stack || item.message;
+      if (typeof item === 'object' && item !== null) {
+        try { return JSON.stringify(item); } catch { return String(item); }
+      }
+      return String(item);
+    })
+    .join(' ');
+  return `[${stamp}] [${level}] [PID:${process.pid}] ${message}\n`;
+}
+
+function appendHelperLogLine(logFilePath, line) {
+  try {
+    if (fs.existsSync(logFilePath)) {
+      const stat = fs.statSync(logFilePath);
+      if (stat.size >= MAX_LOG_BYTES) {
+        const rotated = `${logFilePath}.prev`;
+        try { fs.rmSync(rotated, { force: true }); } catch {}
+        try { fs.renameSync(logFilePath, rotated); } catch {}
+      }
+    }
+    fs.appendFileSync(logFilePath, line, { encoding: 'utf8' });
+  } catch {
+    // Logging must never crash clinical document sync
+  }
+}
+
+function createHelperLogger({ appDataDir = '', delegate = null, silentConsole = false } = {}) {
+  const { logFilePath } = resolveAppPaths(appDataDir);
+  return {
+    logFilePath,
+    log: (...args) => {
+      appendHelperLogLine(logFilePath, formatLogEntry('INFO', args));
+      if (delegate && typeof delegate.log === 'function' && !silentConsole) {
+        delegate.log(...args);
+      }
+    },
+    error: (...args) => {
+      appendHelperLogLine(logFilePath, formatLogEntry('ERROR', args));
+      if (delegate && typeof delegate.error === 'function' && !silentConsole) {
+        delegate.error(...args);
+      }
+    }
+  };
+}
 
 function sha256Hex(buffer) {
   return crypto.createHash('sha256').update(buffer).digest('hex');
@@ -274,7 +367,8 @@ function buildCompanionWindowUrl({ serverOrigin, caseId, token, bridgePort }) {
 async function runWordListenerSession(rawUrl, options = {}) {
   const config = typeof rawUrl === 'string' ? parseProtocolUrl(rawUrl) : rawUrl;
   const fetchImpl = options.fetchImpl || fetch;
-  const tempBase = options.tempDir || path.join(os.tmpdir(), 'manzouma-ris');
+  const appPaths = resolveAppPaths(options.appDataDir || '');
+  const tempBase = options.tempDir || appPaths.sessionsDir;
   const debounceMs = options.debounceMs ?? 400;
   const lockPollMs = options.lockPollMs ?? 500;
   const sidebarWidth = options.sidebarWidth ?? DEFAULT_SIDEBAR_WIDTH;
@@ -283,7 +377,13 @@ async function runWordListenerSession(rawUrl, options = {}) {
   const startBeforePrintMonitor = options.startBeforePrintMonitor || defaultStartBeforePrintMonitor;
   const dockWindows = options.dockWindows || dockWindowsSideBySide;
   const promptFinalize = options.promptFinalize || defaultPromptFinalize;
-  const logger = options.logger || console;
+  const logger = createHelperLogger({
+    appDataDir: options.appDataDir || appPaths.appDataDir,
+    delegate: options.logger || console,
+    silentConsole: Boolean(options.silentConsole || process.pkg)
+  });
+
+  logger.log(`[Manzouma Word Helper] Opening session for case #${config.caseId} from ${config.serverOrigin}`);
 
   const sessionNonce = crypto.randomBytes(6).toString('hex');
   const sessionDir = path.join(tempBase, `case_${config.caseId}_${sessionNonce}`);
@@ -587,18 +687,300 @@ async function runWordListenerSession(rawUrl, options = {}) {
   }
 }
 
+function ensureWindowsProtocolRegistered({ logger = null } = {}) {
+  if (process.platform !== 'win32') return false;
+  try {
+    const execDir = path.dirname(process.execPath);
+    const silentVbs = path.join(execDir, 'launch-helper-silent.vbs');
+    const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+    const wscriptExe = path.join(systemRoot, 'System32', 'wscript.exe');
+
+    let openCmd = '';
+    if (fs.existsSync(silentVbs)) {
+      openCmd = `"${wscriptExe}" //B //Nologo "${silentVbs}" "%1"`;
+    } else if (process.pkg) {
+      openCmd = `"${process.execPath}" "%1"`;
+    } else {
+      return false;
+    }
+
+    execFileSync('reg.exe', ['add', 'HKCU\\Software\\Classes\\manzouma', '/ve', '/d', 'URL:Manzouma RIS Word Helper Protocol', '/f'], { windowsHide: true });
+    execFileSync('reg.exe', ['add', 'HKCU\\Software\\Classes\\manzouma', '/v', 'URL Protocol', '/d', '', '/f'], { windowsHide: true });
+    execFileSync('reg.exe', ['add', 'HKCU\\Software\\Classes\\manzouma\\DefaultIcon', '/ve', '/d', `"${process.execPath}",0`, '/f'], { windowsHide: true });
+    execFileSync('reg.exe', ['add', 'HKCU\\Software\\Classes\\manzouma\\shell\\open\\command', '/ve', '/d', openCmd, '/f'], { windowsHide: true });
+    if (logger) logger.log('[Manzouma Word Helper] Verified HKCU manzouma:// protocol registration.');
+    return true;
+  } catch (err) {
+    if (logger) logger.error('[Manzouma Word Helper] Protocol registration check skipped:', err.message);
+    return false;
+  }
+}
+
+function spawnWindowsTrayHost({ daemonPid, logsDir }) {
+  if (process.platform !== 'win32') return { pid: 0, stop: () => {} };
+  const psTray = `
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$parentPid = [int]$env:MANZOUMA_DAEMON_PID
+$logsDir = $env:MANZOUMA_LOGS_DIR
+$notify = New-Object System.Windows.Forms.NotifyIcon
+$notify.Icon = [System.Drawing.SystemIcons]::Application
+$notify.Text = "Manzouma Word Helper - مساعد وورد يعمل في الخلفية"
+$notify.Visible = $true
+
+$menu = New-Object System.Windows.Forms.ContextMenuStrip
+$openLogs = $menu.Items.Add("فتح مجلد السجلات (Logs)")
+$openLogs.Add_Click({
+  if ($logsDir -and (Test-Path $logsDir)) { Start-Process explorer.exe -ArgumentList $logsDir }
+})
+$exitItem = $menu.Items.Add("إيقاف المساعد (Exit)")
+$exitItem.Add_Click({
+  $notify.Visible = $false
+  try { Stop-Process -Id $parentPid -Force -ErrorAction SilentlyContinue } catch {}
+  [System.Windows.Forms.Application]::Exit()
+})
+$notify.ContextMenuStrip = $menu
+
+$timer = New-Object System.Windows.Forms.Timer
+$timer.Interval = 4000
+$timer.Add_Tick({
+  $p = Get-Process -Id $parentPid -ErrorAction SilentlyContinue
+  if (-not $p) {
+    $notify.Visible = $false
+    $timer.Stop()
+    [System.Windows.Forms.Application]::Exit()
+  }
+})
+$timer.Start()
+[System.Windows.Forms.Application]::Run()
+`;
+  const encoded = Buffer.from(psTray, 'utf16le').toString('base64');
+  const child = spawn(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-STA', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+    {
+      env: {
+        ...process.env,
+        MANZOUMA_DAEMON_PID: String(daemonPid),
+        MANZOUMA_LOGS_DIR: String(logsDir || '')
+      },
+      stdio: 'ignore',
+      windowsHide: true
+    }
+  );
+  child.on('error', () => {});
+  return {
+    pid: child.pid || 0,
+    stop: () => {
+      try { child.kill(); } catch {}
+    }
+  };
+}
+
+async function probeExistingDaemon(port) {
+  return new Promise((resolve) => {
+    const req = http.get({ host: '127.0.0.1', port, path: '/health', timeout: 900 }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => { body += chunk; });
+      res.on('end', () => {
+        try {
+          const parsed = JSON.parse(body);
+          resolve(Boolean(parsed && parsed.ok && parsed.service === 'manzouma-word-helper'));
+        } catch {
+          resolve(false);
+        }
+      });
+    });
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => { req.destroy(); resolve(false); });
+  });
+}
+
+async function startBackgroundHelperDaemon(options = {}) {
+  const appPaths = resolveAppPaths(options.appDataDir || '');
+  const logger = createHelperLogger({
+    appDataDir: appPaths.appDataDir,
+    delegate: options.logger || null,
+    silentConsole: options.silentConsole !== undefined ? Boolean(options.silentConsole) : true
+  });
+  const requestedPort = options.port !== undefined
+    ? Number(options.port)
+    : (Number(process.env.MANZOUMA_DAEMON_PORT) || DEFAULT_DAEMON_PORT);
+
+  if (requestedPort > 0 && await probeExistingDaemon(requestedPort)) {
+    logger.log(`[Manzouma Word Helper] Background daemon already running on 127.0.0.1:${requestedPort}.`);
+    return { alreadyRunning: true, port: requestedPort, appPaths, close: async () => {} };
+  }
+
+  ensureWindowsProtocolRegistered({ logger });
+
+  const server = http.createServer((req, res) => {
+    const origin = String(req.headers.origin || '');
+    if (origin) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Private-Network', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    }
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    if (req.method === 'GET' && reqUrl.pathname === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({
+        ok: true,
+        service: 'manzouma-word-helper',
+        version: APP_VERSION,
+        pid: process.pid,
+        packaged: Boolean(process.pkg),
+        appDataDir: appPaths.appDataDir
+      }));
+      return;
+    }
+
+    if (req.method === 'POST' && reqUrl.pathname === '/open') {
+      let raw = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk) => {
+        if (raw.length < 16384) raw += chunk;
+      });
+      req.on('end', () => {
+        try {
+          const body = JSON.parse(raw || '{}');
+          const parsed = parseProtocolUrl(body.url || '');
+          void runWordListenerSession(parsed, { appDataDir: appPaths.appDataDir, silentConsole: true })
+            .catch((err) => logger.error('[Manzouma Word Helper] Session error:', err.message));
+          res.writeHead(202, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: true, caseId: parsed.caseId }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ ok: false, error: 'Not found' }));
+  });
+
+  const activePort = await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(requestedPort, '127.0.0.1', () => {
+      const addr = server.address();
+      resolve(typeof addr === 'object' && addr ? addr.port : requestedPort);
+    });
+  });
+
+  const trayHandle = options.enableTray === false
+    ? { pid: 0, stop: () => {} }
+    : spawnWindowsTrayHost({ daemonPid: process.pid, logsDir: appPaths.logsDir });
+
+  try {
+    fs.writeFileSync(
+      appPaths.daemonStateFile,
+      JSON.stringify({
+        pid: process.pid,
+        port: activePort,
+        version: APP_VERSION,
+        packaged: Boolean(process.pkg),
+        execPath: process.execPath,
+        startedAt: new Date().toISOString()
+      }, null, 2),
+      { encoding: 'utf8' }
+    );
+  } catch {}
+
+  logger.log(`[Manzouma Word Helper] Silent background daemon started on 127.0.0.1:${activePort} (AppData: ${appPaths.appDataDir})`);
+
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    trayHandle.stop();
+    try { fs.rmSync(appPaths.daemonStateFile, { force: true }); } catch {}
+    await new Promise((resolve) => server.close(() => resolve()));
+    logger.log('[Manzouma Word Helper] Background daemon stopped cleanly.');
+  };
+
+  return {
+    alreadyRunning: false,
+    port: activePort,
+    appPaths,
+    close
+  };
+}
+
+async function runCli(argv = process.argv.slice(2)) {
+  const firstArg = String(argv[0] || '').trim();
+
+  if (firstArg === '--version' || firstArg === '-v') {
+    process.stdout.write(`Manzouma-Word-Helper v${APP_VERSION}\n`);
+    return { mode: 'version', version: APP_VERSION };
+  }
+
+  if (firstArg === '--self-test') {
+    const appPaths = resolveAppPaths();
+    const logger = createHelperLogger({ appDataDir: appPaths.appDataDir, silentConsole: true });
+    logger.log('[Manzouma Word Helper] Self-test passed.');
+    const info = {
+      ok: true,
+      version: APP_VERSION,
+      packaged: Boolean(process.pkg),
+      execPath: process.execPath,
+      ...appPaths
+    };
+    process.stdout.write(`${JSON.stringify(info)}\n`);
+    return { mode: 'self-test', ...info };
+  }
+
+  if (!firstArg || ['--daemon', '--background', '--startup', '--tray'].includes(firstArg)) {
+    const daemon = await startBackgroundHelperDaemon();
+    const shutdown = () => {
+      void daemon.close().finally(() => process.exit(0));
+    };
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
+    return { mode: 'daemon', port: daemon.port, alreadyRunning: daemon.alreadyRunning };
+  }
+
+  const logger = createHelperLogger({ silentConsole: Boolean(process.pkg) });
+  try {
+    const result = await runWordListenerSession(firstArg);
+    return { mode: 'session', result };
+  } catch (err) {
+    logger.error('[Manzouma Word Helper] Fatal session error:', err.message || err);
+    throw err;
+  }
+}
+
 if (require.main === module) {
-  const rawArg = process.argv[2];
-  runWordListenerSession(rawArg).catch((err) => {
-    console.error('[Manzouma Listener] Error:', err.message || err);
+  runCli().catch((err) => {
+    if (!process.pkg) {
+      console.error('[Manzouma Listener] Error:', err.message || err);
+    }
     process.exitCode = 1;
   });
 }
 
 module.exports = {
+  APP_VERSION,
+  APP_FOLDER_NAME,
+  DEFAULT_DAEMON_PORT,
+  resolveAppDataDir,
+  resolveAppPaths,
+  createHelperLogger,
   parseProtocolUrl,
   buildCompanionWindowUrl,
   downloadStudyDocx,
   uploadStudyDocx,
-  runWordListenerSession
+  runWordListenerSession,
+  startBackgroundHelperDaemon,
+  runCli
 };

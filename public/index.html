@@ -2962,9 +2962,10 @@
         els.folderApprovedPdfLink.classList.toggle('hidden', !readyPdfUrl);
 
         const imgCount = Number(study.image_count ?? state.activeFolderImages.length) || 0;
-        const pacsBadge = study.images_ready || study.pacs_status === 'Images Ready'
+        const pacsAllowed = !window.RISFacilityMode || window.RISFacilityMode.isPacsAllowed(null, study);
+        const pacsBadge = pacsAllowed && (study.images_ready || study.pacs_status === 'Images Ready')
           ? ' · صور PACS جاهزة (Images Ready)'
-          : study.pacs_status === 'mwl_pushed'
+          : pacsAllowed && study.pacs_status === 'mwl_pushed'
             ? ' · تم إرسال الفحص لقائمة عمل الجهاز (MWL)'
             : '';
         els.folderImageCountText.textContent = `${imgCount} صورة مرفوعة${pacsBadge}`;
@@ -3815,6 +3816,7 @@
             }
           },
           onPacsImagesReady: async (data) => {
+            if (window.RISFacilityMode && !window.RISFacilityMode.isPacsAllowed(null, data)) return;
             await Promise.all([loadStudies(true), loadStats()]);
             if (data && String(data.study_id) === String(state.activeFolderStudyId)) {
               const fresh = state.studiesMap.get(String(data.study_id));

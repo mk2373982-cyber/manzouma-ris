@@ -2,13 +2,31 @@
   "name": "manzouma-desktop-listener",
   "version": "1.0.0",
   "private": true,
-  "description": "Zero-Download Microsoft Word protocol listener (manzouma://) for Manzouma RIS & PACS",
+  "description": "Zero-Code Standalone Microsoft Word Helper (manzouma://) for Manzouma RIS & PACS",
   "main": "listener.js",
   "bin": {
+    "Manzouma-Word-Helper": "./listener.js",
     "manzouma-listener": "./listener.js"
   },
+  "pkg": {
+    "scripts": [
+      "listener.js",
+      "com-bridge.js"
+    ],
+    "targets": [
+      "node20-win-x64"
+    ],
+    "outputPath": "dist"
+  },
   "scripts": {
-    "start": "node listener.js"
+    "start": "node listener.js",
+    "daemon": "node listener.js --daemon",
+    "self-test": "node listener.js --self-test",
+    "build:word-helper": "node build-word-helper.js",
+    "build:installer": "npm run build:word-helper && iscc installer/setup.iss"
+  },
+  "devDependencies": {
+    "@yao-pkg/pkg": "^6.26.3"
   },
   "engines": {
     "node": ">=20.19.0"

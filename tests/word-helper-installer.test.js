@@ -1,0 +1,429 @@
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+const { JSDOM } = require('jsdom');
+
+const licensing = require('../lib/licensing');
+const {
+  APP_VERSION,
+  APP_FOLDER_NAME,
+  resolveAppDataDir,
+  resolveAppPaths,
+  createHelperLogger,
+  startBackgroundHelperDaemon,
+  runWordListenerSession
+} = require('../desktop-listener/listener');
+const { validateSourceArtifacts } = require('../desktop-listener/build-word-helper');
+const { startTestServer } = require('./helpers/server');
+const { runPageScripts } = require('./helpers/page');
+const fetch = require('./helpers/fetch');
+
+const ROOT_DIR = path.resolve(__dirname, '..');
+
+function makeEd25519KeyPair() {
+  return crypto.generateKeyPairSync('ed25519', {
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
+  });
+}
+
+async function waitForCondition(predicate, timeoutMs = 4000, intervalMs = 40) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return true;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error('Timed out waiting for condition');
+}
+
+function mountDoctorDom(base, cookie) {
+  const docHtml = fs.readFileSync(path.join(ROOT_DIR, 'public/doctor.html'), 'utf8');
+  const dom = new JSDOM(docHtml, {
+    url: `${base}/doctor.html`,
+    pretendToBeVisual: true,
+    runScripts: 'outside-only'
+  });
+  const dw = dom.window;
+  const activeIntervals = [];
+  const inFlight = [];
+  const origSetInterval = dw.setInterval.bind(dw);
+  dw.setInterval = (fn, ms, ...rest) => {
+    const id = origSetInterval(fn, ms, ...rest);
+    activeIntervals.push(id);
+    return id;
+  };
+  dw.Blob = Blob;
+  dw.File = File;
+  dw.FormData = FormData;
+  dw.AbortController = AbortController;
+  dw.AbortSignal = AbortSignal;
+  dw.requestAnimationFrame = (cb) => setTimeout(cb, 0);
+  dw.fetch = (url, opts = {}) => {
+    const p = fetch(new URL(url, base), {
+      ...opts,
+      headers: { ...(opts.headers || {}), cookie, origin: base }
+    });
+    inFlight.push(p);
+    return p;
+  };
+  dw.EventSource = class { addEventListener() {} close() {} };
+  runPageScripts(dw, docHtml);
+  return {
+    window: dw,
+    close: async () => {
+      activeIntervals.forEach((id) => dw.clearInterval(id));
+      await Promise.allSettled(inFlight);
+      await new Promise((r) => setTimeout(r, 15));
+      dom.window.close();
+    }
+  };
+}
+
+test('Zero-Code Word Helper: %LOCALAPPDATA%\\ManzoumaWordHelper paths, rotating logs, CLI self-test & single-instance silent daemon', async (t) => {
+  // 1. Windows %LOCALAPPDATA%\ManzoumaWordHelper resolution avoids C:\Program Files write issues
+  const winAppData = resolveAppDataDir(
+    '',
+    { LOCALAPPDATA: 'C:\\Users\\DrAhmed\\AppData\\Local' },
+    'win32'
+  );
+  assert.equal(
+    winAppData,
+    path.join('C:\\Users\\DrAhmed\\AppData\\Local', APP_FOLDER_NAME)
+  );
+  assert.doesNotMatch(winAppData, /Program Files/i);
+
+  // 2. Real filesystem sandbox verification for sessions, logs, CLI --self-test & daemon
+  const sandboxLocalAppData = fs.mkdtempSync(path.join(os.tmpdir(), 'manzouma-appdata-'));
+  t.after(() => fs.rmSync(sandboxLocalAppData, { recursive: true, force: true }));
+
+  const paths = resolveAppPaths(sandboxLocalAppData);
+  assert.equal(paths.sessionsDir, path.join(sandboxLocalAppData, 'sessions'));
+  assert.equal(paths.logsDir, path.join(sandboxLocalAppData, 'logs'));
+  assert.equal(paths.logFilePath, path.join(sandboxLocalAppData, 'logs', 'word-helper.log'));
+  assert.ok(fs.existsSync(paths.sessionsDir));
+  assert.ok(fs.existsSync(paths.logsDir));
+
+  const helperLogger = createHelperLogger({ appDataDir: sandboxLocalAppData, silentConsole: true });
+  helperLogger.log('Boot check OK');
+  helperLogger.error('Simulated warning', { code: 'E_SAMPLE' });
+  const logContents = fs.readFileSync(paths.logFilePath, 'utf8');
+  assert.match(logContents, /\[INFO\].*Boot check OK/);
+  assert.match(logContents, /\[ERROR\].*Simulated warning.*"E_SAMPLE"/);
+
+  // 3. CLI --version and --self-test work directly via node listener.js
+  const listenerPath = path.join(ROOT_DIR, 'desktop-listener/listener.js');
+  const versionOut = execFileSync(process.execPath, [listenerPath, '--version'], { encoding: 'utf8' }).trim();
+  assert.equal(versionOut, `Manzouma-Word-Helper v${APP_VERSION}`);
+
+  const selfTestRaw = execFileSync(
+    process.execPath,
+    [listenerPath, '--self-test'],
+    {
+      encoding: 'utf8',
+      env: { ...process.env, MANZOUMA_APPDATA_DIR: sandboxLocalAppData }
+    }
+  ).trim();
+  const selfTestJson = JSON.parse(selfTestRaw);
+  assert.equal(selfTestJson.ok, true);
+  assert.equal(selfTestJson.appDataDir, sandboxLocalAppData);
+  assert.equal(selfTestJson.sessionsDir, paths.sessionsDir);
+
+  // 4. Silent background daemon (/health + single-instance detection + clean shutdown)
+  const daemon1 = await startBackgroundHelperDaemon({
+    appDataDir: sandboxLocalAppData,
+    port: 0,
+    enableTray: false
+  });
+  t.after(() => daemon1.close());
+  assert.equal(daemon1.alreadyRunning, false);
+  assert.ok(daemon1.port > 0);
+  assert.ok(fs.existsSync(paths.daemonStateFile));
+
+  const healthRes = await fetch(`http://127.0.0.1:${daemon1.port}/health`);
+  assert.equal(healthRes.status, 200);
+  const healthJson = await healthRes.json();
+  assert.equal(healthJson.ok, true);
+  assert.equal(healthJson.service, 'manzouma-word-helper');
+  assert.equal(healthJson.appDataDir, sandboxLocalAppData);
+
+  // Starting a second daemon on the same port detects the active instance cleanly
+  const daemon2 = await startBackgroundHelperDaemon({
+    appDataDir: sandboxLocalAppData,
+    port: daemon1.port,
+    enableTray: false
+  });
+  assert.equal(daemon2.alreadyRunning, true);
+
+  await daemon1.close();
+  assert.equal(fs.existsSync(paths.daemonStateFile), false);
+
+  // 5. runWordListenerSession defaults temporary .docx storage to %LOCALAPPDATA%\ManzoumaWordHelper\sessions
+  const fakeDocx = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from('test-docx-payload')]);
+  let observedDocxPath = '';
+  await runWordListenerSession(
+    {
+      caseId: 77,
+      token: 'tok-appdata-test-123456',
+      serverOrigin: 'http://127.0.0.1:3999'
+    },
+    {
+      appDataDir: sandboxLocalAppData,
+      silentConsole: true,
+      lockPollMs: 30,
+      debounceMs: 25,
+      fetchImpl: async (_url, opts) => {
+        if (!opts || !opts.method || opts.method === 'GET') {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: (k) => (k.toLowerCase() === 'x-study-filename' ? 'Case-77.docx' : null) },
+            arrayBuffer: async () => fakeDocx
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ ok: true, study: { id: 77, status: 'in_progress' } })
+        };
+      },
+      startBeforePrintMonitor: async () => ({ stop: async () => {} }),
+      launchEditor: async (docPath) => {
+        observedDocxPath = docPath;
+      },
+      launchCompanion: async () => ({ pid: 0, close: async () => {} }),
+      dockWindows: async () => true,
+      promptFinalize: async () => false
+    }
+  );
+  assert.ok(observedDocxPath.startsWith(paths.sessionsDir), 'DOCX session file stored inside %LOCALAPPDATA%\\ManzoumaWordHelper\\sessions');
+});
+
+test('Zero-Code Word Helper: pkg bundler config, build:word-helper script & Inno Setup (setup.iss) installer verification', () => {
+  const listenerPkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'desktop-listener/package.json'), 'utf8'));
+  assert.equal(listenerPkg.scripts['build:word-helper'], 'node build-word-helper.js');
+  assert.ok(listenerPkg.devDependencies['@yao-pkg/pkg'], '@yao-pkg/pkg configured in desktop-listener');
+  assert.ok(Array.isArray(listenerPkg.pkg.scripts) && listenerPkg.pkg.scripts.includes('com-bridge.js'));
+  assert.ok(Array.isArray(listenerPkg.pkg.targets) && listenerPkg.pkg.targets.includes('node20-win-x64'));
+
+  // Run build:word-helper --verify-only via CLI to verify artifact staging
+  const buildScript = path.join(ROOT_DIR, 'desktop-listener/build-word-helper.js');
+  const verifyOut = JSON.parse(execFileSync(process.execPath, [buildScript, '--verify-only'], { encoding: 'utf8' }).trim());
+  assert.equal(verifyOut.ok, true);
+  assert.match(verifyOut.outputExe, /Manzouma-Word-Helper\.exe$/);
+  assert.ok(fs.existsSync(verifyOut.silentLauncher));
+
+  const directMeta = validateSourceArtifacts();
+  assert.equal(directMeta.ok, true);
+
+  // Inspect silent VBScript wrapper (Window Style 0 = SW_HIDE, zero CMD console window)
+  const silentVbs = fs.readFileSync(path.join(ROOT_DIR, 'desktop-listener/installer/launch-helper-silent.vbs'), 'utf8');
+  assert.match(silentVbs, /Manzouma-Word-Helper\.exe/);
+  assert.match(silentVbs, /--daemon/);
+  assert.match(silentVbs, /manzouma:\/\//);
+  assert.match(silentVbs, /shell\.Run cmd, 0, False/);
+
+  // Inspect Inno Setup 6 installer script (setup.iss)
+  const iss = fs.readFileSync(path.join(ROOT_DIR, 'desktop-listener/installer/setup.iss'), 'utf8');
+  // 1. Installs Manzouma-Word-Helper.exe into C:\Program Files\Manzouma Word Helper\ ({autopf}\Manzouma Word Helper)
+  assert.match(iss, /DefaultDirName=\{autopf\}\\Manzouma Word Helper/);
+  assert.match(iss, /OutputBaseFilename=Manzouma-Word-Setup/);
+  assert.match(iss, /#define MyAppExeName "Manzouma-Word-Helper\.exe"/);
+  assert.match(iss, /Source: "\.\.\\dist\\\{#MyAppExeName\}"; DestDir: "\{app\}"/);
+
+  // 2. Automatically registers manzouma:// protocol in Windows Registry
+  assert.match(iss, /Subkey: "Software\\Classes\\manzouma"/);
+  assert.match(iss, /ValueName: "URL Protocol"/);
+  assert.match(iss, /Subkey: "Software\\Classes\\manzouma\\shell\\open\\command"/);
+  assert.match(iss, /wscript\.exe"" \/\/B \/\/Nologo ""\{app\}\\\{#MySilentLauncher\}"" ""%1""/);
+
+  // 3. Registers silent Windows Startup (Hidden / System Tray, zero CMD flash)
+  assert.match(iss, /Subkey: "Software\\Microsoft\\Windows\\CurrentVersion\\Run"/);
+  assert.match(iss, /ValueName: "ManzoumaWordHelper"/);
+  assert.match(iss, /Flags: nowait runhidden/);
+
+  // 4. Official Control Panel & Start Menu Uninstaller
+  assert.match(iss, /Uninstallable=yes/);
+  assert.match(iss, /UninstallDisplayName=/);
+  assert.match(iss, /\[UninstallRun\]/);
+  assert.match(iss, /\{uninstallexe\}/);
+});
+
+test('Adaptive facility_mode & Admin enable_word_helper toggle hide Word Helper & PACS in lab/clinic/physio and support browser-only radiology mode', { timeout: 60000 }, async (t) => {
+  const devKeys = makeEd25519KeyPair();
+  const env = await startTestServer(t, {
+    RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey
+  });
+  const base = env.base;
+
+  const adminCookie = await env.login('admin', 'testadmin');
+  const docUserRes = await env.call('/api/users', {
+    cookie: adminCookie,
+    method: 'POST',
+    expected: 201,
+    body: { username: 'doc_mode', full_name: 'د. أحمد طارق', role: 'doctor', password: 'testpass' }
+  });
+  const docUserId = (docUserRes.data.user || docUserRes.data).id;
+  const doctorCookie = await env.login('doc_mode', 'testpass');
+  const hwId = (await env.call('/api/license/status', { cookie: adminCookie })).data.hardware_id;
+
+  async function activateMode(facilityMode) {
+    const key = licensing.signLicensePayload({
+      facility_name: `Test ${facilityMode}`,
+      facility_mode: facilityMode,
+      hardware_id: hwId,
+      plan_type: 'lifetime',
+      expires_at: null
+    }, devKeys.privateKey);
+    await env.call('/api/license/activate', {
+      cookie: adminCookie,
+      method: 'POST',
+      body: { license_key: key }
+    });
+  }
+
+  async function createCase(modality, studyName) {
+    const res = await env.call('/api/studies', {
+      cookie: adminCookie,
+      method: 'POST',
+      expected: 201,
+      body: {
+        full_name: `مريض ${modality}`,
+        age: 36,
+        gender: 'ذكر',
+        phone: '01012345678',
+        modality,
+        study_name: studyName,
+        performing_provider_id: docUserId,
+        price: 300,
+        paid_amount: 300
+      }
+    });
+    return res.data.study || res.data;
+  }
+
+  // 1. LAB, CLINIC, and PHYSIO modes: zero Word Helper buttons/modals & zero PACS buttons/links
+  for (const [mode, mod, exam] of [
+    ['lab', 'LAB', 'CBC Complete Blood Count'],
+    ['clinic', 'CLINIC', 'كشف باطنة عامة'],
+    ['physio', 'PHYSIO', 'جلسة تأهيل ركبة']
+  ]) {
+    await activateMode(mode);
+    const study = await createCase(mod, exam);
+
+    // Check /api/settings available_feature_toggles does NOT expose enable_word_helper in lab/clinic/physio
+    const settingsJson = (await env.call('/api/settings', { cookie: adminCookie })).data;
+    assert.equal(
+      settingsJson.available_feature_toggles.some((item) => item.key === 'enable_word_helper'),
+      false,
+      `enable_word_helper hidden from Admin toggle catalog in ${mode} mode`
+    );
+
+    const dom = mountDoctorDom(base, doctorCookie);
+    try {
+      await waitForCondition(() => Boolean(dom.window.document.querySelector(`[data-study-id="${study.id}"]`)));
+      dom.window.document.querySelector(`[data-study-id="${study.id}"]`).click();
+
+      // Word workflow chooser modal must NOT appear
+      assert.equal(dom.window.document.getElementById('risWorkflowDialog'), null, `No Word modal in ${mode}`);
+      // Header Word Helper, System Editor switcher, and PACS View Images buttons are all hidden
+      assert.equal(dom.window.document.getElementById('writeReportWordBtn').classList.contains('hidden'), true, `Word button hidden in ${mode}`);
+      assert.equal(dom.window.document.getElementById('openSystemEditorBtn').classList.contains('hidden'), true, `Switcher hidden in ${mode}`);
+      assert.equal(dom.window.document.getElementById('viewPacsImagesBtn').classList.contains('hidden'), true, `PACS button hidden in ${mode}`);
+
+      // Reception DICOM Worklist export links are also hidden in lab/clinic/physio
+      const indexHtml = fs.readFileSync(path.join(ROOT_DIR, 'public/index.html'), 'utf8');
+      const indexDom = new JSDOM(indexHtml, { url: `${base}/index.html`, runScripts: 'outside-only' });
+      indexDom.window.eval(fs.readFileSync(path.join(ROOT_DIR, 'public/facility-mode.js'), 'utf8'));
+      indexDom.window.RISFacilityMode.applyReceptionModeUI(indexDom.window.document, { facility_mode: mode, license_active: true });
+      const dicomLinks = Array.from(indexDom.window.document.querySelectorAll('a[href*="/api/dicom/worklist-export"]'));
+      assert.ok(dicomLinks.length > 0);
+      for (const link of dicomLinks) {
+        assert.equal(link.classList.contains('hidden'), true, `DICOM MWL export link hidden in ${mode}`);
+      }
+      indexDom.window.close();
+    } finally {
+      await dom.close();
+    }
+  }
+
+  // 2. RADIOLOGY mode: Word Helper & PACS shown by default, AND Admin can disable Word Helper (browser-only preference)
+  await activateMode('radiology');
+  const radStudy = await createCase('CT', 'CT Brain Plain');
+
+  const radSettings = (await env.call('/api/settings', { cookie: adminCookie })).data;
+  assert.equal(
+    radSettings.available_feature_toggles.some((item) => item.key === 'enable_word_helper'),
+    true,
+    'enable_word_helper exposed in Admin settings for radiology mode'
+  );
+  assert.equal(radSettings.feature_toggles.enable_word_helper, true);
+
+  // Default radiology: Word Helper & PACS visible
+  const radDomEnabled = mountDoctorDom(base, doctorCookie);
+  try {
+    await waitForCondition(() => Boolean(radDomEnabled.window.document.querySelector(`[data-study-id="${radStudy.id}"]`)));
+    radDomEnabled.window.document.querySelector(`[data-study-id="${radStudy.id}"]`).click();
+    assert.ok(radDomEnabled.window.document.getElementById('risWorkflowDialog'), 'Word chooser shown when enable_word_helper=true');
+    radDomEnabled.window.document.querySelector('[data-editor="system"]').click();
+    assert.equal(radDomEnabled.window.document.getElementById('writeReportWordBtn').classList.contains('hidden'), false);
+    assert.equal(radDomEnabled.window.document.getElementById('viewPacsImagesBtn').classList.contains('hidden'), false);
+  } finally {
+    await radDomEnabled.close();
+  }
+
+  // Admin disables enable_word_helper -> Word Helper button & modal disappear while PACS stays visible!
+  const disableRes = await env.call('/api/admin/feature-toggles', {
+    cookie: adminCookie,
+    method: 'PUT',
+    body: { feature_toggles: { enable_word_helper: false } }
+  });
+  assert.equal(disableRes.data.feature_toggles.enable_word_helper, false);
+
+  const radDomBrowserOnly = mountDoctorDom(base, doctorCookie);
+  try {
+    await waitForCondition(() => Boolean(radDomBrowserOnly.window.document.querySelector(`[data-study-id="${radStudy.id}"]`)));
+    radDomBrowserOnly.window.document.querySelector(`[data-study-id="${radStudy.id}"]`).click();
+
+    assert.equal(radDomBrowserOnly.window.document.getElementById('risWorkflowDialog'), null, 'Word chooser skipped when Admin disables Word Helper');
+    assert.equal(radDomBrowserOnly.window.document.getElementById('writeReportWordBtn').classList.contains('hidden'), true, 'Word Helper button hidden when disabled by Admin');
+    assert.equal(radDomBrowserOnly.window.document.getElementById('openSystemEditorBtn').classList.contains('hidden'), true, 'Redundant switcher hidden in browser-only mode');
+    assert.equal(radDomBrowserOnly.window.document.getElementById('viewPacsImagesBtn').classList.contains('hidden'), false, 'PACS View Images remains visible in radiology mode');
+  } finally {
+    await radDomBrowserOnly.close();
+  }
+
+  // 3. POLYCLINIC mode (with enable_word_helper re-enabled): shown for radiology study, hidden for lab/clinic/physio studies
+  await activateMode('polyclinic');
+  await env.call('/api/admin/feature-toggles', {
+    cookie: adminCookie,
+    method: 'PUT',
+    body: { feature_toggles: { enable_word_helper: true } }
+  });
+  const polyMri = await createCase('MRI', 'MRI Cervical Spine');
+  const polyLab = await createCase('LAB', 'HbA1c');
+
+  const polyDom = mountDoctorDom(base, doctorCookie);
+  try {
+    await waitForCondition(() => Boolean(polyDom.window.document.querySelector(`[data-study-id="${polyMri.id}"]`)));
+    // Selecting Lab case inside Polyclinic hides Word & PACS
+    polyDom.window.document.querySelector(`[data-study-id="${polyLab.id}"]`).click();
+    assert.equal(polyDom.window.document.getElementById('risWorkflowDialog'), null);
+    assert.equal(polyDom.window.document.getElementById('writeReportWordBtn').classList.contains('hidden'), true);
+    assert.equal(polyDom.window.document.getElementById('viewPacsImagesBtn').classList.contains('hidden'), true);
+
+    // Selecting MRI case inside Polyclinic shows Word & PACS
+    polyDom.window.document.querySelector(`[data-study-id="${polyMri.id}"]`).click();
+    assert.ok(polyDom.window.document.getElementById('risWorkflowDialog'));
+    polyDom.window.document.querySelector('[data-editor="system"]').click();
+    assert.equal(polyDom.window.document.getElementById('writeReportWordBtn').classList.contains('hidden'), false);
+    assert.equal(polyDom.window.document.getElementById('viewPacsImagesBtn').classList.contains('hidden'), false);
+  } finally {
+    await polyDom.close();
+  }
+});

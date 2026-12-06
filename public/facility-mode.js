@@ -217,6 +217,7 @@
         block_unpaid_delivery: false,
         enable_petty_cash_shifts: true,
         lock_after_receipt_print: true,
+        enable_word_helper: true,
         enable_smart_macros: true,
         enable_daily_auto_backup: true
       }
@@ -233,6 +234,7 @@
         block_unpaid_delivery: false,
         enable_petty_cash_shifts: true,
         lock_after_receipt_print: true,
+        enable_word_helper: false,
         enable_smart_macros: true,
         enable_daily_auto_backup: true
       }
@@ -249,6 +251,7 @@
         block_unpaid_delivery: false,
         enable_petty_cash_shifts: true,
         lock_after_receipt_print: true,
+        enable_word_helper: false,
         enable_smart_macros: true,
         enable_daily_auto_backup: true
       }
@@ -265,6 +268,7 @@
         block_unpaid_delivery: false,
         enable_petty_cash_shifts: true,
         lock_after_receipt_print: true,
+        enable_word_helper: false,
         enable_smart_macros: true,
         enable_daily_auto_backup: true
       }
@@ -281,6 +285,7 @@
         block_unpaid_delivery: false,
         enable_petty_cash_shifts: true,
         lock_after_receipt_print: true,
+        enable_word_helper: true,
         enable_smart_macros: true,
         enable_daily_auto_backup: true
       }
@@ -594,6 +599,58 @@
       `<a href="admin.html#licenseSystemCard" class="bg-white text-rose-950 px-3 py-1 rounded-lg font-bold hover:bg-rose-100 transition-colors">فتح شاشة التفعيل</a>`;
   }
 
+  function isWordHelperAllowed(settingsInput, study = null) {
+    const s = settingsInput || (window.RIS && window.RIS.getCenterSettings ? window.RIS.getCenterSettings() : {});
+    const cfg = getModeConfig(s);
+    if (!cfg.capabilities || !cfg.capabilities.wordCompanion) return false;
+    const toggles = getEffectiveFeatureToggles(s);
+    if (toggles.enable_word_helper === false) return false;
+    if (study) {
+      const dept = resolveStudyDepartment(study, s);
+      if (dept !== 'radiology') return false;
+    }
+    return true;
+  }
+
+  function isPacsAllowed(settingsInput, study = null) {
+    const s = settingsInput || (window.RIS && window.RIS.getCenterSettings ? window.RIS.getCenterSettings() : {});
+    const cfg = getModeConfig(s);
+    if (!cfg.capabilities || !cfg.capabilities.pacs) return false;
+    if (study) {
+      const dept = resolveStudyDepartment(study, s);
+      if (dept !== 'radiology') return false;
+    }
+    return true;
+  }
+
+  function applyDoctorModeUI(doc, settingsInput, activeStudy = null) {
+    if (!doc) return;
+    const settings = settingsInput || (window.RIS && window.RIS.getCenterSettings ? window.RIS.getCenterSettings() : {});
+    renderLicenseAlertBanner(doc, settings);
+
+    const locked = Boolean(activeStudy && (activeStudy.status === 'completed' || activeStudy.status === 'cancelled'));
+    const wordAllowed = isWordHelperAllowed(settings, activeStudy);
+    const pacsAllowed = isPacsAllowed(settings, activeStudy);
+
+    const wordBtn = doc.getElementById('writeReportWordBtn');
+    if (wordBtn) {
+      wordBtn.classList.toggle('hidden', !wordAllowed || locked);
+      wordBtn.disabled = !wordAllowed || locked || !activeStudy;
+    }
+
+    const sysBtn = doc.getElementById('openSystemEditorBtn');
+    if (sysBtn) {
+      sysBtn.classList.toggle('hidden', !wordAllowed || locked);
+      sysBtn.disabled = locked || !activeStudy;
+    }
+
+    const pacsBtn = doc.getElementById('viewPacsImagesBtn');
+    if (pacsBtn) {
+      pacsBtn.classList.toggle('hidden', !pacsAllowed);
+      if (!pacsAllowed) pacsBtn.disabled = true;
+    }
+  }
+
   function applyReceptionModeUI(doc, settingsInput) {
     if (!doc) return;
     const settings = settingsInput || (window.RIS && window.RIS.getCenterSettings ? window.RIS.getCenterSettings() : {});
@@ -675,6 +732,12 @@
     if (shiftBtn) {
       shiftBtn.classList.toggle('hidden', toggles.enable_petty_cash_shifts === false);
     }
+
+    // Hide DICOM Worklist export links in modes without PACS (lab, clinic, physio)
+    const pacsAllowed = isPacsAllowed(settings);
+    Array.from(doc.querySelectorAll('a[href*="/api/dicom/worklist-export"]')).forEach((link) => {
+      link.classList.toggle('hidden', !pacsAllowed);
+    });
   }
 
   function applyAdminModeUI(doc, settingsInput) {
@@ -720,6 +783,8 @@
     getModeConfig,
     getPerformingProviderLabel,
     getEffectiveFeatureToggles,
+    isWordHelperAllowed,
+    isPacsAllowed,
     updatePerformingProviderFieldUI,
     resolveStudyDepartment,
     evaluateLabFlag,
@@ -727,6 +792,7 @@
     buildClinicPrescriptionHtml,
     buildPhysioReportHtml,
     renderLicenseAlertBanner,
+    applyDoctorModeUI,
     applyReceptionModeUI,
     applyAdminModeUI
   };

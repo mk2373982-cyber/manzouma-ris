@@ -1,7 +1,7 @@
 const globals = require('globals');
 
 module.exports = [
-  { ignores: ['node_modules/**', 'public/vendor/**', 'public/uploads/**'] },
+  { ignores: ['**/node_modules/**', 'desktop-listener/dist/**', 'public/vendor/**', 'public/uploads/**'] },
   {
     files: ['**/*.js'],
     languageOptions: { ecmaVersion: 'latest' },
