@@ -1,0 +1,16 @@
+{
+  "name": "manzouma-desktop-listener",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Zero-Download Microsoft Word protocol listener (manzouma://) for Manzouma RIS & PACS",
+  "main": "listener.js",
+  "bin": {
+    "manzouma-listener": "./listener.js"
+  },
+  "scripts": {
+    "start": "node listener.js"
+  },
+  "engines": {
+    "node": ">=20.19.0"
+  }
+}

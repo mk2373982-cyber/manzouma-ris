@@ -413,6 +413,17 @@ async function createExtensionTablesIfNeeded() {
     await run('ALTER TABLE studies ADD COLUMN approved_pdf_revision TEXT');
   }
   if (!studyCols.has('draft_pdf_revision')) await run('ALTER TABLE studies ADD COLUMN draft_pdf_revision TEXT');
+  if (!studyCols.has('final_pdf_path')) {
+    await run('ALTER TABLE studies ADD COLUMN final_pdf_path TEXT DEFAULT NULL');
+  }
+  await run(
+    `UPDATE studies
+     SET final_pdf_path = 'uploads/patient_' || patient_id || '_study_' || id || '/approved/' || approved_pdf_revision || '/comprehensive.pdf'
+     WHERE status = 'completed'
+       AND approved_pdf_revision IS NOT NULL
+       AND approved_pdf_revision != ''
+       AND (final_pdf_path IS NULL OR final_pdf_path = '')`
+  );
   if (!studyCols.has('original_price')) {
     console.log('Migrating studies table to add original_price...');
     await run('ALTER TABLE studies ADD COLUMN original_price REAL NOT NULL DEFAULT 0');
@@ -421,6 +432,41 @@ async function createExtensionTablesIfNeeded() {
     console.log('Migrating studies table to add discount_amount...');
     await run('ALTER TABLE studies ADD COLUMN discount_amount REAL NOT NULL DEFAULT 0');
   }
+  if (!studyCols.has('study_instance_uid')) {
+    await run('ALTER TABLE studies ADD COLUMN study_instance_uid TEXT DEFAULT NULL');
+  }
+  if (!studyCols.has('orthanc_study_id')) {
+    await run('ALTER TABLE studies ADD COLUMN orthanc_study_id TEXT DEFAULT NULL');
+  }
+  if (!studyCols.has('pacs_status')) {
+    await run("ALTER TABLE studies ADD COLUMN pacs_status TEXT NOT NULL DEFAULT 'none'");
+  }
+  if (!studyCols.has('pacs_images_ready_at')) {
+    await run('ALTER TABLE studies ADD COLUMN pacs_images_ready_at DATETIME DEFAULT NULL');
+  }
+  if (!studyCols.has('mwl_pushed_at')) {
+    await run('ALTER TABLE studies ADD COLUMN mwl_pushed_at DATETIME DEFAULT NULL');
+  }
+  await run('CREATE INDEX IF NOT EXISTS idx_studies_uid ON studies(study_instance_uid)');
+  await run('CREATE INDEX IF NOT EXISTS idx_studies_accession ON studies(accession_number)');
+
+  const templateCols = new Set((await all(`PRAGMA table_info(report_templates)`)).map((c) => c.name));
+  if (!templateCols.has('exam_name')) {
+    await run(`ALTER TABLE report_templates ADD COLUMN exam_name TEXT NOT NULL DEFAULT ''`);
+  }
+
+  await run(`CREATE TABLE IF NOT EXISTS word_launch_tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    study_id INTEGER NOT NULL,
+    template_id INTEGER DEFAULT NULL,
+    signature_name TEXT NOT NULL DEFAULT '',
+    expires_at DATETIME NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (study_id) REFERENCES studies(id) ON DELETE CASCADE
+  )`);
+  await run(`CREATE INDEX IF NOT EXISTS idx_word_launch_tokens_study ON word_launch_tokens(study_id, expires_at)`);
 }
 
 async function migrateCenterSettingsFacilityTypeIfNeeded() {

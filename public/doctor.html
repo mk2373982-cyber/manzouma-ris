@@ -166,7 +166,16 @@
             <span class="text-slate-400">·</span>
             <span class="doc-text-primary font-semibold truncate" id="hdrStudyName"></span>
           </div>
-          <div class="flex items-center gap-2.5 text-xs shrink-0">
+          <div class="flex flex-wrap items-center gap-2 text-xs shrink-0" id="hdrQuickActions">
+            <button type="button" id="viewPacsImagesBtn" disabled class="px-3 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-extrabold shadow-sm flex items-center gap-1.5 transition-colors whitespace-nowrap" title="فتح مستعرض الصور الطبية (OHIF / Orthanc Stone Viewer) مباشرة على فحص المريض">
+              <span id="viewPacsImagesDot" class="hidden w-2 h-2 rounded-full bg-emerald-300 ring-2 ring-emerald-200/50"></span>
+              <svg class="w-3.5 h-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2"><path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/><path stroke-linecap="round" stroke-linejoin="round" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"/></svg>
+              <span id="viewPacsImagesLabel">View Images (عرض الصور)</span>
+            </button>
+            <button type="button" id="writeReportWordBtn" disabled class="px-3 py-1.5 rounded-lg bg-[#0f3b68] hover:bg-[#154e87] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-extrabold shadow-sm flex items-center gap-1.5 transition-colors whitespace-nowrap" title="فتح التقرير مباشرة في Microsoft Word مع المزامنة التلقائية (manzouma://)">
+              <span class="font-mono text-[11px] bg-white/15 px-1.5 py-0.5 rounded">W⚡</span>
+              <span>Write Report (Word المباشر)</span>
+            </button>
             <span id="hdrStatusText" class="font-bold"></span>
             <span class="font-mono text-[11px] font-bold text-[#1e293b] bg-slate-100 border border-slate-300 px-2 py-0.5 rounded-md" id="hdrAccession"></span>
           </div>
@@ -212,7 +221,8 @@
               </div>
 
               <button type="button" id="templateBuiltInBtn" class="doc-tpl-btn is-primary">التعديل في محرر النظام</button>
-              <button type="button" id="templateWordBtn" class="doc-tpl-btn">تنزيل DOCX / المتابعة في Word</button>
+              <button type="button" id="toolbarDirectWordBtn" class="doc-tpl-btn is-primary" title="فتح التقرير أو القالب المختار مباشرة في Microsoft Word بدون تنزيل يدوي">فتح مباشر في Word ⚡</button>
+              <button type="button" id="templateWordBtn" class="doc-tpl-btn">تنزيل DOCX يدوي</button>
               <span class="hidden sm:inline-block w-px h-5 bg-slate-200"></span>
 
               <div class="flex items-center gap-1">
@@ -487,13 +497,17 @@
             <!-- Unified Case PDF: print the report + all images + attached PDF pages in one file -->
             <button type="button" id="docPrintUnifiedBtn" class="w-full flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl bg-[#0f3b68] hover:bg-[#154e87] disabled:opacity-55 disabled:cursor-not-allowed text-white text-xs font-bold shadow-sm transition-colors whitespace-nowrap">
               <svg class="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M6 9V2h12v7M6 18H4a2 2 0 01-2-2v-5a2 2 0 012-2h16a2 2 0 012 2v5a2 2 0 01-2 2h-2M6 14h12v8H6z"/></svg>
-              طباعة الملف الموحد (تقرير + مرفقات)
+              طباعة التقرير النهائي (PDF السيرفر)
             </button>
 
             <!-- Smart WhatsApp delivery: native file share on mobile, download + wa.me on desktop -->
             <button type="button" id="docWhatsAppBtn" class="w-full flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-55 disabled:cursor-not-allowed text-white text-xs font-bold shadow-sm transition-colors whitespace-nowrap">
               <svg class="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12.04 2C6.58 2 2.13 6.45 2.13 11.91c0 1.75.46 3.45 1.32 4.95L2.05 22l5.25-1.38c1.45.79 3.08 1.21 4.74 1.21 5.46 0 9.91-4.45 9.91-9.91C21.95 6.45 17.5 2 12.04 2zm5.8 14.03c-.25.69-1.45 1.32-2 1.37-.51.05-1.15.26-3.87-.81-3.27-1.29-5.36-4.63-5.52-4.85-.16-.21-1.32-1.76-1.32-3.36s.84-2.38 1.13-2.71c.3-.32.65-.4.86-.4l.62.01c.2.01.47-.08.73.56.27.65.92 2.25 1 2.41.08.16.13.35.03.56-.11.21-.16.35-.32.54-.16.19-.34.42-.48.56-.16.16-.33.34-.14.66.19.32.84 1.39 1.81 2.25 1.24 1.11 2.29 1.45 2.61 1.61.32.16.51.13.7-.08.19-.21.81-.94 1.02-1.27.21-.32.43-.27.73-.16.3.11 1.89.89 2.21 1.05.32.16.54.24.62.37.08.14.08.79-.17 1.49z"/></svg>
               مشاركة عبر واتساب
+            </button>
+
+            <button type="button" id="docQueueOutboxBtn" class="hidden w-full flex items-center justify-center gap-2 py-2 px-3 rounded-xl bg-teal-50 hover:bg-teal-100 border border-teal-300 text-teal-900 text-xs font-bold transition-colors whitespace-nowrap">
+              إضافة PDF النهائي لصندوق واتساب المؤجل
             </button>
 
             <!-- Upload Progress Bar -->
@@ -587,6 +601,10 @@
             <input type="text" id="tplNameInput" maxlength="200" required placeholder="مثال: CT Brain — Normal Study">
           </label>
           <label class="tpl-field">
+            <span>الفحص المحدد (اختياري)</span>
+            <input type="text" id="tplExamInput" maxlength="200" placeholder="مثال: CT Brain / MRI Lumbar Spine">
+          </label>
+          <label class="tpl-field">
             <span>نوع الفحص (Modality)</span>
             <select id="tplModalitySelect" required>
               <option value="X-Ray">X-Ray</option>
@@ -603,6 +621,7 @@
         <div id="tplBodyHint" class="tpl-hint"></div>
         <div class="flex flex-wrap items-center gap-2">
           <button type="submit" id="tplSubmitBtn" class="doc-approve-btn !py-2 !text-sm">حفظ كقالب جديد</button>
+          <button type="button" id="seedDefaultTemplatesBtn" class="doc-action-btn !py-2 !text-xs">استيراد قوالب قياسية جاهزة (CT/MRI/US/X-Ray)</button>
           <button type="button" id="tplCancelEditBtn" class="hidden doc-action-btn">إلغاء التعديل</button>
         </div>
       </form>
@@ -710,6 +729,11 @@
         clearFormatBtn: document.getElementById('clearFormatBtn'),
         clearEditorBtn: document.getElementById('clearEditorBtn'),
         templateBuiltInBtn: document.getElementById('templateBuiltInBtn'),
+        toolbarDirectWordBtn: document.getElementById('toolbarDirectWordBtn'),
+        viewPacsImagesBtn: document.getElementById('viewPacsImagesBtn'),
+        viewPacsImagesDot: document.getElementById('viewPacsImagesDot'),
+        viewPacsImagesLabel: document.getElementById('viewPacsImagesLabel'),
+        writeReportWordBtn: document.getElementById('writeReportWordBtn'),
         templateWordBtn: document.getElementById('templateWordBtn'),
         unifiedPreviewLink: document.getElementById('unifiedPreviewLink'),
         unifiedPreviewBtn: document.getElementById('unifiedPreviewBtn'),
@@ -761,11 +785,13 @@
         tplModalCloseBtn: document.getElementById('tplModalCloseBtn'),
         tplForm: document.getElementById('tplForm'),
         tplNameInput: document.getElementById('tplNameInput'),
+        tplExamInput: document.getElementById('tplExamInput'),
         tplModalitySelect: document.getElementById('tplModalitySelect'),
         tplReplaceBodyWrap: document.getElementById('tplReplaceBodyWrap'),
         tplReplaceBodyChk: document.getElementById('tplReplaceBodyChk'),
         tplBodyHint: document.getElementById('tplBodyHint'),
         tplSubmitBtn: document.getElementById('tplSubmitBtn'),
+        seedDefaultTemplatesBtn: document.getElementById('seedDefaultTemplatesBtn'),
         tplCancelEditBtn: document.getElementById('tplCancelEditBtn'),
         tplListFilter: document.getElementById('tplListFilter'),
         tplListSearch: document.getElementById('tplListSearch'),
@@ -1167,17 +1193,20 @@
                 : s.status === 'in_progress'
                   ? 'text-sky-400'
                   : 'text-amber-400';
+          const isPacsReady = Boolean(s.images_ready || s.pacs_status === 'Images Ready');
           const statusLabel = s.status === 'completed'
             ? 'مكتمل'
             : isAssignedToMe
               ? 'مرسلة لك ✓'
               : isInReview
                 ? (s.assigned_doctor_name ? `مرسلة · ${s.assigned_doctor_name}` : 'مرسلة للمراجعة ✓')
-                : s.status === 'ready_for_review'
-                  ? 'جاهز للمراجعة'
-                  : s.status === 'in_progress'
-                    ? 'قيد الكتابة'
-                    : 'في الانتظار';
+                : isPacsReady
+                  ? 'Images Ready · جاهز'
+                  : s.status === 'ready_for_review'
+                    ? 'جاهز للمراجعة'
+                    : s.status === 'in_progress'
+                      ? 'قيد الكتابة'
+                      : 'في الانتظار';
 
           const rowBg = isSelected
             ? 'bg-teal-900/55 ring-1 ring-inset ring-teal-400/50'
@@ -1199,7 +1228,7 @@
               </div>
               <div class="text-xs text-slate-300 truncate">${RIS.escapeHtml(s.study_name)}</div>
               <div class="flex items-center justify-between gap-2 mt-2 text-[11px]">
-                <span class="font-mono text-slate-400 truncate"><span class="text-teal-300 font-extrabold">ID ${RIS.escapeHtml(s.patient_code)}</span> · ${RIS.escapeHtml(s.accession_number)} · <span class="${imgCount > 0 ? 'text-cyan-300 font-semibold' : 'text-slate-500'}">${imgCount} صور</span>${totalExams > 1 ? ` · <span class="text-teal-300 font-semibold">${totalExams} ${RIS.escapeHtml(vocab.servicePlural)}</span>` : ''}</span>
+                <span class="font-mono text-slate-400 truncate"><span class="text-teal-300 font-extrabold">ID ${RIS.escapeHtml(s.patient_code)}</span> · ${RIS.escapeHtml(s.accession_number)} · <span class="${imgCount > 0 ? 'text-cyan-300 font-semibold' : 'text-slate-500'}">${imgCount} صور</span>${isPacsReady ? ' · <span class="text-emerald-300 font-extrabold">PACS ✓</span>' : ''}${totalExams > 1 ? ` · <span class="text-teal-300 font-semibold">${totalExams} ${RIS.escapeHtml(vocab.servicePlural)}</span>` : ''}</span>
                 <span class="font-bold ${statusColor} shrink-0">${RIS.escapeHtml(statusLabel)}</span>
               </div>
             </button>
@@ -1300,6 +1329,18 @@
         els.saveDraftBtn.disabled = locked;
         els.importDocxBtn.disabled = locked || wordImportBusy;
         els.templateBuiltInBtn.disabled = locked;
+        if (els.toolbarDirectWordBtn) els.toolbarDirectWordBtn.disabled = locked;
+        if (els.writeReportWordBtn) els.writeReportWordBtn.disabled = locked;
+        if (els.viewPacsImagesBtn) {
+          els.viewPacsImagesBtn.disabled = study.status === 'cancelled';
+          const pacsReady = Boolean(study.images_ready || study.pacs_status === 'Images Ready');
+          els.viewPacsImagesDot?.classList.toggle('hidden', !pacsReady);
+          if (els.viewPacsImagesLabel) {
+            els.viewPacsImagesLabel.textContent = pacsReady
+              ? 'View Images · صور PACS جاهزة'
+              : 'View Images (عرض الصور)';
+          }
+        }
         els.templateWordBtn.disabled = locked;
         els.previewReportPagesBtn.disabled = false;
         els.unifiedPreviewBtn.disabled = false;
@@ -1963,6 +2004,111 @@
           RIS.showToast('تم إدراج القالب في محرر النظام.', 'success');
         } catch (error) { RIS.showToast(error.message, 'error'); }
       });
+      function triggerProtocolUri(protocolUrl) {
+        window.__lastManzoumaProtocolUrl = protocolUrl;
+        if (typeof window.__onManzoumaProtocolLaunch === 'function') {
+          window.__onManzoumaProtocolLaunch(protocolUrl);
+          return;
+        }
+        const anchor = document.createElement('a');
+        anchor.href = protocolUrl;
+        anchor.style.display = 'none';
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+      }
+
+      async function launchZeroDownloadWord(options = {}) {
+        const studyId = state.selectedStudyId;
+        const study = studyId ? state.studiesMap.get(String(studyId)) : null;
+        if (!studyId || !study) {
+          RIS.showToast('اختر الحالة أولاً قبل فتح التقرير في Word.', 'warning');
+          return;
+        }
+        if (['completed', 'cancelled'].includes(study.status)) {
+          RIS.showToast('التقرير معتمد أو ملغى؛ لا يمكن فتحه للتعديل.', 'warning');
+          return;
+        }
+        const selectedTemplateId = options.templateId !== undefined
+          ? options.templateId
+          : (els.reportTemplateSelector?.value ? Number(els.reportTemplateSelector.value) : null);
+        const signatureName = currentSignatureName();
+        if (els.writeReportWordBtn) els.writeReportWordBtn.disabled = true;
+        if (els.toolbarDirectWordBtn) els.toolbarDirectWordBtn.disabled = true;
+        try {
+          const launchData = await RIS.apiFetch(`/api/studies/${studyId}/word-launch-token`, {
+            method: 'POST',
+            body: {
+              ...(selectedTemplateId ? { template_id: Number(selectedTemplateId) } : {}),
+              ...(signatureName ? { signature_name: signatureName } : {})
+            }
+          });
+          const params = new URLSearchParams({
+            caseId: String(studyId),
+            server: window.location.origin,
+            token: launchData.token
+          });
+          if (selectedTemplateId) params.set('templateId', String(selectedTemplateId));
+          if (options.forceTemplate) params.set('forceTemplate', '1');
+          if (signatureName) params.set('signature', signatureName);
+          const protocolUrl = `manzouma://open?${params.toString()}`;
+          triggerProtocolUri(protocolUrl);
+          RIS.showToast('جاري فتح التقرير مباشرة في Microsoft Word… أي حفظ (Ctrl+S) يُزامَن لحظياً مع السيرفر.', 'info', 5500);
+        } catch (err) {
+          RIS.showToast(err.message || 'تعذر تشغيل فتح Word المباشر.', 'error');
+        } finally {
+          const locked = state.studiesMap.get(String(state.selectedStudyId))?.status === 'completed';
+          if (els.writeReportWordBtn) els.writeReportWordBtn.disabled = locked;
+          if (els.toolbarDirectWordBtn) els.toolbarDirectWordBtn.disabled = locked;
+        }
+      }
+
+      function resolveClientViewerUrl(rawUrl) {
+        if (!rawUrl) return '';
+        try {
+          const parsed = new URL(rawUrl, window.location.origin);
+          const winHost = window.location.hostname;
+          if ((parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
+            && winHost && winHost !== '127.0.0.1' && winHost !== 'localhost') {
+            parsed.hostname = winHost;
+          }
+          return parsed.toString();
+        } catch (_) {
+          return rawUrl;
+        }
+      }
+
+      els.viewPacsImagesBtn?.addEventListener('click', () => {
+        const study = state.selectedStudyId ? state.studiesMap.get(String(state.selectedStudyId)) : null;
+        if (!study) {
+          RIS.showToast('اختر الحالة أولاً لعرض الصور الطبية.', 'warning');
+          return;
+        }
+        const rawViewer = study.pacs_viewer_url || study.pacs_ohif_url || study.pacs_stone_url || '';
+        const viewerUrl = resolveClientViewerUrl(rawViewer);
+        if (viewerUrl) {
+          window.__lastOpenedPacsViewerUrl = viewerUrl;
+          const opened = window.open(viewerUrl, 'ris_pacs_viewer', 'noopener');
+          if (opened) {
+            try { opened.opener = null; } catch (_) {}
+          }
+          return;
+        }
+        if (state.selectedStudyImages.length > 0) {
+          RIS.openImageLightbox(state.selectedStudyImages, 0);
+          return;
+        }
+        RIS.showToast('لم يتم ربط مستعرض PACS (OHIF / Stone) في إعدادات السيرفر (.env) بعد، ولا توجد صور مرفوعة محلياً.', 'warning', 4500);
+      });
+
+      els.writeReportWordBtn?.addEventListener('click', () => {
+        void launchZeroDownloadWord();
+      });
+      els.toolbarDirectWordBtn?.addEventListener('click', () => {
+        const hasTpl = Boolean(els.reportTemplateSelector?.value);
+        void launchZeroDownloadWord({ forceTemplate: hasTpl && !els.reportEditor.textContent.trim() });
+      });
+
       els.templateWordBtn?.addEventListener('click', async () => {
         const id = els.reportTemplateSelector.value;
         if (!state.selectedStudyId) return RIS.showToast('اختر الحالة أولاً.', 'warning');
@@ -2200,17 +2346,6 @@
         return RIS.sanitizeReportHtml(inner);
       }
 
-      function buildLiveStudyPayload() {
-        const study = state.studiesMap.get(String(state.selectedStudyId));
-        if (!study) return null;
-        return {
-          ...study,
-          include_signature: Boolean(state.signatureInserted),
-          signed_by_name: state.signatureInserted ? currentSignatureName() : (study.signed_by_name || ''),
-          report_text: getSerializedReportHtml() || RIS.sanitizeReportHtml(study.report_text || '')
-        };
-      }
-
       function syncApprovedPdfButton() {
         const study = state.studiesMap.get(String(state.selectedStudyId));
         const url = study?.comprehensive_pdf_url || study?.draft_pdf_url;
@@ -2273,6 +2408,8 @@
         baseline: () => state.editorBaseline,
         signature: currentSignatureName,
         exportWord: () => els.templateWordBtn.click(),
+        openDirectWord: (opts) => launchZeroDownloadWord(opts),
+        getTemplates: () => state.templates,
         onApproved: async updated => {
           state.studiesMap.set(String(updated.id), updated);
           if (String(state.selectedStudyId) === String(updated.id)) {
@@ -2286,13 +2423,20 @@
       });
       els.approveReportBtn?.addEventListener('click', workflow.review);
       els.unifiedPreviewBtn?.addEventListener('click', workflow.review);
-      els.previewReportPagesBtn?.addEventListener('click', () => {
-        const study = buildLiveStudyPayload();
-        if (study) RIS.previewA4Report(study, currentSignatureName());
-      });
+      els.previewReportPagesBtn?.addEventListener('click', workflow.review);
       // Every final print/export uses the reviewed server artifact, never a second renderer.
       els.printReportBtn?.addEventListener('click', workflow.review);
       els.downloadCasePdfBtn?.addEventListener('click', workflow.review);
+      els.docQueueOutboxBtn?.addEventListener('click', async () => {
+        const study = state.studiesMap.get(String(state.selectedStudyId));
+        if (!study) return;
+        try {
+          const res = await RIS.queueApprovedPdfToWhatsAppOutbox(study, { recipient: 'patient' });
+          if (res) RIS.showToast(res.duplicate ? 'التقرير موجود مسبقاً في صندوق واتساب.' : 'تمت إضافة ملف PDF النهائي لصندوق واتساب المؤجل.', 'success');
+        } catch (err) {
+          RIS.showToast(err.message || 'تعذر الإضافة لصندوق واتساب.', 'error');
+        }
+      });
 
       // ─── Worklist Filters & Selection ───────────────────────────────────────
 
@@ -2553,6 +2697,7 @@
         const study = state.selectedStudyId ? state.studiesMap.get(String(state.selectedStudyId)) : null;
         els.tplModalitySelect.value = study && TEMPLATE_MODALITIES.includes(study.modality) ? study.modality : 'CT';
         els.tplNameInput.value = study ? `${study.study_name || ''}`.trim() : '';
+        if (els.tplExamInput) els.tplExamInput.value = study ? `${study.study_name || ''}`.trim() : '';
         els.tplSubmitBtn.textContent = 'حفظ كقالب جديد';
         els.tplCancelEditBtn.classList.add('hidden');
         els.tplReplaceBodyWrap.classList.add('hidden');
@@ -2563,6 +2708,7 @@
       function startTplEdit(tpl) {
         state.tplEditingId = tpl.id;
         els.tplNameInput.value = tpl.title || '';
+        if (els.tplExamInput) els.tplExamInput.value = tpl.exam_name || '';
         els.tplModalitySelect.value = TEMPLATE_MODALITIES.includes(tpl.modality) ? tpl.modality : 'CT';
         els.tplReplaceBodyChk.checked = false;
         els.tplReplaceBodyWrap.classList.remove('hidden');
@@ -2634,16 +2780,30 @@
       els.tplListFilter?.addEventListener('change', renderTemplatesList);
       els.tplListSearch?.addEventListener('input', renderTemplatesList);
 
+      els.seedDefaultTemplatesBtn?.addEventListener('click', async () => {
+        els.seedDefaultTemplatesBtn.disabled = true;
+        try {
+          const res = await RIS.apiFetch('/api/templates/seed-defaults', { method: 'POST', body: {} });
+          await loadTemplates();
+          RIS.showToast(res.added ? `تم استيراد ${res.added} قوالب طبية قياسية بنجاح.` : 'جميع القوالب القياسية موجودة بالفعل.', 'success');
+        } catch (err) {
+          RIS.showToast(err.message || 'تعذر استيراد القوالب القياسية.', 'error');
+        } finally {
+          els.seedDefaultTemplatesBtn.disabled = false;
+        }
+      });
+
       els.tplForm?.addEventListener('submit', async (e) => {
         e.preventDefault();
         const title = els.tplNameInput.value.trim();
+        const exam_name = els.tplExamInput ? els.tplExamInput.value.trim() : '';
         const modality = els.tplModalitySelect.value;
         if (!title) { els.tplNameInput.focus(); return; }
         if (!TEMPLATE_MODALITIES.includes(modality)) return;
         els.tplSubmitBtn.disabled = true;
         try {
           if (state.tplEditingId) {
-            const body = { title, modality };
+            const body = { title, exam_name, modality };
             if (els.tplReplaceBodyChk.checked) {
               const html = getSerializedReportHtml();
               if (!html) throw new Error('المحرر فارغ — لا يمكن استبدال محتوى القالب.');
@@ -2654,7 +2814,7 @@
           } else {
             const html = getSerializedReportHtml();
             if (!html) throw new Error('المحرر فارغ — اكتب التقرير أولاً.');
-            await RIS.apiFetch('/api/templates', { method: 'POST', body: { title, modality, template_body: html } });
+            await RIS.apiFetch('/api/templates', { method: 'POST', body: { title, exam_name, modality, template_body: html } });
             RIS.showToast(`تم حفظ القالب الجديد "${title}" (${modality}) ويظهر الآن في قائمة القوالب`, 'success', 3200);
           }
           await loadTemplates();
@@ -2826,6 +2986,16 @@
           },
           onStudyUpdated: async (data) => {
             await loadStudies(true);
+            if (data && String(data.study_id) === String(state.selectedStudyId) && data.source === 'word_listener') {
+              const fresh = state.studiesMap.get(String(data.study_id));
+              if (fresh) {
+                els.reportEditor.innerHTML = RIS.sanitizeReportHtml(fresh.report_text || '');
+                state.editorBaseline = fresh.report_text || '';
+                populateA4FromStudy(fresh);
+                RIS.showToast('تمت مزامنة حفظ Word (Ctrl+S) تلقائياً مع السيرفر ✓', 'success', 2800);
+              }
+              return;
+            }
             if (data && data.study_id && ['pending', 'in_progress'].includes(data.status)
               && String(data.study_id) !== String(state.selectedStudyId)) {
               pushAlert({
@@ -2901,8 +3071,38 @@
               });
             }
           },
-          onReportCompleted: async () => {
+          onPacsImagesReady: async (data) => {
             await loadStudies(true);
+            if (data && data.study_id) {
+              if (String(data.study_id) === String(state.selectedStudyId)) {
+                const fresh = state.studiesMap.get(String(data.study_id));
+                if (fresh) populateA4FromStudy(fresh);
+              }
+              showReviewAlertBanner(data, 'ready');
+              pushAlert({
+                study_id: data.study_id,
+                title: `صور PACS جاهزة (Images Ready): ${data.full_name || 'مريض'}`,
+                body: `${data.modality || ''} · ${data.study_name || ''} · رقم ${data.accession_number || ''}`,
+                toast: `وصلت صور PACS لفحص ${data.full_name || 'المريض'} (${data.study_name || ''}) — اضغط View Images للمراجعة`,
+                type: 'info'
+              });
+            }
+          },
+          onReportCompleted: async (data) => {
+            await loadStudies(true);
+            if (data && String(data.study_id) === String(state.selectedStudyId)) {
+              const fresh = state.studiesMap.get(String(data.study_id));
+              if (fresh) {
+                els.reportEditor.innerHTML = RIS.sanitizeReportHtml(fresh.report_text || '');
+                state.editorBaseline = fresh.report_text || '';
+                state.signatureInserted = true;
+                populateA4FromStudy(fresh);
+                renderPaperSignature();
+                if (data.source === 'word_listener') {
+                  RIS.showToast('تم اعتماد التقرير من Word وتجهيز ملف PDF النهائي للطباعة ✓', 'success', 4500);
+                }
+              }
+            }
           },
           onSettingsUpdated: (freshSettings) => {
             applyDoctorStationery(freshSettings);

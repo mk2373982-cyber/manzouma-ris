@@ -1,7 +1,7 @@
 /* global RIS */
 (function () {
   'use strict';
-  function create({ current, html, baseline, signature = () => undefined, exportWord, onApproved }) {
+  function create({ current, html, baseline, signature = () => undefined, exportWord, openDirectWord, getTemplates = () => [], onApproved }) {
     let busy = false;
     let lastFocus = null;
     function dialog(title, body, wide = false) {
@@ -17,7 +17,7 @@
       const keyboard = event => {
         if (event.key === 'Escape') close();
         if (event.key !== 'Tab') return;
-        const focusable = [...overlay.querySelectorAll('button:not(:disabled), input, a[href], iframe')];
+        const focusable = [...overlay.querySelectorAll('button:not(:disabled), input, select, a[href], iframe')];
         if (!focusable.length) return;
         if (event.shiftKey && document.activeElement === focusable[0]) { event.preventDefault(); focusable.at(-1).focus(); }
         else if (!event.shiftKey && document.activeElement === focusable.at(-1)) { event.preventDefault(); focusable[0].focus(); }
@@ -30,12 +30,41 @@
     }
     function choose(study) {
       if (!study || ['completed', 'cancelled'].includes(study.status)) return;
+      const templates = Array.isArray(getTemplates()) ? getTemplates() : [];
+      const matching = templates.filter(t => t.modality === study.modality);
+      const others = templates.filter(t => t.modality !== study.modality);
+      const orderedTemplates = [...matching, ...others];
+      const templateSelectHtml = orderedTemplates.length
+        ? `<label class="block text-xs font-bold text-slate-700 px-1 mb-2">قالب التقرير المبدئي (اختياري — يُدرج تلقائياً داخل Word):
+             <select data-choose-template class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800">
+               <option value="">-- بدون قالب (استخدام النص الحالي أو صفحة جاهزة) --</option>
+               ${orderedTemplates.map(t => `<option value="${t.id}">[${RIS.escapeHtml(t.modality)}] ${RIS.escapeHtml(t.title)}${t.exam_name ? ` (${RIS.escapeHtml(t.exam_name)})` : ''}</option>`).join('')}
+             </select>
+           </label>`
+        : '';
       const { overlay, close } = dialog('كيف تود كتابة التقرير؟', `<div class="workflow-patient"><strong>${RIS.escapeHtml(study.full_name)}</strong><span>ملف ${RIS.escapeHtml(study.patient_code)} · ${RIS.escapeHtml(study.study_name)}</span></div>
-        <div class="workflow-choices"><button type="button" data-editor="system"><span class="workflow-choice-icon">Aa</span><strong>محرر النظام</strong><small>ابدأ فوراً أو أكمل مسودتك، مع قوالب وتاريخ المريض بجانبك.</small></button>
-        <button type="button" data-editor="word"><span class="workflow-choice-icon">W</span><strong>Microsoft Word</strong><small>نزّل التقرير بفورمة المركز وبيانات الحالة، حرّره في Word ثم ارفع DOCX هنا.</small></button></div>
-        <p class="workflow-note">بعد الكتابة: أضف الصور وPDF ← راجع الملف كاملاً ← اعتمد واحفظ وافتح الطباعة.</p>`);
+        ${templateSelectHtml}
+        <div class="workflow-choices">
+          ${typeof openDirectWord === 'function' ? `<button type="button" data-editor="word-direct"><span class="workflow-choice-icon">W⚡</span><strong>Write Report (فتح مباشر في Word)</strong><small>يفتح التقرير مباشرة في Microsoft Word مع المزامنة التلقائية عند الحفظ (Ctrl+S) بدون تنزيل أو رفع يدوي.</small></button>` : ''}
+          <button type="button" data-editor="system"><span class="workflow-choice-icon">Aa</span><strong>محرر النظام</strong><small>ابدأ فوراً أو أكمل مسودتك، مع قوالب وتاريخ المريض بجانبك.</small></button>
+          <button type="button" data-editor="word"><span class="workflow-choice-icon">W</span><strong>تنزيل ملف Word يدوي</strong><small>نزّل التقرير بفورمة المركز وبيانات الحالة، حرّره في Word ثم ارفع DOCX هنا.</small></button>
+        </div>
+        <p class="workflow-note">الفتح المباشر (manzouma://) يزامن مسودتك لحظياً عند Ctrl+S ويولّد ملف PDF النهائي الموقّع على السيرفر فور الاعتماد.</p>`);
+      const tplSelect = overlay.querySelector('[data-choose-template]');
+      overlay.querySelector('[data-editor="word-direct"]')?.addEventListener('click', () => {
+        const chosenTpl = tplSelect?.value ? Number(tplSelect.value) : null;
+        close();
+        openDirectWord({ templateId: chosenTpl });
+      });
       overlay.querySelector('[data-editor="system"]').addEventListener('click', () => { close(); document.getElementById('reportEditor')?.focus(); });
-      overlay.querySelector('[data-editor="word"]').addEventListener('click', () => { close(); exportWord(); });
+      overlay.querySelector('[data-editor="word"]').addEventListener('click', () => {
+        if (tplSelect?.value) {
+          const pageSelect = document.getElementById('reportTemplateSelector');
+          if (pageSelect) pageSelect.value = tplSelect.value;
+        }
+        close();
+        exportWord();
+      });
     }
     async function review() {
       const study = current();
@@ -48,10 +77,11 @@
       if (!document.getElementById('reportEditor').textContent.trim()) return RIS.showToast('اكتب التقرير أو ارفع ملف Word أولاً.', 'warning');
       const { overlay, close } = dialog('المراجعة النهائية للملف الموحد', `<div class="workflow-review-info"><strong>${RIS.escapeHtml(study.full_name)} · ملف ${RIS.escapeHtml(study.patient_code)}</strong><span data-summary>جاري تجهيز التقرير والصور ومرفقات PDF…</span></div>
         <div class="workflow-preview"><div class="workflow-preview-bar"><p data-loading role="status">جاري تجهيز نسخة واحدة للمراجعة والأرشفة والطباعة…</p><button type="button" data-print-preview class="doc-approve-btn" hidden>طباعة المعاينة</button></div><div data-preview class="workflow-preview-pages" aria-label="معاينة صفحات التقرير"></div></div>
-        <footer class="workflow-review-footer"><p data-error role="alert"></p><label><input type="checkbox" data-reviewed disabled> راجعت جميع الصفحات وبيانات المريض والمرفقات وأوافق على اعتماد هذه النسخة.</label><div class="workflow-review-actions"><button type="button" data-approve disabled class="doc-approve-btn">اعتماد وحفظ وفتح الطباعة</button></div><small>يتم حفظ النسخة المعروضة نفسها أولاً، ثم فتحها للطباعة. إلغاء الطباعة لا يلغي الاعتماد، ولا يمكن للمتصفح تأكيد خروج الورق.</small></footer>`, true);
+        <footer class="workflow-review-footer"><p data-error role="alert"></p><label><input type="checkbox" data-reviewed disabled> راجعت جميع الصفحات وبيانات المريض والمرفقات وأوافق على اعتماد هذه النسخة.</label>${study.phone ? '<label><input type="checkbox" data-auto-outbox disabled> إضافة ملف PDF النهائي تلقائياً لصندوق واتساب للمريض فور الاعتماد.</label>' : ''}<div class="workflow-review-actions"><button type="button" data-approve disabled class="doc-approve-btn">اعتماد وحفظ وفتح الطباعة</button></div><small>يتم حفظ النسخة المعروضة نفسها أولاً على السيرفر كمرجع وحيد (PDF)، ثم فتحها للطباعة الفورية. إلغاء الطباعة لا يلغي الاعتماد.</small></footer>`, true);
       const error = overlay.querySelector('[data-error]');
       const approve = overlay.querySelector('[data-approve]');
       const check = overlay.querySelector('[data-reviewed]');
+      const autoOutbox = overlay.querySelector('[data-auto-outbox]');
       const previewHost = overlay.querySelector('[data-preview]');
       const printPreviewBtn = overlay.querySelector('[data-print-preview]');
       let prepared;
@@ -112,6 +142,7 @@
           ? `${prepared.page_count} صفحة · نسخة الاعتماد نفسها (التقرير والصور والمرفقات) — المعاينة مطابقة تماماً لما سيُطبع`
           : `${prepared.page_count} صفحة · التقرير + الصور + PDF · نسخة للمراجعة قبل الاعتماد`;
         check.disabled = false;
+        if (autoOutbox) autoOutbox.disabled = false;
       } catch (err) {
         error.textContent = err.message || 'تعذر تجهيز المعاينة النهائية.';
         overlay.querySelector('[data-loading]').textContent = 'لم يتم إنشاء المعاينة. أغلق النافذة وحاول مجددًا بعد معالجة الخطأ.';
@@ -138,13 +169,17 @@
         const printWindow = window.open('about:blank', '_blank');
         if (printWindow) { printWindow.opener = null; printWindow.document.title = 'جاري حفظ النسخة المعتمدة'; }
         busy = true; approve.disabled = true; check.disabled = true;
+        if (autoOutbox) autoOutbox.disabled = true;
         approve.textContent = 'جاري الاعتماد والحفظ الآمن…';
         try {
-          const updated = await RIS.apiFetch(`/api/studies/${study.id}/report`, { method: 'PUT', body: { status: 'completed', report_text: report, expected_report_text: baseline(), review_id: prepared.id, signature_name: signatureName } });
+          const putBody = { status: 'completed', report_text: report, expected_report_text: baseline(), review_id: prepared.id, signature_name: signatureName };
+          if (autoOutbox && autoOutbox.checked) putBody.auto_queue_whatsapp = true;
+          const updated = await RIS.apiFetch(`/api/studies/${study.id}/report`, { method: 'PUT', body: putBody });
           if (printWindow) printWindow.location.replace(RIS.approvedPrintUrl(updated));
           await onApproved(updated);
           busy = false; close();
-          RIS.showToast(printWindow ? 'تم اعتماد وأرشفة نفس النسخة وفتحها للطباعة. أصبحت متاحة للاستقبال.' : 'تم الاعتماد والأرشفة. المتصفح منع نافذة الطباعة؛ استخدم فتح النسخة المعتمدة.', 'success', 7000);
+          const waSuffix = updated && updated.whatsapp_outbox && updated.whatsapp_outbox.queued ? ' وتم تجهيزه في صندوق واتساب.' : '';
+          RIS.showToast((printWindow ? 'تم اعتماد وأرشفة ملف PDF النهائي وفتحه للطباعة الفورية.' : 'تم الاعتماد والأرشفة. المتصفح منع نافذة الطباعة؛ استخدم فتح النسخة المعتمدة.') + waSuffix, 'success', 7000);
         } catch (err) {
           printWindow?.close(); error.textContent = err.message;
           // A response could be lost after commit. Reload instead of blindly approving again.
