@@ -1,7 +1,7 @@
 /* global RIS */
 (function () {
   'use strict';
-  function create({ current, html, baseline, signature = () => undefined, exportWord, openDirectWord, getTemplates = () => [], onApproved }) {
+  function create({ current, html, baseline, signature = () => undefined, openDirectWord, onSystemEditor, getTemplates = () => [], onApproved }) {
     let busy = false;
     let lastFocus = null;
     function dialog(title, body, wide = false) {
@@ -35,35 +35,35 @@
       const others = templates.filter(t => t.modality !== study.modality);
       const orderedTemplates = [...matching, ...others];
       const templateSelectHtml = orderedTemplates.length
-        ? `<label class="block text-xs font-bold text-slate-700 px-1 mb-2">قالب التقرير المبدئي (اختياري — يُدرج تلقائياً داخل Word):
+        ? `<label class="block text-xs font-bold text-slate-700 px-1 mb-2">قالب التقرير المبدئي (اختياري):
              <select data-choose-template class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800">
-               <option value="">-- بدون قالب (استخدام النص الحالي أو صفحة جاهزة) --</option>
+               <option value="">-- بدون قالب مبدئي --</option>
                ${orderedTemplates.map(t => `<option value="${t.id}">[${RIS.escapeHtml(t.modality)}] ${RIS.escapeHtml(t.title)}${t.exam_name ? ` (${RIS.escapeHtml(t.exam_name)})` : ''}</option>`).join('')}
              </select>
            </label>`
         : '';
-      const { overlay, close } = dialog('كيف تود كتابة التقرير؟', `<div class="workflow-patient"><strong>${RIS.escapeHtml(study.full_name)}</strong><span>ملف ${RIS.escapeHtml(study.patient_code)} · ${RIS.escapeHtml(study.study_name)}</span></div>
+      const { overlay, close } = dialog('اختر مسار كتابة التقرير', `<div class="workflow-patient"><strong>${RIS.escapeHtml(study.full_name)}</strong><span>ملف ${RIS.escapeHtml(study.patient_code)} · ${RIS.escapeHtml(study.study_name)}</span></div>
         ${templateSelectHtml}
         <div class="workflow-choices">
-          ${typeof openDirectWord === 'function' ? `<button type="button" data-editor="word-direct"><span class="workflow-choice-icon">W⚡</span><strong>Write Report (فتح مباشر في Word)</strong><small>يفتح التقرير مباشرة في Microsoft Word مع المزامنة التلقائية عند الحفظ (Ctrl+S) بدون تنزيل أو رفع يدوي.</small></button>` : ''}
-          <button type="button" data-editor="system"><span class="workflow-choice-icon">Aa</span><strong>محرر النظام</strong><small>ابدأ فوراً أو أكمل مسودتك، مع قوالب وتاريخ المريض بجانبك.</small></button>
-          <button type="button" data-editor="word"><span class="workflow-choice-icon">W</span><strong>تنزيل ملف Word يدوي</strong><small>نزّل التقرير بفورمة المركز وبيانات الحالة، حرّره في Word ثم ارفع DOCX هنا.</small></button>
-        </div>
-        <p class="workflow-note">الفتح المباشر (manzouma://) يزامن مسودتك لحظياً عند Ctrl+S ويولّد ملف PDF النهائي الموقّع على السيرفر فور الاعتماد.</p>`);
+          <button type="button" data-editor="word-direct" class="is-primary-choice"><span class="workflow-choice-icon">W⚡</span><strong>الفتح في الوورد</strong><small>يفتح التقرير بالترويسة الرسمية مباشرة في Microsoft Word مع النافذة المرافقة الذكية والاعتماد والطباعة الفورية.</small></button>
+          <button type="button" data-editor="system"><span class="workflow-choice-icon">Aa</span><strong>محرر النظام</strong><small>كتابة ومراجعة التقرير مباشرة داخل المتصفح مع القوالب والفحوصات السابقة.</small></button>
+        </div>`);
       const tplSelect = overlay.querySelector('[data-choose-template]');
       overlay.querySelector('[data-editor="word-direct"]')?.addEventListener('click', () => {
         const chosenTpl = tplSelect?.value ? Number(tplSelect.value) : null;
         close();
-        openDirectWord({ templateId: chosenTpl });
-      });
-      overlay.querySelector('[data-editor="system"]').addEventListener('click', () => { close(); document.getElementById('reportEditor')?.focus(); });
-      overlay.querySelector('[data-editor="word"]').addEventListener('click', () => {
-        if (tplSelect?.value) {
-          const pageSelect = document.getElementById('reportTemplateSelector');
-          if (pageSelect) pageSelect.value = tplSelect.value;
+        if (typeof openDirectWord === 'function') {
+          openDirectWord({ templateId: chosenTpl });
         }
+      });
+      overlay.querySelector('[data-editor="system"]').addEventListener('click', () => {
+        const chosenTpl = tplSelect?.value ? Number(tplSelect.value) : null;
         close();
-        exportWord();
+        if (typeof onSystemEditor === 'function') {
+          onSystemEditor({ templateId: chosenTpl });
+        } else {
+          document.getElementById('reportEditor')?.focus();
+        }
       });
     }
     async function review() {

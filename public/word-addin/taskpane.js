@@ -18,6 +18,7 @@
     printPdfUrl: '',
     printViewUrl: '',
     sseSource: null,
+    bridgeSseSource: null,
     recognition: null,
     isDictating: false,
     toastTimer: null,
@@ -702,17 +703,48 @@
     }
   }
 
-  function handlePrintReport() {
-    const targetUrl = state.printViewUrl || state.printPdfUrl;
-    if (!targetUrl) {
-      showToast('رابط الطباعة غير جاهز بعد؛ احفظ المسودة أو اعتمد التقرير أولاً.', 'warning');
+  async function handlePrintReport() {
+    if (state.busy) return;
+
+    if (state.mode === 'companion' && state.bridgeUrl) {
+      const signatureName = String(byId('doctorSignatureInput')?.value || '').trim()
+        || (state.study && state.study.signed_by_name)
+        || (state.doctor && state.doctor.default_signature)
+        || '';
+
+      state.busy = true;
+      renderCaseCard();
+      setSyncIndicator(true, 'جاري الطباعة المباشرة والاعتماد...');
+
+      try {
+        const bridgeRes = await bridgeFetch('/print-document', {
+          method: 'POST',
+          jsonBody: { signature_name: signatureName }
+        });
+        if (bridgeRes && bridgeRes.syncResult && bridgeRes.syncResult.study) {
+          state.study = bridgeRes.syncResult.study;
+        } else {
+          await loadCaseContext(true);
+        }
+        renderCaseCard();
+        setSyncIndicator(true, 'تمت الطباعة والاعتماد ✓');
+        showToast('تم إرسال التقرير للطابعة الافتراضية واعتماده نهائياً ✓', 'success');
+      } catch (err) {
+        setSyncIndicator(false, 'تنبيه في الطباعة');
+        showToast(err.message || 'تعذر تنفيذ الطباعة المباشرة من Word.', 'error');
+      } finally {
+        state.busy = false;
+        renderCaseCard();
+      }
       return;
     }
-    if (state.mode !== 'companion' && window.Office && window.Office.context && window.Office.context.ui && typeof window.Office.context.ui.openBrowserWindow === 'function') {
+
+    const targetUrl = state.printViewUrl || state.printPdfUrl;
+    if (window.Office && window.Office.context && window.Office.context.ui && typeof window.Office.context.ui.openBrowserWindow === 'function' && targetUrl) {
       window.Office.context.ui.openBrowserWindow(targetUrl);
       return;
     }
-    window.open(targetUrl, '_blank', 'noopener');
+    showToast('جسر الطباعة المحلي غير متصل؛ اطبع مباشرة من داخل برنامج Word (Ctrl+P).', 'warning');
   }
 
   // ─── Built-in Voice-to-Text Medical Dictation (Web Speech API) ────────────
@@ -828,34 +860,65 @@
       try { state.sseSource.close(); } catch { /* ignore */ }
       state.sseSource = null;
     }
-    if (typeof EventSource === 'undefined' || !state.studyId) return;
-    const base = state.serverUrl || window.location.origin;
-    const qs = state.launchToken ? `?token=${encodeURIComponent(state.launchToken)}` : '';
-    const es = new EventSource(`${base}/api/word-addin/studies/${state.studyId}/events${qs}`);
+    if (state.bridgeSseSource) {
+      try { state.bridgeSseSource.close(); } catch { /* ignore */ }
+      state.bridgeSseSource = null;
+    }
+    if (typeof EventSource === 'undefined') return;
 
     const refresh = () => { void loadCaseContext(true); };
-    es.addEventListener('study:updated', (ev) => {
-      try {
-        const payload = JSON.parse(ev.data || '{}');
-        if (state.study && payload.report_stage) {
-          state.study.report_stage = payload.report_stage;
-          if (payload.status) state.study.status = payload.status;
-          renderCaseCard();
-        } else {
+
+    if (state.studyId) {
+      const base = state.serverUrl || window.location.origin;
+      const qs = state.launchToken ? `?token=${encodeURIComponent(state.launchToken)}` : '';
+      const es = new EventSource(`${base}/api/word-addin/studies/${state.studyId}/events${qs}`);
+
+      es.addEventListener('study:updated', (ev) => {
+        try {
+          const payload = JSON.parse(ev.data || '{}');
+          if (state.study && payload.report_stage) {
+            state.study.report_stage = payload.report_stage;
+            if (payload.status) state.study.status = payload.status;
+            renderCaseCard();
+          } else {
+            refresh();
+          }
+        } catch {
           refresh();
         }
-      } catch {
+      });
+      es.addEventListener('study:report_completed', () => {
+        setSyncIndicator(true, 'تم الاعتماد النهائي ✓');
         refresh();
-      }
-    });
-    es.addEventListener('study:report_completed', () => {
-      refresh();
-    });
-    es.addEventListener('pacs:images_ready', () => {
-      showToast('وصلت صور الفحص على PACS وأصبحت جاهزة للعرض!', 'info');
-      refresh();
-    });
-    state.sseSource = es;
+      });
+      es.addEventListener('pacs:images_ready', () => {
+        showToast('وصلت صور الفحص على PACS وأصبحت جاهزة للعرض!', 'info');
+        refresh();
+      });
+      state.sseSource = es;
+    }
+
+    if (state.mode === 'companion' && state.bridgeUrl) {
+      const bridgeEs = new EventSource(`${state.bridgeUrl}/events`);
+      bridgeEs.addEventListener('bridge:finalized', (ev) => {
+        try {
+          const payload = JSON.parse(ev.data || '{}');
+          if (payload && payload.syncResult && payload.syncResult.study) {
+            state.study = payload.syncResult.study;
+            renderCaseCard();
+          } else {
+            refresh();
+          }
+          if (payload && payload.source === 'word_before_print') {
+            setSyncIndicator(true, 'تم الاعتماد مع طباعة Word ✓');
+            showToast('تم حفظ واعتماد التقرير تلقائياً عند الطباعة من Word ✓', 'success');
+          }
+        } catch {
+          refresh();
+        }
+      });
+      state.bridgeSseSource = bridgeEs;
+    }
   }
 
   async function loadCaseContext(silent) {
@@ -915,7 +978,7 @@
     byId('btnActionDraft').addEventListener('click', () => { void executeReportSave('draft'); });
     byId('btnActionPartial').addEventListener('click', () => { void executeReportSave('partial'); });
     byId('btnActionFinal').addEventListener('click', () => { void executeReportSave('final'); });
-    byId('btnActionPrint').addEventListener('click', handlePrintReport);
+    byId('btnActionPrint').addEventListener('click', () => { void handlePrintReport(); });
     byId('refreshContextBtn').addEventListener('click', () => { void loadCaseContext(false); });
 
     byId('openPacsBtn').addEventListener('click', () => {
@@ -1164,6 +1227,15 @@
 
     await loadCaseContext(false);
     subscribeStudyRealtime();
+
+    window.addEventListener('pagehide', () => {
+      if (state.sseSource) {
+        try { state.sseSource.close(); } catch { /* ignore */ }
+      }
+      if (state.bridgeSseSource) {
+        try { state.bridgeSseSource.close(); } catch { /* ignore */ }
+      }
+    });
   }
 
   if (document.readyState === 'loading') {
