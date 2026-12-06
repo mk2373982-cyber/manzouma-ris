@@ -285,5 +285,173 @@
     }
     return { choose, review, finalizeDirect };
   }
-  window.RISDoctorWorkflow = { create };
+
+  const DATE_FILTER_PRESETS = Object.freeze(['today', 'yesterday', 'last_7_days', 'all']);
+  const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+  function normalizeDateFilter(rawDate, customDate = '') {
+    const val = String(rawDate || '').trim();
+    if (val === 'custom') {
+      const cleanCustom = String(customDate || '').trim();
+      return ISO_DATE_RE.test(cleanCustom) ? cleanCustom : 'today';
+    }
+    if (DATE_FILTER_PRESETS.includes(val)) return val;
+    if (ISO_DATE_RE.test(val)) return val;
+    return 'today';
+  }
+
+  function describeDateFilterLabel(rawDate, customDate = '') {
+    const effective = normalizeDateFilter(rawDate, customDate);
+    if (effective === 'today') return 'اليوم';
+    if (effective === 'yesterday') return 'أمس';
+    if (effective === 'last_7_days') return 'آخر 7 أيام';
+    if (effective === 'all') return 'الكل';
+    return effective;
+  }
+
+  function buildWorklistQuery({
+    dateFilter = 'today',
+    customDate = '',
+    statusFilter = '',
+    modalityFilter = '',
+    performingProviderId = '',
+    isAdmin = false,
+    searchQuery = ''
+  } = {}) {
+    const params = new URLSearchParams();
+    const effectiveDate = normalizeDateFilter(dateFilter, customDate);
+    params.set('date', effectiveDate);
+
+    const status = String(statusFilter || '').trim();
+    if (status === 'pending') {
+      params.set('status', 'pending');
+    } else if (status === 'ready_for_review') {
+      params.set('status', 'review_queue');
+    } else if (status === 'completed') {
+      params.set('status', 'completed');
+    }
+
+    const mod = String(modalityFilter || '').trim();
+    if (mod) {
+      params.set('modality', mod);
+    }
+
+    const prov = String(performingProviderId || '').trim();
+    if (isAdmin && prov) {
+      params.set('performing_provider_id', prov);
+    }
+
+    const q = String(searchQuery || '').trim();
+    if (q) {
+      params.set('q', q);
+    }
+
+    return params.toString();
+  }
+
+  function bindDateFilterToolbar({
+    root = document,
+    initialFilter = 'today',
+    initialCustomDate = '',
+    onChange = null
+  } = {}) {
+    const state = {
+      dateFilter: DATE_FILTER_PRESETS.includes(initialFilter)
+        ? initialFilter
+        : (ISO_DATE_RE.test(String(initialCustomDate || initialFilter)) ? 'custom' : 'today'),
+      customDate: ISO_DATE_RE.test(String(initialCustomDate || ''))
+        ? String(initialCustomDate)
+        : (ISO_DATE_RE.test(String(initialFilter || '')) ? String(initialFilter) : '')
+    };
+
+    const getButtons = () => Array.from(root.querySelectorAll('.doc-date-btn[data-doc-date]'));
+    const getDateInput = () => root.getElementById ? root.getElementById('docCustomDateInput') : root.querySelector('#docCustomDateInput');
+    const getBadge = () => root.getElementById ? root.getElementById('docActiveDateBadge') : root.querySelector('#docActiveDateBadge');
+
+    function syncUI() {
+      const effective = normalizeDateFilter(state.dateFilter, state.customDate);
+      const isCustom = state.dateFilter === 'custom' && ISO_DATE_RE.test(state.customDate);
+      getButtons().forEach((btn) => {
+        const active = !isCustom && btn.dataset.docDate === effective;
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        btn.className = active
+          ? 'doc-date-btn py-1 px-1.5 text-[11px] font-bold rounded-lg bg-teal-600 text-white shadow-sm transition-colors'
+          : 'doc-date-btn py-1 px-1.5 text-[11px] font-medium rounded-lg text-slate-400 hover:text-white transition-colors';
+      });
+      const dateInput = getDateInput();
+      if (dateInput) {
+        if (!isCustom && dateInput.value) dateInput.value = '';
+        else if (isCustom && dateInput.value !== state.customDate) dateInput.value = state.customDate;
+        dateInput.classList.toggle('border-teal-400', isCustom);
+        dateInput.classList.toggle('ring-1', isCustom);
+        dateInput.classList.toggle('ring-teal-500/40', isCustom);
+        dateInput.classList.toggle('border-slate-700', !isCustom);
+      }
+      const badge = getBadge();
+      if (badge) {
+        badge.textContent = describeDateFilterLabel(state.dateFilter, state.customDate);
+      }
+    }
+
+    function setDateFilter(nextFilter, nextCustomDate = '', { silent = false } = {}) {
+      if (ISO_DATE_RE.test(String(nextFilter || '').trim())) {
+        state.dateFilter = 'custom';
+        state.customDate = String(nextFilter).trim();
+      } else if (nextFilter === 'custom' && ISO_DATE_RE.test(String(nextCustomDate || '').trim())) {
+        state.dateFilter = 'custom';
+        state.customDate = String(nextCustomDate).trim();
+      } else if (DATE_FILTER_PRESETS.includes(nextFilter)) {
+        state.dateFilter = nextFilter;
+        state.customDate = '';
+      } else {
+        state.dateFilter = 'today';
+        state.customDate = '';
+      }
+      syncUI();
+      if (!silent && typeof onChange === 'function') {
+        onChange(getState());
+      }
+      return getState();
+    }
+
+    function getState() {
+      const effectiveDate = normalizeDateFilter(state.dateFilter, state.customDate);
+      return {
+        dateFilter: state.dateFilter,
+        customDate: state.customDate,
+        effectiveDate,
+        label: describeDateFilterLabel(state.dateFilter, state.customDate)
+      };
+    }
+
+    getButtons().forEach((btn) => {
+      btn.addEventListener('click', () => {
+        setDateFilter(btn.dataset.docDate || 'today');
+      });
+    });
+
+    const dateInput = getDateInput();
+    if (dateInput) {
+      dateInput.addEventListener('change', () => {
+        const val = String(dateInput.value || '').trim();
+        if (ISO_DATE_RE.test(val)) {
+          setDateFilter('custom', val);
+        } else {
+          setDateFilter('today');
+        }
+      });
+    }
+
+    syncUI();
+    return { getState, setDateFilter, syncUI };
+  }
+
+  window.RISDoctorWorkflow = {
+    create,
+    DATE_FILTER_PRESETS,
+    normalizeDateFilter,
+    describeDateFilterLabel,
+    buildWorklistQuery,
+    bindDateFilterToolbar
+  };
 })();

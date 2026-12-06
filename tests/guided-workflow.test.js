@@ -110,7 +110,7 @@ test('real doctor UI offers editor choice and reviews, approves and opens the sa
     const refreshed = new Promise(resolve => {
       w.fetch = async (url, options) => {
         const response = await originalFetch(url, options);
-        if (url === '/api/studies') w.setTimeout(resolve, 50);
+        if (String(url).startsWith('/api/studies')) w.setTimeout(resolve, 50);
         return response;
       };
     });

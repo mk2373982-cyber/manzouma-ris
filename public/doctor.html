@@ -95,6 +95,27 @@
             <div id="docCaseLookupResults" class="hidden absolute left-0 right-0 top-full mt-1 bg-[#0E1E36] border border-slate-700 rounded-xl shadow-2xl max-h-64 overflow-y-auto z-30 divide-y divide-slate-800 ris-scroll"></div>
           </form>
 
+          <!-- Date Filter Toolbar (Today default · Yesterday · Last 7 Days · Custom Date · All) -->
+          <div class="space-y-1.5" role="group" aria-label="فلتر الأيام والتاريخ">
+            <div id="docDateFilterGroup" class="grid grid-cols-4 gap-1 p-1 bg-slate-900/90 rounded-xl border border-slate-800">
+              <button type="button" data-doc-date="today" aria-pressed="true" class="doc-date-btn py-1 px-1.5 text-[11px] font-bold rounded-lg bg-teal-600 text-white shadow-sm transition-colors">اليوم</button>
+              <button type="button" data-doc-date="yesterday" aria-pressed="false" class="doc-date-btn py-1 px-1.5 text-[11px] font-medium rounded-lg text-slate-400 hover:text-white transition-colors">أمس</button>
+              <button type="button" data-doc-date="last_7_days" aria-pressed="false" class="doc-date-btn py-1 px-1.5 text-[11px] font-medium rounded-lg text-slate-400 hover:text-white transition-colors">آخر 7 أيام</button>
+              <button type="button" data-doc-date="all" aria-pressed="false" class="doc-date-btn py-1 px-1.5 text-[11px] font-medium rounded-lg text-slate-400 hover:text-white transition-colors" title="عرض كل التواريخ للبحث الشامل">الكل</button>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <input
+                type="date"
+                id="docCustomDateInput"
+                dir="ltr"
+                aria-label="تاريخ محدد"
+                title="اختر يوماً محدداً من التقويم"
+                class="flex-1 min-w-0 border border-slate-700 rounded-lg px-2.5 py-1 text-xs font-mono bg-slate-900 text-slate-200 focus:border-teal-400 focus:outline-none"
+              >
+              <span id="docActiveDateBadge" class="px-2 py-1 rounded-lg bg-slate-900/90 border border-slate-800 text-[10.5px] font-bold text-teal-300 whitespace-nowrap shrink-0">اليوم</span>
+            </div>
+          </div>
+
           <div id="docModFilterGroup" class="grid grid-cols-5 gap-1 p-1 bg-slate-900/90 rounded-xl border border-slate-800">
             <button type="button" data-doc-mod="" class="doc-mod-btn py-1 text-[11px] font-bold rounded-lg bg-teal-600 text-white">الكل</button>
             <button type="button" data-doc-mod="X-Ray" class="doc-mod-btn py-1 text-[11px] font-medium rounded-lg text-slate-400 hover:text-white">X-Ray</button>
@@ -108,10 +129,10 @@
 
           <div>
             <select id="docStatusFilter" aria-label="حالة التقرير" class="w-full border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs bg-slate-900 text-slate-200 focus:border-teal-500 focus:outline-none">
-              <option value="pending">بانتظار التقرير</option>
+              <option value="pending">قيد الانتظار (بانتظار التقرير)</option>
               <option value="ready_for_review">المرسلة والجاهزة للمراجعة</option>
-              <option value="all">جميع الحالات</option>
-              <option value="completed">المكتملة فقط</option>
+              <option value="completed">معتمد (المكتملة فقط)</option>
+              <option value="all">الكل (جميع الحالات)</option>
             </select>
           </div>
 
@@ -954,6 +975,9 @@
         unreadAlerts: 0,
         docModalityFilter: '',
         docStatusFilter: 'pending',
+        docDateFilter: 'today',
+        docCustomDate: '',
+        docStudiesSeq: 0,
         docSearch: '',
         docLookupDebounce: null,
         paperFitMode: true,
@@ -989,6 +1013,8 @@
         worklistCount: document.getElementById('worklistCount'),
         worklistContainer: document.getElementById('worklistContainer'),
         docStatusFilter: document.getElementById('docStatusFilter'),
+        docCustomDateInput: document.getElementById('docCustomDateInput'),
+        docActiveDateBadge: document.getElementById('docActiveDateBadge'),
 
         noStudySelectedState: document.getElementById('noStudySelectedState'),
         selectedStudyHeader: document.getElementById('selectedStudyHeader'),
@@ -1465,14 +1491,40 @@
       // ─── Load Studies & Templates ───────────────────────────────────────────
 
       async function loadStudies(silent = false) {
+        const seq = ++state.docStudiesSeq;
         try {
           const adminProvVal = document.getElementById('docAdminProviderFilter')?.value || '';
-          const qs = (state.currentUser && state.currentUser.role === 'admin' && adminProvVal)
-            ? `?performing_provider_id=${encodeURIComponent(adminProvVal)}`
-            : '';
-          const rows = await RIS.apiFetch('/api/studies' + qs);
+          const isAdmin = Boolean(state.currentUser && state.currentUser.role === 'admin');
+          const qs = window.RISDoctorWorkflow && typeof window.RISDoctorWorkflow.buildWorklistQuery === 'function'
+            ? window.RISDoctorWorkflow.buildWorklistQuery({
+              dateFilter: state.docDateFilter,
+              customDate: state.docCustomDate,
+              statusFilter: state.docStatusFilter,
+              modalityFilter: state.docModalityFilter,
+              performingProviderId: adminProvVal,
+              isAdmin
+            })
+            : new URLSearchParams({
+              date: state.docDateFilter === 'custom' && state.docCustomDate ? state.docCustomDate : (state.docDateFilter || 'today'),
+              ...(isAdmin && adminProvVal ? { performing_provider_id: adminProvVal } : {})
+            }).toString();
+          const prevSelected = state.selectedStudyId ? state.studiesMap.get(String(state.selectedStudyId)) : null;
+          const rows = await RIS.apiFetch('/api/studies' + (qs ? `?${qs}` : ''));
+          if (seq !== state.docStudiesSeq) return;
           state.studies = rows;
-          state.studiesMap = new Map(rows.map((r) => [String(r.id), r]));
+          const nextMap = new Map(rows.map((r) => [String(r.id), r]));
+          if (state.selectedStudyId && !nextMap.has(String(state.selectedStudyId))) {
+            try {
+              const freshSelected = await RIS.apiFetch(`/api/studies/${encodeURIComponent(state.selectedStudyId)}`);
+              if (freshSelected && freshSelected.id) {
+                nextMap.set(String(freshSelected.id), freshSelected);
+              }
+            } catch (_) {
+              if (prevSelected) nextMap.set(String(prevSelected.id), prevSelected);
+            }
+          }
+          if (seq !== state.docStudiesSeq) return;
+          state.studiesMap = nextMap;
           renderWorklist();
           if (state.selectedStudyId && state.studiesMap.has(String(state.selectedStudyId))) {
             populateA4FromStudy(state.studiesMap.get(String(state.selectedStudyId)));
@@ -1635,6 +1687,9 @@
                 ? 'bg-indigo-950/50 hover:bg-indigo-900/45'
                 : 'hover:bg-white/5';
 
+          const studyDay = s.created_at ? String(s.created_at).slice(0, 10) : '';
+          const showDayChip = Boolean(studyDay && state.docDateFilter !== 'today');
+
           return `
             <button
               type="button"
@@ -1645,7 +1700,10 @@
                 <span class="font-bold text-sm text-white truncate">${RIS.escapeHtml(s.full_name)}</span>
                 <span class="text-[11px] font-mono font-bold text-teal-300 shrink-0">${RIS.escapeHtml(s.modality)}</span>
               </div>
-              <div class="text-xs text-slate-300 truncate">${RIS.escapeHtml(s.study_name)}</div>
+              <div class="flex items-center justify-between gap-2">
+                <div class="text-xs text-slate-300 truncate">${RIS.escapeHtml(s.study_name)}</div>
+                ${showDayChip ? `<span class="text-[10px] font-mono text-slate-400 bg-slate-900/80 border border-slate-700/70 px-1.5 py-0.5 rounded shrink-0" dir="ltr">${RIS.escapeHtml(studyDay)}</span>` : ''}
+              </div>
               <div class="flex items-center justify-between gap-2 mt-2 text-[11px]">
                 <span class="font-mono text-slate-400 truncate"><span class="text-teal-300 font-extrabold">ID ${RIS.escapeHtml(s.patient_code)}</span> · ${RIS.escapeHtml(s.accession_number)} · <span class="${imgCount > 0 ? 'text-cyan-300 font-semibold' : 'text-slate-500'}">${imgCount} صور</span>${isPacsReady ? ' · <span class="text-emerald-300 font-extrabold">PACS ✓</span>' : ''}${totalExams > 1 ? ` · <span class="text-teal-300 font-semibold">${totalExams} ${RIS.escapeHtml(vocab.servicePlural)}</span>` : ''}</span>
                 <span class="font-bold ${statusColor} shrink-0">${RIS.escapeHtml(statusLabel)}</span>
@@ -3381,6 +3439,18 @@
         selectStudy(item.dataset.studyId);
       });
 
+      if (window.RISDoctorWorkflow && typeof window.RISDoctorWorkflow.bindDateFilterToolbar === 'function') {
+        window.RISDoctorWorkflow.bindDateFilterToolbar({
+          root: document,
+          initialFilter: state.docDateFilter,
+          onChange: ({ dateFilter, customDate }) => {
+            state.docDateFilter = dateFilter;
+            state.docCustomDate = customDate;
+            loadStudies(true);
+          }
+        });
+      }
+
       document.querySelectorAll('.doc-mod-btn').forEach((btn) => {
         btn.addEventListener('click', () => {
           state.docModalityFilter = btn.dataset.docMod;
@@ -3391,12 +3461,13 @@
               : 'doc-mod-btn py-1 text-[11px] font-medium rounded-lg text-slate-400 hover:text-white';
           });
           renderWorklist();
+          loadStudies(true);
         });
       });
 
       els.docStatusFilter?.addEventListener('change', () => {
         state.docStatusFilter = els.docStatusFilter.value;
-        renderWorklist();
+        loadStudies(true);
       });
 
       els.topRefreshBtn?.addEventListener('click', () => {

@@ -2714,15 +2714,35 @@ app.get('/api/studies', requireAuth, async (req, res) => {
       conditions.push(`s.modality = ?`);
       params.push(req.query.modality);
     }
-    if (req.query.status && ALLOWED_STATUSES.includes(req.query.status)) {
+    if (req.query.status === 'pending') {
+      conditions.push(`s.status NOT IN ('completed', 'cancelled', 'rescheduled')`);
+    } else if (req.query.status === 'review_queue') {
+      conditions.push(`s.status IN ('in_review', 'ready_for_review')`);
+    } else if (req.query.status && ALLOWED_STATUSES.includes(req.query.status)) {
       conditions.push(`s.status = ?`);
       params.push(req.query.status);
     }
-    if (req.query.date === 'today') {
+
+    const rawDate = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+    if (rawDate === 'today') {
       conditions.push(`date(s.created_at, 'localtime') = date('now', 'localtime')`);
-    } else if (req.query.date && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)) {
+    } else if (rawDate === 'yesterday') {
+      conditions.push(`date(s.created_at, 'localtime') = date('now', 'localtime', '-1 day')`);
+    } else if (rawDate === 'last_7_days' || rawDate === '7days') {
+      conditions.push(`date(s.created_at, 'localtime') >= date('now', 'localtime', '-6 days')`);
+      conditions.push(`date(s.created_at, 'localtime') <= date('now', 'localtime')`);
+    } else if (/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
       conditions.push(`date(s.created_at, 'localtime') = ?`);
-      params.push(req.query.date);
+      params.push(rawDate);
+    } else if (rawDate !== 'all') {
+      if (req.query.from && /^\d{4}-\d{2}-\d{2}$/.test(req.query.from)) {
+        conditions.push(`date(s.created_at, 'localtime') >= ?`);
+        params.push(req.query.from);
+      }
+      if (req.query.to && /^\d{4}-\d{2}-\d{2}$/.test(req.query.to)) {
+        conditions.push(`date(s.created_at, 'localtime') <= ?`);
+        params.push(req.query.to);
+      }
     }
     if (req.query.q) {
       const like = `%${cleanText(req.query.q, 100)}%`;
