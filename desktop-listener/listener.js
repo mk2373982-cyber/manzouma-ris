@@ -7,6 +7,13 @@ const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
 const { spawn, execFileSync } = require('node:child_process');
+const {
+  DEFAULT_BRIDGE_PORT,
+  DEFAULT_SIDEBAR_WIDTH,
+  startLocalComBridge,
+  dockWindowsSideBySide,
+  defaultLaunchCompanionWindow
+} = require('./com-bridge');
 
 const DOCX_MAGIC = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
 
@@ -253,13 +260,26 @@ async function hasActiveWordLockFile(sessionDir) {
   }
 }
 
+function buildCompanionWindowUrl({ serverOrigin, caseId, token, bridgePort }) {
+  const qs = new URLSearchParams({
+    studyId: String(caseId),
+    token: String(token),
+    server: String(serverOrigin),
+    bridgePort: String(bridgePort)
+  });
+  return `${serverOrigin}/word-addin/index.html?${qs.toString()}`;
+}
+
 async function runWordListenerSession(rawUrl, options = {}) {
   const config = typeof rawUrl === 'string' ? parseProtocolUrl(rawUrl) : rawUrl;
   const fetchImpl = options.fetchImpl || fetch;
   const tempBase = options.tempDir || path.join(os.tmpdir(), 'manzouma-ris');
   const debounceMs = options.debounceMs ?? 400;
   const lockPollMs = options.lockPollMs ?? 500;
+  const sidebarWidth = options.sidebarWidth ?? DEFAULT_SIDEBAR_WIDTH;
   const launchEditor = options.launchEditor || defaultLaunchEditor;
+  const launchCompanion = options.launchCompanion || defaultLaunchCompanionWindow;
+  const dockWindows = options.dockWindows || dockWindowsSideBySide;
   const promptFinalize = options.promptFinalize || defaultPromptFinalize;
   const logger = options.logger || console;
 
@@ -271,6 +291,8 @@ async function runWordListenerSession(rawUrl, options = {}) {
 
   let watcher = null;
   let debounceTimer = null;
+  let bridge = null;
+  let companionHandle = null;
   let cleanedUp = false;
   const syncHistory = [];
 
@@ -288,13 +310,20 @@ async function runWordListenerSession(rawUrl, options = {}) {
     let lastSyncedHash = sha256Hex(initialBytes);
     const initialHash = lastSyncedHash;
     let sessionModified = false;
+    let finalizedViaBridge = false;
+    let closedViaBridge = false;
+    let resolveBridgeClose = null;
+    const bridgeClosedPromise = new Promise((resolve) => {
+      resolveBridgeClose = resolve;
+    });
     let uploadChain = Promise.resolve();
 
-    const enqueueSync = (targetStatus) => {
-      uploadChain = uploadChain.then(async () => {
+    const enqueueSync = (targetStatus, signatureOverride = '', throwOnFailure = false) => {
+      const runTask = uploadChain.then(async () => {
+        if (finalizedViaBridge) return null;
         const currentBytes = await readUnlockedDocx(docxPath);
         const currentHash = sha256Hex(currentBytes);
-        if (targetStatus === 'draft' && currentHash === lastSyncedHash) {
+        if (targetStatus === 'draft' && currentHash === lastSyncedHash && !throwOnFailure) {
           return null;
         }
         if (currentHash !== initialHash) {
@@ -306,20 +335,65 @@ async function runWordListenerSession(rawUrl, options = {}) {
           token: config.token,
           docxBytes: currentBytes,
           status: targetStatus,
-          signature: config.signature,
+          signature: signatureOverride || config.signature,
           autoWhatsapp: config.autoWhatsapp,
           fetchImpl
         });
         lastSyncedHash = currentHash;
+        if (targetStatus === 'final') {
+          finalizedViaBridge = true;
+        }
         syncHistory.push({ status: targetStatus, hash: currentHash, response });
         logger.log(`[Manzouma Listener] Synced case #${config.caseId} (${targetStatus}).`);
         return response;
-      }).catch((err) => {
+      });
+
+      uploadChain = runTask.catch((err) => {
         logger.error(`[Manzouma Listener] Sync warning for case #${config.caseId}:`, err.message);
         return null;
       });
-      return uploadChain;
+
+      return throwOnFailure ? runTask : uploadChain;
     };
+
+    if (options.bridgePort !== false) {
+      const resolvedComDriver = options.comDriver
+        || (typeof options.comDriverFactory === 'function' ? options.comDriverFactory(docxPath) : undefined);
+      bridge = await startLocalComBridge({
+        port: options.bridgePort ?? DEFAULT_BRIDGE_PORT,
+        strictPort: Boolean(options.strictBridgePort),
+        serverOrigin: config.serverOrigin,
+        caseId: config.caseId,
+        docxPath,
+        comDriver: resolvedComDriver,
+        onSaveAndClose: async ({ close, status, signatureName }) => {
+          const normalizedStatus = ['draft', 'partial', 'final'].includes(String(status || '').toLowerCase())
+            ? String(status).toLowerCase()
+            : (close ? 'final' : 'draft');
+          const syncResponse = await enqueueSync(normalizedStatus, signatureName, true);
+          if (close) {
+            closedViaBridge = true;
+            const closeTimer = setTimeout(() => {
+              if (companionHandle && typeof companionHandle.close === 'function') {
+                void companionHandle.close();
+              }
+              if (resolveBridgeClose) resolveBridgeClose();
+            }, 120);
+            closeTimer.unref?.();
+          }
+          return { syncResult: syncResponse };
+        }
+      });
+    }
+
+    const companionUrl = bridge
+      ? buildCompanionWindowUrl({
+        serverOrigin: config.serverOrigin,
+        caseId: config.caseId,
+        token: config.token,
+        bridgePort: bridge.port
+      })
+      : '';
 
     let sawWordLock = false;
     watcher = fs.watch(sessionDir, (_eventType, filename) => {
@@ -328,27 +402,51 @@ async function runWordListenerSession(rawUrl, options = {}) {
         sawWordLock = true;
         return;
       }
+      if (name.startsWith('companion-profile')) return;
       if (name && name.toLowerCase().endsWith('.tmp')) return;
+      if (finalizedViaBridge || closedViaBridge) return;
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
         void enqueueSync('draft');
       }, debounceMs);
     });
 
-    const editorHandle = launchEditor(docxPath, { sessionDir, config });
-    const processDonePromise = editorHandle && typeof editorHandle.waitForExit === 'function'
-      ? editorHandle.waitForExit()
-      : Promise.resolve();
+    const editorHandle = launchEditor(docxPath, {
+      sessionDir,
+      config,
+      companionUrl,
+      bridgePort: bridge ? bridge.port : null
+    });
 
-    // Wait for editor exit, AND if Word attached to an existing WINWORD.EXE process
-    // (returning early while ~$ lockfile is active), keep watching until the lockfile disappears.
-    await processDonePromise;
-    if (sawWordLock || await hasActiveWordLockFile(sessionDir)) {
-      sawWordLock = true;
-      while (await hasActiveWordLockFile(sessionDir)) {
-        await sleep(lockPollMs);
-      }
+    if (bridge && companionUrl) {
+      companionHandle = await Promise.resolve(launchCompanion({
+        companionUrl,
+        sessionDir,
+        sidebarWidth,
+        config,
+        bridgePort: bridge.port
+      }));
+      void dockWindows({
+        companionPid: companionHandle && companionHandle.pid ? companionHandle.pid : 0,
+        docxPath,
+        sidebarWidth
+      });
     }
+
+    const waitForWordClose = (async () => {
+      const processDonePromise = editorHandle && typeof editorHandle.waitForExit === 'function'
+        ? editorHandle.waitForExit()
+        : Promise.resolve();
+      await processDonePromise;
+      if (!closedViaBridge && (sawWordLock || await hasActiveWordLockFile(sessionDir))) {
+        sawWordLock = true;
+        while (!closedViaBridge && await hasActiveWordLockFile(sessionDir)) {
+          await sleep(lockPollMs);
+        }
+      }
+    })();
+
+    await Promise.race([waitForWordClose, bridgeClosedPromise]);
 
     if (debounceTimer) {
       clearTimeout(debounceTimer);
@@ -359,62 +457,94 @@ async function runWordListenerSession(rawUrl, options = {}) {
       watcher = null;
     }
 
-    // Drain any in-flight Ctrl+S draft upload
-    await uploadChain;
-
-    // Check final file state on disk after Word closed
-    const finalBytes = await readUnlockedDocx(docxPath);
-    const finalHash = sha256Hex(finalBytes);
-    if (finalHash !== initialHash) {
-      sessionModified = true;
+    // Automatically close the Docked Companion Window as soon as Word closes or Final completes
+    if (companionHandle && typeof companionHandle.close === 'function') {
+      await companionHandle.close();
+      companionHandle = null;
     }
 
-    // Check whether the doctor already finalized the report from inside the Word Add-in sidebar
-    let alreadyCompletedInAddin = false;
-    try {
-      const ctxRes = await fetchImpl(`${config.serverOrigin}/api/word-addin/studies/${config.caseId}/context`, {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${config.token}` }
-      });
-      if (ctxRes && ctxRes.ok) {
-        const ctxJson = await ctxRes.json().catch(() => ({}));
-        if (ctxJson && ctxJson.study && ctxJson.study.status === 'completed') {
-          alreadyCompletedInAddin = true;
+    // Drain any in-flight Ctrl+S or bridge upload
+    await uploadChain;
+
+    let shouldFinalize = finalizedViaBridge;
+    if (!finalizedViaBridge && !closedViaBridge) {
+      const finalBytes = await readUnlockedDocx(docxPath);
+      const finalHash = sha256Hex(finalBytes);
+      if (finalHash !== initialHash) {
+        sessionModified = true;
+      }
+
+      let alreadyCompletedInAddin = false;
+      try {
+        const ctxRes = await fetchImpl(`${config.serverOrigin}/api/word-addin/studies/${config.caseId}/context`, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${config.token}` }
+        });
+        if (ctxRes && ctxRes.ok) {
+          const ctxJson = await ctxRes.json().catch(() => ({}));
+          if (ctxJson && ctxJson.study && ctxJson.study.status === 'completed') {
+            alreadyCompletedInAddin = true;
+            shouldFinalize = true;
+          }
+        }
+      } catch {
+        // Proceed normally if server context check is unavailable
+      }
+
+      if (!alreadyCompletedInAddin) {
+        if (config.mode === 'final') {
+          shouldFinalize = true;
+        } else if (config.mode === 'ask' && (sessionModified || config.templateId)) {
+          shouldFinalize = Boolean(await promptFinalize(config.caseId));
+        }
+
+        if (shouldFinalize) {
+          await enqueueSync('final');
+        } else if (finalHash !== lastSyncedHash) {
+          await enqueueSync('draft');
         }
       }
-    } catch {
-      // Context check is optional; proceed normally if offline or unavailable
-    }
-
-    let shouldFinalize = false;
-    if (!alreadyCompletedInAddin) {
-      if (config.mode === 'final') {
-        shouldFinalize = true;
-      } else if (config.mode === 'ask' && (sessionModified || config.templateId)) {
-        shouldFinalize = Boolean(await promptFinalize(config.caseId));
-      }
-
-      if (shouldFinalize) {
-        await enqueueSync('final');
-      } else if (finalHash !== lastSyncedHash) {
-        await enqueueSync('draft');
-      }
     }
 
     await uploadChain;
+    if (bridge) {
+      const activePort = bridge.port;
+      await bridge.close();
+      bridge = null;
+      await fsp.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+      cleanedUp = true;
+      return {
+        caseId: config.caseId,
+        sessionModified,
+        finalized: shouldFinalize || finalizedViaBridge,
+        bridgePort: activePort,
+        companionUrl,
+        syncCount: syncHistory.length,
+        syncHistory
+      };
+    }
+
     await fsp.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
     cleanedUp = true;
 
     return {
       caseId: config.caseId,
       sessionModified,
-      finalized: shouldFinalize,
+      finalized: shouldFinalize || finalizedViaBridge,
+      bridgePort: null,
+      companionUrl: '',
       syncCount: syncHistory.length,
       syncHistory
     };
   } finally {
     if (debounceTimer) clearTimeout(debounceTimer);
     if (watcher) watcher.close();
+    if (companionHandle && typeof companionHandle.close === 'function') {
+      await companionHandle.close().catch(() => {});
+    }
+    if (bridge) {
+      await bridge.close().catch(() => {});
+    }
     if (!cleanedUp && options.keepTempOnError !== true) {
       await fsp.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
     }
@@ -431,6 +561,7 @@ if (require.main === module) {
 
 module.exports = {
   parseProtocolUrl,
+  buildCompanionWindowUrl,
   downloadStudyDocx,
   uploadStudyDocx,
   runWordListenerSession
