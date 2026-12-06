@@ -22,3 +22,5 @@ node_modules/
 
 # Local preview/test data and generated caches (never patient/demo data in Git).
 /.cache/
+desktop-listener/node-path.txt
+

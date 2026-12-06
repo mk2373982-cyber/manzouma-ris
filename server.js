@@ -20,6 +20,7 @@ const { createEventBus } = require('./lib/realtime');
 const { sanitizeHtml, escapeHtmlServer, cleanText } = require('./lib/sanitize');
 const { parseNonNegativeNumber, parsePositiveId, isValidDateString, getTodayDateString, getMonthPrefixString } = require('./lib/validation');
 const registerWorklistRoutes = require('./routes/worklist');
+const { createWordAddinRouter } = require('./routes/word-addin');
 const { studyInstanceUidFor, isValidDicomUid } = require('./lib/worklist-format');
 const { createOrthancPacsService } = require('./lib/orthanc-pacs');
 const whatsappCloud = require('./lib/whatsapp-cloud');
@@ -237,7 +238,7 @@ const uploadBrandingAssets = multer({
 
 // ─── Real-Time Server-Sent Events (SSE) Bus ─────────────────────────────────
 // Streams are bound to the session that opened them; see lib/realtime.js.
-const { sseClients, broadcastEvent, closeEventStreams } = createEventBus({ db });
+const { sseClients, broadcastEvent, subscribeEvents, closeEventStreams } = createEventBus({ db });
 
 // ─── Authentication, HTTP-Only Sessions & RBAC Guards ──────────────────────
 
@@ -505,6 +506,9 @@ function matchingRequestOrigin(req) {
 }
 async function verifySameOriginMutation(req, res, next) {
   if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return next();
+  if (/^Bearer\s+wlt_[0-9a-f]{64}$/i.test(String(req.headers.authorization || '').trim())) {
+    return next();
+  }
   // Login itself needs origin and a non-simple header to prevent login CSRF.
   const cookieToken = parseCookies(req)[SESSION_COOKIE_NAME];
   try {
@@ -1079,7 +1083,13 @@ function sanitizeStudyReport(study) {
   return { ...study, report_text: sanitizeHtml(study.report_text) };
 }
 function sanitizeTemplate(template) {
-  return template ? { ...template, template_body: sanitizeHtml(template.template_body) } : template;
+  if (!template) return template;
+  return {
+    ...template,
+    template_scope: template.template_scope === 'personal' ? 'personal' : 'center',
+    owner_user_id: template.owner_user_id ?? null,
+    template_body: sanitizeHtml(template.template_body)
+  };
 }
 
 function attachStudyFolderMeta(study) {
@@ -3264,12 +3274,24 @@ app.put('/api/studies/:id/report', requireAuth, studyMutationLock, async (req, r
         const existing = await reportStudy(tx, id);
         assertReportUpdate(existing);
         assertStudyUnchanged(snapshot, existing);
-        await tx.run(
-          `UPDATE studies SET report_text = ?, status = ?, signed_by_name = ?,
+    await tx.run(
+          `UPDATE studies SET report_text = ?, status = ?, report_stage = ?, signed_by_name = ?,
             signed_at = CASE WHEN ? IS NULL THEN NULL ELSE CURRENT_TIMESTAMP END,
             approved_pdf_revision = ?, final_pdf_path = ?,
             draft_pdf_revision = NULL, assigned_doctor_id = CASE WHEN ? = 'completed' AND assigned_doctor_id IS NULL AND ? = 'doctor' THEN ? ELSE assigned_doctor_id END WHERE id = ?`,
-          [sanitizedReport, targetStatus, signedByName, revision, revision, finalPdfRelativePath, targetStatus, req.user.role, req.user.id, id]
+          [
+            sanitizedReport,
+            targetStatus,
+            targetStatus === 'completed' ? 'final' : (req.body.report_stage === 'partial' ? 'partial' : (targetStatus === 'in_progress' ? 'draft' : 'none')),
+            signedByName,
+            revision,
+            revision,
+            finalPdfRelativePath,
+            targetStatus,
+            req.user.role,
+            req.user.id,
+            id
+          ]
         );
         if (existing.status !== targetStatus || targetStatus === 'completed') {
           await logStudyTransition(tx, existing, req.user, targetStatus, 'report', 'accepted', {
@@ -3358,6 +3380,38 @@ app.post('/api/studies/:id/report-preview', requireRoles('doctor', 'admin'), stu
   } catch (error) { financeFail(res, error, 'تعذر تجهيز معاينة الملف الموحد.'); }
 });
 
+function resolveRequestServerOrigin(req) {
+  const candidate = String(req.query?.server_url || req.body?.server_url || '').trim();
+  if (candidate) {
+    try {
+      const parsed = new URL(candidate);
+      if (['http:', 'https:'].includes(parsed.protocol) && !parsed.username && !parsed.password) {
+        return parsed.origin;
+      }
+    } catch { /* fall through */ }
+  }
+  if (publicOrigin) return publicOrigin;
+  try {
+    return new URL(`${req.protocol}://${req.get('host')}`).origin;
+  } catch {
+    return 'http://localhost:3000';
+  }
+}
+
+async function mintWordLaunchToken(studyId, user, { templateId = null, signatureName } = {}) {
+  const sigCandidate = typeof signatureName === 'string' && signatureName.trim() ? signatureName : undefined;
+  const resolvedSig = resolveReportSignature(sigCandidate, user);
+  const rawToken = `wlt_${crypto.randomBytes(32).toString('hex')}`;
+  const tokenHash = db.hashSessionToken(rawToken);
+  await db.run(`DELETE FROM word_launch_tokens WHERE expires_at <= datetime('now')`);
+  await db.run(
+    `INSERT INTO word_launch_tokens (token_hash, user_id, study_id, template_id, signature_name, finalized_at, expires_at)
+     VALUES (?, ?, ?, ?, ?, NULL, datetime('now', '+2 hours'))`,
+    [tokenHash, user.id, studyId, templateId, resolvedSig]
+  );
+  return { rawToken, signatureName: resolvedSig };
+}
+
 async function authenticateWordLaunchOrSession(req, res, next) {
   try {
     const authHeader = String(req.headers.authorization || '').trim();
@@ -3367,12 +3421,13 @@ async function authenticateWordLaunchOrSession(req, res, next) {
       if (!studyId) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
       const tokenHash = db.hashSessionToken(rawToken);
       const row = await db.get(
-        `SELECT w.token_hash, w.study_id, w.template_id, w.signature_name,
+        `SELECT w.token_hash, w.study_id, w.template_id, w.signature_name, w.finalized_at,
                 u.id, u.username, u.full_name, u.role, u.is_active
          FROM word_launch_tokens w
          INNER JOIN users u ON u.id = w.user_id
          WHERE w.token_hash = ?
            AND w.study_id = ?
+           AND w.finalized_at IS NULL
            AND w.expires_at > datetime('now')
            AND u.is_active = 1
          LIMIT 1`,
@@ -3394,6 +3449,7 @@ async function authenticateWordLaunchOrSession(req, res, next) {
         must_change_password: false
       };
       req.wordLaunch = {
+        rawToken,
         tokenHash: row.token_hash,
         studyId: row.study_id,
         templateId: row.template_id ? Number(row.template_id) : null,
@@ -3408,7 +3464,62 @@ async function authenticateWordLaunchOrSession(req, res, next) {
   }
 }
 
-async function buildStudyWordDocumentBytes(study, { templateId = null, reportText = undefined, forceTemplate = false } = {}) {
+async function authenticateWordAddinRead(req, res, next) {
+  try {
+    const authHeader = String(req.headers.authorization || '').trim();
+    const queryToken = String(req.query?.token || '').trim();
+    const rawToken = /^Bearer\s+wlt_[0-9a-f]{64}$/i.test(authHeader)
+      ? authHeader.replace(/^Bearer\s+/i, '').trim()
+      : (/^wlt_[0-9a-f]{64}$/i.test(queryToken) ? queryToken : '');
+    if (rawToken) {
+      const studyId = parsePositiveId(req.params.id);
+      if (!studyId) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
+      const tokenHash = db.hashSessionToken(rawToken);
+      const row = await db.get(
+        `SELECT w.token_hash, w.study_id, w.template_id, w.signature_name, w.finalized_at,
+                u.id, u.username, u.full_name, u.role, u.is_active
+         FROM word_launch_tokens w
+         INNER JOIN users u ON u.id = w.user_id
+         WHERE w.token_hash = ?
+           AND w.study_id = ?
+           AND w.expires_at > datetime('now')
+           AND u.is_active = 1
+         LIMIT 1`,
+        [tokenHash, studyId]
+      );
+      if (!row) {
+        return res.status(401).json({ error: 'رمز جلسة الإضافة غير صالح أو منتهي الصلاحية.', code: 'UNAUTHENTICATED' });
+      }
+      if (!['doctor', 'admin'].includes(row.role)) {
+        return res.status(403).json({ error: 'ليس لديك صلاحية تنفيذ هذا الإجراء.', code: 'FORBIDDEN' });
+      }
+      req._sessionResolved = true;
+      req.user = {
+        id: row.id,
+        username: row.username,
+        full_name: row.full_name,
+        role: row.role,
+        is_active: row.is_active,
+        must_change_password: false
+      };
+      req.wordLaunch = {
+        rawToken,
+        tokenHash: row.token_hash,
+        studyId: row.study_id,
+        templateId: row.template_id ? Number(row.template_id) : null,
+        signatureName: row.signature_name || '',
+        finalizedAt: row.finalized_at || null
+      };
+      return next();
+    }
+    return requireRoles('doctor', 'admin')(req, res, next);
+  } catch (err) {
+    console.error('authenticateWordAddinRead error:', err);
+    return res.status(500).json({ error: 'تعذر التحقق من صلاحيات جلسة الإضافة.' });
+  }
+}
+
+async function buildStudyWordDocumentBytes(study, { templateId = null, reportText = undefined, forceTemplate = false, customProps = null } = {}) {
   const template = templateId ? await db.get('SELECT * FROM report_templates WHERE id = ?', [templateId]) : null;
   if (templateId && !template) throw financeError(404, 'القالب غير موجود.');
   const existingPlain = reportDocuments.plainText(study.report_text || '').trim();
@@ -3440,15 +3551,15 @@ async function buildStudyWordDocumentBytes(study, { templateId = null, reportTex
     logo: asset(settings.logo_path, 'شعار المركز', digital && !custom),
     qr: asset(settings.social_qr_path, 'رمز التواصل', qrEnabled)
   };
-  const bytes = await reportDocuments.makeDocx(study, settings, sanitizeHtml(html || '<p></p>'), '', assets);
+  const bytes = await reportDocuments.makeDocx(study, settings, sanitizeHtml(html || '<p></p>'), '', assets, customProps);
   if (bytes.length > 10 * 1024 * 1024) {
     throw financeError(413, 'ملف Word أكبر من حد الاستيراد؛ قلّل حجم صورة الفورمة أو الشعار ثم أعد المحاولة.');
   }
   return bytes;
 }
 
-// Word template generation uses only a stored, sanitized template and canonical
-// demographics; the Office header is separate from the editable report body.
+// Word template generation (manual fallback download): embeds studyId, launchToken & serverUrl
+// so both the Smart Word Add-in AND manual re-upload (/word-import) work seamlessly.
 app.post('/api/studies/:id/word-template', requireRoles('doctor', 'admin'), studyMutationLock, async (req, res) => {
   try {
     const id = parsePositiveId(req.params.id), templateId = req.body?.template_id ? parsePositiveId(req.body.template_id) : null;
@@ -3457,10 +3568,20 @@ app.post('/api/studies/:id/word-template', requireRoles('doctor', 'admin'), stud
     if (!study) throw financeError(404, 'الفحص غير موجود.');
     assertReportAuthor(study, req.user);
     if (['completed', 'cancelled'].includes(study.status) || study.signed_at) throw financeError(409, 'التقرير مقفل.');
+    const { rawToken } = await mintWordLaunchToken(id, req.user, {
+      templateId,
+      signatureName: req.body?.signature_name
+    });
+    const serverUrl = resolveRequestServerOrigin(req);
     const bytes = await buildStudyWordDocumentBytes(study, {
       templateId,
       reportText: req.body?.report_text,
-      forceTemplate: Boolean(templateId)
+      forceTemplate: Boolean(templateId),
+      customProps: {
+        studyId: String(id),
+        launchToken: rawToken,
+        serverUrl
+      }
     });
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
     res.setHeader('Content-Disposition', `attachment; filename="report-${id}.docx"`);
@@ -3488,15 +3609,10 @@ app.post('/api/studies/:id/word-launch-token', requireRoles('doctor', 'admin'), 
       const tpl = await db.get('SELECT id FROM report_templates WHERE id = ?', [templateId]);
       if (!tpl) throw financeError(404, 'القالب المختار غير موجود.');
     }
-    const signatureName = resolveReportSignature(req.body?.signature_name, req.user);
-    const rawToken = `wlt_${crypto.randomBytes(32).toString('hex')}`;
-    const tokenHash = db.hashSessionToken(rawToken);
-    await db.run(`DELETE FROM word_launch_tokens WHERE expires_at <= datetime('now')`);
-    await db.run(
-      `INSERT INTO word_launch_tokens (token_hash, user_id, study_id, template_id, signature_name, expires_at)
-       VALUES (?, ?, ?, ?, ?, datetime('now', '+2 hours'))`,
-      [tokenHash, req.user.id, id, templateId, signatureName]
-    );
+    const { rawToken, signatureName } = await mintWordLaunchToken(id, req.user, {
+      templateId,
+      signatureName: req.body?.signature_name
+    });
     res.status(201).json({
       token: rawToken,
       study_id: id,
@@ -3509,7 +3625,7 @@ app.post('/api/studies/:id/word-launch-token', requireRoles('doctor', 'admin'), 
   }
 });
 
-// Zero-Download Word Workflow: download pre-populated DOCX with patient demographics, letterhead & template
+// Zero-Download Word Workflow: download pre-populated DOCX with patient demographics, letterhead, template & Add-in custom properties
 app.get('/api/studies/:id/word-report', authenticateWordLaunchOrSession, studyMutationLock, async (req, res) => {
   try {
     const id = parsePositiveId(req.params.id);
@@ -3525,7 +3641,18 @@ app.get('/api/studies/:id/word-report', authenticateWordLaunchOrSession, studyMu
     }
     const templateId = queryTpl || (req.wordLaunch ? req.wordLaunch.templateId : null);
     const forceTemplate = req.query.force_template === '1';
-    const bytes = await buildStudyWordDocumentBytes(study, { templateId, forceTemplate });
+    const launchToken = req.wordLaunch?.rawToken
+      || (await mintWordLaunchToken(id, req.user, { templateId })).rawToken;
+    const serverUrl = resolveRequestServerOrigin(req);
+    const bytes = await buildStudyWordDocumentBytes(study, {
+      templateId,
+      forceTemplate,
+      customProps: {
+        studyId: String(id),
+        launchToken,
+        serverUrl
+      }
+    });
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
     res.setHeader('Content-Disposition', `attachment; filename="Report_Case_${id}.docx"`);
     res.setHeader('Cache-Control', 'no-store');
@@ -3604,8 +3731,20 @@ const rawWordSync = express.raw({
   limit: '10mb'
 });
 
+app.options('/api/studies/:id/word-sync', (_req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Report-Status, X-Signature-Name');
+  res.status(204).end();
+});
+
 app.post(
   '/api/studies/:id/word-sync',
+  (req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Report-Status, X-Signature-Name');
+    next();
+  },
   authenticateWordLaunchOrSession,
   studyMutationLock,
   (req, res, next) => {
@@ -3641,9 +3780,19 @@ app.post(
       ).trim().toLowerCase();
 
       let targetStatus;
-      if (rawStatus === 'final' || rawStatus === 'completed') targetStatus = 'completed';
-      else if (rawStatus === 'draft' || rawStatus === 'in_progress') targetStatus = 'in_progress';
-      else throw financeError(400, 'حالة مزامنة التقرير غير صالحة (استخدم draft أو final).');
+      let reportStage;
+      if (rawStatus === 'final' || rawStatus === 'completed') {
+        targetStatus = 'completed';
+        reportStage = 'final';
+      } else if (rawStatus === 'partial') {
+        targetStatus = 'in_progress';
+        reportStage = 'partial';
+      } else if (rawStatus === 'draft' || rawStatus === 'in_progress') {
+        targetStatus = 'in_progress';
+        reportStage = 'draft';
+      } else {
+        throw financeError(400, 'حالة مزامنة التقرير غير صالحة (استخدم draft أو partial أو final).');
+      }
 
       let html;
       try {
@@ -3658,7 +3807,8 @@ app.post(
       const rawSig = req.query.signature_name
         || (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body) ? req.body.signature_name : '')
         || req.get('x-signature-name')
-        || (req.wordLaunch ? req.wordLaunch.signatureName : '');
+        || (req.wordLaunch ? req.wordLaunch.signatureName : '')
+        || undefined;
       const signedByName = targetStatus === 'completed'
         ? resolveReportSignature(rawSig, req.user)
         : '';
@@ -3687,7 +3837,10 @@ app.post(
       const snapshot = await reportStudy(db, id);
       assertSyncAllowed(snapshot);
       const revision = crypto.randomUUID();
-      const merged = await renderUnifiedReport(snapshot, html, targetStatus === 'completed' ? signedByName : '');
+      const bannerSigner = targetStatus === 'completed'
+        ? signedByName
+        : (reportStage === 'partial' ? 'PRELIMINARY / PARTIAL REPORT' : '');
+      const merged = await renderUnifiedReport(snapshot, html, bannerSigner);
       assertConnected();
       written = writeReportPdf(snapshot, revision, targetStatus === 'completed' ? 'approved' : 'draft', merged.bytes);
       const finalPdfRelativePath = targetStatus === 'completed'
@@ -3705,6 +3858,7 @@ app.post(
             `UPDATE studies
              SET report_text = ?,
                  status = 'completed',
+                 report_stage = 'final',
                  signed_by_name = ?,
                  signed_at = CURRENT_TIMESTAMP,
                  approved_pdf_revision = ?,
@@ -3714,10 +3868,11 @@ app.post(
              WHERE id = ?`,
             [html, signedByName, revision, finalPdfRelativePath, req.user.role, req.user.id, id]
           );
-          await tx.run(`DELETE FROM word_launch_tokens WHERE study_id = ?`, [id]);
+          await tx.run(`UPDATE word_launch_tokens SET finalized_at = CURRENT_TIMESTAMP WHERE study_id = ?`, [id]);
           await logStudyTransition(tx, existing, req.user, 'completed', 'report', 'accepted', {
             signature_name: signedByName,
             word_sync: true,
+            report_stage: 'final',
             renderer: merged.renderer,
             final_pdf_path: finalPdfRelativePath
           });
@@ -3726,11 +3881,12 @@ app.post(
             `UPDATE studies
              SET report_text = ?,
                  status = 'in_progress',
+                 report_stage = ?,
                  signed_by_name = '',
                  signed_at = NULL,
                  draft_pdf_revision = ?
              WHERE id = ?`,
-            [html, revision, id]
+            [html, reportStage, revision, id]
           );
           if (req.wordLaunch?.tokenHash) {
             await tx.run(
@@ -3741,9 +3897,9 @@ app.post(
           await db.createAuditLog({
             study_id: id,
             action_type: 'edit',
-            old_values: JSON.stringify({ status: existing.status }),
-            new_values: JSON.stringify({ status: 'in_progress', word_sync: true, renderer: merged.renderer }),
-            reason: 'word_sync_draft',
+            old_values: JSON.stringify({ status: existing.status, report_stage: existing.report_stage || 'none' }),
+            new_values: JSON.stringify({ status: 'in_progress', report_stage: reportStage, word_sync: true, renderer: merged.renderer }),
+            reason: `word_sync_${reportStage}`,
             changed_by: req.user.id
           }, tx);
         }
@@ -3796,6 +3952,7 @@ app.post(
         broadcastEvent('study:updated', {
           study_id: enriched.id,
           status: enriched.status,
+          report_stage: reportStage,
           source: 'word_listener',
           accession_number: enriched.accession_number,
           full_name: enriched.full_name,
@@ -3806,12 +3963,15 @@ app.post(
       }
 
       res.json({
-        study: enriched,
+        study: { ...enriched, report_stage: reportStage },
+        report_stage: reportStage,
         renderer: result.renderer,
         ...(whatsappOutboxResult ? { whatsapp_outbox: whatsappOutboxResult } : {}),
         message: targetStatus === 'completed'
           ? 'تم اعتماد التقرير من Word وتوليد ملف PDF النهائي بنجاح.'
-          : 'تمت مزامنة مسودة Word تلقائياً مع السيرفر.'
+          : (reportStage === 'partial'
+            ? 'تم حفظ التقرير المبدئي (Partial) من Word بنجاح.'
+            : 'تمت مزامنة مسودة Word تلقائياً مع السيرفر.')
       });
     } catch (error) {
       if (written) fs.rmSync(written, { force: true });
@@ -5135,11 +5295,19 @@ app.get(['/api/templates', '/api/report_templates'], requireAuth, async (req, re
     let rows;
     if (req.query.modality && ALLOWED_MODALITIES.includes(req.query.modality)) {
       rows = await db.all(
-        `SELECT * FROM report_templates WHERE modality = ? ORDER BY id ASC`,
-        [req.query.modality]
+        `SELECT * FROM report_templates
+         WHERE modality = ?
+           AND (template_scope = 'center' OR template_scope IS NULL OR owner_user_id = ?)
+         ORDER BY id ASC`,
+        [req.query.modality, req.user.id]
       );
     } else {
-      rows = await db.all(`SELECT * FROM report_templates ORDER BY modality ASC, id ASC`);
+      rows = await db.all(
+        `SELECT * FROM report_templates
+         WHERE template_scope = 'center' OR template_scope IS NULL OR owner_user_id = ?
+         ORDER BY modality ASC, id ASC`,
+        [req.user.id]
+      );
     }
     res.json(rows.map(sanitizeTemplate));
   } catch (err) {
@@ -5154,6 +5322,9 @@ app.get(['/api/templates/:id', '/api/report_templates/:id'], requireAuth, async 
     if (!id) return res.status(400).json({ error: 'معرف القالب غير صحيح.' });
     const template = await db.get(`SELECT * FROM report_templates WHERE id = ?`, [id]);
     if (!template) return res.status(404).json({ error: 'القالب غير موجود.' });
+    if (template.template_scope === 'personal' && Number(template.owner_user_id) !== Number(req.user.id) && req.user.role !== 'admin') {
+      return res.status(403).json({ error: 'هذا القالب الشخصي خاص بطبيب آخر.' });
+    }
     res.json(sanitizeTemplate(template));
   } catch (err) {
     console.error('GET /api/report_templates/:id error:', err);
@@ -5167,6 +5338,8 @@ app.post('/api/templates', requireRoles('admin', 'doctor'), async (req, res) => 
     const title = cleanText(req.body.title, 200);
     const exam_name = cleanText(req.body.exam_name || '', 200);
     const template_body = sanitizeHtml(req.body.template_body || '');
+    const template_scope = req.body.template_scope === 'personal' ? 'personal' : 'center';
+    const owner_user_id = template_scope === 'personal' ? req.user.id : null;
 
     if (!ALLOWED_MODALITIES.includes(modality)) {
       return res.status(400).json({ error: 'نوع الجهاز غير صالح.' });
@@ -5176,8 +5349,8 @@ app.post('/api/templates', requireRoles('admin', 'doctor'), async (req, res) => 
     }
 
     const result = await db.run(
-      `INSERT INTO report_templates (modality, title, exam_name, template_body) VALUES (?, ?, ?, ?)`,
-      [modality, title, exam_name, template_body]
+      `INSERT INTO report_templates (modality, title, exam_name, template_body, template_scope, owner_user_id) VALUES (?, ?, ?, ?, ?, ?)`,
+      [modality, title, exam_name, template_body, template_scope, owner_user_id]
     );
     const created = await db.get(`SELECT * FROM report_templates WHERE id = ?`, [result.lastID]);
     res.status(201).json(sanitizeTemplate(created));
@@ -5256,6 +5429,9 @@ app.put('/api/templates/:id', requireRoles('admin', 'doctor'), async (req, res) 
 
     const existing = await db.get(`SELECT * FROM report_templates WHERE id = ?`, [id]);
     if (!existing) return res.status(404).json({ error: 'القالب غير موجود.' });
+    if (existing.template_scope === 'personal' && Number(existing.owner_user_id) !== Number(req.user.id) && req.user.role !== 'admin') {
+      return res.status(403).json({ error: 'لا يمكنك تعديل قالب شخصي يخص طبيباً آخر.' });
+    }
 
     const modality = req.body.modality !== undefined ? req.body.modality : existing.modality;
     const title = req.body.title !== undefined ? cleanText(req.body.title, 200) : existing.title;
@@ -5287,6 +5463,12 @@ app.delete('/api/templates/:id', requireRoles('admin', 'doctor'), async (req, re
   try {
     const id = parsePositiveId(req.params.id);
     if (!id) return res.status(400).json({ error: 'معرّف القالب غير صالح.' });
+
+    const existing = await db.get(`SELECT id, template_scope, owner_user_id FROM report_templates WHERE id = ?`, [id]);
+    if (!existing) return res.status(404).json({ error: 'القالب غير موجود.' });
+    if (existing.template_scope === 'personal' && Number(existing.owner_user_id) !== Number(req.user.id) && req.user.role !== 'admin') {
+      return res.status(403).json({ error: 'لا يمكنك حذف قالب شخصي يخص طبيباً آخر.' });
+    }
 
     const result = await db.run(`DELETE FROM report_templates WHERE id = ?`, [id]);
     if (result.changes === 0) return res.status(404).json({ error: 'القالب غير موجود.' });
@@ -5865,6 +6047,42 @@ registerWorklistRoutes(app, {
   pacsService,
   broadcastEvent
 });
+
+// ─── Smart Office.js Word Add-in API Routes ─────────────────────────────────
+app.use(
+  '/api/word-addin',
+  createWordAddinRouter({
+    db,
+    publicDir: PUBLIC_DIR,
+    parsePositiveId,
+    cleanText,
+    sanitizeHtml,
+    sanitizeTemplate,
+    reportDocuments,
+    reportStudy,
+    assertReportAuthor,
+    assertStudyUnchanged,
+    checkStudyTransition,
+    resolveReportSignature,
+    renderUnifiedReport,
+    writeReportPdf,
+    buildFinalPdfRelativePath,
+    getComprehensivePdfPath,
+    getDraftPdfPath,
+    attachStudyFolderMeta,
+    logStudyTransition,
+    logRejectedTransition,
+    broadcastEvent,
+    subscribeEvents,
+    authenticateWordLaunchOrSession,
+    authenticateWordAddinRead,
+    studyMutationLock,
+    resolveRequestServerOrigin,
+    financeError,
+    financeFail,
+    whatsAppOutboxGetter: () => whatsAppOutbox
+  })
+);
 
 app.post('/api/pacs/webhook', async (req, res) => {
   try {

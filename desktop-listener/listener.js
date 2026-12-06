@@ -108,6 +108,7 @@ async function downloadStudyDocx({ serverOrigin, caseId, token, templateId, forc
   const params = new URLSearchParams();
   if (templateId) params.set('template_id', String(templateId));
   if (forceTemplate) params.set('force_template', '1');
+  if (serverOrigin) params.set('server_url', String(serverOrigin));
   const qs = params.toString() ? `?${params.toString()}` : '';
   const response = await fetchImpl(`${serverOrigin}/api/studies/${caseId}/word-report${qs}`, {
     method: 'GET',
@@ -194,6 +195,7 @@ function defaultLaunchEditor(docxPath) {
       ? spawn(winWord, ['/w', docxPath], { stdio: 'ignore', windowsHide: false })
       : spawn('cmd.exe', ['/d', '/s', '/c', `start "" /WAIT "${docxPath.replace(/"/g, '')}"`], {
         stdio: 'ignore',
+        windowsHide: true,
         windowsVerbatimArguments: true
       });
     return {
@@ -367,17 +369,36 @@ async function runWordListenerSession(rawUrl, options = {}) {
       sessionModified = true;
     }
 
-    let shouldFinalize = false;
-    if (config.mode === 'final') {
-      shouldFinalize = true;
-    } else if (config.mode === 'ask' && (sessionModified || config.templateId)) {
-      shouldFinalize = Boolean(await promptFinalize(config.caseId));
+    // Check whether the doctor already finalized the report from inside the Word Add-in sidebar
+    let alreadyCompletedInAddin = false;
+    try {
+      const ctxRes = await fetchImpl(`${config.serverOrigin}/api/word-addin/studies/${config.caseId}/context`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${config.token}` }
+      });
+      if (ctxRes && ctxRes.ok) {
+        const ctxJson = await ctxRes.json().catch(() => ({}));
+        if (ctxJson && ctxJson.study && ctxJson.study.status === 'completed') {
+          alreadyCompletedInAddin = true;
+        }
+      }
+    } catch {
+      // Context check is optional; proceed normally if offline or unavailable
     }
 
-    if (shouldFinalize) {
-      await enqueueSync('final');
-    } else if (finalHash !== lastSyncedHash) {
-      await enqueueSync('draft');
+    let shouldFinalize = false;
+    if (!alreadyCompletedInAddin) {
+      if (config.mode === 'final') {
+        shouldFinalize = true;
+      } else if (config.mode === 'ask' && (sessionModified || config.templateId)) {
+        shouldFinalize = Boolean(await promptFinalize(config.caseId));
+      }
+
+      if (shouldFinalize) {
+        await enqueueSync('final');
+      } else if (finalHash !== lastSyncedHash) {
+        await enqueueSync('draft');
+      }
     }
 
     await uploadChain;

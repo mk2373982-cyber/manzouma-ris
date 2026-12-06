@@ -74,12 +74,74 @@ function htmlBlocks(html) {
   (root.children || []).forEach(walk);
   return blocks.length ? blocks : [new Paragraph(' ')];
 }
-async function makeDocx(study, settings, html, signer = '', assets = null) {
-  if (assets) return require('./lib/word-letterhead').makeBrandedWord(study, settings, htmlBlocks(html), signer, assets);
+async function makeDocx(study, settings, html, signer = '', assets = null, customProps = null) {
+  const { makeBrandedWord, normalizeCustomProperties } = require('./lib/word-letterhead');
+  if (assets) return makeBrandedWord(study, settings, htmlBlocks(html), signer, assets, customProps);
+  const customProperties = normalizeCustomProperties(customProps);
   const header = details(study, settings).map(text => new Paragraph({ children: [new TextRun({ text, bold: true })] }));
   const footer = signer ? [new Paragraph({ children: [new TextRun({ text: `Signed by: ${signer}`, bold: true })] })] : [];
-  return Packer.toBuffer(new Document({ sections: [{ headers: { default: new Header({ children: header }) },
-    footers: { default: new Footer({ children: footer }) }, children: htmlBlocks(html) }] }));
+  return Packer.toBuffer(new Document({
+    ...(customProperties.length ? { customProperties } : {}),
+    sections: [{ headers: { default: new Header({ children: header }) },
+      footers: { default: new Footer({ children: footer }) }, children: htmlBlocks(html) }]
+  }));
+}
+
+async function readDocxCustomProperties(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 4) return {};
+  const zip = await new Promise((resolve, reject) => {
+    yauzl.fromBuffer(buffer, { lazyEntries: true, autoClose: false }, (err, z) => (err ? reject(err) : resolve(z)));
+  });
+  try {
+    return await new Promise((resolve, reject) => {
+      let result = {};
+      let done = false;
+      const finish = (err, val) => {
+        if (done) return;
+        done = true;
+        if (err) reject(err);
+        else resolve(val);
+      };
+      zip.on('error', err => finish(err));
+      zip.on('end', () => finish(null, result));
+      zip.on('entry', entry => {
+        if (entry.fileName !== 'docProps/custom.xml') {
+          zip.readEntry();
+          return;
+        }
+        zip.openReadStream(entry, (err, stream) => {
+          if (err) return finish(err);
+          const chunks = [];
+          stream.on('data', c => chunks.push(c));
+          stream.on('error', e => finish(e));
+          stream.on('end', () => {
+            const xml = Buffer.concat(chunks).toString('utf8');
+            const parsed = {};
+            const propRe = /<property\b[^>]*\bname="([^"]+)"[^>]*>([\s\S]*?)<\/property>/g;
+            let match;
+            while ((match = propRe.exec(xml)) !== null) {
+              const key = match[1];
+              const inner = match[2];
+              const valMatch = /<vt:[^>]+>([\s\S]*?)<\/vt:[^>]+>/.exec(inner);
+              if (valMatch) {
+                parsed[key] = valMatch[1]
+                  .replace(/&lt;/g, '<')
+                  .replace(/&gt;/g, '>')
+                  .replace(/&quot;/g, '"')
+                  .replace(/&apos;/g, "'")
+                  .replace(/&amp;/g, '&');
+              }
+            }
+            result = parsed;
+            zip.readEntry();
+          });
+        });
+      });
+      zip.readEntry();
+    });
+  } finally {
+    zip.close();
+  }
 }
 
 // Validate central directory and actual decompressed sizes before passing any bytes
@@ -361,4 +423,4 @@ async function mergeAttachments(report, images, documents) {
   }
   return Buffer.from(await output.save());
 }
-module.exports = { makeDocx, importDocx, renderReport, mergeAttachments, plainText };
+module.exports = { makeDocx, importDocx, renderReport, mergeAttachments, plainText, readDocxCustomProperties };
