@@ -19,6 +19,7 @@ const {
   uploadStudyDocx
 } = require('../desktop-listener/listener');
 const { startTestServer } = require('./helpers/server');
+const { runPageScripts } = require('./helpers/page');
 const fetch = require('./helpers/fetch');
 
 function waitForCondition(predicate, timeoutMs = 4000, intervalMs = 25) {
@@ -52,6 +53,7 @@ function createSimulatedWord2016ComDriver(docxFilePath, initialState = {}) {
     selectedText: initialState.selectedText || '',
     isOpen: initialState.isOpen !== false,
     saveCount: 0,
+    printCount: 0,
     closeCount: 0,
     insertHistory: []
   };
@@ -123,6 +125,15 @@ function createSimulatedWord2016ComDriver(docxFilePath, initialState = {}) {
           docState.closeCount += 1;
         }
         return { ok: true, saved: true, closed: Boolean(close), alreadyClosed: false };
+      },
+      async printDocument() {
+        if (!docState.isOpen) {
+          throw new Error('لا يوجد مستند Word مفتوح حالياً.');
+        }
+        docState.saveCount += 1;
+        docState.printCount += 1;
+        await flushDocxToDisk();
+        return { ok: true, saved: true, printed: true };
       }
     }
   };
@@ -602,4 +613,353 @@ test('Auto-Docking & Lifecycle Management (listener.js) + Hybrid Mode UI (taskpa
     fetchImpl: fetch
   });
   assert.equal(manualDocxUpload.report_stage, 'draft');
+});
+
+test('Doctor UI Cleanup + Direct Word COM Printing (/print-document & DocumentBeforePrint): 2-path Doctor UI, direct PrintOut without browser print dialog, WhatsApp outbox queue, and zero duplicate uploads', { timeout: 60000 }, async (t) => {
+  const { base, call, login } = await startTestServer(t, { RIS_SOFFICE_PATH: '/nonexistent/soffice' });
+  const admin = await login('admin', 'testadmin');
+
+  await call('/api/users', {
+    cookie: admin,
+    method: 'POST',
+    expected: 201,
+    body: {
+      username: 'dr_print_flow',
+      password: 'Password123!',
+      full_name: 'د. خالد منصور',
+      role: 'doctor'
+    }
+  });
+  const doctor = await login('dr_print_flow', 'Password123!');
+
+  const studyPrintBtn = (await call('/api/studies', {
+    cookie: admin,
+    method: 'POST',
+    expected: 201,
+    body: {
+      full_name: 'أحمد سامي عبد الله',
+      age: 44,
+      gender: 'Male',
+      phone: '201099887766',
+      modality: 'CT',
+      study_name: 'CT Chest',
+      price: 500,
+      paid_amount: 500
+    }
+  })).data;
+
+  const studyCtrlP = (await call('/api/studies', {
+    cookie: admin,
+    method: 'POST',
+    expected: 201,
+    body: {
+      full_name: 'سمر إبراهيم حسن',
+      age: 37,
+      gender: 'Female',
+      phone: '201055443322',
+      modality: 'US',
+      study_name: 'Abdominal Ultrasound',
+      price: 350,
+      paid_amount: 350
+    }
+  })).data;
+
+  // ── Part 1 Verification: Cleaned-up Doctor UI (doctor.html + doctor-workflow.js)
+  const docHtml = fs.readFileSync(path.resolve(__dirname, '../public/doctor.html'), 'utf8');
+  const docDom = new JSDOM(docHtml, {
+    url: `${base}/doctor.html`,
+    runScripts: 'outside-only',
+    pretendToBeVisual: true
+  });
+  const dw = docDom.window;
+  dw.FormData = FormData;
+  dw.AbortController = AbortController;
+  dw.AbortSignal = AbortSignal;
+  dw.fetch = (url, opts = {}) => fetch(new URL(url, base), {
+    ...opts,
+    headers: { ...(opts.headers || {}), cookie: doctor, origin: base }
+  });
+  dw.EventSource = class { addEventListener() {} close() {} };
+
+  try {
+    runPageScripts(dw, docHtml);
+    await waitForCondition(() => Boolean(dw.document.querySelector(`[data-study-id="${studyPrintBtn.id}"]`)));
+    dw.document.querySelector(`[data-study-id="${studyPrintBtn.id}"]`).click();
+
+    // Modal strictly shows ONLY two writing choices: الفتح في الوورد + محرر النظام
+    const wordDirectChoice = dw.document.querySelector('[data-editor="word-direct"]');
+    const systemChoice = dw.document.querySelector('[data-editor="system"]');
+    assert.ok(wordDirectChoice, 'Primary choice الفتح في الوورد exists');
+    assert.match(wordDirectChoice.textContent, /الفتح في الوورد/);
+    assert.ok(systemChoice, 'Secondary choice محرر النظام exists');
+    assert.match(systemChoice.textContent, /محرر النظام/);
+    assert.equal(dw.document.querySelector('[data-editor="word"]'), null, 'Manual DOCX choice removed from modal');
+
+    systemChoice.click();
+
+    // Toolbar & header clutter removed; only clean writing buttons + عرض الصور remain
+    assert.equal(dw.document.getElementById('templateWordBtn'), null);
+    assert.equal(dw.document.getElementById('importDocxBtn'), null);
+    assert.equal(dw.document.getElementById('toolbarDirectWordBtn'), null);
+    assert.equal(dw.document.getElementById('wordWorkflowGuide'), null);
+
+    const hdrWordBtn = dw.document.getElementById('writeReportWordBtn');
+    const hdrSysBtn = dw.document.getElementById('openSystemEditorBtn');
+    const hdrImgBtn = dw.document.getElementById('viewPacsImagesBtn');
+    const hdrPdfBtn = dw.document.getElementById('hdrPrintPdfBtn');
+    assert.match(hdrWordBtn.textContent, /الفتح في الوورد/);
+    assert.match(hdrSysBtn.textContent, /محرر النظام/);
+    assert.match(hdrImgBtn.textContent, /عرض الصور/);
+    assert.equal(hdrPdfBtn.classList.contains('hidden'), true, 'طباعة PDF hidden while report is still pending');
+
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'manzouma-print-flow-'));
+    t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+    const rootDir = path.resolve(__dirname, '..');
+    const addinHtml = fs.readFileSync(path.join(rootDir, 'public/word-addin/index.html'), 'utf8');
+    const guardScript = fs.readFileSync(path.join(rootDir, 'public/word-addin/clinical-guard.js'), 'utf8');
+    const snippetsScript = fs.readFileSync(path.join(rootDir, 'public/word-addin/snippets.js'), 'utf8');
+    const taskpaneScript = fs.readFileSync(path.join(rootDir, 'public/word-addin/taskpane.js'), 'utf8');
+
+    // ── Part 2A: Clicking Print in Companion Window calls POST /print-document ($doc.Save + $doc.PrintOut + Final + WhatsApp Outbox) WITHOUT window.open/window.print
+    const launch1 = (await call(`/api/studies/${studyPrintBtn.id}/word-launch-token`, {
+      cookie: doctor,
+      method: 'POST',
+      expected: 201,
+      body: { signature_name: 'د. خالد منصور' }
+    })).data;
+
+    let simWord1 = null;
+    let resolveWord1Exit;
+    const word1ExitPromise = new Promise((resolve) => { resolveWord1Exit = resolve; });
+    let companionDom1 = null;
+    let browserWindowOpened = false;
+    let browserWindowPrinted = false;
+
+    const session1Promise = runWordListenerSession(
+      `manzouma://open?caseId=${studyPrintBtn.id}&token=${launch1.token}&server=${encodeURIComponent(base)}&mode=ask`,
+      {
+        fetchImpl: fetch,
+        tempDir: tempRoot,
+        bridgePort: 0,
+        debounceMs: 40,
+        lockPollMs: 40,
+        logger: { log() {}, error() {} },
+        promptFinalize: () => {
+          throw new Error('promptFinalize must NOT be called when already finalized via Print!');
+        },
+        comDriverFactory: (docxFilePath) => {
+          simWord1 = createSimulatedWord2016ComDriver(docxFilePath, {
+            study: studyPrintBtn,
+            text: 'CT Chest: Clear lung fields bilaterally.\nIMPRESSION: Normal chest CT.'
+          });
+          return simWord1.driver;
+        },
+        launchCompanion: async ({ companionUrl }) => {
+          companionDom1 = new JSDOM(addinHtml, {
+            url: companionUrl,
+            runScripts: 'outside-only',
+            pretendToBeVisual: true
+          });
+          companionDom1.window.fetch = (reqUrl, opts) => globalThis.fetch(reqUrl, opts);
+          companionDom1.window.open = () => { browserWindowOpened = true; };
+          companionDom1.window.print = () => { browserWindowPrinted = true; };
+          companionDom1.window.eval(guardScript);
+          companionDom1.window.eval(snippetsScript);
+          companionDom1.window.eval(taskpaneScript);
+          return { pid: 51001, close: async () => {} };
+        },
+        dockWindows: async () => ({ docked: true }),
+        launchEditor: () => ({
+          waitForExit: async () => { await word1ExitPromise; }
+        })
+      }
+    );
+
+    try {
+      await waitForCondition(() => (
+        companionDom1 &&
+        companionDom1.window.document.getElementById('patientNameLabel')?.textContent?.includes('أحمد سامي')
+      ));
+
+      // Click Print button in Companion Window
+      companionDom1.window.document.getElementById('btnActionPrint').click();
+
+      await waitForCondition(() => (
+        companionDom1.window.document.getElementById('reportStageBadge')?.textContent?.includes('Final')
+      ));
+
+      assert.equal(simWord1.docState.saveCount, 1, '$doc.Save() invoked before PrintOut');
+      assert.equal(simWord1.docState.printCount, 1, '$doc.PrintOut() invoked directly via Word COM');
+      assert.equal(browserWindowOpened, false, 'window.open was NEVER called');
+      assert.equal(browserWindowPrinted, false, 'window.print was NEVER called');
+
+      // Doctor closes Word afterwards -> no duplicate upload, session exits cleanly!
+      resolveWord1Exit();
+      const session1Res = await session1Promise;
+      assert.equal(session1Res.finalized, true);
+      assert.equal(session1Res.syncCount, 1, 'Uploaded exactly ONCE as final (no duplicate upload on Word close)');
+    } finally {
+      resolveWord1Exit();
+      await session1Promise.catch(() => {});
+      if (companionDom1) companionDom1.window.close();
+    }
+
+    // Verify study is completed, signed Final PDF exists, WhatsApp outbox received the PDF, and Doctor UI shows طباعة PDF!
+    const verifiedStudy1 = (await call(`/api/studies/${studyPrintBtn.id}`, { cookie: doctor, expected: 200 })).data;
+    assert.equal(verifiedStudy1.status, 'completed');
+    assert.equal(verifiedStudy1.signed_by_name, 'د. خالد منصور');
+    assert.ok(verifiedStudy1.comprehensive_pdf_url, 'Final Unified PDF generated');
+
+    const outbox1 = (await call('/api/whatsapp-outbox', { cookie: doctor, expected: 200 })).data;
+    assert.ok(
+      Array.isArray(outbox1.drafts) && outbox1.drafts.some((item) => String(item.phone).includes('201099887766')),
+      'Final PDF automatically queued into WhatsApp outbox'
+    );
+
+    // Refresh Doctor UI and verify طباعة PDF button is now prominently visible while writing buttons hide!
+    dw.document.getElementById('topRefreshBtn').click();
+    await waitForCondition(() => hdrPdfBtn.classList.contains('hidden') === false);
+    assert.equal(hdrWordBtn.classList.contains('hidden'), true, 'الفتح في الوورد hidden once report is Final');
+    assert.equal(hdrSysBtn.classList.contains('hidden'), true, 'محرر النظام hidden once report is Final');
+
+    // ── Part 2B: Pressing Ctrl+P inside Word (DocumentBeforePrint -> POST /word-before-print) auto-saves, finalizes, updates Companion UI, and avoids duplicate upload on close
+    const launch2 = (await call(`/api/studies/${studyCtrlP.id}/word-launch-token`, {
+      cookie: doctor,
+      method: 'POST',
+      expected: 201,
+      body: { signature_name: 'د. خالد منصور' }
+    })).data;
+
+    let simWord2 = null;
+    let activeBridgePort2 = 0;
+    let resolveWord2Exit;
+    const word2ExitPromise = new Promise((resolve) => { resolveWord2Exit = resolve; });
+    let companionDom2 = null;
+
+    // Minimal EventSource adapter over fetch stream so JSDOM receives real-time SSE from 127.0.0.1:<bridgePort>/events!
+    class NodeStreamEventSource {
+      constructor(sseUrl) {
+        this.listeners = new Map();
+        this.ctrl = new AbortController();
+        this._pump(sseUrl);
+      }
+
+      addEventListener(name, fn) {
+        if (!this.listeners.has(name)) this.listeners.set(name, []);
+        this.listeners.get(name).push(fn);
+      }
+
+      async _pump(sseUrl) {
+        try {
+          const res = await globalThis.fetch(sseUrl, { signal: this.ctrl.signal });
+          const reader = res.body.getReader();
+          const dec = new TextDecoder();
+          let buf = '';
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buf += dec.decode(value, { stream: true });
+            let idx;
+            while ((idx = buf.indexOf('\n\n')) !== -1) {
+              const block = buf.slice(0, idx);
+              buf = buf.slice(idx + 2);
+              const evLine = block.split('\n').find((l) => l.startsWith('event:'));
+              const dataLine = block.split('\n').find((l) => l.startsWith('data:'));
+              if (evLine) {
+                const evName = evLine.slice(6).trim();
+                const data = dataLine ? dataLine.slice(5).trim() : '{}';
+                for (const fn of this.listeners.get(evName) || []) {
+                  fn({ data });
+                }
+              }
+            }
+          }
+        } catch { /* closed */ }
+      }
+
+      close() {
+        this.ctrl.abort();
+      }
+    }
+
+    const session2Promise = runWordListenerSession(
+      `manzouma://open?caseId=${studyCtrlP.id}&token=${launch2.token}&server=${encodeURIComponent(base)}&mode=ask`,
+      {
+        fetchImpl: fetch,
+        tempDir: tempRoot,
+        bridgePort: 0,
+        debounceMs: 40,
+        lockPollMs: 40,
+        logger: { log() {}, error() {} },
+        promptFinalize: () => {
+          throw new Error('promptFinalize must NOT be called after DocumentBeforePrint finalization!');
+        },
+        comDriverFactory: (docxFilePath) => {
+          simWord2 = createSimulatedWord2016ComDriver(docxFilePath, {
+            study: studyCtrlP,
+            text: 'Abdominal US: Normal liver, gallbladder, spleen, and kidneys.\nIMPRESSION: Normal abdominal ultrasound.'
+          });
+          return simWord2.driver;
+        },
+        launchCompanion: async ({ companionUrl, bridgePort }) => {
+          activeBridgePort2 = bridgePort;
+          companionDom2 = new JSDOM(addinHtml, {
+            url: companionUrl,
+            runScripts: 'outside-only',
+            pretendToBeVisual: true
+          });
+          companionDom2.window.fetch = (reqUrl, opts) => globalThis.fetch(reqUrl, opts);
+          companionDom2.window.EventSource = NodeStreamEventSource;
+          companionDom2.window.eval(guardScript);
+          companionDom2.window.eval(snippetsScript);
+          companionDom2.window.eval(taskpaneScript);
+          return { pid: 52002, close: async () => {} };
+        },
+        dockWindows: async () => ({ docked: true }),
+        launchEditor: () => ({
+          waitForExit: async () => { await word2ExitPromise; }
+        })
+      }
+    );
+
+    try {
+      await waitForCondition(() => (
+        companionDom2 &&
+        companionDom2.window.document.getElementById('patientNameLabel')?.textContent?.includes('سمر إبراهيم')
+      ));
+
+      // Simulate Word's DocumentBeforePrint COM event firing when doctor presses Ctrl+P inside Word!
+      const beforePrintRes = await globalThis.fetch(`http://127.0.0.1:${activeBridgePort2}/word-before-print`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: 'DocumentBeforePrint' })
+      });
+      assert.equal(beforePrintRes.status, 200);
+      const beforePrintJson = await beforePrintRes.json();
+      assert.equal(beforePrintJson.ok, true);
+      assert.equal(beforePrintJson.finalized, true);
+
+      // Companion Window updates automatically in real time to Final · معتمد ✓!
+      await waitForCondition(() => (
+        companionDom2.window.document.getElementById('reportStageBadge')?.textContent?.includes('Final')
+      ));
+
+      // Doctor closes Word afterwards -> zero duplicate uploads!
+      resolveWord2Exit();
+      const session2Res = await session2Promise;
+      assert.equal(session2Res.finalized, true);
+      assert.equal(session2Res.syncCount, 1, 'DocumentBeforePrint uploaded once as final; closing Word did NOT re-upload');
+    } finally {
+      resolveWord2Exit();
+      await session2Promise.catch(() => {});
+      if (companionDom2) companionDom2.window.close();
+    }
+
+    const verifiedStudy2 = (await call(`/api/studies/${studyCtrlP.id}`, { cookie: doctor, expected: 200 })).data;
+    assert.equal(verifiedStudy2.status, 'completed');
+    assert.equal(verifiedStudy2.report_stage, 'final');
+  } finally {
+    dw.close();
+  }
 });

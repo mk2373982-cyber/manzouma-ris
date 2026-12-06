@@ -150,6 +150,22 @@ $__result = @{ ok = $true; saved = $true; closed = $closed }
       });
     },
 
+    async printDocument() {
+      const script = `
+${PS_RESOLVE_WORD_DOC}
+$doc.Save()
+try {
+  $doc.PrintOut($false)
+} catch {
+  $doc.PrintOut()
+}
+$__result = @{ ok = $true; saved = $true; printed = $true }
+`;
+      return runPowerShellJson(script, {
+        MANZOUMA_DOCX_PATH: docxPath
+      }, 30000);
+    },
+
     async expandCodes(snippets = []) {
       const valid = Array.isArray(snippets)
         ? snippets.filter((s) => s && typeof s.code === 'string' && typeof s.text === 'string')
@@ -231,10 +247,23 @@ async function startLocalComBridge({
   caseId,
   docxPath,
   comDriver,
-  onSaveAndClose
+  onSaveAndClose,
+  onPrintDocument
 } = {}) {
   const driver = comDriver || createWindowsWordComDriver(docxPath);
   const allowedOrigin = serverOrigin ? new URL(serverOrigin).origin : '';
+  const sseClients = new Set();
+
+  function broadcast(eventName, payload) {
+    const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload || {})}\n\n`;
+    for (const clientRes of sseClients) {
+      try {
+        clientRes.write(frame);
+      } catch {
+        sseClients.delete(clientRes);
+      }
+    }
+  }
 
   const server = http.createServer(async (req, res) => {
     const requestOrigin = req.headers.origin ? String(req.headers.origin).trim() : '';
@@ -275,6 +304,20 @@ async function startLocalComBridge({
           caseId,
           bridgePort: addr && typeof addr === 'object' ? addr.port : port
         });
+      }
+
+      if (req.method === 'GET' && pathname === '/events') {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive'
+        });
+        res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, caseId })}\n\n`);
+        sseClients.add(res);
+        req.on('close', () => {
+          sseClients.delete(res);
+        });
+        return undefined;
       }
 
       if (req.method === 'POST' && pathname === '/insert-text') {
@@ -323,6 +366,69 @@ async function startLocalComBridge({
         });
       }
 
+      if (req.method === 'POST' && pathname === '/print-document') {
+        const body = await readJsonBody(req);
+        if (typeof driver.printDocument === 'function') {
+          await driver.printDocument();
+        } else {
+          await driver.saveAndClose({ close: false });
+        }
+        let syncPayload = null;
+        if (typeof onPrintDocument === 'function') {
+          syncPayload = await onPrintDocument({
+            source: 'companion',
+            signatureName: typeof body.signature_name === 'string' ? body.signature_name : ''
+          });
+        } else if (typeof onSaveAndClose === 'function') {
+          syncPayload = await onSaveAndClose({
+            close: false,
+            status: 'final',
+            signatureName: typeof body.signature_name === 'string' ? body.signature_name : ''
+          });
+        }
+        const responseObj = {
+          ok: true,
+          saved: true,
+          printed: true,
+          ...(syncPayload && typeof syncPayload === 'object' ? syncPayload : {})
+        };
+        broadcast('bridge:finalized', {
+          source: 'companion_print',
+          ...(syncPayload && typeof syncPayload === 'object' ? syncPayload : {})
+        });
+        return sendJson(res, 200, responseObj);
+      }
+
+      if (req.method === 'POST' && pathname === '/word-before-print') {
+        const body = await readJsonBody(req);
+        await driver.saveAndClose({ close: false });
+        let syncPayload = null;
+        if (typeof onPrintDocument === 'function') {
+          syncPayload = await onPrintDocument({
+            source: 'word_before_print',
+            signatureName: typeof body.signature_name === 'string' ? body.signature_name : ''
+          });
+        } else if (typeof onSaveAndClose === 'function') {
+          syncPayload = await onSaveAndClose({
+            close: false,
+            status: 'final',
+            signatureName: ''
+          });
+        }
+        const responseObj = {
+          ok: true,
+          saved: true,
+          finalized: true,
+          source: 'word_before_print',
+          ...(syncPayload && typeof syncPayload === 'object' ? syncPayload : {})
+        };
+        broadcast('bridge:finalized', {
+          source: 'word_before_print',
+          ...(syncPayload && typeof syncPayload === 'object' ? syncPayload : {})
+        });
+        return sendJson(res, 200, responseObj);
+      }
+
       return sendJson(res, 404, { error: 'Unknown Local COM Bridge endpoint.' });
     } catch (err) {
       return sendJson(res, 500, { error: err.message || 'Word COM Bridge operation failed.' });
@@ -360,7 +466,12 @@ async function startLocalComBridge({
     server,
     port: actualPort,
     url: `http://${host}:${actualPort}`,
+    broadcast,
     close: () => new Promise((resolve) => {
+      for (const clientRes of sseClients) {
+        try { clientRes.end(); } catch { /* ignore */ }
+      }
+      sseClients.clear();
       try {
         server.closeAllConnections?.();
         server.close(() => resolve());
@@ -368,6 +479,111 @@ async function startLocalComBridge({
         resolve();
       }
     })
+  };
+}
+
+/**
+ * Monitors Word's COM ApplicationEvents4_Event.DocumentBeforePrint (Ctrl+P / File->Print inside Word).
+ * Whenever the doctor prints the active report directly from Word, this monitor saves the document
+ * and triggers POST http://127.0.0.1:<bridgePort>/word-before-print so the report is automatically
+ * finalized, compiled into Unified Signed PDF, queued to WhatsApp, and reflected in the Companion UI.
+ */
+function defaultStartBeforePrintMonitor({ docxPath, bridgeUrl }) {
+  if (process.platform !== 'win32' || !bridgeUrl) {
+    return { pid: 0, stop: async () => {} };
+  }
+
+  const psWatcher = `
+$ErrorActionPreference = "SilentlyContinue"
+$targetPath = $env:MANZOUMA_DOCX_PATH
+$targetName = if ($targetPath) { [System.IO.Path]::GetFileName($targetPath) } else { "" }
+$bridgeEndpoint = "$($env:MANZOUMA_BRIDGE_URL)/word-before-print"
+
+$word = $null
+for ($i = 0; $i -lt 40; $i++) {
+  try {
+    $word = [System.Runtime.InteropServices.Marshal]::GetActiveObject("Word.Application")
+    if ($word) { break }
+  } catch {}
+  Start-Sleep -Milliseconds 300
+}
+if (-not $word) { exit 0 }
+
+Unregister-Event -SourceIdentifier "ManzoumaBeforePrint" -ErrorAction SilentlyContinue
+$sub = Register-ObjectEvent -InputObject $word -EventName "DocumentBeforePrint" -SourceIdentifier "ManzoumaBeforePrint"
+
+try {
+  while ($true) {
+    $ev = Wait-Event -SourceIdentifier "ManzoumaBeforePrint" -Timeout 1
+    if ($ev) {
+      $printedDoc = $null
+      try {
+        if ($ev.SourceEventArgs -and $ev.SourceEventArgs.Doc) {
+          $printedDoc = $ev.SourceEventArgs.Doc
+        } elseif ($ev.SourceArgs -and $ev.SourceArgs.Count -ge 1) {
+          $printedDoc = $ev.SourceArgs[0]
+        }
+      } catch {}
+      Remove-Event -EventIdentifier $ev.EventIdentifier -ErrorAction SilentlyContinue
+
+      $matchesTarget = $true
+      if ($printedDoc -and $targetPath) {
+        $matchesTarget = ($printedDoc.FullName -ieq $targetPath) -or ($printedDoc.Name -ieq $targetName)
+      }
+      if ($matchesTarget) {
+        try {
+          if ($printedDoc) { $printedDoc.Save() }
+        } catch {}
+        try {
+          Invoke-RestMethod -Method Post -Uri $bridgeEndpoint -ContentType "application/json; charset=utf-8" -Body '{"source":"DocumentBeforePrint"}' -TimeoutSec 15 | Out-Null
+        } catch {}
+      }
+    } else {
+      try {
+        if ($word.Documents.Count -eq 0) { break }
+      } catch {
+        break
+      }
+    }
+  }
+} finally {
+  Unregister-Event -SourceIdentifier "ManzoumaBeforePrint" -ErrorAction SilentlyContinue
+}
+`;
+
+  const encodedCommand = Buffer.from(psWatcher, 'utf16le').toString('base64');
+  const child = spawn(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encodedCommand],
+    {
+      env: {
+        ...process.env,
+        MANZOUMA_DOCX_PATH: String(docxPath || ''),
+        MANZOUMA_BRIDGE_URL: String(bridgeUrl || '')
+      },
+      stdio: 'ignore',
+      windowsHide: true
+    }
+  );
+  child.on('error', () => {});
+
+  let stopped = false;
+  return {
+    pid: child.pid || 0,
+    stop: async () => {
+      if (stopped) return;
+      stopped = true;
+      if (child.pid) {
+        try {
+          await execFileAsync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {
+            windowsHide: true,
+            timeout: 4000
+          });
+        } catch {
+          try { child.kill(); } catch { /* already exited */ }
+        }
+      }
+    }
   };
 }
 
@@ -560,6 +776,7 @@ module.exports = {
   cleanWordComText,
   createWindowsWordComDriver,
   startLocalComBridge,
+  defaultStartBeforePrintMonitor,
   findWindowsCompanionBrowser,
   dockWindowsSideBySide,
   defaultLaunchCompanionWindow

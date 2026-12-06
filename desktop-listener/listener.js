@@ -11,6 +11,7 @@ const {
   DEFAULT_BRIDGE_PORT,
   DEFAULT_SIDEBAR_WIDTH,
   startLocalComBridge,
+  defaultStartBeforePrintMonitor,
   dockWindowsSideBySide,
   defaultLaunchCompanionWindow
 } = require('./com-bridge');
@@ -279,6 +280,7 @@ async function runWordListenerSession(rawUrl, options = {}) {
   const sidebarWidth = options.sidebarWidth ?? DEFAULT_SIDEBAR_WIDTH;
   const launchEditor = options.launchEditor || defaultLaunchEditor;
   const launchCompanion = options.launchCompanion || defaultLaunchCompanionWindow;
+  const startBeforePrintMonitor = options.startBeforePrintMonitor || defaultStartBeforePrintMonitor;
   const dockWindows = options.dockWindows || dockWindowsSideBySide;
   const promptFinalize = options.promptFinalize || defaultPromptFinalize;
   const logger = options.logger || console;
@@ -292,6 +294,7 @@ async function runWordListenerSession(rawUrl, options = {}) {
   let watcher = null;
   let debounceTimer = null;
   let bridge = null;
+  let beforePrintMonitor = null;
   let companionHandle = null;
   let cleanedUp = false;
   const syncHistory = [];
@@ -311,6 +314,7 @@ async function runWordListenerSession(rawUrl, options = {}) {
     const initialHash = lastSyncedHash;
     let sessionModified = false;
     let finalizedViaBridge = false;
+    let lastFinalSyncResult = null;
     let closedViaBridge = false;
     let resolveBridgeClose = null;
     const bridgeClosedPromise = new Promise((resolve) => {
@@ -318,9 +322,14 @@ async function runWordListenerSession(rawUrl, options = {}) {
     });
     let uploadChain = Promise.resolve();
 
-    const enqueueSync = (targetStatus, signatureOverride = '', throwOnFailure = false) => {
+    const enqueueSync = (targetStatus, signatureOverride = '', throwOnFailure = false, extraOpts = {}) => {
       const runTask = uploadChain.then(async () => {
-        if (finalizedViaBridge) return null;
+        if (finalizedViaBridge) {
+          if (targetStatus === 'final' && lastFinalSyncResult) {
+            return lastFinalSyncResult;
+          }
+          return null;
+        }
         const currentBytes = await readUnlockedDocx(docxPath);
         const currentHash = sha256Hex(currentBytes);
         if (targetStatus === 'draft' && currentHash === lastSyncedHash && !throwOnFailure) {
@@ -329,6 +338,9 @@ async function runWordListenerSession(rawUrl, options = {}) {
         if (currentHash !== initialHash) {
           sessionModified = true;
         }
+        const shouldAutoWhatsapp = extraOpts.autoWhatsapp !== undefined
+          ? Boolean(extraOpts.autoWhatsapp)
+          : (targetStatus === 'final' ? true : Boolean(config.autoWhatsapp));
         const response = await uploadStudyDocx({
           serverOrigin: config.serverOrigin,
           caseId: config.caseId,
@@ -336,12 +348,13 @@ async function runWordListenerSession(rawUrl, options = {}) {
           docxBytes: currentBytes,
           status: targetStatus,
           signature: signatureOverride || config.signature,
-          autoWhatsapp: config.autoWhatsapp,
+          autoWhatsapp: shouldAutoWhatsapp,
           fetchImpl
         });
         lastSyncedHash = currentHash;
         if (targetStatus === 'final') {
           finalizedViaBridge = true;
+          lastFinalSyncResult = response;
         }
         syncHistory.push({ status: targetStatus, hash: currentHash, response });
         logger.log(`[Manzouma Listener] Synced case #${config.caseId} (${targetStatus}).`);
@@ -382,6 +395,15 @@ async function runWordListenerSession(rawUrl, options = {}) {
             closeTimer.unref?.();
           }
           return { syncResult: syncResponse };
+        },
+        onPrintDocument: async ({ source, signatureName }) => {
+          const alreadyFinalized = finalizedViaBridge;
+          const syncResponse = await enqueueSync('final', signatureName, true, { autoWhatsapp: true });
+          return {
+            syncResult: syncResponse,
+            alreadyFinalized,
+            source
+          };
         }
       });
     }
@@ -417,6 +439,13 @@ async function runWordListenerSession(rawUrl, options = {}) {
       companionUrl,
       bridgePort: bridge ? bridge.port : null
     });
+
+    if (bridge) {
+      beforePrintMonitor = startBeforePrintMonitor({
+        docxPath,
+        bridgeUrl: bridge.url
+      });
+    }
 
     if (bridge && companionUrl) {
       companionHandle = await Promise.resolve(launchCompanion({
@@ -455,6 +484,10 @@ async function runWordListenerSession(rawUrl, options = {}) {
     if (watcher) {
       watcher.close();
       watcher = null;
+    }
+    if (beforePrintMonitor && typeof beforePrintMonitor.stop === 'function') {
+      await beforePrintMonitor.stop().catch(() => {});
+      beforePrintMonitor = null;
     }
 
     // Automatically close the Docked Companion Window as soon as Word closes or Final completes
@@ -539,6 +572,9 @@ async function runWordListenerSession(rawUrl, options = {}) {
   } finally {
     if (debounceTimer) clearTimeout(debounceTimer);
     if (watcher) watcher.close();
+    if (beforePrintMonitor && typeof beforePrintMonitor.stop === 'function') {
+      await beforePrintMonitor.stop().catch(() => {});
+    }
     if (companionHandle && typeof companionHandle.close === 'function') {
       await companionHandle.close().catch(() => {});
     }

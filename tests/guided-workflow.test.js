@@ -89,7 +89,9 @@ test('real doctor UI offers editor choice and reviews, approves and opens the sa
     runPageScripts(w,html);
     await waitFor(() => w.document.querySelector(`[data-study-id="${study.id}"]`));
     w.document.querySelector(`[data-study-id="${study.id}"]`).click();
-    assert.ok(w.document.querySelector('[data-editor="word"]'));
+    assert.ok(w.document.querySelector('[data-editor="word-direct"]'));
+    assert.ok(w.document.querySelector('[data-editor="system"]'));
+    assert.equal(w.document.querySelector('[data-editor="word"]'), null, 'manual docx choice removed from UI');
     w.document.querySelector('[data-editor="system"]').click();
     const editor = w.document.getElementById('reportEditor');
     editor.innerHTML = '<p>Reviewed normal examination.</p>';
