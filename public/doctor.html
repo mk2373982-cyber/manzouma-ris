@@ -1664,7 +1664,8 @@
                 : s.status === 'in_progress'
                   ? 'text-sky-400'
                   : 'text-amber-400';
-          const isPacsReady = Boolean(s.images_ready || s.pacs_status === 'Images Ready');
+          const pacsAllowedForRow = !window.RISFacilityMode || window.RISFacilityMode.isPacsAllowed(null, s);
+          const isPacsReady = Boolean(pacsAllowedForRow && (s.images_ready || s.pacs_status === 'Images Ready'));
           const statusLabel = s.status === 'completed'
             ? 'مكتمل'
             : isAssignedToMe
@@ -1802,17 +1803,20 @@
         els.insertSignatureBtn.disabled = false;
         const isCompleted = study.status === 'completed';
         const locked = isCompleted || study.status === 'cancelled';
+        const wordAllowed = !window.RISFacilityMode || window.RISFacilityMode.isWordHelperAllowed(null, study);
+        const pacsAllowed = !window.RISFacilityMode || window.RISFacilityMode.isPacsAllowed(null, study);
+
         els.doctorSignatureInput.disabled = locked;
         els.reportEditor.contentEditable = locked ? 'false' : 'true';
         els.saveDraftBtn.disabled = locked;
         if (els.templateBuiltInBtn) els.templateBuiltInBtn.disabled = locked;
         if (els.writeReportWordBtn) {
-          els.writeReportWordBtn.disabled = locked;
-          els.writeReportWordBtn.classList.toggle('hidden', locked);
+          els.writeReportWordBtn.disabled = locked || !wordAllowed;
+          els.writeReportWordBtn.classList.toggle('hidden', locked || !wordAllowed);
         }
         if (els.openSystemEditorBtn) {
-          els.openSystemEditorBtn.disabled = locked;
-          els.openSystemEditorBtn.classList.toggle('hidden', locked);
+          els.openSystemEditorBtn.disabled = locked || !wordAllowed;
+          els.openSystemEditorBtn.classList.toggle('hidden', locked || !wordAllowed);
         }
         if (els.hdrPrintPdfBtn) {
           els.hdrPrintPdfBtn.classList.toggle('hidden', !isCompleted);
@@ -1824,8 +1828,9 @@
           els.docPrintUnifiedBtn.classList.toggle('hidden', !isCompleted);
         }
         if (els.viewPacsImagesBtn) {
-          els.viewPacsImagesBtn.disabled = study.status === 'cancelled';
-          const pacsReady = Boolean(study.images_ready || study.pacs_status === 'Images Ready');
+          els.viewPacsImagesBtn.classList.toggle('hidden', !pacsAllowed);
+          els.viewPacsImagesBtn.disabled = !pacsAllowed || study.status === 'cancelled';
+          const pacsReady = Boolean(pacsAllowed && (study.images_ready || study.pacs_status === 'Images Ready'));
           els.viewPacsImagesDot?.classList.toggle('hidden', !pacsReady);
           if (els.viewPacsImagesLabel) {
             els.viewPacsImagesLabel.textContent = pacsReady
@@ -2649,6 +2654,10 @@
           RIS.showToast('اختر الحالة أولاً قبل فتح التقرير في Word.', 'warning');
           return;
         }
+        if (window.RISFacilityMode && !window.RISFacilityMode.isWordHelperAllowed(null, study)) {
+          els.reportEditor?.focus();
+          return;
+        }
         if (['completed', 'cancelled'].includes(study.status)) {
           RIS.showToast('التقرير معتمد أو ملغى؛ لا يمكن فتحه للتعديل.', 'warning');
           return;
@@ -2984,12 +2993,13 @@
         const fm = RIS.facilityMode;
         if (!fm) return 'radiology';
         const cfg = fm.getModeConfig();
-        if (state.activeDept && (cfg.key === 'polyclinic' || state.activeDept === cfg.key)) {
+        const modeKey = cfg.mode || cfg.key || 'radiology';
+        if (state.activeDept && (modeKey === 'polyclinic' || state.activeDept === modeKey)) {
           return state.activeDept;
         }
         const study = studyOverride || (state.selectedStudyId ? state.studiesMap.get(String(state.selectedStudyId)) : null);
         if (study) return fm.resolveStudyDepartment(study);
-        return cfg.key === 'polyclinic' ? 'radiology' : cfg.key;
+        return modeKey === 'polyclinic' ? 'radiology' : modeKey;
       }
 
       function syncDoctorModeUI(studyOverride) {
@@ -2997,7 +3007,7 @@
         if (!fm) return;
         const cfg = fm.getModeConfig();
         const study = studyOverride || (state.selectedStudyId ? state.studiesMap.get(String(state.selectedStudyId)) : null);
-        const dept = resolveActiveDepartment(study);
+        const dept = resolveActiveDepartment(study) || 'radiology';
 
         // Filter worklist modality buttons to licensed modalities
         const allowedSet = new Set(cfg.modalities || []);
@@ -3016,7 +3026,7 @@
 
         // Polyclinic 4-department switcher
         if (structuredEls.polyclinicTabs) {
-          structuredEls.polyclinicTabs.classList.toggle('hidden', cfg.key !== 'polyclinic');
+          structuredEls.polyclinicTabs.classList.toggle('hidden', (cfg.mode || cfg.key) !== 'polyclinic');
           structuredEls.polyclinicTabs.querySelectorAll('[data-dept-switch]').forEach((btn) => {
             const active = btn.dataset.deptSwitch === dept;
             btn.className = active
@@ -3029,14 +3039,25 @@
         structuredEls.clinicPanel?.classList.toggle('hidden', dept !== 'clinic');
         structuredEls.physioPanel?.classList.toggle('hidden', dept !== 'physio');
 
-        // Hide radiology-only PACS & Word buttons in Lab / Clinic / Physio departments
-        const isRadiology = dept === 'radiology';
+        // Hide radiology-only PACS & Word Helper buttons in Lab / Clinic / Physio or when disabled by Admin
         const locked = Boolean(study && (study.status === 'completed' || study.status === 'cancelled'));
+        if (typeof fm.applyDoctorModeUI === 'function') {
+          fm.applyDoctorModeUI(document, null, study);
+        }
+        const safeDept = String(dept || 'radiology');
+        const deptStudyContext = study || { modality: safeDept === 'radiology' ? 'X-Ray' : safeDept.toUpperCase() };
+        const wordAllowed = fm.isWordHelperAllowed(null, deptStudyContext);
+        const pacsAllowed = fm.isPacsAllowed(null, deptStudyContext);
         if (els.viewPacsImagesBtn) {
-          els.viewPacsImagesBtn.classList.toggle('hidden', !isRadiology);
+          els.viewPacsImagesBtn.classList.toggle('hidden', !pacsAllowed);
         }
         if (els.writeReportWordBtn) {
-          els.writeReportWordBtn.classList.toggle('hidden', !isRadiology || locked);
+          els.writeReportWordBtn.classList.toggle('hidden', !wordAllowed || locked);
+          els.writeReportWordBtn.disabled = !wordAllowed || locked || !study;
+        }
+        if (els.openSystemEditorBtn) {
+          els.openSystemEditorBtn.classList.toggle('hidden', !wordAllowed || locked);
+          els.openSystemEditorBtn.disabled = !wordAllowed || locked || !study;
         }
         setStructuredInputsDisabled(locked || !study);
       }
@@ -4102,6 +4123,7 @@
             }
           },
           onPacsImagesReady: async (data) => {
+            if (window.RISFacilityMode && !window.RISFacilityMode.isPacsAllowed(null, data)) return;
             await loadStudies(true);
             if (data && data.study_id) {
               if (String(data.study_id) === String(state.selectedStudyId)) {
@@ -4134,8 +4156,9 @@
               }
             }
           },
-          onSettingsUpdated: (freshSettings) => {
+          onSettingsUpdated: async (freshSettings) => {
             applyDoctorStationery(freshSettings);
+            await initProviderPrivacyAndMacrosUI();
             syncDoctorModeUI();
             renderWorklist();
           }

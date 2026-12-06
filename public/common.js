@@ -534,6 +534,7 @@
   // ─── Toast Notification Stack ──────────────────────────────────────────────
 
   function ensureToastContainer() {
+    if (typeof document === 'undefined' || !document || !document.body) return null;
     let container = document.getElementById('risToastContainer');
     if (!container) {
       container = document.createElement('div');
@@ -547,6 +548,7 @@
 
   function showToast(message, type = 'success', durationMs = 3600) {
     const container = ensureToastContainer();
+    if (!container) return;
     const styles = {
       success: 'bg-slate-900 text-white border-emerald-500/40',
       error: 'bg-red-700 text-white border-red-400/40',
