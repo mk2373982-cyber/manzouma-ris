@@ -5,7 +5,8 @@
  *   - radiology   : Diagnostic Radiology + Orthanc PACS + Word Companion
  *   - lab         : Medical Laboratory + Sample Labels + Numeric Lab Table
  *   - clinic      : Specialized Clinic + Consultation + Rx Prescription PDF
- *   - polyclinic  : Unified Polyclinic enabling all 3 departments together
+ *   - physio      : Physiotherapy & Rehabilitation + Session Packages + ROM/Pain Progress
+ *   - polyclinic  : Unified Polyclinic enabling all 4 departments together
  * ============================================================================ */
 (function () {
   'use strict';
@@ -23,7 +24,8 @@
         pacs: true,
         wordCompanion: true,
         labEditor: false,
-        clinicPrescription: false
+        clinicPrescription: false,
+        physioRehab: false
       },
       reception: {
         modalityPickerLabel: 'اختر جهاز الأشعة (Modality) *',
@@ -46,7 +48,8 @@
         pacs: false,
         wordCompanion: false,
         labEditor: true,
-        clinicPrescription: false
+        clinicPrescription: false,
+        physioRehab: false
       },
       reception: {
         modalityPickerLabel: 'القسم المعملي وعينات التحاليل *',
@@ -69,7 +72,8 @@
         pacs: false,
         wordCompanion: false,
         labEditor: false,
-        clinicPrescription: true
+        clinicPrescription: true,
+        physioRehab: false
       },
       reception: {
         modalityPickerLabel: 'قسم الكشف والاستشارة الطبية *',
@@ -80,27 +84,52 @@
         presetsLabel: 'أنواع الكشوفات والاستشارات السريعة'
       }
     },
+    physio: {
+      mode: 'physio',
+      labelAr: 'مركز علاج طبيعي وتأهيل',
+      badgeAr: 'علاج طبيعي وتأهيل',
+      labelEn: 'Physiotherapy & Rehabilitation Center',
+      modalities: ['PHYSIO'],
+      defaultModality: 'PHYSIO',
+      capabilities: {
+        radiologyEditor: false,
+        pacs: false,
+        wordCompanion: false,
+        labEditor: false,
+        clinicPrescription: false,
+        physioRehab: true
+      },
+      reception: {
+        modalityPickerLabel: 'قسم العلاج الطبيعي والتأهيل الحركي *',
+        studyNameLabel: 'اسم الجلسة / التقييم التأهيلي المطلوب *',
+        studyNamePlaceholder: 'مثال: جلسة تأهيل فقرات قطنية / تقييم علاج طبيعي مبدئي',
+        notesLabel: 'التشخيص المبدئي / ملاحظات أخصائي العلاج الطبيعي',
+        notesPlaceholder: 'مثال: انزلاق غضروفي قطني L4-L5 — ألم أسفل الظهر...',
+        presetsLabel: 'برامج وجلسات التأهيل السريعة'
+      }
+    },
     polyclinic: {
       mode: 'polyclinic',
-      labelAr: 'مجمع طبي شامل (أشعة + معمل + عيادات)',
+      labelAr: 'مجمع طبي شامل (أشعة + معمل + عيادات + علاج طبيعي)',
       badgeAr: 'مجمع طبي شامل',
       labelEn: 'Comprehensive Medical Polyclinic',
-      modalities: ['X-Ray', 'CT', 'MRI', 'US', 'LAB', 'CLINIC'],
+      modalities: ['X-Ray', 'CT', 'MRI', 'US', 'LAB', 'CLINIC', 'PHYSIO'],
       defaultModality: 'X-Ray',
       capabilities: {
         radiologyEditor: true,
         pacs: true,
         wordCompanion: true,
         labEditor: true,
-        clinicPrescription: true
+        clinicPrescription: true,
+        physioRehab: true
       },
       reception: {
-        modalityPickerLabel: 'اختر القسم / الجهاز (أشعة · معمل · عيادة) *',
-        studyNameLabel: 'اسم الفحص أو التحليل أو الكشف المطلوب *',
-        studyNamePlaceholder: 'مثال: أشعة مقطعية / صورة دم CBC / كشف عيادة',
+        modalityPickerLabel: 'اختر القسم / الجهاز (أشعة · معمل · عيادة · علاج طبيعي) *',
+        studyNameLabel: 'اسم الفحص أو التحليل أو الكشف أو الجلسة المطلوبة *',
+        studyNamePlaceholder: 'مثال: أشعة مقطعية / صورة دم CBC / كشف عيادة / جلسة علاج طبيعي',
         notesLabel: 'ملاحظات القسم / نوع العينة / الشكوى',
-        notesPlaceholder: 'ملاحظات للفني أو المعمل أو طبيب العيادة...',
-        presetsLabel: 'الخدمات السريعة (أشعة · تحاليل · عيادات)'
+        notesPlaceholder: 'ملاحظات للفني أو المعمل أو الطبيب أو أخصائي العلاج الطبيعي...',
+        presetsLabel: 'الخدمات السريعة (أشعة · تحاليل · عيادات · علاج طبيعي)'
       }
     }
   };
@@ -111,7 +140,8 @@
     MRI: { code: 'MRI', labelAr: 'رنين', dept: 'radiology' },
     US: { code: 'US', labelAr: 'سونار', dept: 'radiology' },
     LAB: { code: 'LAB', labelAr: 'تحاليل وعينات', dept: 'lab' },
-    CLINIC: { code: 'CLINIC', labelAr: 'كشف عيادة', dept: 'clinic' }
+    CLINIC: { code: 'CLINIC', labelAr: 'كشف عيادة', dept: 'clinic' },
+    PHYSIO: { code: 'PHYSIO', labelAr: 'علاج طبيعي', dept: 'physio' }
   };
 
   const LAB_PRESET_PANELS = {
@@ -183,12 +213,14 @@
     const cfg = getModeConfig(settingsOrMode);
     if (cfg.mode === 'lab') return 'lab';
     if (cfg.mode === 'clinic') return 'clinic';
+    if (cfg.mode === 'physio') return 'physio';
     if (cfg.mode === 'radiology') return 'radiology';
     const mod = String((study && study.modality) || '').toUpperCase();
     if (mod === 'LAB') return 'lab';
     if (mod === 'CLINIC') return 'clinic';
+    if (mod === 'PHYSIO') return 'physio';
     const explicitDept = study && study.clinical_data && study.clinical_data.department;
-    if (['radiology', 'lab', 'clinic'].includes(explicitDept)) return explicitDept;
+    if (['radiology', 'lab', 'clinic', 'physio'].includes(explicitDept)) return explicitDept;
     return 'radiology';
   }
 
@@ -336,6 +368,64 @@
     return parts.join('');
   }
 
+  function buildPhysioReportHtml(clinicalData) {
+    const data = clinicalData || {};
+    const diagnosis = String(data.physio_diagnosis || data.diagnosis || '').trim();
+    const sessionLabel = String(data.session_label || data.physio_session_label || '').trim();
+    const painRaw = Number(data.pain_scale !== undefined ? data.pain_scale : data.physio_pain_scale);
+    const hasPain = Number.isFinite(painRaw) && painRaw >= 1 && painRaw <= 10;
+    const rom = String(data.rom || data.physio_rom || '').trim();
+    const strength = String(data.muscle_strength || data.physio_muscle_strength || '').trim();
+    const rawDevices = data.devices_used !== undefined ? data.devices_used : data.physio_devices;
+    const devices = Array.isArray(rawDevices)
+      ? rawDevices.filter(Boolean).join(' · ')
+      : String(rawDevices || '').trim();
+    const exercises = String(data.exercises || data.physio_exercises || '').trim();
+    const plan = String(data.progress_plan || data.physio_plan || '').trim();
+
+    if (!diagnosis && !sessionLabel && !hasPain && !rom && !strength && !devices && !exercises && !plan) {
+      return '';
+    }
+
+    const parts = ['<div dir="rtl" style="font-size:11pt;line-height:1.5">'];
+    const heading = sessionLabel
+      ? `تقرير التقييم ومتابعة العلاج الطبيعي والتأهيل — ${sessionLabel}`
+      : 'تقرير التقييم ومتابعة العلاج الطبيعي والتأهيل';
+    parts.push(`<h3 style="background-color:#0b1f3a;color:#ffffff;padding:5px 10px">${escapeHtml(heading)}</h3>`);
+
+    if (hasPain) {
+      const pain = Math.round(painRaw);
+      const painColor = pain <= 3 ? '#059669' : pain <= 6 ? '#d97706' : '#dc2626';
+      const painBg = pain <= 3 ? '#ecfdf5' : pain <= 6 ? '#fffbeb' : '#fef2f2';
+      const painAr = pain <= 3 ? 'ألم خفيف (Mild)' : pain <= 6 ? 'ألم متوسط (Moderate)' : 'ألم شديد (Severe)';
+      parts.push(
+        `<p style="background-color:${painBg};color:${painColor};padding:5px 10px;font-weight:bold">مقياس الألم (Pain Scale VAS): ${pain} / 10 — ${painAr}</p>`
+      );
+    }
+
+    if (diagnosis) {
+      parts.push(`<p style="color:#0f766e"><strong>التشخيص الطبي والوظيفي (Diagnosis):</strong> ${escapeHtml(diagnosis)}</p>`);
+    }
+    if (rom || strength) {
+      const bioLines = [
+        rom ? `مدى الحركة المفصلية (ROM): ${escapeHtml(rom)}` : '',
+        strength ? `القوة العضلية والتقييم الوظيفي: ${escapeHtml(strength)}` : ''
+      ].filter(Boolean).join('<br>');
+      parts.push(`<p style="background-color:#f8fafc;padding:5px 8px"><strong>القياسات الحركية (ROM &amp; Strength):</strong><br>${bioLines}</p>`);
+    }
+    if (devices) {
+      parts.push(`<p><strong>الأجهزة والوسائل العلاجية في الجلسة:</strong> ${escapeHtml(devices)}</p>`);
+    }
+    if (exercises) {
+      parts.push(`<p><strong>التمارين العلاجية والبرنامج التأهيلي:</strong><br>${escapeHtml(exercises).replace(/\n/g, '<br>')}</p>`);
+    }
+    if (plan) {
+      parts.push(`<p style="background-color:#fffbeb;color:#b45309;padding:5px 8px"><strong>تطور الحالة وخطة الجلسات القادمة:</strong><br>${escapeHtml(plan).replace(/\n/g, '<br>')}</p>`);
+    }
+    parts.push('</div>');
+    return parts.join('');
+  }
+
   function renderLicenseAlertBanner(doc, settings) {
     if (!doc) return;
     let banner = doc.getElementById('risLicenseAlertBanner');
@@ -429,6 +519,17 @@
       modeBadge.textContent = cfg.badgeAr;
       modeBadge.classList.remove('hidden');
     }
+
+    // Show/hide Physiotherapy Packages tab in Reception
+    const physioTabBtn = doc.getElementById('receptionPhysioPackagesTabBtn');
+    if (physioTabBtn) {
+      const hasPhysio = Boolean(cfg.capabilities && cfg.capabilities.physioRehab);
+      physioTabBtn.classList.toggle('hidden', !hasPhysio);
+      if (!hasPhysio && physioTabBtn.getAttribute('aria-selected') === 'true') {
+        const casesTabBtn = doc.getElementById('receptionCasesTabBtn');
+        if (casesTabBtn) casesTabBtn.click();
+      }
+    }
   }
 
   function applyAdminModeUI(doc, settingsInput) {
@@ -468,6 +569,7 @@
     evaluateLabFlag,
     buildLabReportHtml,
     buildClinicPrescriptionHtml,
+    buildPhysioReportHtml,
     renderLicenseAlertBanner,
     applyReceptionModeUI,
     applyAdminModeUI

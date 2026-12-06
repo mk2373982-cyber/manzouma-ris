@@ -169,17 +169,58 @@ async function createSchemaTables() {
   `);
 
   await run(`
+    CREATE TABLE IF NOT EXISTS contracted_entities (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      entity_type TEXT NOT NULL DEFAULT 'company' CHECK(entity_type IN ('company', 'syndicate', 'doctor')),
+      contact_person TEXT NOT NULL DEFAULT '',
+      phone TEXT NOT NULL DEFAULT '',
+      discount_percent REAL NOT NULL DEFAULT 0 CHECK(discount_percent >= 0 AND discount_percent <= 100),
+      notes TEXT NOT NULL DEFAULT '',
+      is_active INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0, 1)),
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
+  await run(`
+    CREATE TABLE IF NOT EXISTS physio_packages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      package_code TEXT UNIQUE NOT NULL,
+      patient_id INTEGER NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+      package_name TEXT NOT NULL,
+      diagnosis_notes TEXT NOT NULL DEFAULT '',
+      total_sessions INTEGER NOT NULL CHECK(total_sessions > 0),
+      used_sessions INTEGER NOT NULL DEFAULT 0 CHECK(used_sessions >= 0 AND used_sessions <= total_sessions),
+      remaining_sessions INTEGER NOT NULL CHECK(remaining_sessions >= 0 AND remaining_sessions <= total_sessions),
+      total_amount REAL NOT NULL DEFAULT 0 CHECK(total_amount >= 0),
+      paid_amount REAL NOT NULL DEFAULT 0 CHECK(paid_amount >= 0),
+      remaining_amount REAL NOT NULL DEFAULT 0 CHECK(remaining_amount >= 0),
+      debtor_type TEXT NOT NULL DEFAULT 'patient' CHECK(debtor_type IN ('patient', 'entity')),
+      contracted_entity_id INTEGER DEFAULT NULL REFERENCES contracted_entities(id) ON DELETE SET NULL,
+      status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'completed', 'cancelled')),
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
+  await run(`
     CREATE TABLE IF NOT EXISTS studies (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       accession_number TEXT UNIQUE NOT NULL,
       patient_id INTEGER NOT NULL,
-      modality TEXT NOT NULL CHECK(modality IN ('X-Ray', 'CT', 'MRI', 'US', 'LAB', 'CLINIC')),
+      modality TEXT NOT NULL CHECK(modality IN ('X-Ray', 'CT', 'MRI', 'US', 'LAB', 'CLINIC', 'PHYSIO')),
       study_name TEXT NOT NULL,
       price REAL NOT NULL DEFAULT 0,
+      total_amount REAL NOT NULL DEFAULT 0,
       original_price REAL NOT NULL DEFAULT 0,
       discount_amount REAL NOT NULL DEFAULT 0,
       paid_amount REAL NOT NULL DEFAULT 0,
       remaining_amount REAL NOT NULL DEFAULT 0,
+      debtor_type TEXT NOT NULL DEFAULT 'patient' CHECK(debtor_type IN ('patient', 'entity')),
+      contracted_entity_id INTEGER DEFAULT NULL REFERENCES contracted_entities(id) ON DELETE SET NULL,
+      package_id INTEGER DEFAULT NULL REFERENCES physio_packages(id) ON DELETE SET NULL,
       payment_method TEXT NOT NULL DEFAULT 'Cash' CHECK(payment_method IN ('Cash', 'InstaPay', 'Vodafone Cash', 'Insurance')),
       status TEXT NOT NULL DEFAULT 'waiting' CHECK(status IN ('waiting', 'in_progress', 'in_review', 'ready_for_review', 'completed', 'cancelled', 'rescheduled')),
       report_text TEXT DEFAULT '',
@@ -204,7 +245,7 @@ async function createSchemaTables() {
   await run(`
     CREATE TABLE IF NOT EXISTS report_templates (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      modality TEXT NOT NULL CHECK(modality IN ('X-Ray', 'CT', 'MRI', 'US', 'LAB', 'CLINIC')),
+      modality TEXT NOT NULL CHECK(modality IN ('X-Ray', 'CT', 'MRI', 'US', 'LAB', 'CLINIC', 'PHYSIO')),
       title TEXT NOT NULL,
       template_body TEXT NOT NULL
     )
@@ -240,7 +281,7 @@ async function createSchemaTables() {
       default_doctor_name TEXT NOT NULL DEFAULT '',
       default_doctor_title TEXT NOT NULL DEFAULT '',
       receipt_footer_note TEXT NOT NULL DEFAULT '',
-      facility_type TEXT NOT NULL DEFAULT 'radiology' CHECK (facility_type IN ('radiology', 'clinic', 'lab', 'polyclinic')),
+      facility_type TEXT NOT NULL DEFAULT 'radiology' CHECK (facility_type IN ('radiology', 'clinic', 'lab', 'physio', 'polyclinic')),
       receipt_paper_size TEXT NOT NULL DEFAULT 'a4_split' CHECK (receipt_paper_size IN ('a4_split', 'a5_half', 'thermal_80mm', 'thermal_58mm')),
       report_paper_size TEXT NOT NULL DEFAULT 'A4' CHECK (report_paper_size IN ('A4', 'A5')),
       print_mode TEXT NOT NULL DEFAULT 'digital_letterhead' CHECK (print_mode IN ('digital_letterhead', 'preprinted_paper')),
@@ -253,7 +294,7 @@ async function createSchemaTables() {
     CREATE TABLE IF NOT EXISTS exam_presets (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       preset_name TEXT NOT NULL,
-      modality TEXT NOT NULL CHECK(modality IN ('X-Ray', 'CT', 'MRI', 'US', 'LAB', 'CLINIC')),
+      modality TEXT NOT NULL CHECK(modality IN ('X-Ray', 'CT', 'MRI', 'US', 'LAB', 'CLINIC', 'PHYSIO')),
       study_name TEXT NOT NULL,
       default_price REAL NOT NULL DEFAULT 0,
       default_notes TEXT DEFAULT '',
@@ -455,10 +496,29 @@ async function createExtensionTablesIfNeeded() {
   if (!studyCols.has('clinical_data_json')) {
     await run("ALTER TABLE studies ADD COLUMN clinical_data_json TEXT NOT NULL DEFAULT '{}'");
   }
+  if (!studyCols.has('total_amount')) {
+    await run('ALTER TABLE studies ADD COLUMN total_amount REAL NOT NULL DEFAULT 0');
+  }
+  if (!studyCols.has('debtor_type')) {
+    await run("ALTER TABLE studies ADD COLUMN debtor_type TEXT NOT NULL DEFAULT 'patient'");
+  }
+  if (!studyCols.has('contracted_entity_id')) {
+    await run('ALTER TABLE studies ADD COLUMN contracted_entity_id INTEGER DEFAULT NULL REFERENCES contracted_entities(id) ON DELETE SET NULL');
+  }
+  if (!studyCols.has('package_id')) {
+    await run('ALTER TABLE studies ADD COLUMN package_id INTEGER DEFAULT NULL REFERENCES physio_packages(id) ON DELETE SET NULL');
+  }
+  await run('UPDATE studies SET total_amount = price WHERE ROUND(total_amount, 2) = 0 AND ROUND(price, 2) > 0');
   await run("UPDATE studies SET report_stage = 'final' WHERE status = 'completed' AND report_stage = 'none'");
   await run("UPDATE studies SET report_stage = 'draft' WHERE status = 'in_progress' AND report_stage = 'none'");
   await run('CREATE INDEX IF NOT EXISTS idx_studies_uid ON studies(study_instance_uid)');
   await run('CREATE INDEX IF NOT EXISTS idx_studies_accession ON studies(accession_number)');
+  await run('CREATE INDEX IF NOT EXISTS idx_studies_entity ON studies(contracted_entity_id)');
+  await run('CREATE INDEX IF NOT EXISTS idx_studies_package ON studies(package_id)');
+  await run('CREATE INDEX IF NOT EXISTS idx_studies_remaining ON studies(remaining_amount)');
+  await run('CREATE INDEX IF NOT EXISTS idx_physio_packages_patient ON physio_packages(patient_id, status)');
+  await run('CREATE INDEX IF NOT EXISTS idx_physio_packages_entity ON physio_packages(contracted_entity_id)');
+  await run('CREATE INDEX IF NOT EXISTS idx_physio_packages_remaining ON physio_packages(remaining_amount)');
 
   await run(`CREATE TABLE IF NOT EXISTS system_license (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -532,14 +592,16 @@ async function migrateStudiesStatusConstraintIfNeeded() {
   if (!meta || !meta.sql) return;
   const oldCols = new Set((await all(`PRAGMA table_info(studies)`)).map(c => c.name));
   const baseColumns = [
-    'id', 'accession_number', 'patient_id', 'modality', 'study_name', 'price',
-    'original_price', 'discount_amount', 'paid_amount', 'remaining_amount', 'payment_method', 'status', 'report_text',
+    'id', 'accession_number', 'patient_id', 'modality', 'study_name', 'price', 'total_amount',
+    'original_price', 'discount_amount', 'paid_amount', 'remaining_amount',
+    'debtor_type', 'contracted_entity_id', 'package_id',
+    'payment_method', 'status', 'report_text',
     'clinical_data_json', 'technician_notes', 'collected_by', 'assigned_doctor_id', 'sent_to_doctor_at',
     'cancel_reason', 'cancelled_at', 'refund_amount', 'scheduled_date',
     'signed_by_name', 'signed_at', 'whatsapp_sent_at', 'created_at'
   ];
   const statuses = ['in_review', 'ready_for_review', 'cancelled', 'rescheduled'];
-  const modalities = ['X-Ray', 'CT', 'MRI', 'US', 'LAB', 'CLINIC'];
+  const modalities = ['X-Ray', 'CT', 'MRI', 'US', 'LAB', 'CLINIC', 'PHYSIO'];
   if (
     statuses.every(status => meta.sql.includes("'" + status + "'")) &&
     modalities.every(mod => meta.sql.includes("'" + mod + "'")) &&
@@ -553,7 +615,11 @@ async function migrateStudiesStatusConstraintIfNeeded() {
     refund_amount: '0',
     original_price: '0',
     discount_amount: '0',
-    clinical_data_json: "'{}'"
+    clinical_data_json: "'{}'",
+    total_amount: oldCols.has('price') ? '"price"' : '0',
+    debtor_type: "'patient'",
+    contracted_entity_id: 'NULL',
+    package_id: 'NULL'
   };
   await run('PRAGMA foreign_keys = OFF');
   await run('PRAGMA legacy_alter_table = ON');
@@ -562,6 +628,7 @@ async function migrateStudiesStatusConstraintIfNeeded() {
     // Drop study triggers temporarily; migrateFinance() recreates them right after.
     await run('DROP TRIGGER IF EXISTS finance_payment_insert');
     await run('DROP TRIGGER IF EXISTS finance_payment_update');
+    await run('DROP TRIGGER IF EXISTS finance_settled_study');
     await run('ALTER TABLE studies RENAME TO studies_migrate_old');
     await createSchemaTables();
     // Re-add any extension columns that already existed on studies_migrate_old so no data is lost.
@@ -591,7 +658,7 @@ async function migrateStudiesStatusConstraintIfNeeded() {
 
 async function migrateFacilityAndTemplateConstraintsIfNeeded() {
   const csMeta = await get(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'center_settings'`);
-  if (csMeta && csMeta.sql && csMeta.sql.includes('CHECK') && !csMeta.sql.includes("'polyclinic'")) {
+  if (csMeta && csMeta.sql && csMeta.sql.includes('CHECK') && (!csMeta.sql.includes("'polyclinic'") || !csMeta.sql.includes("'physio'"))) {
     const oldCols = new Set((await all('PRAGMA table_info(center_settings)')).map(c => c.name));
     await run('PRAGMA foreign_keys = OFF');
     await run('PRAGMA legacy_alter_table = ON');
@@ -617,7 +684,7 @@ async function migrateFacilityAndTemplateConstraintsIfNeeded() {
 
   for (const tableName of ['report_templates', 'exam_presets']) {
     const meta = await get(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`, [tableName]);
-    if (!meta || !meta.sql || (meta.sql.includes("'LAB'") && meta.sql.includes("'CLINIC'"))) continue;
+    if (!meta || !meta.sql || (meta.sql.includes("'LAB'") && meta.sql.includes("'CLINIC'") && meta.sql.includes("'PHYSIO'"))) continue;
     const oldColInfos = await all(`PRAGMA table_info(${tableName})`);
     const oldCols = new Set(oldColInfos.map(c => c.name));
     await run('PRAGMA foreign_keys = OFF');
@@ -985,6 +1052,7 @@ async function migrateFinance() {
       // These study triggers reference the old table and are recreated below.
       await tx.run('DROP TRIGGER IF EXISTS finance_payment_insert');
       await tx.run('DROP TRIGGER IF EXISTS finance_payment_update');
+      await tx.run('DROP TRIGGER IF EXISTS finance_sync_payments_ledger');
       await tx.run('DROP TABLE study_payments');
       await tx.run('ALTER TABLE study_payments_refund_migration RENAME TO study_payments');
     }
@@ -1033,6 +1101,55 @@ async function migrateFinance() {
         FROM studies WHERE status='cancelled' AND ROUND(refund_amount,2) > 0`);
       await tx.run("INSERT INTO finance_migrations(name) VALUES ('refund-ledger-v1')");
     }
+    await tx.run(`CREATE TABLE IF NOT EXISTS payments_ledger (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      receipt_number TEXT UNIQUE NOT NULL,
+      study_id INTEGER DEFAULT NULL REFERENCES studies(id) ON DELETE RESTRICT,
+      package_id INTEGER DEFAULT NULL REFERENCES physio_packages(id) ON DELETE RESTRICT,
+      contracted_entity_id INTEGER DEFAULT NULL REFERENCES contracted_entities(id) ON DELETE RESTRICT,
+      study_payment_id INTEGER DEFAULT NULL UNIQUE,
+      debtor_type TEXT NOT NULL DEFAULT 'patient' CHECK(debtor_type IN ('patient', 'entity')),
+      amount REAL NOT NULL CHECK(amount != 0),
+      payment_method TEXT NOT NULL CHECK(payment_method IN ('Cash', 'InstaPay', 'Vodafone Cash', 'Insurance')),
+      entry_kind TEXT NOT NULL DEFAULT 'initial' CHECK(entry_kind IN ('initial', 'installment', 'entity_settlement', 'refund', 'correction', 'legacy', 'legacy_refund')),
+      collected_by INTEGER REFERENCES users(id) ON DELETE RESTRICT,
+      collected_by_name TEXT NOT NULL DEFAULT '',
+      shift_id INTEGER REFERENCES finance_shifts(id) ON DELETE RESTRICT,
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )`);
+    await tx.run(`CREATE INDEX IF NOT EXISTS idx_payments_ledger_study ON payments_ledger(study_id)`);
+    await tx.run(`CREATE INDEX IF NOT EXISTS idx_payments_ledger_package ON payments_ledger(package_id)`);
+    await tx.run(`CREATE INDEX IF NOT EXISTS idx_payments_ledger_entity ON payments_ledger(contracted_entity_id)`);
+    await tx.run(`CREATE INDEX IF NOT EXISTS idx_payments_ledger_shift ON payments_ledger(shift_id)`);
+    await tx.run(`CREATE INDEX IF NOT EXISTS idx_payments_ledger_created ON payments_ledger(created_at)`);
+
+    // Ensure all existing study_payments (including migrated legacy/refund rows) are mirrored idempotently.
+    await tx.run(`INSERT OR IGNORE INTO payments_ledger (
+      receipt_number, study_id, package_id, contracted_entity_id, study_payment_id,
+      debtor_type, amount, payment_method, entry_kind, collected_by, collected_by_name, shift_id, created_at
+    )
+    SELECT
+      'RCP-S-' || printf('%06d', sp.id),
+      sp.study_id,
+      st.package_id,
+      st.contracted_entity_id,
+      sp.id,
+      COALESCE(st.debtor_type, 'patient'),
+      sp.amount,
+      sp.payment_method,
+      CASE
+        WHEN sp.kind IN ('legacy', 'legacy_refund', 'refund', 'correction') THEN sp.kind
+        ELSE 'initial'
+      END,
+      sp.collected_by,
+      COALESCE(u.full_name, ''),
+      sp.shift_id,
+      sp.created_at
+    FROM study_payments sp
+    LEFT JOIN studies st ON st.id = sp.study_id
+    LEFT JOIN users u ON u.id = sp.collected_by`);
+
     // Triggers make the study balance and its delta ledger a single atomic SQLite
     // statement, including calls through existing registration/update endpoints.
     await tx.run(`CREATE TRIGGER IF NOT EXISTS finance_payment_insert AFTER INSERT ON studies
@@ -1054,6 +1171,34 @@ async function migrateFinance() {
           VALUES(NEW.id,NEW.collected_by,(SELECT id FROM finance_shifts WHERE employee_id=NEW.collected_by AND closed_at IS NULL),ROUND(NEW.paid_amount-OLD.paid_amount,2),NEW.payment_method,
           CASE WHEN NEW.paid_amount < OLD.paid_amount THEN 'correction' ELSE 'collection' END);
       END`);
+    await tx.run('DROP TRIGGER IF EXISTS finance_sync_payments_ledger');
+    await tx.run(`CREATE TRIGGER IF NOT EXISTS finance_sync_payments_ledger AFTER INSERT ON study_payments
+      BEGIN
+        INSERT INTO payments_ledger (
+          receipt_number, study_id, package_id, contracted_entity_id, study_payment_id,
+          debtor_type, amount, payment_method, entry_kind, collected_by, collected_by_name, shift_id, created_at
+        )
+        VALUES (
+          'RCP-S-' || printf('%06d', NEW.id),
+          NEW.study_id,
+          (SELECT package_id FROM studies WHERE id = NEW.study_id),
+          (SELECT contracted_entity_id FROM studies WHERE id = NEW.study_id),
+          NEW.id,
+          COALESCE((SELECT debtor_type FROM studies WHERE id = NEW.study_id), 'patient'),
+          NEW.amount,
+          NEW.payment_method,
+          CASE
+            WHEN NEW.kind IN ('legacy', 'legacy_refund', 'refund', 'correction') THEN NEW.kind
+            WHEN (SELECT COUNT(*) FROM study_payments WHERE study_id = NEW.study_id AND id < NEW.id AND amount > 0) > 0 THEN
+              CASE WHEN COALESCE((SELECT debtor_type FROM studies WHERE id = NEW.study_id), 'patient') = 'entity' THEN 'entity_settlement' ELSE 'installment' END
+            ELSE 'initial'
+          END,
+          NEW.collected_by,
+          COALESCE((SELECT full_name FROM users WHERE id = NEW.collected_by), ''),
+          NEW.shift_id,
+          NEW.created_at
+        );
+      END`);
     await tx.run(`CREATE TRIGGER IF NOT EXISTS finance_settled_study BEFORE UPDATE ON studies
       WHEN EXISTS(SELECT 1 FROM doctor_payout_cases WHERE study_id=OLD.id)
         AND (NEW.price != OLD.price OR NEW.assigned_doctor_id IS NOT OLD.assigned_doctor_id OR NEW.status != 'completed')
@@ -1062,7 +1207,7 @@ async function migrateFinance() {
       await tx.run(`CREATE TRIGGER IF NOT EXISTS finance_payout_expense_${action.toLowerCase()} BEFORE ${action} ON expenses
         WHEN EXISTS(SELECT 1 FROM doctor_payouts WHERE expense_id=OLD.id)
         BEGIN SELECT RAISE(ABORT,'finance_payout_expense_locked'); END`);
-      for (const table of ['study_payments','doctor_payouts','doctor_payout_cases']) {
+      for (const table of ['study_payments','payments_ledger','doctor_payouts','doctor_payout_cases']) {
         await tx.run(`CREATE TRIGGER IF NOT EXISTS finance_immutable_${table}_${action.toLowerCase()} BEFORE ${action} ON ${table}
           BEGIN SELECT RAISE(ABORT,'finance_immutable_record'); END`);
       }
@@ -1078,6 +1223,14 @@ async function migrateFinance() {
     await tx.run(`CREATE TRIGGER IF NOT EXISTS finance_payments_open_shift BEFORE INSERT ON study_payments
       WHEN NEW.kind NOT IN ('legacy','legacy_refund') AND NOT EXISTS(SELECT 1 FROM finance_shifts WHERE id=NEW.shift_id AND employee_id=NEW.collected_by AND closed_at IS NULL)
       BEGIN SELECT RAISE(ABORT,'finance_closed_shift'); END`);
+    await tx.run('DROP TRIGGER IF EXISTS finance_payments_ledger_open_shift');
+    await tx.run(`CREATE TRIGGER IF NOT EXISTS finance_payments_ledger_open_shift BEFORE INSERT ON payments_ledger
+      WHEN NEW.study_payment_id IS NULL AND NEW.entry_kind NOT IN ('legacy','legacy_refund')
+      BEGIN
+        SELECT CASE WHEN NEW.collected_by IS NULL THEN RAISE(ABORT,'finance_collector_required') END;
+        SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM finance_shifts WHERE id=NEW.shift_id AND employee_id=NEW.collected_by AND closed_at IS NULL)
+          THEN RAISE(ABORT,'finance_closed_shift') END;
+      END`);
   });
 }
 
@@ -1159,6 +1312,32 @@ async function generateAccessionNumber(connection = { get }) {
   }
   let candidate = `${prefix}${String(nextNum).padStart(3, '0')}`;
   while (await connection.get(`SELECT id FROM studies WHERE accession_number = ?`, [candidate])) {
+    nextNum += 1;
+    candidate = `${prefix}${String(nextNum).padStart(3, '0')}`;
+  }
+  return candidate;
+}
+
+async function generatePackageCode(connection = { get }) {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  const prefix = `PKG-${y}${m}${d}-`;
+  const row = await connection.get(
+    `SELECT package_code FROM physio_packages WHERE package_code LIKE ? ORDER BY id DESC LIMIT 1`,
+    [`${prefix}%`]
+  );
+  let nextNum = 1;
+  if (row && row.package_code) {
+    const parts = row.package_code.split('-');
+    const parsed = parseInt(parts[2], 10);
+    if (!Number.isNaN(parsed)) {
+      nextNum = parsed + 1;
+    }
+  }
+  let candidate = `${prefix}${String(nextNum).padStart(3, '0')}`;
+  while (await connection.get(`SELECT id FROM physio_packages WHERE package_code = ?`, [candidate])) {
     nextNum += 1;
     candidate = `${prefix}${String(nextNum).padStart(3, '0')}`;
   }
@@ -1310,6 +1489,7 @@ module.exports = {
   activateLicenseKey,
   generatePatientCode,
   generateAccessionNumber,
+  generatePackageCode,
   hashPassword,
   verifyPassword,
   hashSessionToken,

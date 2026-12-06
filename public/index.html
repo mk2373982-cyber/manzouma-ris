@@ -164,8 +164,28 @@
       </form>
     </section>
 
+    <!-- Reception Workspace Sub-Navigation Tabs (Worklist · Physio Packages · Debts & Collection) -->
+    <nav id="receptionSubNav" aria-label="أقسام مكتب الاستقبال" class="atelier-card p-2 flex flex-wrap items-center justify-between gap-2">
+      <div class="flex flex-wrap items-center gap-1.5">
+        <button type="button" data-rec-tab="worklist" class="rec-tab-btn px-4 py-2 rounded-xl text-xs font-extrabold bg-[#0B1F3A] text-white shadow-sm transition-colors">
+          الحالات والتسجيل اليومي
+        </button>
+        <button type="button" id="receptionPhysioPackagesTabBtn" data-rec-tab="packages" class="rec-tab-btn hidden px-4 py-2 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-100 transition-colors flex items-center gap-1.5">
+          <span>باقات وجلسات العلاج الطبيعي</span>
+          <span id="receptionPackagesCountBadge" class="px-1.5 py-0.5 rounded-full bg-teal-100 text-teal-800 font-mono text-[10px] font-extrabold">0</span>
+        </button>
+        <button type="button" id="receptionDebtsTabBtn" data-rec-tab="debts" class="rec-tab-btn px-4 py-2 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-100 transition-colors flex items-center gap-1.5">
+          <span>المديونيات والتحصيل</span>
+          <span id="receptionDebtsCountBadge" class="px-1.5 py-0.5 rounded-full bg-rose-100 text-rose-800 font-mono text-[10px] font-extrabold">0</span>
+        </button>
+      </div>
+      <div class="hidden sm:flex items-center gap-3 px-2 text-[11px] text-slate-500 font-medium">
+        <span>إجمالي المديونيات المفتوحة: <strong id="recNavOpenDebtsTotal" class="font-mono text-rose-700">0 ج.م</strong></span>
+      </div>
+    </nav>
+
     <!-- Main 2-Column Workspace -->
-    <div class="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+    <div id="receptionWorklistSection" class="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
 
       <!-- Tactile Registration Studio (5 cols) -->
       <section class="xl:col-span-5 atelier-card p-6">
@@ -307,6 +327,14 @@
                 <span class="font-mono text-xs font-bold text-[#0B1F3A]">CLINIC</span>
                 <span class="text-[10px] text-slate-500">كشف واستشارة</span>
               </button>
+
+              <button type="button" data-modality-pick="PHYSIO" class="modality-tile hidden p-2.5 text-center flex flex-col items-center gap-1">
+                <svg class="w-5 h-5 text-slate-600" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8">
+                  <path d="M4 12h3.5l2.2-5 4.2 10 2.6-5H20"/>
+                </svg>
+                <span class="font-mono text-xs font-bold text-[#0B1F3A]">PHYSIO</span>
+                <span class="text-[10px] text-slate-500">علاج طبيعي</span>
+              </button>
             </div>
           </div>
 
@@ -327,11 +355,36 @@
               <option value="HbA1c & Lipid Profile — سكر تراكمي ودهون">
               <option value="كشف استشاري باطنة عامة">
               <option value="كشف ومتابعة تخصصية">
+              <option value="جلسة علاج طبيعي وتأهيل — عمود فقري وانزلاق غضروفي">
+              <option value="جلسة علاج طبيعي وتأهيل — مفصل الركبة / الكتف">
+              <option value="جلسة تأهيل إصابات ملاعب وما بعد الجراحة">
             </datalist>
           </div>
 
           <!-- Financial Trio + Live Progress -->
           <div class="space-y-3 pt-1">
+            <!-- Debtor Type: Cash/Partial Patient vs Contracted Entity (Company / Syndicate / Doctor) -->
+            <div class="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label for="debtor_type" class="block text-xs font-semibold text-slate-700 mb-1">جهة الحساب / التعاقد</label>
+                  <select id="debtor_type" class="atelier-input bg-white text-xs py-2 font-bold">
+                    <option value="patient">حساب مريض (نقدي / دفعة تحت الحساب)</option>
+                    <option value="entity">جهة متعاقدة (شركة / نقابة / طبيب)</option>
+                  </select>
+                </div>
+                <div id="contractedEntitySelectWrap" class="hidden">
+                  <label for="contracted_entity_id" class="block text-xs font-semibold text-slate-700 mb-1">اختر الشركة / النقابة / الجهة *</label>
+                  <select id="contracted_entity_id" class="atelier-input bg-white text-xs py-2 font-bold">
+                    <option value="">-- اختر الجهة المتعاقدة --</option>
+                  </select>
+                </div>
+              </div>
+              <div id="contractedEntityHint" class="hidden text-[11px] text-teal-800 font-medium">
+                يُرحّل المتبقي غير المدفوع تلقائياً إلى كشف مطالبة الجهة المختارة (أدخل بالمدفوع نسبة تحمّل المريض فقط أو 0 ج.م).
+              </div>
+            </div>
+
             <div class="grid grid-cols-3 gap-3">
               <div>
                 <label for="original_price" class="block text-xs font-semibold text-slate-700 mb-1">السعر الأصلي (ج.م) *</label>
@@ -422,6 +475,7 @@
               <button type="button" data-modality-filter="US" class="mod-filter-btn px-2.5 py-1 text-xs font-medium rounded-lg text-slate-600 hover:text-slate-900 whitespace-nowrap">US</button>
               <button type="button" data-modality-filter="LAB" class="mod-filter-btn hidden px-2.5 py-1 text-xs font-medium rounded-lg text-slate-600 hover:text-slate-900 whitespace-nowrap">LAB</button>
               <button type="button" data-modality-filter="CLINIC" class="mod-filter-btn hidden px-2.5 py-1 text-xs font-medium rounded-lg text-slate-600 hover:text-slate-900 whitespace-nowrap">CLINIC</button>
+              <button type="button" data-modality-filter="PHYSIO" class="mod-filter-btn hidden px-2.5 py-1 text-xs font-medium rounded-lg text-slate-600 hover:text-slate-900 whitespace-nowrap">PHYSIO</button>
             </div>
           </div>
 
@@ -465,6 +519,196 @@
         </div>
       </section>
     </div>
+
+    <!-- Physiotherapy Package Wallet & 1-Click Session Check-In Section -->
+    <section id="receptionPhysioPackagesSection" class="hidden space-y-6" aria-label="باقات وجلسات العلاج الطبيعي">
+      <div class="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+        <!-- Create New Physio Package Card -->
+        <div class="xl:col-span-5 atelier-card p-6">
+          <div class="pb-4 mb-5 border-b border-slate-200/80 flex items-start justify-between gap-3">
+            <div>
+              <h2 class="font-display text-lg font-bold text-[#0B1F3A]">إنشاء باقة جلسات علاج طبيعي وتأهيل</h2>
+              <p class="text-xs text-slate-500 mt-0.5">حجز باقة (6 أو 12 جلسة...) بسداد كامل أو دفعة تحت الحساب أو تعاقد جهة مع خصم الجلسات تلقائياً</p>
+            </div>
+            <button type="button" id="resetPkgFormBtn" class="text-xs font-semibold text-slate-500 hover:text-[#0B1F3A] shrink-0">تفريغ</button>
+          </div>
+
+          <form id="physioPackageCreateForm" class="space-y-3.5">
+            <input type="hidden" id="pkg_patient_id" value="">
+            <div id="pkgSelectedPatientBanner" class="hidden px-3.5 py-2.5 bg-teal-50 border border-teal-200 rounded-xl flex items-center justify-between gap-2 text-xs">
+              <span id="pkgSelectedPatientText" class="font-bold text-teal-950"></span>
+              <button type="button" id="pkgClearPatientBtn" class="text-teal-800 underline font-bold">تغيير المريض</button>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div class="sm:col-span-2">
+                <label for="pkg_full_name" class="block text-xs font-semibold text-slate-700 mb-1">اسم المريض بالكامل *</label>
+                <input type="text" id="pkg_full_name" required placeholder="ابحث أو اكتب اسم المريض..." class="atelier-input">
+              </div>
+              <div>
+                <label for="pkg_phone" class="block text-xs font-semibold text-slate-700 mb-1">رقم الهاتف</label>
+                <input type="tel" id="pkg_phone" dir="ltr" placeholder="01xxxxxxxxx" class="atelier-input font-mono text-right">
+              </div>
+            </div>
+
+            <div id="pkgPatientAutocomplete" class="hidden border border-slate-200 rounded-xl bg-white shadow-lg divide-y divide-slate-100 max-h-44 overflow-y-auto ris-scroll text-xs"></div>
+
+            <div class="grid grid-cols-3 gap-2.5">
+              <div class="col-span-2">
+                <label for="pkg_package_name" class="block text-xs font-semibold text-slate-700 mb-1">اسم البرنامج / الباقة *</label>
+                <input type="text" id="pkg_package_name" required value="باقة 12 جلسة علاج طبيعي وتأهيل" class="atelier-input">
+              </div>
+              <div>
+                <label for="pkg_total_sessions" class="block text-xs font-semibold text-slate-700 mb-1">عدد الجلسات *</label>
+                <input type="number" id="pkg_total_sessions" min="1" max="200" required value="12" class="atelier-input font-mono font-bold text-center">
+              </div>
+            </div>
+
+            <div class="flex flex-wrap gap-1.5">
+              <button type="button" data-pkg-quick="6|باقة 6 جلسات علاج طبيعي" class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-teal-50 text-[11px] font-bold text-slate-700">6 جلسات</button>
+              <button type="button" data-pkg-quick="12|باقة 12 جلسة علاج طبيعي وتأهيل" class="px-2.5 py-1 rounded-lg bg-teal-50 border border-teal-200 text-[11px] font-bold text-teal-900">12 جلسة</button>
+              <button type="button" data-pkg-quick="24|برنامج تأهيل مكثف 24 جلسة" class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-teal-50 text-[11px] font-bold text-slate-700">24 جلسة</button>
+            </div>
+
+            <div class="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label for="pkg_debtor_type" class="block text-xs font-semibold text-slate-700 mb-1">نوع الذمة / التعاقد</label>
+                  <select id="pkg_debtor_type" class="atelier-input bg-white text-xs py-2 font-bold">
+                    <option value="patient">حساب مريض (أقساط / نقدي)</option>
+                    <option value="entity">جهة متعاقدة (شركة / نقابة / طبيب)</option>
+                  </select>
+                </div>
+                <div id="pkgEntitySelectWrap" class="hidden">
+                  <label for="pkg_contracted_entity_id" class="block text-xs font-semibold text-slate-700 mb-1">الجهة المتعاقدة *</label>
+                  <select id="pkg_contracted_entity_id" class="atelier-input bg-white text-xs py-2 font-bold">
+                    <option value="">-- اختر الجهة --</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-3 gap-2.5">
+                <div>
+                  <label for="pkg_total_amount" class="block text-xs font-semibold text-slate-700 mb-1">إجمالي الباقة (ج.م) *</label>
+                  <input type="number" id="pkg_total_amount" min="0" step="0.01" required placeholder="0" class="atelier-input bg-white font-mono font-bold">
+                </div>
+                <div>
+                  <label for="pkg_paid_amount" class="block text-xs font-semibold text-slate-700 mb-1">المدفوع الآن (ج.م)</label>
+                  <input type="number" id="pkg_paid_amount" min="0" step="0.01" value="0" class="atelier-input bg-white font-mono font-bold">
+                </div>
+                <div>
+                  <label for="pkg_remaining_display" class="block text-xs font-semibold text-slate-700 mb-1">المتبقي على الباقة</label>
+                  <input type="text" id="pkg_remaining_display" readonly value="0 ج.م" class="atelier-input font-mono font-bold text-rose-700 bg-rose-50 border-rose-200">
+                </div>
+              </div>
+
+              <div>
+                <label for="pkg_payment_method" class="block text-xs font-semibold text-slate-700 mb-1">طريقة سداد الدفعة الحالية</label>
+                <select id="pkg_payment_method" class="atelier-input bg-white text-xs py-2">
+                  <option value="Cash">نقدي (Cash)</option>
+                  <option value="InstaPay">إنستاباي (InstaPay)</option>
+                  <option value="Vodafone Cash">فودافون كاش (Vodafone Cash)</option>
+                  <option value="Insurance">تأمين طبي (Insurance)</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label for="pkg_diagnosis" class="block text-xs font-semibold text-slate-700 mb-1">التشخيص المبدئي / ملاحظات التأهيل</label>
+              <input type="text" id="pkg_diagnosis" placeholder="مثال: انزلاق غضروفي قطني L4-L5 · 3 جلسات أسبوعياً" class="atelier-input">
+            </div>
+
+            <button type="submit" id="pkgSubmitBtn" class="btn-atelier-primary w-full py-3 text-sm font-extrabold">
+              فتح محفظة الباقة وإصدار الإيصال
+            </button>
+          </form>
+        </div>
+
+        <!-- Active Packages Wallet & 1-Click Session Check-In -->
+        <div class="xl:col-span-7 atelier-card p-6">
+          <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 mb-5 border-b border-slate-200/80">
+            <div>
+              <h2 class="font-display text-lg font-bold text-[#0B1F3A]">محفظة الباقات النشطة وتسجيل حضور الجلسات</h2>
+              <p class="text-xs text-slate-500 mt-0.5">اضغط «تسجيل حضور جلسة» لخصم جلسة من رصيد الباقة وإدراج المريض في قائمة الأخصائي فوراً بدون ازدواج مالي</p>
+            </div>
+            <div class="flex items-center gap-2">
+              <select id="pkgStatusFilter" class="border border-slate-200 rounded-xl px-3 py-1.5 text-xs bg-slate-50 font-bold text-slate-700">
+                <option value="active">الباقات الجارية فقط</option>
+                <option value="all">جميع الباقات</option>
+              </select>
+              <input type="search" id="pkgSearchInput" placeholder="بحث بالاسم أو الهاتف أو الكود..." class="border border-slate-200 rounded-xl px-3 py-1.5 text-xs bg-slate-50 w-48 focus:bg-white focus:outline-none">
+            </div>
+          </div>
+
+          <div id="physioPackagesListWrap" class="space-y-3">
+            <div class="py-12 text-center text-sm text-slate-400">جاري تحميل باقات الجلسات...</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Reception Debts & Installment Collection Section -->
+    <section id="receptionDebtsSection" class="hidden space-y-5" aria-label="المديونيات والتحصيل">
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div class="atelier-card p-4 border-r-4 border-rose-500">
+          <div class="text-xs font-bold text-slate-500">إجمالي مديونيات المرضى (الأفراد والأقساط)</div>
+          <div id="recPatientDebtsTotal" class="font-display text-2xl font-extrabold text-rose-700 mt-1 tabular-nums">0 ج.م</div>
+          <div class="text-[11px] text-slate-400 mt-0.5">شاملة متبقي الفحوصات وباقات الجلسات</div>
+        </div>
+        <div class="atelier-card p-4 border-r-4 border-amber-500">
+          <div class="text-xs font-bold text-slate-500">إجمالي مطالبات الجهات المتعاقدة (شركات / نقابات)</div>
+          <div id="recEntityClaimsTotal" class="font-display text-2xl font-extrabold text-amber-800 mt-1 tabular-nums">0 ج.م</div>
+          <div class="text-[11px] text-slate-400 mt-0.5">ذمم تعاقدية آجلة قيد التحصيل</div>
+        </div>
+        <div class="atelier-card p-4 border-r-4 border-teal-600">
+          <div class="text-xs font-bold text-slate-500">عدد الذمم المفتوحة حالياً</div>
+          <div id="recOpenDebtsCount" class="font-display text-2xl font-extrabold text-[#0B1F3A] mt-1 tabular-nums">0</div>
+          <div class="text-[11px] text-slate-400 mt-0.5">أي دفعة مُحصّلة تدخل فوراً في شيفت الخزينة المفتوح</div>
+        </div>
+      </div>
+
+      <div class="atelier-card p-6">
+        <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-4 mb-5 border-b border-slate-200/80">
+          <div>
+            <h2 class="font-display text-lg font-bold text-[#0B1F3A]">سجل المديونيات المفتوحة وتحصيل الدفعات والأقساط</h2>
+            <p class="text-xs text-slate-500 mt-0.5">حصّل دفعة جزئية أو نهائية مع طباعة إيصال سداد رسمي، أو أرسل تذكيراً لطيفاً عبر واتساب بضغطة واحدة</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <select id="recDebtTypeFilter" class="border border-slate-200 rounded-xl px-3 py-1.5 text-xs bg-slate-50 font-bold text-slate-700">
+              <option value="">كل المديونيات (أفراد + جهات)</option>
+              <option value="patient">مديونيات المرضى والأفراد فقط</option>
+              <option value="entity">مطالبات الشركات والنقابات والجهات</option>
+            </select>
+            <select id="recDebtEntityFilter" class="border border-slate-200 rounded-xl px-3 py-1.5 text-xs bg-slate-50 font-bold text-slate-700">
+              <option value="">جميع الجهات المتعاقدة</option>
+            </select>
+            <input type="search" id="recDebtSearchInput" placeholder="بحث بالاسم أو الهاتف أو رقم الملف..." class="border border-slate-200 rounded-xl px-3 py-1.5 text-xs bg-slate-50 w-56 focus:bg-white focus:outline-none">
+            <button type="button" id="recDebtRefreshBtn" class="btn-atelier-sapphire px-3.5 py-1.5 text-xs font-bold">تحديث</button>
+          </div>
+        </div>
+
+        <div class="overflow-x-auto border border-slate-200/80 rounded-xl">
+          <table class="w-full text-right border-collapse text-sm">
+            <thead>
+              <tr class="bg-slate-50/90 border-b border-slate-200/80 text-xs font-bold text-slate-500">
+                <th class="py-3 px-3.5 whitespace-nowrap">التاريخ / النوع</th>
+                <th class="py-3 px-3.5 whitespace-nowrap">المريض ورقم الملف</th>
+                <th class="py-3 px-3.5 whitespace-nowrap">البيان والجهة</th>
+                <th class="py-3 px-3.5 whitespace-nowrap">الإجمالي</th>
+                <th class="py-3 px-3.5 whitespace-nowrap">المدفوع</th>
+                <th class="py-3 px-3.5 whitespace-nowrap">المتبقي</th>
+                <th class="py-3 px-3.5 whitespace-nowrap text-left">تحصيل وتذكير</th>
+              </tr>
+            </thead>
+            <tbody id="recDebtsTableBody" class="divide-y divide-slate-100 bg-white">
+              <tr>
+                <td colspan="7" class="py-12 text-center text-sm text-slate-400">جاري تحميل المديونيات المفتوحة...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
 
     <!-- Developer Promo & Support Banner -->
     <div class="mk-promo-wrap is-centered" role="complementary" aria-label="مصمم المنظومة والدعم الفني">
@@ -515,6 +759,85 @@
           <button type="submit" class="btn-atelier-primary px-5 py-2 text-xs font-bold">تأكيد السداد</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Unified Installment & Debt Collection Modal (Partial or Full + Receipt Print) -->
+  <div id="debtCollectModal" class="hidden fixed inset-0 z-[58] bg-[#071426]/65 backdrop-blur-sm flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="debtCollectTitle">
+    <div class="bg-white border border-slate-200 rounded-2xl max-w-md w-full p-6 shadow-2xl">
+      <div class="flex items-start justify-between gap-3 mb-1">
+        <h3 id="debtCollectTitle" class="font-display text-lg font-extrabold text-[#0B1F3A]">تحصيل دفعة / سداد مديونية</h3>
+        <button type="button" id="closeDebtCollectModalBtn" class="text-slate-400 hover:text-slate-700 text-2xl leading-none" aria-label="إغلاق">×</button>
+      </div>
+      <p class="text-xs text-slate-500 mb-4" id="debtCollectSubtitle"></p>
+
+      <form id="debtCollectForm" class="space-y-3.5">
+        <input type="hidden" id="dc_record_type" value="study">
+        <input type="hidden" id="dc_record_id" value="">
+
+        <div class="grid grid-cols-3 gap-2 text-xs bg-slate-50 border border-slate-200 rounded-xl p-3 text-center">
+          <div>
+            <span class="text-slate-500 block text-[11px]">الإجمالي</span>
+            <span id="dc_total_label" class="font-mono font-bold text-[#0B1F3A]">0 ج.م</span>
+          </div>
+          <div>
+            <span class="text-slate-500 block text-[11px]">مدفوع سابقاً</span>
+            <span id="dc_paid_label" class="font-mono font-bold text-emerald-700">0 ج.م</span>
+          </div>
+          <div>
+            <span class="text-slate-500 block text-[11px]">المتبقي حالياً</span>
+            <span id="dc_remaining_label" class="font-mono font-extrabold text-rose-700">0 ج.م</span>
+          </div>
+        </div>
+
+        <div>
+          <div class="flex items-center justify-between mb-1">
+            <label for="dc_amount" class="block text-xs font-semibold text-slate-700">مبلغ الدفعة المحصلة الآن (ج.م) *</label>
+            <button type="button" id="dcPayFullRemainingBtn" class="text-[11px] font-bold text-teal-700 hover:underline">سداد كامل المتبقي</button>
+          </div>
+          <input type="number" id="dc_amount" min="0.01" step="0.01" required class="atelier-input font-mono font-extrabold text-base tabular-nums">
+          <div id="dcAfterCollectHint" class="text-[11px] text-slate-500 mt-1"></div>
+        </div>
+
+        <div>
+          <label for="dc_payment_method" class="block text-xs font-semibold text-slate-700 mb-1">طريقة السداد</label>
+          <select id="dc_payment_method" class="atelier-input bg-[#f8fafc]">
+            <option value="Cash">نقدي (Cash)</option>
+            <option value="InstaPay">إنستاباي (InstaPay)</option>
+            <option value="Vodafone Cash">فودافون كاش (Vodafone Cash)</option>
+            <option value="Insurance">تأمين طبي / شيك (Insurance)</option>
+          </select>
+        </div>
+
+        <div>
+          <label for="dc_notes" class="block text-xs font-semibold text-slate-700 mb-1">ملاحظات على الإيصال (اختياري)</label>
+          <input type="text" id="dc_notes" placeholder="مثال: قسط ثانٍ / سداد عند استلام التقرير..." class="atelier-input text-xs">
+        </div>
+
+        <div class="flex items-center justify-end gap-2 pt-2">
+          <button type="button" id="cancelDebtCollectBtn" class="px-4 py-2 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl">إلغاء</button>
+          <button type="submit" id="dcSubmitBtn" class="btn-atelier-primary px-5 py-2.5 text-xs font-extrabold">تحصيل وطباعة إيصال السداد</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Unpaid Balance Warning Before Report Delivery Modal -->
+  <div id="unpaidDeliveryModal" class="hidden fixed inset-0 z-[59] bg-[#071426]/65 backdrop-blur-sm flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="unpaidDeliveryTitle">
+    <div class="bg-white border-2 border-rose-200 rounded-2xl max-w-md w-full p-6 shadow-2xl">
+      <div class="flex items-center gap-3 mb-3">
+        <div class="w-10 h-10 rounded-xl bg-rose-100 text-rose-700 flex items-center justify-center font-extrabold text-lg shrink-0">!</div>
+        <div>
+          <h3 id="unpaidDeliveryTitle" class="font-display text-base font-extrabold text-rose-900">تنبيه مالي قبل تسليم التقرير</h3>
+          <p class="text-xs text-rose-700 font-semibold">يوجد رصيد متبقٍ غير مسدد على هذه الحالة</p>
+        </div>
+      </div>
+      <div id="unpaidDeliverySummary" class="rounded-xl bg-rose-50 border border-rose-200 p-3.5 text-xs text-slate-800 space-y-1.5 mb-5"></div>
+      <div class="flex flex-col sm:flex-row items-stretch sm:items-center justify-end gap-2">
+        <button type="button" id="unpaidDeliveryCancelBtn" class="px-3.5 py-2 text-xs font-bold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl">إلغاء</button>
+        <button type="button" id="unpaidDeliveryProceedBtn" class="px-3.5 py-2 text-xs font-bold text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded-xl">متابعة التسليم رغم المديونية</button>
+        <button type="button" id="unpaidDeliveryCollectBtn" class="btn-atelier-primary px-4 py-2 text-xs font-extrabold">تحصيل المتبقي الآن</button>
+      </div>
     </div>
   </div>
 
@@ -570,6 +893,9 @@
                 <option value="CT">CT</option>
                 <option value="MRI">MRI</option>
                 <option value="US">US</option>
+                <option value="LAB">LAB</option>
+                <option value="CLINIC">CLINIC</option>
+                <option value="PHYSIO">PHYSIO</option>
               </select>
             </div>
             <div>
@@ -599,6 +925,19 @@
                 <option value="InstaPay">إنستاباي (InstaPay)</option>
                 <option value="Vodafone Cash">فودافون كاش (Vodafone Cash)</option>
                 <option value="Insurance">تأمين طبي (Insurance)</option>
+              </select>
+            </div>
+            <div>
+              <label for="rc_debtor_type" class="block text-xs font-semibold text-slate-700 mb-1">نوع الذمة / التعاقد</label>
+              <select id="rc_debtor_type" class="atelier-input bg-[#f8fafc]">
+                <option value="patient">حساب مريض (أفراد)</option>
+                <option value="entity">جهة متعاقدة (شركة / نقابة)</option>
+              </select>
+            </div>
+            <div id="rcContractedEntityWrap" class="hidden sm:col-span-2">
+              <label for="rc_contracted_entity_id" class="block text-xs font-semibold text-slate-700 mb-1">الجهة المتعاقدة</label>
+              <select id="rc_contracted_entity_id" class="atelier-input bg-[#f8fafc]">
+                <option value="">-- اختر الجهة المتعاقدة --</option>
               </select>
             </div>
           </div>
@@ -1247,12 +1586,32 @@
         hideDuplicateAlert();
       }
 
+      function syncRegistrationDebtorUI() {
+        const debtorEl = document.getElementById('debtor_type');
+        const entityWrap = document.getElementById('contractedEntitySelectWrap');
+        const entityHint = document.getElementById('contractedEntityHint');
+        const entitySel = document.getElementById('contracted_entity_id');
+        if (!debtorEl) return;
+        const isEntity = debtorEl.value === 'entity';
+        entityWrap?.classList.toggle('hidden', !isEntity);
+        entityHint?.classList.toggle('hidden', !isEntity);
+        if (entitySel) entitySel.required = isEntity;
+        if (isEntity && els.paidAmount.dataset.manual !== '1') {
+          els.paidAmount.value = '0';
+          updateFinancialDisplay();
+        }
+      }
+
+      document.getElementById('debtor_type')?.addEventListener('change', syncRegistrationDebtorUI);
+
       function resetFormCompletely() {
         clearSelectedPatient();
         els.studyForm.reset();
-        setSelectedModality('X-Ray');
+        const defaultMod = RIS.facilityMode?.getModeConfig?.()?.modalities?.[0] || 'X-Ray';
+        setSelectedModality(defaultMod);
         setSelectedPaymentMethod('Cash');
         els.paidAmount.dataset.manual = '0';
+        syncRegistrationDebtorUI();
         updateFinancialDisplay();
       }
 
@@ -1545,6 +1904,12 @@
           const netCash = Number(stats.net_cash || 0);
           els.kpiNetCashNote.textContent = netCash >= 0 ? 'تحصيل − مصروفات' : 'خزينة تحت الصفر';
           els.kpiAwaitingReport.textContent = (stats.by_status.ready_for_review || 0) + (stats.by_status.in_progress || 0);
+          const openCount = Number(stats.open_debts_count) || 0;
+          const openSum = (Number(stats.patient_debts_total) || 0) + (Number(stats.entity_claims_total) || 0);
+          const cntBadge = document.getElementById('receptionDebtsCountBadge');
+          const sumBadge = document.getElementById('recNavOpenDebtsTotal');
+          if (cntBadge) cntBadge.textContent = String(openCount);
+          if (sumBadge) sumBadge.textContent = RIS.formatCurrency(openSum);
         } catch (err) {
           if (err && err.isNavigationAbort) return;
           if (!silent) RIS.showToast(err.message, 'warning');
@@ -1584,8 +1949,8 @@
         }
       }
 
-      function renderStudiesTable(rows) {
-        if (!rows.length) {
+      function renderStudiesTable(rows = state.studies) {
+        if (!Array.isArray(rows) || !rows.length) {
           els.studiesTableBody.innerHTML = `
             <tr>
               <td colspan="6" class="py-14 text-center">
@@ -1601,7 +1966,7 @@
         els.studiesTableBody.innerHTML = rows.map((s, idx) => {
           const st = RIS.statusMeta(s.status);
           const queueNo = totalToday - idx;
-          const remaining = Number(s.remaining_amount) || 0;
+          const remaining = Number(s.effective_remaining_amount ?? s.remaining_amount) || 0;
           const isCompleted = s.status === 'completed';
           const imgCount = Number(s.image_count) || 0;
           const totalPatientExams = Number(s.patient_study_count) || 1;
@@ -1631,27 +1996,32 @@
                   ${RIS.escapeHtml(s.age ?? '—')} سنة · ${RIS.escapeHtml(s.gender || '—')}
                   ${s.phone ? ` · <span class="font-mono">${RIS.escapeHtml(s.phone)}</span>` : ''}
                 </div>
+                ${s.contracted_entity_name ? `<div class="inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-[10.5px] font-bold text-amber-900">جهة: ${RIS.escapeHtml(s.contracted_entity_name)}</div>` : ''}
                 ${s.referring_doctor ? `<div class="text-[11px] text-slate-500 mt-0.5">تحويل: ${RIS.escapeHtml(s.referring_doctor)}</div>` : ''}
               </td>
               <td class="py-3.5 px-3.5">
-                <div class="flex items-center gap-2">
+                <div class="flex items-center gap-2 flex-wrap">
                   <span class="text-xs font-bold text-teal-700 font-mono">${RIS.escapeHtml(s.modality)}</span>
                   <span class="text-slate-300">·</span>
                   <span class="text-[11px] font-mono ${imgCount > 0 ? 'text-indigo-700 font-bold' : 'text-slate-400'} tabular-nums">${imgCount} صور</span>
+                  ${s.package_code ? `<span class="px-1.5 py-0.5 rounded bg-teal-50 border border-teal-200 text-[10px] font-mono font-bold text-teal-800">${RIS.escapeHtml(s.package_code)} (${RIS.escapeHtml(s.package_remaining_sessions ?? 0)}/${RIS.escapeHtml(s.package_total_sessions ?? 0)})</span>` : ''}
                 </div>
                 <div class="text-sm text-slate-800 font-semibold">${RIS.escapeHtml(s.study_name)}</div>
                 ${s.technician_notes ? `<div class="text-[11px] text-slate-500 mt-0.5">${RIS.escapeHtml(s.technician_notes)}</div>` : ''}
               </td>
               <td class="py-3.5 px-3.5 whitespace-nowrap tabular-nums">
-                <div class="text-xs text-[#0B1F3A] font-bold font-mono">${RIS.escapeHtml(RIS.formatCurrency(s.price))}</div>
+                <div class="text-xs text-[#0B1F3A] font-bold font-mono">${RIS.escapeHtml(s.package_id && Number(s.price) === 0 ? `باقة ${RIS.formatCurrency(s.package_total_amount || 0)}` : RIS.formatCurrency(s.price))}</div>
                 ${Number(s.discount_amount) > 0
                   ? `<div class="text-[11px] text-amber-700 mt-0.5">خصم ${RIS.escapeHtml(RIS.formatCurrency(s.discount_amount))} من ${RIS.escapeHtml(RIS.formatCurrency(s.original_price ?? s.price))}</div>`
                   : ''}
                 <div class="text-[11px] text-slate-500 mt-0.5">
-                  مدفوع: <span class="font-mono font-medium text-slate-700">${RIS.escapeHtml(RIS.formatCurrency(s.paid_amount))}</span>
+                  مدفوع: <span class="font-mono font-medium text-slate-700">${RIS.escapeHtml(RIS.formatCurrency(s.package_id && Number(s.price) === 0 ? (s.package_paid_amount || 0) : s.paid_amount))}</span>
                 </div>
                 ${remaining > 0
-                  ? `<button type="button" data-action="pay" data-id="${s.id}" class="text-[11px] font-bold text-amber-700 hover:underline mt-0.5 block">متبقي ${RIS.escapeHtml(RIS.formatCurrency(remaining))} · تحصيل</button>`
+                  ? `<div class="mt-1 flex flex-wrap items-center gap-1">
+                      <button type="button" data-action="pay" data-id="${s.id}" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-50 hover:bg-rose-100 border border-rose-200 text-[11px] font-extrabold text-rose-700 transition-colors">متبقي: ${RIS.escapeHtml(RIS.formatCurrency(remaining))} · سداد</button>
+                      <button type="button" data-action="collect-installment" data-id="${s.id}" class="inline-flex items-center px-1.5 py-0.5 rounded-md bg-teal-50 hover:bg-teal-100 border border-teal-200 text-[10px] font-extrabold text-teal-800 transition-colors" title="تحصيل دفعة جزئية بالوردية">دفعة</button>
+                    </div>`
                   : `<div class="text-[11px] text-emerald-700 font-medium mt-0.5">خالص · ${RIS.escapeHtml(s.payment_method)}</div>`
                 }
               </td>
@@ -1848,8 +2218,10 @@
         } else if (action === 'receipt') {
           RIS.previewThermalReceipt(study, btn.dataset.queue);
         } else if (action === 'report') {
-          if (study.status === 'completed' && study.comprehensive_pdf_url) RIS.openApprovedPrint(study);
-          else RIS.previewA4Report(study);
+          guardUnpaidStudyDelivery(study, () => {
+            if (study.status === 'completed' && study.comprehensive_pdf_url) RIS.openApprovedPrint(study);
+            else RIS.previewA4Report(study);
+          });
         } else if (action === 'start') {
           try {
             await RIS.apiFetch(`/api/studies/${study.id}/status`, {
@@ -1863,6 +2235,8 @@
           }
         } else if (action === 'pay') {
           openPaymentModal(study);
+        } else if (action === 'collect-installment') {
+          openStudyOrPackageCollectModal(study);
         } else if (action === 'delete') {
           const confirmed = await RIS.showConfirmModal({
             title: 'حذف الفحص',
@@ -1988,6 +2362,12 @@
         els.rcPrice.value = RIS.formatCurrency(Math.max(0, Math.round((Number(study.original_price ?? study.price ?? 0) - Number(study.discount_amount ?? 0)) * 100) / 100));
         els.rcPaid.value = study.paid_amount || 0;
         els.rcPaymentMethod.value = study.payment_method || 'Cash';
+        const rcDebtorEl = document.getElementById('rc_debtor_type');
+        const rcEntityEl = document.getElementById('rc_contracted_entity_id');
+        const rcEntityWrap = document.getElementById('rcContractedEntityWrap');
+        if (rcDebtorEl) rcDebtorEl.value = study.debtor_type === 'entity' ? 'entity' : 'patient';
+        if (rcEntityEl) rcEntityEl.value = study.contracted_entity_id ? String(study.contracted_entity_id) : '';
+        rcEntityWrap?.classList.toggle('hidden', rcDebtorEl?.value !== 'entity');
         setRequestChangeType('edit');
         const instantMode = document.querySelector('input[name="rc_mode"][value="instant"]');
         if (instantMode) instantMode.checked = true;
@@ -2025,6 +2405,10 @@
         if (btn) setRequestChangeType(btn.dataset.rcType);
       });
 
+      document.getElementById('rc_debtor_type')?.addEventListener('change', (e) => {
+        document.getElementById('rcContractedEntityWrap')?.classList.toggle('hidden', e.target.value !== 'entity');
+      });
+
       els.requestChangeForm?.addEventListener('submit', async (e) => {
         e.preventDefault();
         const id = els.rcStudyId.value;
@@ -2038,6 +2422,9 @@
           return;
         }
         const mode = document.querySelector('input[name="rc_mode"]:checked')?.value || 'instant';
+        const rcDebtorType = document.getElementById('rc_debtor_type')?.value || 'patient';
+        const rcEntityIdRaw = document.getElementById('rc_contracted_entity_id')?.value || '';
+        const rcEntityId = rcDebtorType === 'entity' && rcEntityIdRaw ? Number(rcEntityIdRaw) : null;
 
         els.rcSubmitBtn.disabled = true;
         els.rcSubmitBtn.textContent = 'جاري التنفيذ...';
@@ -2067,7 +2454,9 @@
                   paid_amount: Number(els.rcPaid.value),
                   expected_paid_amount: state.requestChangeSnapshot.paid,
                   expected_price: state.requestChangeSnapshot.price,
-                  payment_method: els.rcPaymentMethod.value
+                  payment_method: els.rcPaymentMethod.value,
+                  debtor_type: rcDebtorType,
+                  contracted_entity_id: rcEntityId
                 }
               });
             } else if (type === 'cancel') {
@@ -2083,7 +2472,7 @@
             }
             RIS.showToast('تم تنفيذ الطلب بنجاح', 'success');
             closeRequestChangeModal();
-            await Promise.all([loadStudies(true), loadStats()]);
+            await Promise.all([loadStudies(true), loadStats(), loadReceptionDebts(true)]);
           } else {
             const body = { request_type: type, reason };
             if (type === 'edit') {
@@ -2099,6 +2488,8 @@
               body.expected_paid_amount = state.requestChangeSnapshot.paid;
               body.expected_price = state.requestChangeSnapshot.price;
               body.payment_method = els.rcPaymentMethod.value;
+              body.debtor_type = rcDebtorType;
+              body.contracted_entity_id = rcEntityId;
             } else if (type === 'cancel') {
               body.refund_amount = Number(els.rcRefundAmount.value) || 0;
               body.refund_payment_method = els.rcRefundMethod.value;
@@ -2245,6 +2636,8 @@
         const refDocName = els.referringDoctor.value.trim();
         const refDocPhone = els.referringDoctorPhone.value.trim();
         try {
+          const debtorTypeVal = document.getElementById('debtor_type')?.value || 'patient';
+          const contractedEntityRaw = document.getElementById('contracted_entity_id')?.value || '';
           const payload = {
             patient_id: els.selectedPatientId.value || undefined,
             full_name: els.fullName.value.trim(),
@@ -2259,6 +2652,8 @@
             price: netPrice(),
             paid_amount: els.paidAmount.value !== '' ? Number(els.paidAmount.value) : 0,
             payment_method: els.paymentMethod.value,
+            debtor_type: debtorTypeVal,
+            contracted_entity_id: debtorTypeVal === 'entity' && contractedEntityRaw ? Number(contractedEntityRaw) : null,
             technician_notes: els.technicianNotes.value.trim()
           };
 
@@ -2271,7 +2666,7 @@
           els.printLastReceiptBtn.disabled = false;
           resetFormCompletely();
           RIS.showToast(`تم تسجيل الحالة بنجاح — رقم الملف (Case ID): ${created.patient_code} · ${created.accession_number}`, 'success');
-          await Promise.all([loadStudies(true), loadStats()]);
+          await Promise.all([loadStudies(true), loadStats(), loadReceptionDebts(true)]);
           RIS.previewThermalReceipt(created, created.queue_number);
 
           // Persist the referring doctor's WhatsApp number (if provided) for future autocomplete.
@@ -2719,7 +3114,7 @@
           RIS.showToast('ملف PDF النهائي لم يُعتمد من الطبيب بعد — تُتاح الطباعة الفورية فور اعتماد التقرير.', 'warning');
           return;
         }
-        RIS.openApprovedPrint(study);
+        guardUnpaidStudyDelivery(study, () => RIS.openApprovedPrint(study));
       });
 
       els.folderQueueOutboxBtn?.addEventListener('click', async () => {
@@ -3305,9 +3700,599 @@
           },
           onPresetsUpdated: () => {
             loadQuickPresets(true);
+          },
+          onPhysioUpdated: () => {
+            loadPhysioPackages(true);
+            loadReceptionDebts(true);
+            loadStudies(true);
+            loadStats(true);
+          },
+          onFinanceUpdated: () => {
+            loadReceptionDebts(true);
+            loadPhysioPackages(true);
+            loadStudies(true);
+            loadStats(true);
           }
         });
       }
+
+      // ─── Reception Sub-Navigation, Contracted Entities, Physio Packages & Debts ──
+
+      const recExtraState = {
+        activeTab: 'worklist',
+        entities: [],
+        packages: [],
+        openDebts: [],
+        activeCollectTarget: null,
+        pendingDeliveryCallback: null,
+        pendingDeliveryStudy: null,
+        pkgPatientTimer: null
+      };
+
+      function switchReceptionTab(tabName) {
+        recExtraState.activeTab = tabName || 'worklist';
+        document.getElementById('receptionWorklistSection')?.classList.toggle('hidden', recExtraState.activeTab !== 'worklist');
+        document.getElementById('receptionPhysioPackagesSection')?.classList.toggle('hidden', recExtraState.activeTab !== 'packages');
+        document.getElementById('receptionDebtsSection')?.classList.toggle('hidden', recExtraState.activeTab !== 'debts');
+
+        document.querySelectorAll('#receptionSubNav .rec-tab-btn').forEach((btn) => {
+          const active = btn.dataset.recTab === recExtraState.activeTab;
+          btn.classList.toggle('bg-[#0B1F3A]', active);
+          btn.classList.toggle('text-white', active);
+          btn.classList.toggle('shadow-sm', active);
+          btn.classList.toggle('text-slate-700', !active);
+          btn.classList.toggle('hover:bg-slate-100', !active);
+        });
+
+        if (recExtraState.activeTab === 'packages') loadPhysioPackages(true);
+        if (recExtraState.activeTab === 'debts') loadReceptionDebts(true);
+      }
+
+      document.getElementById('receptionSubNav')?.addEventListener('click', (e) => {
+        const btn = e.target.closest('.rec-tab-btn');
+        if (btn) switchReceptionTab(btn.dataset.recTab);
+      });
+
+      async function loadContractedEntities() {
+        try {
+          const res = await RIS.apiFetch('/api/contracted-entities?active_only=1');
+          recExtraState.entities = Array.isArray(res?.entities) ? res.entities : (Array.isArray(res) ? res : []);
+          const typeLabels = { company: 'شركة / تأمين', syndicate: 'نقابة', doctor: 'طبيب متعاقد' };
+          const optionsHtml = recExtraState.entities.map((ent) =>
+            `<option value="${ent.id}">${RIS.escapeHtml(ent.name)} (${RIS.escapeHtml(typeLabels[ent.entity_type] || ent.entity_type)})</option>`
+          ).join('');
+          ['contracted_entity_id', 'rc_contracted_entity_id', 'pkg_contracted_entity_id'].forEach((id) => {
+            const sel = document.getElementById(id);
+            if (!sel) return;
+            const prev = sel.value;
+            sel.innerHTML = `<option value="">-- اختر الجهة المتعاقدة --</option>${optionsHtml}`;
+            if (prev) sel.value = prev;
+          });
+          const filterSel = document.getElementById('recDebtEntityFilter');
+          if (filterSel) {
+            const prev = filterSel.value;
+            filterSel.innerHTML = `<option value="">جميع الجهات المتعاقدة</option>${optionsHtml}`;
+            if (prev) filterSel.value = prev;
+          }
+        } catch (_) {}
+      }
+
+      // Physio Packages Create & Wallet Check-In
+      function updatePkgRemainingDisplay() {
+        const total = Math.max(0, Number(document.getElementById('pkg_total_amount')?.value) || 0);
+        const paid = Math.max(0, Number(document.getElementById('pkg_paid_amount')?.value) || 0);
+        const rem = Math.max(0, Math.round((total - paid) * 100) / 100);
+        const disp = document.getElementById('pkg_remaining_display');
+        if (disp) {
+          disp.value = RIS.formatCurrency(rem);
+          disp.className = rem > 0
+            ? 'atelier-input font-mono font-bold text-rose-700 bg-rose-50 border-rose-200'
+            : 'atelier-input font-mono font-bold text-emerald-700 bg-emerald-50 border-emerald-200';
+        }
+      }
+
+      document.getElementById('pkg_total_amount')?.addEventListener('input', updatePkgRemainingDisplay);
+      document.getElementById('pkg_paid_amount')?.addEventListener('input', updatePkgRemainingDisplay);
+      document.getElementById('pkg_debtor_type')?.addEventListener('change', (e) => {
+        const isEntity = e.target.value === 'entity';
+        document.getElementById('pkgEntitySelectWrap')?.classList.toggle('hidden', !isEntity);
+        const sel = document.getElementById('pkg_contracted_entity_id');
+        if (sel) sel.required = isEntity;
+      });
+
+      document.getElementById('physioPackageCreateForm')?.addEventListener('click', (e) => {
+        const qBtn = e.target.closest('[data-pkg-quick]');
+        if (!qBtn) return;
+        const [cnt, label] = String(qBtn.dataset.pkgQuick || '').split('|');
+        const cntInput = document.getElementById('pkg_total_sessions');
+        const nameInput = document.getElementById('pkg_package_name');
+        if (cntInput && cnt) cntInput.value = cnt;
+        if (nameInput && label) nameInput.value = label;
+      });
+
+      function resetPkgForm() {
+        const form = document.getElementById('physioPackageCreateForm');
+        form?.reset();
+        const pid = document.getElementById('pkg_patient_id');
+        const fn = document.getElementById('pkg_full_name');
+        if (pid) pid.value = '';
+        if (fn) fn.readOnly = false;
+        document.getElementById('pkgSelectedPatientBanner')?.classList.add('hidden');
+        document.getElementById('pkgEntitySelectWrap')?.classList.add('hidden');
+        document.getElementById('pkgPatientAutocomplete')?.classList.add('hidden');
+        updatePkgRemainingDisplay();
+      }
+
+      document.getElementById('resetPkgFormBtn')?.addEventListener('click', resetPkgForm);
+      document.getElementById('pkgClearPatientBtn')?.addEventListener('click', resetPkgForm);
+
+      document.getElementById('pkg_full_name')?.addEventListener('input', (e) => {
+        if (document.getElementById('pkg_patient_id')?.value) return;
+        const q = e.target.value.trim();
+        const box = document.getElementById('pkgPatientAutocomplete');
+        clearTimeout(recExtraState.pkgPatientTimer);
+        if (q.length < 2) {
+          box?.classList.add('hidden');
+          return;
+        }
+        recExtraState.pkgPatientTimer = setTimeout(async () => {
+          try {
+            const list = await RIS.apiFetch(`/api/patients?q=${encodeURIComponent(q)}`);
+            if (!Array.isArray(list) || !list.length || !box) {
+              box?.classList.add('hidden');
+              return;
+            }
+            box.innerHTML = list.slice(0, 6).map((p) => `
+              <button type="button" data-pkg-pick-pat="${p.id}" data-pkg-pat-name="${RIS.escapeHtml(p.full_name)}" data-pkg-pat-code="${RIS.escapeHtml(p.patient_code)}" data-pkg-pat-phone="${RIS.escapeHtml(p.phone || '')}" class="w-full text-right px-3 py-2 hover:bg-teal-50 flex items-center justify-between gap-2">
+                <span><strong class="font-mono text-teal-800">ID ${RIS.escapeHtml(p.patient_code)}</strong> · ${RIS.escapeHtml(p.full_name)}</span>
+                <span class="font-mono text-slate-500">${RIS.escapeHtml(p.phone || '')}</span>
+              </button>
+            `).join('');
+            box.classList.remove('hidden');
+          } catch (_) {}
+        }, 200);
+      });
+
+      document.getElementById('pkgPatientAutocomplete')?.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-pkg-pick-pat]');
+        if (!btn) return;
+        document.getElementById('pkg_patient_id').value = btn.dataset.pkgPickPat;
+        const fn = document.getElementById('pkg_full_name');
+        fn.value = btn.dataset.pkgPatName || '';
+        fn.readOnly = true;
+        document.getElementById('pkg_phone').value = btn.dataset.pkgPatPhone || '';
+        const banner = document.getElementById('pkgSelectedPatientBanner');
+        const txt = document.getElementById('pkgSelectedPatientText');
+        if (txt) txt.textContent = `مربوط بملف: ${btn.dataset.pkgPatName} (ID ${btn.dataset.pkgPatCode})`;
+        banner?.classList.remove('hidden');
+        document.getElementById('pkgPatientAutocomplete')?.classList.add('hidden');
+      });
+
+      document.getElementById('physioPackageCreateForm')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const submitBtn = document.getElementById('pkgSubmitBtn');
+        const debtorType = document.getElementById('pkg_debtor_type')?.value || 'patient';
+        const entityRaw = document.getElementById('pkg_contracted_entity_id')?.value || '';
+        if (submitBtn) submitBtn.disabled = true;
+        try {
+          const createdRes = await RIS.apiFetch('/api/physio/packages', {
+            method: 'POST',
+            body: {
+              patient_id: document.getElementById('pkg_patient_id')?.value || undefined,
+              full_name: document.getElementById('pkg_full_name')?.value?.trim(),
+              phone: document.getElementById('pkg_phone')?.value?.trim(),
+              package_name: document.getElementById('pkg_package_name')?.value?.trim(),
+              total_sessions: Number(document.getElementById('pkg_total_sessions')?.value) || 12,
+              total_amount: Number(document.getElementById('pkg_total_amount')?.value) || 0,
+              paid_amount: Number(document.getElementById('pkg_paid_amount')?.value) || 0,
+              payment_method: document.getElementById('pkg_payment_method')?.value || 'Cash',
+              debtor_type: debtorType,
+              contracted_entity_id: debtorType === 'entity' && entityRaw ? Number(entityRaw) : null,
+              diagnosis_notes: document.getElementById('pkg_diagnosis')?.value?.trim() || ''
+            }
+          });
+          const pkg = createdRes.package || createdRes;
+          RIS.showToast(`تم فتح باقة ${pkg.package_code} للمريض ${pkg.full_name} بنجاح`, 'success');
+          resetPkgForm();
+          await Promise.all([loadPhysioPackages(true), loadReceptionDebts(true), loadStats(true)]);
+          if (createdRes.receipt && Number(pkg.paid_amount) > 0) {
+            RIS.previewInstallmentReceipt({
+              ...createdRes.receipt,
+              patient_name: pkg.full_name,
+              patient_code: pkg.patient_code,
+              ref_code: pkg.package_code,
+              service_name: pkg.package_name,
+              total_amount: pkg.total_amount,
+              paid_amount_after: pkg.paid_amount,
+              remaining_amount_after: pkg.remaining_amount
+            });
+          }
+        } catch (err) {
+          RIS.showToast(err.message || 'تعذر إنشاء الباقة', 'error');
+        } finally {
+          if (submitBtn) submitBtn.disabled = false;
+        }
+      });
+
+      async function loadPhysioPackages(silent = true) {
+        try {
+          const status = document.getElementById('pkgStatusFilter')?.value || 'active';
+          const q = document.getElementById('pkgSearchInput')?.value?.trim() || '';
+          const params = new URLSearchParams();
+          if (status && status !== 'all') params.set('status', status);
+          if (q) params.set('q', q);
+          const res = await RIS.apiFetch(`/api/physio/packages?${params.toString()}`);
+          const rows = Array.isArray(res?.packages) ? res.packages : (Array.isArray(res) ? res : []);
+          recExtraState.packages = rows;
+          const badge = document.getElementById('receptionPackagesCountBadge');
+          if (badge) badge.textContent = String(recExtraState.packages.filter((p) => p.status === 'active').length);
+          renderPhysioPackages();
+        } catch (err) {
+          if (!silent) RIS.showToast(err.message, 'error');
+        }
+      }
+
+      function renderPhysioPackages() {
+        const wrap = document.getElementById('physioPackagesListWrap');
+        if (!wrap) return;
+        const list = recExtraState.packages;
+        if (!list.length) {
+          wrap.innerHTML = `<div class="py-12 text-center text-sm text-slate-400 border border-dashed border-slate-200 rounded-xl">لا توجد باقات جلسات مطابقة حالياً</div>`;
+          return;
+        }
+        wrap.innerHTML = list.map((p) => {
+          const totalS = Math.max(1, Number(p.total_sessions) || 1);
+          const usedS = Math.min(totalS, Number(p.used_sessions) || 0);
+          const remS = Math.max(0, Number(p.remaining_sessions) || 0);
+          const pct = Math.min(100, Math.round((usedS / totalS) * 100));
+          const remMoney = Math.max(0, Number(p.remaining_amount) || 0);
+          const canCheckIn = p.status === 'active' && remS > 0;
+          const diagNote = p.diagnosis_notes || p.diagnosis || '';
+
+          return `
+            <div class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
+              <div class="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <div class="flex items-center gap-2 flex-wrap">
+                    <span class="font-mono text-xs font-extrabold text-teal-800 bg-teal-50 border border-teal-200 px-2 py-0.5 rounded-md">${RIS.escapeHtml(p.package_code)}</span>
+                    <span class="font-bold text-[#0B1F3A] text-sm">${RIS.escapeHtml(p.full_name)}</span>
+                    <span class="font-mono text-xs text-slate-500">ID ${RIS.escapeHtml(p.patient_code || '')}</span>
+                    ${p.contracted_entity_name ? `<span class="px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-[10.5px] font-bold text-amber-900">جهة: ${RIS.escapeHtml(p.contracted_entity_name)}</span>` : ''}
+                  </div>
+                  <div class="text-xs font-semibold text-slate-700 mt-1">${RIS.escapeHtml(p.package_name)}${diagNote ? ` · <span class="text-slate-500 font-normal">${RIS.escapeHtml(diagNote)}</span>` : ''}</div>
+                </div>
+                <div class="flex items-center gap-2">
+                  ${remMoney > 0
+                    ? `<button type="button" data-pkg-collect="${p.id}" class="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-xs font-extrabold">متبقي: ${RIS.escapeHtml(RIS.formatCurrency(remMoney))} · تحصيل</button>`
+                    : `<span class="px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-bold">خالص مالياً ✓</span>`}
+                  <button type="button" data-pkg-checkin="${p.id}" ${canCheckIn ? '' : 'disabled'} class="btn-atelier-primary px-3.5 py-1.5 text-xs font-extrabold disabled:opacity-40 disabled:cursor-not-allowed">
+                    ${canCheckIn ? '✓ تسجيل حضور جلسة اليوم' : 'اكتملت الجلسات'}
+                  </button>
+                </div>
+              </div>
+
+              <div class="space-y-1">
+                <div class="flex items-center justify-between text-[11px] font-bold">
+                  <span class="text-slate-700">تقدم الجلسات: حضر ${usedS} من ${totalS} جلسة (المتبقي: <strong class="text-teal-700">${remS}</strong> جلسة)</span>
+                  <span class="font-mono text-slate-500">إجمالي ${RIS.escapeHtml(RIS.formatCurrency(p.total_amount))} · مدفوع ${RIS.escapeHtml(RIS.formatCurrency(p.paid_amount))}</span>
+                </div>
+                <div class="w-full h-2 rounded-full bg-slate-100 overflow-hidden">
+                  <div class="h-full bg-teal-600 rounded-full transition-all" style="width:${pct}%"></div>
+                </div>
+              </div>
+            </div>
+          `;
+        }).join('');
+      }
+
+      document.getElementById('pkgStatusFilter')?.addEventListener('change', () => loadPhysioPackages(false));
+      document.getElementById('pkgSearchInput')?.addEventListener('input', () => loadPhysioPackages(true));
+
+      document.getElementById('physioPackagesListWrap')?.addEventListener('click', async (e) => {
+        const checkBtn = e.target.closest('button[data-pkg-checkin]');
+        if (checkBtn) {
+          const pkgId = checkBtn.dataset.pkgCheckin;
+          checkBtn.disabled = true;
+          try {
+            const res = await RIS.apiFetch(`/api/physio/packages/${pkgId}/check-in`, { method: 'POST', body: {} });
+            const uPkg = res.package || {};
+            RIS.showToast(`تم تسجيل حضور الجلسة (${uPkg.used_sessions}/${uPkg.total_sessions}) وإدراج المريض بقائمة الأخصائي`, 'success', 4500);
+            await Promise.all([loadPhysioPackages(true), loadStudies(true), loadStats(true)]);
+          } catch (err) {
+            RIS.showToast(err.message || 'تعذر تسجيل حضور الجلسة', 'error');
+            checkBtn.disabled = false;
+          }
+          return;
+        }
+
+        const collectBtn = e.target.closest('button[data-pkg-collect]');
+        if (collectBtn) {
+          const pkg = recExtraState.packages.find((x) => String(x.id) === String(collectBtn.dataset.pkgCollect));
+          if (pkg) {
+            openDebtCollectModal({
+              recordType: 'package',
+              id: pkg.id,
+              title: `${pkg.full_name} · ${pkg.package_code} — ${pkg.package_name}`,
+              totalAmount: Number(pkg.total_amount) || 0,
+              paidAmount: Number(pkg.paid_amount) || 0,
+              remainingAmount: Number(pkg.remaining_amount) || 0
+            });
+          }
+        }
+      });
+
+      // Unified Open Debts & Installment Collection
+      async function loadReceptionDebts(silent = true) {
+        try {
+          const dType = document.getElementById('recDebtTypeFilter')?.value || '';
+          const entId = document.getElementById('recDebtEntityFilter')?.value || '';
+          const q = document.getElementById('recDebtSearchInput')?.value?.trim() || '';
+          const params = new URLSearchParams();
+          if (dType) params.set('debtor_type', dType);
+          if (entId) params.set('contracted_entity_id', entId);
+          if (q) params.set('q', q);
+
+          const res = await RIS.apiFetch(`/api/debts/open?${params.toString()}`);
+          const items = Array.isArray(res?.items) ? res.items : (Array.isArray(res) ? res : []);
+          const summary = res?.summary || {};
+          recExtraState.openDebts = items;
+
+          const pTotal = Number(summary.patient_debts_total) || 0;
+          const eTotal = Number(summary.entity_claims_total) || 0;
+          const oCount = (Number(summary.patient_debts_count) || 0) + (Number(summary.entity_claims_count) || 0) || items.length;
+
+          const elPT = document.getElementById('recPatientDebtsTotal');
+          const elET = document.getElementById('recEntityClaimsTotal');
+          const elOC = document.getElementById('recOpenDebtsCount');
+          const cntBadge = document.getElementById('receptionDebtsCountBadge');
+          const sumBadge = document.getElementById('recNavOpenDebtsTotal');
+          if (elPT) elPT.textContent = RIS.formatCurrency(pTotal);
+          if (elET) elET.textContent = RIS.formatCurrency(eTotal);
+          if (elOC) elOC.textContent = String(oCount);
+          if (cntBadge) cntBadge.textContent = String(oCount);
+          if (sumBadge) sumBadge.textContent = RIS.formatCurrency(pTotal + eTotal);
+
+          renderReceptionDebtsTable();
+        } catch (err) {
+          if (!silent) RIS.showToast(err.message || 'تعذر تحميل سجل المديونيات', 'error');
+        }
+      }
+
+      function renderReceptionDebtsTable() {
+        const tbody = document.getElementById('recDebtsTableBody');
+        if (!tbody) return;
+        const rows = recExtraState.openDebts;
+        if (!rows.length) {
+          tbody.innerHTML = `<tr><td colspan="7" class="py-12 text-center text-sm text-slate-400">لا توجد مديونيات مفتوحة مطابقة لهذا الفلتر</td></tr>`;
+          return;
+        }
+        tbody.innerHTML = rows.map((item, idx) => {
+          const isPkg = (item.item_type || item.record_type) === 'package';
+          const rem = Number(item.remaining_amount) || 0;
+          const pName = item.patient_name || item.full_name || '—';
+          const pPhone = item.patient_phone || item.phone || '';
+          const srv = item.service_name || item.service_title || '—';
+          return `
+            <tr class="hover:bg-rose-50/25 transition-colors">
+              <td class="py-3 px-3.5 whitespace-nowrap">
+                <span class="px-2 py-0.5 rounded-md text-[10.5px] font-extrabold ${isPkg ? 'bg-teal-50 text-teal-800 border border-teal-200' : 'bg-slate-100 text-slate-700'}">${isPkg ? 'باقة جلسات' : 'فحص / خدمة'}</span>
+                <div class="text-[11px] font-mono text-slate-500 mt-1">${RIS.escapeHtml(RIS.formatDateEn(item.created_at))}</div>
+              </td>
+              <td class="py-3 px-3.5">
+                <div class="font-bold text-[#0B1F3A]">${RIS.escapeHtml(pName)}</div>
+                <div class="text-[11px] font-mono text-slate-500">ID ${RIS.escapeHtml(item.patient_code || '—')}${pPhone ? ` · ${RIS.escapeHtml(pPhone)}` : ''}</div>
+              </td>
+              <td class="py-3 px-3.5">
+                <div class="font-semibold text-slate-800">${RIS.escapeHtml(srv)}</div>
+                <div class="text-[11px] mt-0.5">
+                  ${item.debtor_type === 'entity'
+                    ? `<span class="px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-900 font-bold">جهة: ${RIS.escapeHtml(item.contracted_entity_name || 'متعاقد')}</span>`
+                    : `<span class="text-slate-500">ذمة مريض / أفراد (${RIS.escapeHtml(item.ref_code || '')})</span>`}
+                </div>
+              </td>
+              <td class="py-3 px-3.5 font-mono font-semibold text-slate-700 whitespace-nowrap">${RIS.escapeHtml(RIS.formatCurrency(item.total_amount))}</td>
+              <td class="py-3 px-3.5 font-mono text-emerald-700 whitespace-nowrap">${RIS.escapeHtml(RIS.formatCurrency(item.paid_amount))}</td>
+              <td class="py-3 px-3.5 whitespace-nowrap">
+                <span class="px-2.5 py-1 rounded-lg bg-rose-50 border border-rose-200 font-mono font-extrabold text-rose-700 text-xs">متبقي: ${RIS.escapeHtml(RIS.formatCurrency(rem))}</span>
+              </td>
+              <td class="py-3 px-3.5 whitespace-nowrap text-left">
+                <div class="flex items-center justify-end gap-1.5">
+                  <button type="button" data-debt-collect-idx="${idx}" class="btn-atelier-primary px-3 py-1.5 text-xs font-extrabold">تحصيل دفعة</button>
+                  <button type="button" data-debt-wa-idx="${idx}" class="px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-xs font-bold" title="إرسال رسالة تذكير لطيفة عبر واتساب">واتساب تذكير</button>
+                </div>
+              </td>
+            </tr>
+          `;
+        }).join('');
+      }
+
+      document.getElementById('recDebtTypeFilter')?.addEventListener('change', () => loadReceptionDebts(false));
+      document.getElementById('recDebtEntityFilter')?.addEventListener('change', () => loadReceptionDebts(false));
+      document.getElementById('recDebtSearchInput')?.addEventListener('input', () => loadReceptionDebts(true));
+      document.getElementById('recDebtRefreshBtn')?.addEventListener('click', () => loadReceptionDebts(false));
+
+      function sendGentleDebtWhatsAppReminder(item) {
+        const rawPhone = item?.patient_phone || item?.phone || '';
+        const formatted = RIS.formatWhatsAppPhone ? RIS.formatWhatsAppPhone(rawPhone) : rawPhone.replace(/\D+/g, '');
+        if (!formatted) {
+          RIS.showToast('لا يوجد رقم هاتف صالح مسجل لهذا المريض لإرسال رسالة واتساب', 'warning');
+          return;
+        }
+        const cfg = RIS.getCenterSettings();
+        const centerName = cfg.center_name_ar || 'المركز الطبي';
+        const pName = item.patient_name || item.full_name || '';
+        const service = item.service_name || item.service_title || 'الخدمة الطبية';
+        const rem = RIS.formatCurrency(item.remaining_amount);
+        const msg = [
+          `أهلاً بحضرتك أ/ ${pName}، مع خالص تحيات أسرة *${centerName}* ونتمنى لحضرتك دوام الصحة والعافية.`,
+          `نود تذكير حضرتك بلطف بوجود رصيد متبقٍ قدره *${rem}* خاص بـ (${service} — ملف رقم ${item.patient_code || ''}).`,
+          `يسعدنا استقبالكم أو التواصل معنا في أي وقت يناسبكم. شكراً لثقتكم الغالية.`
+        ].join('\n\n');
+        window.open(`https://wa.me/${encodeURIComponent(formatted)}?text=${encodeURIComponent(msg)}`, '_blank', 'noopener');
+      }
+
+      document.getElementById('recDebtsTableBody')?.addEventListener('click', (e) => {
+        const colBtn = e.target.closest('button[data-debt-collect-idx]');
+        if (colBtn) {
+          const item = recExtraState.openDebts[Number(colBtn.dataset.debtCollectIdx)];
+          if (item) {
+            const rType = (item.item_type || item.record_type) === 'package' ? 'package' : 'study';
+            openDebtCollectModal({
+              recordType: rType,
+              id: item.item_id ?? item.record_id,
+              title: `${item.patient_name || item.full_name || ''} · ${item.service_name || item.service_title || ''}`,
+              totalAmount: Number(item.total_amount) || 0,
+              paidAmount: Number(item.paid_amount) || 0,
+              remainingAmount: Number(item.remaining_amount) || 0
+            });
+          }
+          return;
+        }
+        const waBtn = e.target.closest('button[data-debt-wa-idx]');
+        if (waBtn) {
+          const item = recExtraState.openDebts[Number(waBtn.dataset.debtWaIdx)];
+          if (item) sendGentleDebtWhatsAppReminder(item);
+        }
+      });
+
+      function openStudyOrPackageCollectModal(study) {
+        if (!study) return;
+        const studyRem = Number(study.remaining_amount) || 0;
+        const pkgRem = Number(study.package_remaining_amount) || 0;
+        if (study.package_id && studyRem <= 0 && pkgRem > 0) {
+          openDebtCollectModal({
+            recordType: 'package',
+            id: study.package_id,
+            title: `${study.full_name} · باقة ${study.package_code || ''} (${study.package_name || study.study_name})`,
+            totalAmount: Number(study.package_total_amount) || 0,
+            paidAmount: Number(study.package_paid_amount) || 0,
+            remainingAmount: pkgRem
+          });
+          return;
+        }
+        openDebtCollectModal({
+          recordType: 'study',
+          id: study.id,
+          title: `${study.full_name} · ${study.accession_number || ''} — ${study.study_name || ''}`,
+          totalAmount: Number(study.total_amount ?? study.price) || 0,
+          paidAmount: Number(study.paid_amount) || 0,
+          remainingAmount: studyRem
+        });
+      }
+
+      function updateDebtCollectHint() {
+        const target = recExtraState.activeCollectTarget;
+        const hintEl = document.getElementById('dcAfterCollectHint');
+        const amt = Math.max(0, Number(document.getElementById('dc_amount')?.value) || 0);
+        if (!target || !hintEl) return;
+        const afterRem = Math.max(0, Math.round((target.remainingAmount - amt) * 100) / 100);
+        hintEl.textContent = afterRem > 0
+          ? `يتبقى بعد هذه الدفعة: ${RIS.formatCurrency(afterRem)} (سداد جزئي تحت الحساب)`
+          : 'سيتم إقفال كامل الرصيد المتبقي على هذه المعاملة ✓';
+      }
+
+      function openDebtCollectModal(target) {
+        recExtraState.activeCollectTarget = target;
+        document.getElementById('dc_record_type').value = target.recordType;
+        document.getElementById('dc_record_id').value = String(target.id);
+        document.getElementById('debtCollectSubtitle').textContent = target.title || '';
+        document.getElementById('dc_total_label').textContent = RIS.formatCurrency(target.totalAmount);
+        document.getElementById('dc_paid_label').textContent = RIS.formatCurrency(target.paidAmount);
+        document.getElementById('dc_remaining_label').textContent = RIS.formatCurrency(target.remainingAmount);
+        const amtInput = document.getElementById('dc_amount');
+        amtInput.max = String(target.remainingAmount);
+        amtInput.value = String(target.remainingAmount);
+        document.getElementById('dc_notes').value = '';
+        updateDebtCollectHint();
+        document.getElementById('debtCollectModal')?.classList.remove('hidden');
+        setTimeout(() => amtInput?.select(), 40);
+      }
+
+      function closeDebtCollectModal() {
+        document.getElementById('debtCollectModal')?.classList.add('hidden');
+        recExtraState.activeCollectTarget = null;
+      }
+
+      document.getElementById('dc_amount')?.addEventListener('input', updateDebtCollectHint);
+      document.getElementById('dcPayFullRemainingBtn')?.addEventListener('click', () => {
+        if (!recExtraState.activeCollectTarget) return;
+        document.getElementById('dc_amount').value = String(recExtraState.activeCollectTarget.remainingAmount);
+        updateDebtCollectHint();
+      });
+      document.getElementById('closeDebtCollectModalBtn')?.addEventListener('click', closeDebtCollectModal);
+      document.getElementById('cancelDebtCollectBtn')?.addEventListener('click', closeDebtCollectModal);
+      document.getElementById('debtCollectModal')?.addEventListener('click', (e) => {
+        if (e.target.id === 'debtCollectModal') closeDebtCollectModal();
+      });
+
+      document.getElementById('debtCollectForm')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const rType = document.getElementById('dc_record_type')?.value || 'study';
+        const rId = Number(document.getElementById('dc_record_id')?.value);
+        const amount = Number(document.getElementById('dc_amount')?.value);
+        const paymentMethod = document.getElementById('dc_payment_method')?.value || 'Cash';
+        const notes = document.getElementById('dc_notes')?.value?.trim() || '';
+        const btn = document.getElementById('dcSubmitBtn');
+        if (btn) btn.disabled = true;
+        try {
+          const body = {
+            amount,
+            payment_method: paymentMethod,
+            notes,
+            ...(rType === 'package' ? { package_id: rId } : { study_id: rId })
+          };
+          const res = await RIS.apiFetch('/api/debts/collect', { method: 'POST', body });
+          closeDebtCollectModal();
+          RIS.showToast('تم تحصيل الدفعة وإدراجها في شيفت الخزينة المفتوح بنجاح', 'success');
+          await Promise.all([loadStudies(true), loadStats(true), loadReceptionDebts(true), loadPhysioPackages(true)]);
+          if (res?.receipt && RIS.previewInstallmentReceipt) {
+            RIS.previewInstallmentReceipt(res.receipt);
+          }
+        } catch (err) {
+          RIS.showToast(err.message || 'تعذر تحصيل الدفعة', 'error');
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      });
+
+      // Unpaid Balance Warning Before Report Delivery
+      function guardUnpaidStudyDelivery(study, proceedFn) {
+        const rem = Number(study?.effective_remaining_amount ?? study?.remaining_amount) || 0;
+        if (rem <= 0) {
+          proceedFn();
+          return;
+        }
+        recExtraState.pendingDeliveryStudy = study;
+        recExtraState.pendingDeliveryCallback = proceedFn;
+        const summaryEl = document.getElementById('unpaidDeliverySummary');
+        if (summaryEl) {
+          summaryEl.innerHTML = `
+            <div>المريض: <strong class="text-[#0B1F3A]">${RIS.escapeHtml(study.full_name || '')}</strong> · <span class="font-mono">ID ${RIS.escapeHtml(study.patient_code || '')}</span></div>
+            <div>الخدمة / الفحص: <strong>${RIS.escapeHtml(study.study_name || '')}</strong></div>
+            ${study.contracted_entity_name ? `<div class="text-amber-900 font-bold">جهة متعاقدة: ${RIS.escapeHtml(study.contracted_entity_name)}</div>` : ''}
+            <div class="pt-1 text-sm font-extrabold text-rose-700">المبلغ المتبقي غير المسدد: ${RIS.escapeHtml(RIS.formatCurrency(rem))}</div>
+          `;
+        }
+        document.getElementById('unpaidDeliveryModal')?.classList.remove('hidden');
+      }
+
+      function closeUnpaidDeliveryModal() {
+        document.getElementById('unpaidDeliveryModal')?.classList.add('hidden');
+        recExtraState.pendingDeliveryStudy = null;
+        recExtraState.pendingDeliveryCallback = null;
+      }
+
+      document.getElementById('unpaidDeliveryCancelBtn')?.addEventListener('click', closeUnpaidDeliveryModal);
+      document.getElementById('unpaidDeliveryProceedBtn')?.addEventListener('click', () => {
+        const fn = recExtraState.pendingDeliveryCallback;
+        closeUnpaidDeliveryModal();
+        if (typeof fn === 'function') fn();
+      });
+      document.getElementById('unpaidDeliveryCollectBtn')?.addEventListener('click', () => {
+        const targetStudy = recExtraState.pendingDeliveryStudy;
+        closeUnpaidDeliveryModal();
+        if (targetStudy) openStudyOrPackageCollectModal(targetStudy);
+      });
 
       window.addEventListener('ris:settings-updated', (ev) => {
         if (RIS.facilityMode) RIS.facilityMode.applyReceptionModeUI(document, (ev && ev.detail) || RIS.getCenterSettings());
@@ -3319,6 +4304,8 @@
         if (!user) return;
         const loadedSettings = await RIS.loadCenterSettings();
         if (RIS.facilityMode) RIS.facilityMode.applyReceptionModeUI(document, loadedSettings);
+        const defaultMod = RIS.facilityMode?.getModeConfig?.(loadedSettings)?.modalities?.[0] || 'X-Ray';
+        setSelectedModality(defaultMod);
         updateFinancialDisplay();
         detectNetworkOrigin();
         // Unlock the shared Web Audio context on the first user gesture so notification chimes can play,
@@ -3330,10 +4317,14 @@
         document.addEventListener('pointerdown', unlockOnGesture, { once: true });
         document.addEventListener('keydown', unlockOnGesture, { once: true });
         document.addEventListener('touchstart', unlockOnGesture, { once: true });
-        await loadActiveDoctors(true);
+        await Promise.all([loadActiveDoctors(true), loadContractedEntities()]);
         loadQuickPresets();
         loadStudies();
         loadStats();
+        loadReceptionDebts(true);
+        if (RIS.facilityMode?.getModeConfig?.(loadedSettings)?.physioRehab) {
+          loadPhysioPackages(true);
+        }
         setupAutoRefresh();
         initRealtimeSync();
       }

@@ -871,6 +871,339 @@ async function renderStructuredPrescriptionPdf(study, settings, html, signer, qr
   return done;
 }
 
+async function renderStructuredPhysioPdf(study, settings, html, signer, qrPath, logoPath, letterheadPath, clinicalData) {
+  const doc = new PDFDocument({ size: settings.report_paper_size === 'A5' ? 'A5' : 'A4', margin: 45, bufferPages: false });
+  const stream = new PassThrough();
+  const chunks = [];
+  stream.on('data', chunk => chunks.push(chunk));
+  const done = new Promise((resolve, reject) => {
+    stream.on('end', () => resolve(Buffer.concat(chunks)));
+    stream.on('error', reject);
+    doc.on('error', reject);
+  });
+  doc.pipe(stream);
+  doc.font(fontPath);
+
+  try {
+    const physioSettings = { ...settings, facility_type: settings.facility_type === 'polyclinic' ? 'polyclinic' : 'physio' };
+    const layout = await require('./lib/pdf-letterhead').createPdfLetterhead(
+      doc,
+      { ...study, modality: study.modality || 'PHYSIO' },
+      physioSettings,
+      { qr: qrPath, logo: logoPath, letterhead: letterheadPath },
+      { text: fallbackText, height: fallbackHeight }
+    );
+    const paintPage = () => {
+      doc.page.margins.top = layout.bodyTop;
+      doc.page.margins.bottom = doc.page.height - layout.bodyBottom;
+      doc.page.margins.left = doc.page.margins.right = layout.side;
+      layout.paint();
+      doc.fillColor('#1e293b');
+      doc.x = layout.side;
+      doc.y = layout.bodyTop;
+    };
+    paintPage();
+    doc.on('pageAdded', paintPage);
+
+    const a5 = settings.report_paper_size === 'A5';
+    const baseFont = a5 ? 8.6 : 9.8;
+    let curY = layout.bodyTop;
+    const x0 = layout.side;
+    const w = layout.contentWidth;
+
+    const bannerH = a5 ? 21 : 24;
+    const sessionTag = String(clinicalData.session_label || '').trim();
+    const bannerTitle = sessionTag
+      ? `PHYSIOTHERAPY & REHABILITATION PROGRESS REPORT  —  ${sessionTag}`
+      : 'PHYSIOTHERAPY & REHABILITATION PROGRESS REPORT · تقرير التقييم ومتابعة العلاج الطبيعي';
+    doc.rect(x0, curY, w, bannerH).fillAndStroke('#0b1f3a', '#0b1f3a');
+    doc.fillColor('#ffffff').fontSize(a5 ? 8.6 : 9.8);
+    fallbackText(doc, bannerTitle, x0 + 10, curY + 6, w - 20, 'center', { paginate: false });
+    curY += bannerH + 8;
+
+    // Pain Scale (1-10 VAS) visual bar
+    const painRaw = Number(clinicalData.pain_scale);
+    if (Number.isFinite(painRaw) && painRaw >= 1 && painRaw <= 10) {
+      const pain = Math.round(painRaw);
+      const severityEn = pain <= 3 ? 'Mild Pain' : pain <= 6 ? 'Moderate Pain' : 'Severe Pain';
+      const severityAr = pain <= 3 ? 'ألم خفيف' : pain <= 6 ? 'ألم متوسط' : 'ألم شديد';
+      const painColor = pain <= 3 ? '#059669' : pain <= 6 ? '#d97706' : '#dc2626';
+      const painBg = pain <= 3 ? '#ecfdf5' : pain <= 6 ? '#fffbeb' : '#fef2f2';
+      const boxH = a5 ? 44 : 48;
+      if (curY + boxH > layout.bodyBottom - 40) {
+        doc.addPage();
+        curY = layout.bodyTop;
+      }
+      doc.rect(x0, curY, w, boxH).fillAndStroke(painBg, '#cbd5e1');
+      doc.fillColor(painColor).fontSize(baseFont);
+      fallbackText(
+        doc,
+        `Pain Scale (VAS): ${pain} / 10 (${severityEn} · ${severityAr})`,
+        x0 + 10,
+        curY + 6,
+        w - 20,
+        'left',
+        { paginate: false }
+      );
+      const barTop = curY + (a5 ? 22 : 24);
+      const cellGap = 3;
+      const cellW = (w - 20 - cellGap * 9) / 10;
+      const cellH = a5 ? 15 : 17;
+      for (let step = 1; step <= 10; step += 1) {
+        const cx = x0 + 10 + (step - 1) * (cellW + cellGap);
+        const active = step === pain;
+        const fill = active
+          ? painColor
+          : (step <= pain ? (pain <= 3 ? '#a7f3d0' : pain <= 6 ? '#fde68a' : '#fecaca') : '#ffffff');
+        doc.rect(cx, barTop, cellW, cellH).fillAndStroke(fill, active ? painColor : '#cbd5e1');
+        doc.fillColor(active ? '#ffffff' : '#334155').fontSize(a5 ? 7.2 : 8);
+        fallbackText(doc, String(step), cx, barTop + 3, cellW, 'center', { paginate: false });
+      }
+      curY += boxH + 8;
+    }
+
+    const drawSectionBox = (title, body, bg = '#f8fafc', stroke = '#cbd5e1', titleColor = '#0f766e') => {
+      const content = String(body || '').trim();
+      if (!content) return;
+      doc.fontSize(baseFont - 0.6);
+      const tH = fallbackHeight(doc, title, w - 18);
+      doc.fontSize(baseFont);
+      const bH = fallbackHeight(doc, content, w - 18);
+      const totalH = tH + bH + 16;
+      if (curY + totalH > layout.bodyBottom - 36) {
+        doc.addPage();
+        curY = layout.bodyTop;
+      }
+      doc.rect(x0, curY, w, totalH).fillAndStroke(bg, stroke);
+      doc.fillColor(titleColor).fontSize(baseFont - 0.6);
+      fallbackText(doc, title, x0 + 9, curY + 5, w - 18, undefined, { paginate: false });
+      doc.fillColor('#0f172a').fontSize(baseFont);
+      fallbackText(doc, content, x0 + 9, curY + 7 + tH + 2, w - 18, undefined, { paginate: false });
+      curY += totalH + 7;
+    };
+
+    drawSectionBox(
+      'Clinical & Functional Diagnosis · التشخيص الطبي والوظيفي:',
+      clinicalData.physio_diagnosis || clinicalData.diagnosis,
+      '#f0fdfa',
+      '#99f6e4',
+      '#0f766e'
+    );
+
+    const romAndStrength = [
+      clinicalData.rom ? `Range of Motion (ROM) · مدى الحركة المفصلية: ${clinicalData.rom}` : '',
+      clinicalData.muscle_strength ? `Muscle Strength & Functional Score · قوة العضلات والتقييم الوظيفي: ${clinicalData.muscle_strength}` : ''
+    ].filter(Boolean).join('\n');
+    drawSectionBox(
+      'Biomechanical & ROM Assessment · قياس مدى الحركة والقوة العضلية:',
+      romAndStrength,
+      '#ffffff',
+      '#cbd5e1',
+      '#0b1f3a'
+    );
+
+    const devicesVal = Array.isArray(clinicalData.devices_used)
+      ? clinicalData.devices_used.filter(Boolean).join('  ·  ')
+      : String(clinicalData.devices_used || '').trim();
+    drawSectionBox(
+      'Modalities & Rehab Devices Used · الأجهزة والوسائل العلاجية المستخدمة في الجلسة:',
+      devicesVal,
+      '#f8fafc',
+      '#cbd5e1',
+      '#0f766e'
+    );
+
+    drawSectionBox(
+      'Therapeutic Exercises & Home Program · التمارين العلاجية والبرنامج التأهيلي:',
+      clinicalData.exercises,
+      '#ffffff',
+      '#cbd5e1',
+      '#0b1f3a'
+    );
+
+    drawSectionBox(
+      'Clinical Progress & Next Plan · تطور الحالة وخطة الجلسات القادمة:',
+      clinicalData.progress_plan,
+      '#fffbeb',
+      '#fde68a',
+      '#b45309'
+    );
+
+    if (signer) {
+      if (curY + 34 > layout.bodyBottom) {
+        doc.addPage();
+        curY = layout.bodyTop;
+      }
+      const sigY = Math.max(curY + 12, layout.bodyBottom - 34);
+      doc.fillColor('#1e293b').fontSize(a5 ? 9 : 10);
+      fallbackText(doc, `Signed by: ${signer}`, x0, sigY, w, 'right', { paginate: false });
+      if (settings.default_doctor_title) {
+        doc.fillColor('#475569').fontSize(a5 ? 7.5 : 8.5);
+        fallbackText(doc, settings.default_doctor_title, x0, doc.y + 2, w, 'right', { paginate: false });
+      }
+    }
+  } catch (error) {
+    doc.end();
+    await done;
+    throw error;
+  }
+  doc.end();
+  return done;
+}
+
+async function renderEntityClaimPdf(entity, claimData, settings, qrPath, logoPath, letterheadPath) {
+  const doc = new PDFDocument({ size: 'A4', margin: 45, bufferPages: false });
+  const stream = new PassThrough();
+  const chunks = [];
+  stream.on('data', chunk => chunks.push(chunk));
+  const done = new Promise((resolve, reject) => {
+    stream.on('end', () => resolve(Buffer.concat(chunks)));
+    stream.on('error', reject);
+    doc.on('error', reject);
+  });
+  doc.pipe(stream);
+  doc.font(fontPath);
+
+  try {
+    const entityTypeLabel = entity.entity_type === 'syndicate'
+      ? 'Syndicate · نقابة مهنية'
+      : entity.entity_type === 'doctor'
+        ? 'Referring Doctor · طبيب متعاقد'
+        : 'Corporate / Insurance · شركة متعاقدة';
+    const periodText = claimData.from && claimData.to
+      ? `${claimData.from}  →  ${claimData.to}`
+      : 'All Open & Period Items · كشف شامل';
+    const items = Array.isArray(claimData.items) ? claimData.items : [];
+    const syntheticStudy = {
+      modality: 'CLAIM',
+      _customDocumentTitle: 'CONTRACTED ENTITY CLAIM STATEMENT · مطالبة مالية وكشف حساب جهة متعاقدة',
+      _customFields: [
+        [
+          ['Contracted Entity · الجهة المتعاقدة', entity.name || '—'],
+          ['Entity Type · التصنيف', entityTypeLabel],
+          ['Statement Period · فترة المطالبة', periodText]
+        ],
+        [
+          ['Contact / Phone · مسؤول التواصل', [entity.contact_person, entity.phone].filter(Boolean).join(' · ') || '—'],
+          ['Items Count · عدد الحالات والباقات', String(items.length)],
+          ['Issue Date · تاريخ الإصدار', new Date().toISOString().slice(0, 10)]
+        ]
+      ]
+    };
+
+    const layout = await require('./lib/pdf-letterhead').createPdfLetterhead(
+      doc,
+      syntheticStudy,
+      { ...settings, report_paper_size: 'A4' },
+      { qr: qrPath, logo: logoPath, letterhead: letterheadPath },
+      { text: fallbackText, height: fallbackHeight }
+    );
+    const paintPage = () => {
+      doc.page.margins.top = layout.bodyTop;
+      doc.page.margins.bottom = doc.page.height - layout.bodyBottom;
+      doc.page.margins.left = doc.page.margins.right = layout.side;
+      layout.paint();
+      doc.fillColor('#1e293b');
+      doc.x = layout.side;
+      doc.y = layout.bodyTop;
+    };
+    paintPage();
+    doc.on('pageAdded', paintPage);
+
+    let curY = layout.bodyTop;
+    const x0 = layout.side;
+    const w = layout.contentWidth;
+    const fmtAmt = (n) => `${(Math.round((Number(n) || 0) * 100) / 100).toFixed(2)} EGP`;
+
+    // 3 Financial Summary Boxes
+    const boxGap = 8;
+    const boxW = (w - boxGap * 2) / 3;
+    const boxH = 38;
+    const cards = [
+      { label: 'Total Billed · إجمالي الفواتير', val: fmtAmt(claimData.total_amount), bg: '#f8fafc', stroke: '#cbd5e1', color: '#0f172a' },
+      { label: 'Paid / Settled · المسدد', val: fmtAmt(claimData.paid_amount), bg: '#ecfdf5', stroke: '#a7f3d0', color: '#047857' },
+      { label: 'Net Claim Due · صافي المطالبة المستحقة', val: fmtAmt(claimData.remaining_amount), bg: '#fef2f2', stroke: '#fecaca', color: '#b91c1c' }
+    ];
+    cards.forEach((c, idx) => {
+      const bx = x0 + idx * (boxW + boxGap);
+      doc.rect(bx, curY, boxW, boxH).fillAndStroke(c.bg, c.stroke);
+      doc.fillColor('#475569').fontSize(7.4);
+      fallbackText(doc, c.label, bx + 6, curY + 5, boxW - 12, 'center', { paginate: false });
+      doc.fillColor(c.color).fontSize(10.5);
+      fallbackText(doc, c.val, bx + 6, curY + 19, boxW - 12, 'center', { paginate: false });
+    });
+    curY += boxH + 10;
+
+    // Claim Line-Items Table
+    const colFracs = [0.13, 0.17, 0.22, 0.22, 0.085, 0.085, 0.09];
+    const colWidths = colFracs.map(f => f * w);
+    const headers = ['Date', 'Ref / Code', 'Patient · المريض', 'Service · الفحص/الباقة', 'Total', 'Paid', 'Due · المتبقي'];
+
+    const drawHeader = (topY) => {
+      const hH = 22;
+      doc.rect(x0, topY, w, hH).fillAndStroke('#0b1f3a', '#0b1f3a');
+      let cx = x0;
+      headers.forEach((h, idx) => {
+        doc.fillColor('#ffffff').fontSize(7.6);
+        fallbackText(doc, h, cx + 3, topY + 6, colWidths[idx] - 6, 'center', { paginate: false });
+        cx += colWidths[idx];
+      });
+      return topY + hH;
+    };
+
+    curY = drawHeader(curY);
+    if (!items.length) {
+      doc.rect(x0, curY, w, 24).fillAndStroke('#ffffff', '#cbd5e1');
+      doc.fillColor('#64748b').fontSize(9);
+      fallbackText(doc, 'لا توجد حركات مسجلة ضمن الفترة المحددة · No items in selected range', x0 + 8, curY + 6, w - 16, 'center', { paginate: false });
+      curY += 24;
+    } else {
+      items.forEach((it, idx) => {
+        const cells = [
+          String(it.created_at || '').slice(0, 10) || '—',
+          it.ref_code || '—',
+          it.patient_name || '—',
+          it.service_name || '—',
+          String(Math.round((Number(it.total_amount) || 0) * 100) / 100),
+          String(Math.round((Number(it.paid_amount) || 0) * 100) / 100),
+          String(Math.round((Number(it.remaining_amount) || 0) * 100) / 100)
+        ];
+        doc.fontSize(8.2);
+        const heights = cells.map((v, cIdx) => fallbackHeight(doc, String(v), colWidths[cIdx] - 6));
+        const rowH = Math.max(20, Math.max(...heights) + 8);
+        if (curY + rowH > layout.bodyBottom - 48) {
+          doc.addPage();
+          curY = drawHeader(layout.bodyTop);
+        }
+        const duePositive = Number(it.remaining_amount) > 0;
+        doc.rect(x0, curY, w, rowH).fillAndStroke(idx % 2 === 0 ? '#ffffff' : '#f8fafc', '#e2e8f0');
+        let cx = x0;
+        cells.forEach((v, cIdx) => {
+          doc.fillColor(cIdx === 6 && duePositive ? '#b91c1c' : '#1e293b').fontSize(8.2);
+          fallbackText(doc, String(v), cx + 3, curY + 4, colWidths[cIdx] - 6, cIdx === 2 || cIdx === 3 ? undefined : 'center', { paginate: false });
+          cx += colWidths[cIdx];
+        });
+        curY += rowH;
+      });
+    }
+
+    if (curY + 42 > layout.bodyBottom) {
+      doc.addPage();
+      curY = layout.bodyTop;
+    }
+    const sigY = Math.max(curY + 14, layout.bodyBottom - 36);
+    doc.fillColor('#334155').fontSize(8.8);
+    fallbackText(doc, 'Financial Administration · اعتماد الإدارة المالية: ______________________', x0, sigY, w * 0.48, 'left', { paginate: false });
+    fallbackText(doc, 'Entity Stamp & Signature · توقيع وختم الجهة: ______________________', x0 + w * 0.52, sigY, w * 0.48, 'right', { paginate: false });
+  } catch (error) {
+    doc.end();
+    await done;
+    throw error;
+  }
+  doc.end();
+  return done;
+}
+
 async function renderReport(study, settings, html, signer, qrPath, logoPath, letterheadPath, options = null) {
   const clinicalData = options && options.clinicalData && typeof options.clinicalData === 'object'
     ? options.clinicalData
@@ -897,6 +1230,23 @@ async function renderReport(study, settings, html, signer, qrPath, logoPath, let
     return {
       bytes: await renderStructuredPrescriptionPdf(study, settings, html, signer, qrPath, logoPath, letterheadPath, clinicalData),
       renderer: 'prescription-pdf'
+    };
+  }
+
+  const isPhysioCase = studyMod === 'PHYSIO' || effectiveMode === 'physio' || (clinicalData && clinicalData.department === 'physio');
+  if (
+    isPhysioCase &&
+    clinicalData &&
+    (Boolean(clinicalData.physio_diagnosis) ||
+      Boolean(clinicalData.rom) ||
+      Boolean(clinicalData.devices_used) ||
+      Boolean(clinicalData.exercises) ||
+      Boolean(clinicalData.progress_plan) ||
+      Number.isFinite(Number(clinicalData.pain_scale)))
+  ) {
+    return {
+      bytes: await renderStructuredPhysioPdf(study, settings, html, signer, qrPath, logoPath, letterheadPath, clinicalData),
+      renderer: 'physio-pdf'
     };
   }
 
@@ -959,4 +1309,4 @@ async function mergeAttachments(report, images = [], documents = []) {
   }
   return Buffer.from(await output.save());
 }
-module.exports = { makeDocx, importDocx, renderReport, mergeAttachments, plainText, readDocxCustomProperties, parseReportTypography };
+module.exports = { makeDocx, importDocx, renderReport, renderEntityClaimPdf, mergeAttachments, plainText, readDocxCustomProperties, parseReportTypography };

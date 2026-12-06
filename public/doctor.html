@@ -103,6 +103,7 @@
             <button type="button" data-doc-mod="US" class="doc-mod-btn py-1 text-[11px] font-medium rounded-lg text-slate-400 hover:text-white">US</button>
             <button type="button" data-doc-mod="LAB" class="doc-mod-btn hidden py-1 text-[11px] font-medium rounded-lg text-slate-400 hover:text-white">LAB</button>
             <button type="button" data-doc-mod="CLINIC" class="doc-mod-btn hidden py-1 text-[11px] font-medium rounded-lg text-slate-400 hover:text-white">CLINIC</button>
+            <button type="button" data-doc-mod="PHYSIO" class="doc-mod-btn hidden py-1 text-[11px] font-medium rounded-lg text-slate-400 hover:text-white">PHYSIO</button>
           </div>
 
           <div>
@@ -224,6 +225,9 @@
           <button type="button" data-dept-switch="clinic" class="px-3 py-1 rounded-lg font-bold bg-slate-800 text-slate-300 hover:text-white transition-colors">
             العيادة والروشتة الطبية (Rx)
           </button>
+          <button type="button" data-dept-switch="physio" class="px-3 py-1 rounded-lg font-bold bg-slate-800 text-slate-300 hover:text-white transition-colors">
+            العلاج الطبيعي والتأهيل
+          </button>
         </div>
       </div>
 
@@ -326,6 +330,95 @@
           <div>
             <label for="clinicFollowUpInput" class="block text-[11px] font-bold text-slate-700 mb-0.5">موعد الاستشارة / المتابعة القادمة</label>
             <input type="text" id="clinicFollowUpInput" placeholder="مثال: استشارة بعد 7 أيام" class="atelier-input bg-white text-xs py-1.5">
+          </div>
+        </div>
+      </div>
+
+      <!-- Structured Physiotherapy & Rehabilitation Assessment Studio -->
+      <div id="physioAssessmentPanel" class="hidden px-4 py-3 bg-slate-50 border-b border-slate-300 space-y-3 shrink-0" dir="rtl">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div class="flex flex-wrap items-center gap-2">
+              <h3 class="font-display text-sm font-extrabold text-[#0B1F3A]">التقييم الإكلينيكي ومتابعة جلسات العلاج الطبيعي والتأهيل (Physio &amp; Rehab Progress)</h3>
+              <span id="physioPackageSummaryBadge" class="hidden px-2.5 py-0.5 rounded-full bg-teal-50 border border-teal-200 text-teal-800 text-[11px] font-extrabold"></span>
+            </div>
+            <p class="text-[11px] text-slate-500">سجّل التشخيص ومقياس الألم (VAS 1–10) ومدى الحركة والأجهزة المستخدمة وتطور الحالة لإصدار تقرير التأهيل الرسمي PDF</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" id="printPhysioReportPdfBtn" class="px-3.5 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-extrabold shadow-sm">
+              اعتماد وطباعة تقرير تطور الحالة PDF
+            </button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+          <div class="md:col-span-2">
+            <label for="physioDiagnosisInput" class="block text-[11px] font-bold text-slate-700 mb-0.5">التشخيص الطبي والوظيفي (Diagnosis)</label>
+            <input type="text" id="physioDiagnosisInput" placeholder="مثال: Lumbar Disc Herniation L4-L5 with Right Sciatica / تأهيل رباط صليبي أمامي" class="atelier-input bg-white text-xs py-1.5">
+          </div>
+          <div>
+            <label for="physioSessionLabelInput" class="block text-[11px] font-bold text-slate-700 mb-0.5">رقم الجلسة / المرحلة التأهيلية</label>
+            <input type="text" id="physioSessionLabelInput" placeholder="مثال: جلسة 4 من 12 — المرحلة الثانية" class="atelier-input bg-white text-xs py-1.5">
+          </div>
+        </div>
+
+        <!-- VAS Pain Scale 1-10 Interactive Selector -->
+        <div class="rounded-xl border border-slate-200 bg-white px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <span class="text-[11px] font-extrabold text-[#0B1F3A]">مقياس شدة الألم (Pain Scale VAS 1–10):</span>
+            <span id="physioPainSeverityBadge" class="px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 text-[11px] font-bold">غير محدد</span>
+            <input type="hidden" id="physioPainScaleInput" value="">
+          </div>
+          <div id="physioPainScaleBtns" class="flex flex-wrap items-center gap-1" dir="ltr">
+            <button type="button" data-pain-val="1" class="w-7 h-7 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-xs font-extrabold hover:bg-emerald-100">1</button>
+            <button type="button" data-pain-val="2" class="w-7 h-7 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-xs font-extrabold hover:bg-emerald-100">2</button>
+            <button type="button" data-pain-val="3" class="w-7 h-7 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-xs font-extrabold hover:bg-emerald-100">3</button>
+            <button type="button" data-pain-val="4" class="w-7 h-7 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-xs font-extrabold hover:bg-amber-100">4</button>
+            <button type="button" data-pain-val="5" class="w-7 h-7 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-xs font-extrabold hover:bg-amber-100">5</button>
+            <button type="button" data-pain-val="6" class="w-7 h-7 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-xs font-extrabold hover:bg-amber-100">6</button>
+            <button type="button" data-pain-val="7" class="w-7 h-7 rounded-lg border border-rose-200 bg-rose-50 text-rose-800 text-xs font-extrabold hover:bg-rose-100">7</button>
+            <button type="button" data-pain-val="8" class="w-7 h-7 rounded-lg border border-rose-200 bg-rose-50 text-rose-800 text-xs font-extrabold hover:bg-rose-100">8</button>
+            <button type="button" data-pain-val="9" class="w-7 h-7 rounded-lg border border-rose-200 bg-rose-50 text-rose-800 text-xs font-extrabold hover:bg-rose-100">9</button>
+            <button type="button" data-pain-val="10" class="w-7 h-7 rounded-lg border border-rose-200 bg-rose-50 text-rose-800 text-xs font-extrabold hover:bg-rose-100">10</button>
+            <button type="button" data-pain-val="" class="px-2 h-7 rounded-lg border border-slate-200 bg-slate-50 text-slate-500 text-[10px] font-bold hover:bg-slate-100" title="مسح">مسح</button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+          <div>
+            <label for="physioRomInput" class="block text-[11px] font-bold text-slate-700 mb-0.5">مدى الحركة المفصلية (Range of Motion — ROM)</label>
+            <input type="text" id="physioRomInput" placeholder="مثال: Knee Flexion 0°-115° / Lumbar Flexion improved +20°" class="atelier-input bg-white text-xs py-1.5">
+          </div>
+          <div>
+            <label for="physioStrengthInput" class="block text-[11px] font-bold text-slate-700 mb-0.5">قوة العضلات والتقييم الوظيفي (MMT / Functional)</label>
+            <input type="text" id="physioStrengthInput" placeholder="مثال: Quadriceps 4/5 · توازن جيد أثناء المشي بدون عكاز" class="atelier-input bg-white text-xs py-1.5">
+          </div>
+        </div>
+
+        <div class="space-y-1.5">
+          <div class="flex flex-wrap items-center justify-between gap-1.5">
+            <label for="physioDevicesInput" class="block text-[11px] font-bold text-slate-700">الأجهزة والوسائل العلاجية المستخدمة بالجلسة (Modalities &amp; Electrotherapy)</label>
+            <div id="physioDeviceQuickChips" class="flex flex-wrap items-center gap-1" dir="ltr">
+              <button type="button" data-physio-chip="TENS (15 min)" class="px-2 py-0.5 rounded-md bg-teal-50 hover:bg-teal-100 border border-teal-200 text-teal-900 text-[10.5px] font-bold">+ TENS</button>
+              <button type="button" data-physio-chip="Therapeutic Ultrasound" class="px-2 py-0.5 rounded-md bg-teal-50 hover:bg-teal-100 border border-teal-200 text-teal-900 text-[10.5px] font-bold">+ Ultrasound</button>
+              <button type="button" data-physio-chip="Laser Therapy" class="px-2 py-0.5 rounded-md bg-teal-50 hover:bg-teal-100 border border-teal-200 text-teal-900 text-[10.5px] font-bold">+ Laser</button>
+              <button type="button" data-physio-chip="Hot Pack / Infrared" class="px-2 py-0.5 rounded-md bg-teal-50 hover:bg-teal-100 border border-teal-200 text-teal-900 text-[10.5px] font-bold">+ Hot Pack</button>
+              <button type="button" data-physio-chip="Shockwave Therapy" class="px-2 py-0.5 rounded-md bg-teal-50 hover:bg-teal-100 border border-teal-200 text-teal-900 text-[10.5px] font-bold">+ Shockwave</button>
+              <button type="button" data-physio-chip="Spinal Traction" class="px-2 py-0.5 rounded-md bg-teal-50 hover:bg-teal-100 border border-teal-200 text-teal-900 text-[10.5px] font-bold">+ Traction</button>
+              <button type="button" data-physio-chip="EMS Muscle Stimulation" class="px-2 py-0.5 rounded-md bg-teal-50 hover:bg-teal-100 border border-teal-200 text-teal-900 text-[10.5px] font-bold">+ EMS</button>
+            </div>
+          </div>
+          <input type="text" id="physioDevicesInput" placeholder="مثال: TENS (15 min) + Therapeutic Ultrasound (1 MHz, 5 min) + Manual Mobilization" class="atelier-input bg-white text-xs py-1.5">
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+          <div>
+            <label for="physioExercisesInput" class="block text-[11px] font-bold text-slate-700 mb-0.5">التمارين العلاجية والبرنامج المنزلي</label>
+            <input type="text" id="physioExercisesInput" placeholder="مثال: Core Stabilization + Hamstring Stretching (3×10 يومياً)" class="atelier-input bg-white text-xs py-1.5">
+          </div>
+          <div>
+            <label for="physioPlanInput" class="block text-[11px] font-bold text-slate-700 mb-0.5">ملاحظات تطور الحالة وخطة الجلسات القادمة</label>
+            <input type="text" id="physioPlanInput" placeholder="مثال: انخفاض ملحوظ بالألم من 7/10 إلى 4/10؛ استكمال جلستين أسبوعياً" class="atelier-input bg-white text-xs py-1.5">
           </div>
         </div>
       </div>
@@ -805,6 +898,7 @@
   </div>
 
   <script src="common.js"></script>
+  <script src="facility-mode.js"></script>
   <script src="print-engine.js"></script>
   <script src="print-ui.js"></script>
   <script src="doctor-workflow.js"></script>
@@ -819,6 +913,7 @@
         templates: [],
         templatesMap: new Map(),
         selectedStudyId: null,
+        activeDept: null,
         editorBaseline: '',
         selectedStudyImages: [],
         patientPriorStudies: [],
@@ -1907,6 +2002,7 @@
         els.docTabHistoryCount.textContent = '0';
         populateA4FromStudy(study);
         hydrateEditorFromSavedHtml(study.report_text || '');
+        hydrateStructuredPanelsFromStudy(study);
         state.editorBaseline = getSerializedReportHtml();
         const firstDir = els.reportEditor.getAttribute('dir') || els.reportEditor.querySelector('[dir]')?.getAttribute('dir') || 'ltr';
         els.dirLtrBtn.classList.toggle('is-active', firstDir !== 'rtl');
@@ -2735,6 +2831,378 @@
         requestAnimationFrame(updatePaperScale);
       });
 
+      // ─── Multi-Mode Clinical Studio (Lab · Clinic Rx · Physio · Polyclinic) ──
+
+      const structuredEls = {
+        polyclinicTabs: document.getElementById('polyclinicDeptTabs'),
+        labPanel: document.getElementById('labStructuredPanel'),
+        labSampleType: document.getElementById('labSampleTypeInput'),
+        labComment: document.getElementById('labCommentInput'),
+        labRowsTbody: document.getElementById('labRowsTbody'),
+        addLabRowBtn: document.getElementById('addLabRowBtn'),
+        clinicPanel: document.getElementById('clinicPrescriptionPanel'),
+        clinicVitalBp: document.getElementById('clinicVitalBp'),
+        clinicVitalPulse: document.getElementById('clinicVitalPulse'),
+        clinicVitalTemp: document.getElementById('clinicVitalTemp'),
+        clinicVitalWeight: document.getElementById('clinicVitalWeight'),
+        clinicComplaint: document.getElementById('clinicComplaintInput'),
+        clinicDiagnosis: document.getElementById('clinicDiagnosisInput'),
+        clinicMedsTbody: document.getElementById('clinicMedsTbody'),
+        clinicNotes: document.getElementById('clinicNotesInput'),
+        clinicFollowUp: document.getElementById('clinicFollowUpInput'),
+        addClinicMedBtn: document.getElementById('addClinicMedBtn'),
+        printPrescriptionPdfBtn: document.getElementById('printPrescriptionPdfBtn'),
+        physioPanel: document.getElementById('physioAssessmentPanel'),
+        physioPackageBadge: document.getElementById('physioPackageSummaryBadge'),
+        physioDiagnosis: document.getElementById('physioDiagnosisInput'),
+        physioSessionLabel: document.getElementById('physioSessionLabelInput'),
+        physioPainScale: document.getElementById('physioPainScaleInput'),
+        physioPainBadge: document.getElementById('physioPainSeverityBadge'),
+        physioPainBtns: document.getElementById('physioPainScaleBtns'),
+        physioRom: document.getElementById('physioRomInput'),
+        physioStrength: document.getElementById('physioStrengthInput'),
+        physioDevices: document.getElementById('physioDevicesInput'),
+        physioDeviceChips: document.getElementById('physioDeviceQuickChips'),
+        physioExercises: document.getElementById('physioExercisesInput'),
+        physioPlan: document.getElementById('physioPlanInput'),
+        printPhysioReportPdfBtn: document.getElementById('printPhysioReportPdfBtn')
+      };
+
+      function resolveActiveDepartment(studyOverride) {
+        const fm = RIS.facilityMode;
+        if (!fm) return 'radiology';
+        const cfg = fm.getModeConfig();
+        if (state.activeDept && (cfg.key === 'polyclinic' || state.activeDept === cfg.key)) {
+          return state.activeDept;
+        }
+        const study = studyOverride || (state.selectedStudyId ? state.studiesMap.get(String(state.selectedStudyId)) : null);
+        if (study) return fm.resolveStudyDepartment(study);
+        return cfg.key === 'polyclinic' ? 'radiology' : cfg.key;
+      }
+
+      function syncDoctorModeUI(studyOverride) {
+        const fm = RIS.facilityMode;
+        if (!fm) return;
+        const cfg = fm.getModeConfig();
+        const study = studyOverride || (state.selectedStudyId ? state.studiesMap.get(String(state.selectedStudyId)) : null);
+        const dept = resolveActiveDepartment(study);
+
+        // Filter worklist modality buttons to licensed modalities
+        const allowedSet = new Set(cfg.modalities || []);
+        let visibleCount = 0;
+        document.querySelectorAll('#docModFilterGroup .doc-mod-btn').forEach((btn) => {
+          const mod = btn.dataset.docMod || '';
+          const visible = !mod || allowedSet.has(mod);
+          btn.classList.toggle('hidden', !visible);
+          if (visible) visibleCount += 1;
+        });
+        const filterGroup = document.getElementById('docModFilterGroup');
+        if (filterGroup) {
+          filterGroup.classList.toggle('hidden', visibleCount <= 2);
+          filterGroup.style.gridTemplateColumns = `repeat(${Math.min(visibleCount, 4)}, minmax(0, 1fr))`;
+        }
+
+        // Polyclinic 4-department switcher
+        if (structuredEls.polyclinicTabs) {
+          structuredEls.polyclinicTabs.classList.toggle('hidden', cfg.key !== 'polyclinic');
+          structuredEls.polyclinicTabs.querySelectorAll('[data-dept-switch]').forEach((btn) => {
+            const active = btn.dataset.deptSwitch === dept;
+            btn.className = active
+              ? 'px-3 py-1 rounded-lg font-bold bg-teal-600 text-white transition-colors'
+              : 'px-3 py-1 rounded-lg font-bold bg-slate-800 text-slate-300 hover:text-white transition-colors';
+          });
+        }
+
+        structuredEls.labPanel?.classList.toggle('hidden', dept !== 'lab');
+        structuredEls.clinicPanel?.classList.toggle('hidden', dept !== 'clinic');
+        structuredEls.physioPanel?.classList.toggle('hidden', dept !== 'physio');
+
+        // Hide radiology-only PACS & Word buttons in Lab / Clinic / Physio departments
+        const isRadiology = dept === 'radiology';
+        const locked = Boolean(study && (study.status === 'completed' || study.status === 'cancelled'));
+        if (els.viewPacsImagesBtn) {
+          els.viewPacsImagesBtn.classList.toggle('hidden', !isRadiology);
+        }
+        if (els.writeReportWordBtn) {
+          els.writeReportWordBtn.classList.toggle('hidden', !isRadiology || locked);
+        }
+        setStructuredInputsDisabled(locked || !study);
+      }
+
+      function setStructuredInputsDisabled(disabled) {
+        [structuredEls.labPanel, structuredEls.clinicPanel, structuredEls.physioPanel].forEach((panel) => {
+          if (!panel) return;
+          panel.querySelectorAll('input, select, textarea, button').forEach((ctrl) => {
+            ctrl.disabled = Boolean(disabled);
+          });
+        });
+      }
+
+      function appendLabRow(row = {}) {
+        if (!structuredEls.labRowsTbody) return;
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td class="p-1.5"><input type="text" data-lab-field="test_name" value="${RIS.escapeHtml(row.test_name || '')}" placeholder="Test Name" class="atelier-input bg-white text-xs py-1"></td>
+          <td class="p-1.5"><input type="text" data-lab-field="result" value="${RIS.escapeHtml(row.result || '')}" placeholder="Result" class="atelier-input bg-white text-xs py-1 text-center font-mono font-bold"></td>
+          <td class="p-1.5">
+            <select data-lab-field="flag" class="atelier-input bg-white text-xs py-1 text-center font-bold">
+              <option value="normal"${(row.flag || 'normal') === 'normal' ? ' selected' : ''}>Normal</option>
+              <option value="high"${row.flag === 'high' ? ' selected' : ''}>High ↑</option>
+              <option value="low"${row.flag === 'low' ? ' selected' : ''}>Low ↓</option>
+            </select>
+          </td>
+          <td class="p-1.5"><input type="text" data-lab-field="unit" value="${RIS.escapeHtml(row.unit || '')}" placeholder="Unit" class="atelier-input bg-white text-xs py-1 text-center font-mono"></td>
+          <td class="p-1.5"><input type="text" data-lab-field="normal_range" value="${RIS.escapeHtml(row.normal_range || '')}" placeholder="Range" class="atelier-input bg-white text-xs py-1 text-center font-mono"></td>
+          <td class="p-1.5 text-center"><button type="button" data-lab-del-row="1" class="text-rose-600 hover:text-rose-800 font-extrabold px-1.5">×</button></td>
+        `;
+        structuredEls.labRowsTbody.appendChild(tr);
+      }
+
+      function appendClinicMedRow(med = {}) {
+        if (!structuredEls.clinicMedsTbody) return;
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td class="p-1.5" dir="ltr"><input type="text" data-rx-field="drug_name" value="${RIS.escapeHtml(med.drug_name || med.name || '')}" placeholder="e.g. Augmentin 1g Tab" class="atelier-input bg-white text-xs py-1 font-bold"></td>
+          <td class="p-1.5"><input type="text" data-rx-field="frequency" value="${RIS.escapeHtml(med.frequency || med.dosage || '')}" placeholder="قرص كل 12 ساعة بعد الأكل" class="atelier-input bg-white text-xs py-1"></td>
+          <td class="p-1.5"><input type="text" data-rx-field="duration" value="${RIS.escapeHtml(med.duration || '')}" placeholder="7 أيام" class="atelier-input bg-white text-xs py-1 text-center"></td>
+          <td class="p-1.5 text-center"><button type="button" data-rx-del-row="1" class="text-rose-600 hover:text-rose-800 font-extrabold px-1.5">×</button></td>
+        `;
+        structuredEls.clinicMedsTbody.appendChild(tr);
+      }
+
+      function updatePainScaleUI(val) {
+        const num = val !== '' && val !== null && val !== undefined ? Number(val) : null;
+        const valid = Number.isFinite(num) && num >= 1 && num <= 10 ? Math.round(num) : null;
+        if (structuredEls.physioPainScale) structuredEls.physioPainScale.value = valid ? String(valid) : '';
+        if (structuredEls.physioPainBadge) {
+          if (!valid) {
+            structuredEls.physioPainBadge.textContent = 'غير محدد';
+            structuredEls.physioPainBadge.className = 'px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 text-[11px] font-bold';
+          } else if (valid <= 3) {
+            structuredEls.physioPainBadge.textContent = `${valid}/10 — ألم خفيف`;
+            structuredEls.physioPainBadge.className = 'px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 text-[11px] font-extrabold';
+          } else if (valid <= 6) {
+            structuredEls.physioPainBadge.textContent = `${valid}/10 — ألم متوسط`;
+            structuredEls.physioPainBadge.className = 'px-2 py-0.5 rounded-md bg-amber-100 text-amber-900 text-[11px] font-extrabold';
+          } else {
+            structuredEls.physioPainBadge.textContent = `${valid}/10 — ألم شديد`;
+            structuredEls.physioPainBadge.className = 'px-2 py-0.5 rounded-md bg-rose-100 text-rose-800 text-[11px] font-extrabold';
+          }
+        }
+        structuredEls.physioPainBtns?.querySelectorAll('[data-pain-val]').forEach((btn) => {
+          const bVal = btn.dataset.painVal;
+          const isSelected = valid && String(valid) === bVal;
+          btn.classList.toggle('ring-2', Boolean(isSelected));
+          btn.classList.toggle('ring-[#0B1F3A]', Boolean(isSelected));
+          btn.classList.toggle('scale-105', Boolean(isSelected));
+        });
+      }
+
+      function collectLabClinicalData() {
+        const rows = [];
+        structuredEls.labRowsTbody?.querySelectorAll('tr').forEach((tr) => {
+          const test_name = tr.querySelector('[data-lab-field="test_name"]')?.value?.trim() || '';
+          const result = tr.querySelector('[data-lab-field="result"]')?.value?.trim() || '';
+          const flag = tr.querySelector('[data-lab-field="flag"]')?.value || 'normal';
+          const unit = tr.querySelector('[data-lab-field="unit"]')?.value?.trim() || '';
+          const normal_range = tr.querySelector('[data-lab-field="normal_range"]')?.value?.trim() || '';
+          if (test_name || result) rows.push({ test_name, result, flag, unit, normal_range });
+        });
+        return {
+          department: 'lab',
+          sample_type: structuredEls.labSampleType?.value?.trim() || '',
+          lab_comment: structuredEls.labComment?.value?.trim() || '',
+          lab_rows: rows
+        };
+      }
+
+      function collectClinicClinicalData() {
+        const medications = [];
+        structuredEls.clinicMedsTbody?.querySelectorAll('tr').forEach((tr) => {
+          const drug_name = tr.querySelector('[data-rx-field="drug_name"]')?.value?.trim() || '';
+          const frequency = tr.querySelector('[data-rx-field="frequency"]')?.value?.trim() || '';
+          const duration = tr.querySelector('[data-rx-field="duration"]')?.value?.trim() || '';
+          if (drug_name || frequency || duration) medications.push({ drug_name, frequency, duration });
+        });
+        return {
+          department: 'clinic',
+          vitals: {
+            bp: structuredEls.clinicVitalBp?.value?.trim() || '',
+            pulse: structuredEls.clinicVitalPulse?.value?.trim() || '',
+            temp: structuredEls.clinicVitalTemp?.value?.trim() || '',
+            weight: structuredEls.clinicVitalWeight?.value?.trim() || ''
+          },
+          chief_complaint: structuredEls.clinicComplaint?.value?.trim() || '',
+          diagnosis: structuredEls.clinicDiagnosis?.value?.trim() || '',
+          medications,
+          clinical_notes: structuredEls.clinicNotes?.value?.trim() || '',
+          follow_up: structuredEls.clinicFollowUp?.value?.trim() || ''
+        };
+      }
+
+      function collectPhysioClinicalData() {
+        const painRaw = structuredEls.physioPainScale?.value?.trim() || '';
+        const painNum = painRaw ? Number(painRaw) : null;
+        return {
+          department: 'physio',
+          physio_diagnosis: structuredEls.physioDiagnosis?.value?.trim() || '',
+          session_label: structuredEls.physioSessionLabel?.value?.trim() || '',
+          pain_scale: Number.isFinite(painNum) && painNum >= 1 && painNum <= 10 ? painNum : null,
+          rom: structuredEls.physioRom?.value?.trim() || '',
+          muscle_strength: structuredEls.physioStrength?.value?.trim() || '',
+          devices_used: structuredEls.physioDevices?.value?.trim() || '',
+          exercises: structuredEls.physioExercises?.value?.trim() || '',
+          progress_plan: structuredEls.physioPlan?.value?.trim() || ''
+        };
+      }
+
+      function collectActiveClinicalData() {
+        const dept = resolveActiveDepartment();
+        if (dept === 'lab') return collectLabClinicalData();
+        if (dept === 'clinic') return collectClinicClinicalData();
+        if (dept === 'physio') return collectPhysioClinicalData();
+        return null;
+      }
+
+      function syncStructuredPanelToEditor(dept) {
+        if (!RIS.facilityMode || !state.selectedStudyId) return;
+        const study = state.studiesMap.get(String(state.selectedStudyId));
+        if (!study || study.status === 'completed' || study.status === 'cancelled') return;
+        let html = '';
+        if (dept === 'lab') html = RIS.facilityMode.buildLabReportHtml(collectLabClinicalData());
+        else if (dept === 'clinic') html = RIS.facilityMode.buildClinicPrescriptionHtml(collectClinicClinicalData());
+        else if (dept === 'physio') html = RIS.facilityMode.buildPhysioReportHtml(collectPhysioClinicalData());
+        if (html) {
+          hydrateEditorFromSavedHtml(html);
+          requestAnimationFrame(updatePaperScale);
+        }
+      }
+
+      function parseStudyClinicalData(raw) {
+        if (!raw) return {};
+        if (typeof raw === 'object') return raw;
+        try { return JSON.parse(raw) || {}; } catch { return {}; }
+      }
+
+      function hydrateStructuredPanelsFromStudy(study) {
+        const fm = RIS.facilityMode;
+        const cd = parseStudyClinicalData(study?.clinical_data);
+        state.activeDept = fm ? fm.resolveStudyDepartment(study) : 'radiology';
+
+        // Hydrate Lab
+        if (structuredEls.labSampleType) structuredEls.labSampleType.value = cd.sample_type || '';
+        if (structuredEls.labComment) structuredEls.labComment.value = cd.lab_comment || '';
+        if (structuredEls.labRowsTbody) {
+          structuredEls.labRowsTbody.innerHTML = '';
+          const rows = Array.isArray(cd.lab_rows) && cd.lab_rows.length ? cd.lab_rows : [{}];
+          rows.forEach((r) => appendLabRow(r));
+        }
+
+        // Hydrate Clinic
+        const vitals = cd.vitals && typeof cd.vitals === 'object' ? cd.vitals : {};
+        if (structuredEls.clinicVitalBp) structuredEls.clinicVitalBp.value = vitals.bp || '';
+        if (structuredEls.clinicVitalPulse) structuredEls.clinicVitalPulse.value = vitals.pulse || '';
+        if (structuredEls.clinicVitalTemp) structuredEls.clinicVitalTemp.value = vitals.temp || '';
+        if (structuredEls.clinicVitalWeight) structuredEls.clinicVitalWeight.value = vitals.weight || '';
+        if (structuredEls.clinicComplaint) structuredEls.clinicComplaint.value = cd.chief_complaint || '';
+        if (structuredEls.clinicDiagnosis) structuredEls.clinicDiagnosis.value = cd.diagnosis || '';
+        if (structuredEls.clinicNotes) structuredEls.clinicNotes.value = cd.clinical_notes || cd.clinic_notes || '';
+        if (structuredEls.clinicFollowUp) structuredEls.clinicFollowUp.value = cd.follow_up || '';
+        if (structuredEls.clinicMedsTbody) {
+          structuredEls.clinicMedsTbody.innerHTML = '';
+          const meds = Array.isArray(cd.medications) && cd.medications.length ? cd.medications : [{}];
+          meds.forEach((m) => appendClinicMedRow(m));
+        }
+
+        // Hydrate Physio
+        const pkgTotal = Number(study?.package_total_sessions) || 0;
+        const pkgUsed = Number(study?.package_used_sessions) || 0;
+        const pkgRem = Number(study?.package_remaining_sessions) || 0;
+        if (structuredEls.physioPackageBadge) {
+          if (pkgTotal > 0) {
+            structuredEls.physioPackageBadge.textContent = `باقة ${study.package_code || ''} · متبقي ${pkgRem} من ${pkgTotal} جلسة`;
+            structuredEls.physioPackageBadge.classList.remove('hidden');
+          } else {
+            structuredEls.physioPackageBadge.classList.add('hidden');
+          }
+        }
+        const defaultSessionLabel = pkgTotal > 0 ? `جلسة ${pkgUsed} من ${pkgTotal}` : '';
+        if (structuredEls.physioDiagnosis) structuredEls.physioDiagnosis.value = cd.physio_diagnosis || cd.diagnosis || '';
+        if (structuredEls.physioSessionLabel) structuredEls.physioSessionLabel.value = cd.session_label || cd.physio_session_label || defaultSessionLabel;
+        updatePainScaleUI(cd.pain_scale ?? cd.physio_pain_scale);
+        if (structuredEls.physioRom) structuredEls.physioRom.value = cd.rom || cd.physio_rom || '';
+        if (structuredEls.physioStrength) structuredEls.physioStrength.value = cd.muscle_strength || cd.physio_muscle_strength || '';
+        const devicesVal = Array.isArray(cd.devices_used) ? cd.devices_used.join(' · ') : (cd.devices_used || cd.physio_devices || '');
+        if (structuredEls.physioDevices) structuredEls.physioDevices.value = devicesVal;
+        if (structuredEls.physioExercises) structuredEls.physioExercises.value = cd.exercises || cd.physio_exercises || '';
+        if (structuredEls.physioPlan) structuredEls.physioPlan.value = cd.progress_plan || cd.physio_plan || '';
+
+        syncDoctorModeUI(study);
+      }
+
+      // Wire Polyclinic department tabs & Structured Studio listeners
+      structuredEls.polyclinicTabs?.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-dept-switch]');
+        if (!btn) return;
+        state.activeDept = btn.dataset.deptSwitch;
+        syncDoctorModeUI();
+      });
+
+      structuredEls.addLabRowBtn?.addEventListener('click', () => {
+        appendLabRow({});
+        syncStructuredPanelToEditor('lab');
+      });
+      structuredEls.labPanel?.addEventListener('click', (e) => {
+        const presetBtn = e.target.closest('[data-lab-panel]');
+        if (presetBtn && RIS.facilityMode?.LAB_PRESET_PANELS?.[presetBtn.dataset.labPanel]) {
+          const rows = RIS.facilityMode.LAB_PRESET_PANELS[presetBtn.dataset.labPanel];
+          if (structuredEls.labRowsTbody?.children.length === 1) {
+            const firstName = structuredEls.labRowsTbody.querySelector('[data-lab-field="test_name"]')?.value?.trim();
+            if (!firstName) structuredEls.labRowsTbody.innerHTML = '';
+          }
+          rows.forEach((r) => appendLabRow(r));
+          syncStructuredPanelToEditor('lab');
+          return;
+        }
+        const delBtn = e.target.closest('[data-lab-del-row]');
+        if (delBtn) {
+          delBtn.closest('tr')?.remove();
+          syncStructuredPanelToEditor('lab');
+        }
+      });
+      structuredEls.labPanel?.addEventListener('input', () => syncStructuredPanelToEditor('lab'));
+      structuredEls.labPanel?.addEventListener('change', () => syncStructuredPanelToEditor('lab'));
+
+      structuredEls.addClinicMedBtn?.addEventListener('click', () => {
+        appendClinicMedRow({});
+        syncStructuredPanelToEditor('clinic');
+      });
+      structuredEls.clinicPanel?.addEventListener('click', (e) => {
+        const delBtn = e.target.closest('[data-rx-del-row]');
+        if (delBtn) {
+          delBtn.closest('tr')?.remove();
+          syncStructuredPanelToEditor('clinic');
+        }
+      });
+      structuredEls.clinicPanel?.addEventListener('input', () => syncStructuredPanelToEditor('clinic'));
+
+      structuredEls.physioPainBtns?.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-pain-val]');
+        if (!btn) return;
+        updatePainScaleUI(btn.dataset.painVal);
+        syncStructuredPanelToEditor('physio');
+      });
+      structuredEls.physioDeviceChips?.addEventListener('click', (e) => {
+        const chip = e.target.closest('[data-physio-chip]');
+        if (!chip || !structuredEls.physioDevices) return;
+        const label = chip.dataset.physioChip;
+        const cur = structuredEls.physioDevices.value.trim();
+        if (!cur) structuredEls.physioDevices.value = label;
+        else if (!cur.includes(label)) structuredEls.physioDevices.value = `${cur} + ${label}`;
+        syncStructuredPanelToEditor('physio');
+      });
+      structuredEls.physioPanel?.addEventListener('input', () => syncStructuredPanelToEditor('physio'));
+
       // ─── Save Draft, Approve, Print A4 & Unified Case PDF ───────────────────
 
       function getSerializedReportHtml() {
@@ -2781,6 +3249,8 @@
 
         try {
           const body = { report_text: sanitized, status: targetStatus, expected_report_text: state.editorBaseline, signature_name: currentSignatureName() };
+          const clinicalPayload = collectActiveClinicalData();
+          if (clinicalPayload) body.clinical_data = clinicalPayload;
           const updated = await RIS.apiFetch(`/api/studies/${state.selectedStudyId}/report`, {
             method: 'PUT',
             body
@@ -2791,6 +3261,7 @@
             state.editorBaseline = getSerializedReportHtml();
             if (updated.status === 'completed') state.signatureInserted = true;
             populateA4FromStudy(updated);
+            hydrateStructuredPanelsFromStudy(updated);
             renderPaperSignature();
           }
           RIS.showToast(
@@ -2813,6 +3284,7 @@
       const workflow = window.RISDoctorWorkflow.create({
         current: () => state.studiesMap.get(String(state.selectedStudyId)),
         html: getSerializedReportHtml,
+        clinicalData: collectActiveClinicalData,
         baseline: () => state.editorBaseline,
         signature: currentSignatureName,
         ensureSinglePageFit: ensureSinglePageFitBeforeFinalize,
@@ -2826,6 +3298,7 @@
             state.editorBaseline = getSerializedReportHtml();
             state.signatureInserted = true;
             populateA4FromStudy(updated);
+            hydrateStructuredPanelsFromStudy(updated);
             renderPaperSignature();
           }
           await loadStudies(true);
@@ -2833,6 +3306,8 @@
       });
       els.approveReportBtn?.addEventListener('click', workflow.review);
       els.directFinalizeReportBtn?.addEventListener('click', workflow.finalizeDirect);
+      structuredEls.printPrescriptionPdfBtn?.addEventListener('click', workflow.finalizeDirect);
+      structuredEls.printPhysioReportPdfBtn?.addEventListener('click', workflow.finalizeDirect);
       els.docQueueOutboxBtn?.addEventListener('click', async () => {
         const study = state.studiesMap.get(String(state.selectedStudyId));
         if (!study) return;
@@ -3536,6 +4011,7 @@
           },
           onSettingsUpdated: (freshSettings) => {
             applyDoctorStationery(freshSettings);
+            syncDoctorModeUI();
             renderWorklist();
           }
         });
@@ -3545,6 +4021,8 @@
         const user = await RIS.initAuthGuard({ allowedRoles: ['doctor', 'admin'] });
         if (!user) return;
         state.currentUser = user;
+        syncDoctorModeUI();
+        window.addEventListener('ris:settings-updated', () => syncDoctorModeUI());
 
         // Pre-fill doctor signature with signed-in doctor's name if not customized yet
         if (els.doctorSignatureInput) {
@@ -3554,18 +4032,6 @@
 
         setInterval(() => {
           if (!document.hidden) loadStudies(true);
-        }, 15000);
-        loadStudies();
-        loadTemplates();
-        initRealtimeSync();
-      }
-
-      bootDoctorPage();
-    })();
-  </script>
-</body>
-</html>
-ument.hidden) loadStudies(true);
         }, 15000);
         loadStudies();
         loadTemplates();

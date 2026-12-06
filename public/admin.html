@@ -70,6 +70,7 @@
     <div class="admin-tabs-bar flex flex-wrap items-center justify-between gap-3 bg-white rounded-2xl p-2 shadow-sm">
       <div class="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="أقسام لوحة الإدارة">
 <button type="button" role="tab" aria-selected="false" data-admin-tab="daily" aria-controls="adminTabDashboard" class="admin-tab-btn px-4 py-2.5 text-sm rounded-xl">اليومية والخزينة</button>
+<button type="button" role="tab" aria-selected="false" data-admin-tab="debts" aria-controls="adminTabDebts" class="admin-tab-btn px-4 py-2.5 text-sm rounded-xl">المالية والمديونيات</button>
 <button type="button" role="tab" aria-selected="false" data-admin-tab="approvals" aria-controls="adminTabChanges" class="admin-tab-btn px-4 py-2.5 text-sm rounded-xl">الموافقات والرقابة</button>
 <button type="button" role="tab" aria-selected="false" data-admin-tab="studies" aria-controls="adminTabPresets" class="admin-tab-btn px-4 py-2.5 text-sm rounded-xl">الفحوصات والأسعار</button>
 <button type="button" role="tab" aria-selected="false" data-admin-tab="settings" aria-controls="adminTabBranding" class="admin-tab-btn px-4 py-2.5 text-sm rounded-xl">الإعدادات والأمان</button>
@@ -314,6 +315,7 @@
               <option value="US">US</option>
               <option value="LAB">LAB — تحاليل طبية</option>
               <option value="CLINIC">CLINIC — عيادة طبية</option>
+              <option value="PHYSIO">PHYSIO — علاج طبيعي وتأهيل</option>
             </select>
             <span class="text-xs text-slate-500 font-mono tabular-nums" id="adminTplCount">0 قالب</span>
           </div>
@@ -349,6 +351,7 @@
                   <option value="US">US</option>
                   <option value="LAB">LAB</option>
                   <option value="CLINIC">CLINIC</option>
+                  <option value="PHYSIO">PHYSIO</option>
                 </select>
               </div>
               <div class="col-span-2">
@@ -563,6 +566,7 @@
                   <option value="US">US — سونار ودوبلر</option>
                   <option value="LAB">LAB — معمل تحاليل طبية</option>
                   <option value="CLINIC">CLINIC — كشف واستشارة عيادة</option>
+                  <option value="PHYSIO">PHYSIO — جلسة / برنامج علاج طبيعي وتأهيل</option>
                 </select>
               </div>
               <div>
@@ -1040,6 +1044,200 @@
         </div>
       </div>
     </section>
+
+    <!-- TAB: Unified Debts, Contracted Entities, Official Claim PDFs & Collection Audit Ledger -->
+    <section id="adminTabDebts" class="hidden space-y-6" aria-label="المالية والمديونيات ومطالبات الجهات">
+      <!-- Executive Receivables KPIs -->
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div class="atelier-card p-5 border-r-4 border-rose-500">
+          <div class="text-xs font-bold text-slate-500">إجمالي مديونيات المرضى (أفراد وأقساط)</div>
+          <div id="admDebtPatientTotal" class="font-display text-2xl font-extrabold text-rose-700 mt-1.5 tabular-nums">0 ج.م</div>
+          <div class="text-[11px] text-slate-400 mt-1">أرصدة متبقية على الفحوصات وباقات الجلسات</div>
+        </div>
+        <div class="atelier-card p-5 border-r-4 border-amber-500">
+          <div class="text-xs font-bold text-slate-500">إجمالي مطالبات الجهات المتعاقدة</div>
+          <div id="admDebtEntityTotal" class="font-display text-2xl font-extrabold text-amber-800 mt-1.5 tabular-nums">0 ج.م</div>
+          <div class="text-[11px] text-slate-400 mt-1">شركات وتأمينات ونقابات وأطباء متعاقدون</div>
+        </div>
+        <div class="atelier-card p-5 border-r-4 border-teal-600">
+          <div class="text-xs font-bold text-slate-500">إجمالي الذمم المستحقة للمنشأة</div>
+          <div id="admDebtGrandTotal" class="font-display text-2xl font-extrabold text-[#0B1F3A] mt-1.5 tabular-nums">0 ج.م</div>
+          <div id="admDebtOpenCountNote" class="text-[11px] text-teal-700 font-bold mt-1">0 ذمة مفتوحة</div>
+        </div>
+        <div class="atelier-card p-5 border-r-4 border-indigo-600">
+          <div class="text-xs font-bold text-slate-500">الجهات المتعاقدة المسجلة</div>
+          <div id="admEntitiesActiveCount" class="font-display text-2xl font-extrabold text-indigo-800 mt-1.5 tabular-nums">0</div>
+          <div class="text-[11px] text-slate-400 mt-1">جاهزة لكشوف الحساب والمطالبة PDF</div>
+        </div>
+      </div>
+
+      <!-- Contracted Entities Directory + Add/Edit Form -->
+      <div class="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+        <div class="xl:col-span-4 atelier-card p-6 space-y-4">
+          <div class="flex items-center justify-between border-b border-slate-100 pb-3">
+            <div>
+              <h2 id="entityFormTitle" class="font-display text-base font-extrabold text-[#0B1F3A]">إضافة جهة متعاقدة جديدة</h2>
+              <p class="text-xs text-slate-500 mt-0.5">شركة، نقابة مهنية، شركة تأمين، أو طبيب متعاقد بالآجل</p>
+            </div>
+            <button type="button" id="resetEntityFormBtn" class="hidden text-xs font-bold text-slate-500 hover:text-[#0B1F3A] underline">إلغاء التعديل</button>
+          </div>
+
+          <form id="contractedEntityForm" class="space-y-3">
+            <input type="hidden" id="entity_edit_id" value="">
+            <div>
+              <label for="entity_name_input" class="block text-xs font-bold text-slate-700 mb-1">اسم الجهة المتعاقدة *</label>
+              <input type="text" id="entity_name_input" required placeholder="مثال: نقابة المهندسين / شركة مصر للتأمين" class="atelier-input text-sm">
+            </div>
+            <div class="grid grid-cols-2 gap-2.5">
+              <div>
+                <label for="entity_type_select" class="block text-xs font-bold text-slate-700 mb-1">تصنيف الجهة *</label>
+                <select id="entity_type_select" class="atelier-input bg-[#f8fafc] text-xs font-bold">
+                  <option value="company">شركة / تأمين طبي</option>
+                  <option value="syndicate">نقابة مهنية</option>
+                  <option value="doctor">طبيب / عيادة متعاقدة</option>
+                </select>
+              </div>
+              <div>
+                <label for="entity_discount_input" class="block text-xs font-bold text-slate-700 mb-1">نسبة خصم تعاقدي (%)</label>
+                <input type="number" id="entity_discount_input" min="0" max="100" step="0.5" value="0" class="atelier-input font-mono text-sm">
+              </div>
+            </div>
+            <div class="grid grid-cols-2 gap-2.5">
+              <div>
+                <label for="entity_contact_input" class="block text-xs font-bold text-slate-700 mb-1">مسؤول التعاقدات</label>
+                <input type="text" id="entity_contact_input" placeholder="اختياري" class="atelier-input text-xs">
+              </div>
+              <div>
+                <label for="entity_phone_input" class="block text-xs font-bold text-slate-700 mb-1">رقم الهاتف</label>
+                <input type="tel" id="entity_phone_input" dir="ltr" placeholder="01xxxxxxxxx" class="atelier-input font-mono text-xs text-right">
+              </div>
+            </div>
+            <div>
+              <label for="entity_notes_input" class="block text-xs font-bold text-slate-700 mb-1">شروط التعاقد / السداد الشهري</label>
+              <input type="text" id="entity_notes_input" placeholder="مثال: مطالبة شهرية في اليوم الأول من كل شهر" class="atelier-input text-xs">
+            </div>
+            <button type="submit" id="saveEntityBtn" class="btn-atelier-primary w-full py-2.5 text-sm font-extrabold">
+              حفظ الجهة المتعاقدة
+            </button>
+          </form>
+        </div>
+
+        <div class="xl:col-span-8 atelier-card p-6 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+            <div>
+              <h2 class="font-display text-base font-extrabold text-[#0B1F3A]">سجل الجهات المتعاقدة وكشوف المطالبات الشهرية</h2>
+              <p class="text-xs text-slate-500 mt-0.5">اختر أي جهة لاستعراض كشف حسابها التفصيلي وتصدير فاتورة المطالبة الرسمية PDF أو تسوية مستحقات الفترة</p>
+            </div>
+            <button type="button" id="refreshAdminDebtsTabBtn" class="btn-atelier-sapphire px-3.5 py-1.5 text-xs font-bold">تحديث الأرصدة</button>
+          </div>
+
+          <div class="overflow-x-auto border border-slate-200/80 rounded-xl">
+            <table class="w-full text-right border-collapse text-sm">
+              <thead>
+                <tr class="bg-slate-50/90 border-b border-slate-200 text-xs font-bold text-slate-500">
+                  <th class="py-3 px-3.5">الجهة المتعاقدة</th>
+                  <th class="py-3 px-3.5">إجمالي المطالبات</th>
+                  <th class="py-3 px-3.5">المسدد</th>
+                  <th class="py-3 px-3.5">المستحق الحالي</th>
+                  <th class="py-3 px-3.5 text-left">كشف الحساب والمطالبة PDF</th>
+                </tr>
+              </thead>
+              <tbody id="adminEntitiesTableBody" class="divide-y divide-slate-100 bg-white">
+                <tr><td colspan="5" class="py-8 text-center text-xs text-slate-400">جاري تحميل الجهات المتعاقدة...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Selected Entity Detailed Statement & 1-Click Period Settlement -->
+      <div id="entityStatementPanel" class="hidden atelier-card p-6 space-y-4 border-2 border-teal-500/40">
+        <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-4 border-b border-slate-200">
+          <div>
+            <div class="text-xs font-bold text-teal-700">كشف حساب ومطالبة مالية تفصيلية</div>
+            <h3 id="entityStatementTitle" class="font-display text-lg font-extrabold text-[#0B1F3A]">—</h3>
+          </div>
+          <div class="flex flex-wrap items-end gap-2">
+            <div>
+              <label for="stmtFromDate" class="block text-[10.5px] font-bold text-slate-600 mb-0.5">من تاريخ</label>
+              <input type="date" id="stmtFromDate" class="atelier-input text-xs py-1.5">
+            </div>
+            <div>
+              <label for="stmtToDate" class="block text-[10.5px] font-bold text-slate-600 mb-0.5">إلى تاريخ</label>
+              <input type="date" id="stmtToDate" class="atelier-input text-xs py-1.5">
+            </div>
+            <div>
+              <label for="stmtStatusSelect" class="block text-[10.5px] font-bold text-slate-600 mb-0.5">العرض</label>
+              <select id="stmtStatusSelect" class="atelier-input bg-[#f8fafc] text-xs py-1.5 font-bold">
+                <option value="unpaid">المطالبات غير المسددة فقط</option>
+                <option value="all">جميع المعاملات (مسدد + غير مسدد)</option>
+              </select>
+            </div>
+            <button type="button" id="stmtFilterApplyBtn" class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold">عرض الكشف</button>
+            <a id="stmtExportPdfLink" href="#" target="_blank" rel="noopener" class="btn-atelier-sapphire px-4 py-2 text-xs font-extrabold inline-flex items-center gap-1.5">
+              تصدير كشف المطالبة PDF رسمي
+            </a>
+            <button type="button" id="stmtSettleBtn" class="btn-atelier-primary px-4 py-2 text-xs font-extrabold">
+              تسوية وتحصيل مطالبات الفترة
+            </button>
+            <button type="button" id="stmtCloseBtn" class="px-2.5 py-2 text-xs font-bold text-slate-500 hover:text-slate-900">إغلاق ×</button>
+          </div>
+        </div>
+
+        <div id="stmtTotalsBar" class="grid grid-cols-3 gap-3 text-xs bg-slate-50 border border-slate-200 rounded-xl p-3.5 font-bold"></div>
+
+        <div class="overflow-x-auto border border-slate-200/80 rounded-xl max-h-96 overflow-y-auto ris-scroll">
+          <table class="w-full text-right border-collapse text-sm">
+            <thead class="sticky top-0 bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-500">
+              <tr>
+                <th class="py-2.5 px-3">التاريخ</th>
+                <th class="py-2.5 px-3">المريض ورقم الملف</th>
+                <th class="py-2.5 px-3">البيان (فحص / باقة جلسات)</th>
+                <th class="py-2.5 px-3">الإجمالي</th>
+                <th class="py-2.5 px-3">المسدد</th>
+                <th class="py-2.5 px-3">المتبقي للمطالبة</th>
+              </tr>
+            </thead>
+            <tbody id="entityStatementBody" class="divide-y divide-slate-100 bg-white"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Immutable Payments & Installments Collection Audit Log -->
+      <div class="atelier-card p-6 space-y-4">
+        <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-slate-200/80">
+          <div>
+            <h2 class="font-display text-base font-extrabold text-[#0B1F3A]">سجل الرقابة المالي لتحصيل الدفعات والأقساط (Immutable Collection Ledger)</h2>
+            <p class="text-xs text-slate-500 mt-0.5">يوضح بدقة من قام بتحصيل كل دفعة ومتى ورقم الوردية والإيصال مع عدم قابلية الحذف أو التعديل</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <input type="date" id="ledgerAuditFrom" aria-label="من تاريخ" class="border border-slate-200 rounded-xl px-2.5 py-1.5 text-xs bg-slate-50">
+            <input type="date" id="ledgerAuditTo" aria-label="إلى تاريخ" class="border border-slate-200 rounded-xl px-2.5 py-1.5 text-xs bg-slate-50">
+            <input type="search" id="ledgerAuditSearch" placeholder="بحث بالمريض أو المحصّل أو الإيصال..." class="border border-slate-200 rounded-xl px-3 py-1.5 text-xs bg-slate-50 w-56">
+            <button type="button" id="ledgerAuditFilterBtn" class="px-3.5 py-1.5 rounded-xl bg-slate-800 text-white text-xs font-bold">بحث السجل</button>
+          </div>
+        </div>
+
+        <div class="overflow-x-auto border border-slate-200/80 rounded-xl max-h-96 overflow-y-auto ris-scroll">
+          <table class="w-full text-right border-collapse text-sm">
+            <thead class="sticky top-0 bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-500">
+              <tr>
+                <th class="py-2.5 px-3">التاريخ والوقت</th>
+                <th class="py-2.5 px-3">رقم الإيصال</th>
+                <th class="py-2.5 px-3">المريض والبيان</th>
+                <th class="py-2.5 px-3">المبلغ</th>
+                <th class="py-2.5 px-3">وسيلة السداد</th>
+                <th class="py-2.5 px-3">الموظف المحصّل والوردية</th>
+                <th class="py-2.5 px-3 text-left">إيصال</th>
+              </tr>
+            </thead>
+            <tbody id="adminPaymentsLedgerBody" class="divide-y divide-slate-100 bg-white">
+              <tr><td colspan="7" class="py-8 text-center text-xs text-slate-400">جاري تحميل سجل الحركات المحصلة...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
   </main>
 
   <!-- Change Password Modal -->
@@ -1124,7 +1322,10 @@
         'X-Ray': '#0d9488',
         'CT': '#0284c7',
         'MRI': '#4f46e5',
-        'US': '#d97706'
+        'US': '#d97706',
+        'LAB': '#0f766e',
+        'CLINIC': '#1d4ed8',
+        'PHYSIO': '#059669'
       };
 
       const state = {
@@ -1625,9 +1826,9 @@
       };
 
       function switchAdminTab(tabName) {
-        brandingState.activeTab = ['daily', 'approvals', 'studies', 'settings'].includes(tabName) ? tabName : 'daily';
-        for (const [key, id] of Object.entries({daily:'adminTabDashboard', approvals:'adminTabChanges', studies:'adminTabPresets', settings:'adminTabBranding'})) {
-          document.getElementById(id).classList.toggle('hidden', key !== brandingState.activeTab);
+        brandingState.activeTab = ['daily', 'debts', 'approvals', 'studies', 'settings'].includes(tabName) ? tabName : 'daily';
+        for (const [key, id] of Object.entries({daily:'adminTabDashboard', debts:'adminTabDebts', approvals:'adminTabChanges', studies:'adminTabPresets', settings:'adminTabBranding'})) {
+          document.getElementById(id)?.classList.toggle('hidden', key !== brandingState.activeTab);
         }
         document.querySelectorAll('.admin-tab-btn').forEach((btn) => {
           const isActive = btn.dataset.adminTab === brandingState.activeTab;
@@ -1640,6 +1841,7 @@
 
         history.replaceState(null, '', '#' + brandingState.activeTab);
         if (brandingState.activeTab === 'settings') requestAnimationFrame(renderBrandingPreview);
+        if (brandingState.activeTab === 'debts' && typeof loadAdminDebtsHub === 'function') loadAdminDebtsHub(true);
       }
       window.addEventListener('hashchange', () => switchAdminTab(location.hash.slice(1)));
 
@@ -3040,6 +3242,321 @@
         }
       });
 
+      // ─── Unified Debts, Contracted Entities, Claim PDFs & Collection Audit Hub ──
+
+      const admDebtsState = {
+        entities: [],
+        ledgerRows: [],
+        activeEntityId: null,
+        activeStatement: null
+      };
+
+      function getStmtQueryParams() {
+        const from = byId('stmtFromDate')?.value || '';
+        const to = byId('stmtToDate')?.value || '';
+        if (from && to) return new URLSearchParams({ period: 'custom', from, to });
+        return new URLSearchParams({ period: 'all' });
+      }
+
+      async function loadAdminDebtsHub(silent = true) {
+        try {
+          const lFrom = byId('ledgerAuditFrom')?.value || '';
+          const lTo = byId('ledgerAuditTo')?.value || '';
+          const ledgerParams = (lFrom && lTo)
+            ? new URLSearchParams({ period: 'custom', from: lFrom, to: lTo })
+            : new URLSearchParams({ period: 'all' });
+
+          const [openRes, entRes, ledgerRes] = await Promise.all([
+            RIS.apiFetch('/api/debts/open'),
+            RIS.apiFetch('/api/contracted-entities'),
+            RIS.apiFetch(`/api/debts/ledger?${ledgerParams.toString()}`)
+          ]);
+
+          const summary = openRes?.summary || {};
+          const pTotal = Number(summary.patient_debts_total) || 0;
+          const eTotal = Number(summary.entity_claims_total) || 0;
+          const grand = Math.round((pTotal + eTotal) * 100) / 100;
+          const openCount = (Number(summary.patient_debts_count) || 0) + (Number(summary.entity_claims_count) || 0);
+
+          if (byId('admDebtPatientTotal')) byId('admDebtPatientTotal').textContent = RIS.formatCurrency(pTotal);
+          if (byId('admDebtEntityTotal')) byId('admDebtEntityTotal').textContent = RIS.formatCurrency(eTotal);
+          if (byId('admDebtGrandTotal')) byId('admDebtGrandTotal').textContent = RIS.formatCurrency(grand);
+          if (byId('admDebtOpenCountNote')) byId('admDebtOpenCountNote').textContent = `${openCount} ذمة مفتوحة غير مسددة`;
+
+          admDebtsState.entities = Array.isArray(entRes?.entities) ? entRes.entities : [];
+          if (byId('admEntitiesActiveCount')) {
+            byId('admEntitiesActiveCount').textContent = String(admDebtsState.entities.filter((x) => x.is_active).length);
+          }
+          renderAdminEntitiesTable();
+
+          admDebtsState.ledgerRows = Array.isArray(ledgerRes?.ledger) ? ledgerRes.ledger : [];
+          renderAdminPaymentsLedger();
+
+          if (admDebtsState.activeEntityId) {
+            await openEntityStatement(admDebtsState.activeEntityId, true);
+          }
+        } catch (err) {
+          if (!silent) RIS.showToast(err.message || 'تعذر تحميل بيانات المديونيات والجهات', 'error');
+        }
+      }
+
+      function renderAdminEntitiesTable() {
+        const tbody = byId('adminEntitiesTableBody');
+        if (!tbody) return;
+        const typeLabels = { company: 'شركة / تأمين طبي', syndicate: 'نقابة مهنية', doctor: 'طبيب متعاقد' };
+        if (!admDebtsState.entities.length) {
+          tbody.innerHTML = `<tr><td colspan="5" class="py-8 text-center text-xs text-slate-400">لا توجد جهات متعاقدة مسجلة بعد — أضف أول شركة أو نقابة من النموذج الجانبي</td></tr>`;
+          return;
+        }
+        tbody.innerHTML = admDebtsState.entities.map((ent) => {
+          const openBal = Number(ent.open_balance) || 0;
+          const claimUrl = `/api/debts/entities/${ent.id}/claim-pdf?period=all`;
+          return `
+            <tr class="hover:bg-teal-50/30 transition-colors ${ent.is_active ? '' : 'opacity-55'}">
+              <td class="py-3 px-3.5">
+                <div class="font-bold text-[#0B1F3A] flex items-center gap-2">
+                  <span>${esc(ent.name)}</span>
+                  <span class="px-2 py-0.5 rounded bg-slate-100 text-[10.5px] font-semibold text-slate-600">${esc(typeLabels[ent.entity_type] || ent.entity_type)}</span>
+                  ${!ent.is_active ? '<span class="px-1.5 py-0.5 rounded bg-rose-100 text-[10px] font-bold text-rose-700">موقوفة</span>' : ''}
+                </div>
+                <div class="text-[11px] text-slate-500 mt-0.5">
+                  ${ent.contact_person ? `${esc(ent.contact_person)} · ` : ''}
+                  ${ent.phone ? `<span class="font-mono">${esc(ent.phone)}</span> · ` : ''}
+                  خصم تعاقدي: ${esc(ent.discount_percent || 0)}%
+                </div>
+              </td>
+              <td class="py-3 px-3.5 font-mono text-xs text-slate-500" colspan="2">
+                ${ent.notes ? esc(ent.notes) : 'كشف حساب ومطالبة مجمعة'}
+              </td>
+              <td class="py-3 px-3.5 whitespace-nowrap">
+                ${openBal > 0
+                  ? `<span class="px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 font-mono font-extrabold text-amber-900 text-xs">${esc(RIS.formatCurrency(openBal))}</span>`
+                  : `<span class="text-xs font-bold text-emerald-700">خالص (0 ج.م)</span>`}
+              </td>
+              <td class="py-3 px-3.5 whitespace-nowrap text-left">
+                <div class="flex items-center justify-end gap-1.5">
+                  <button type="button" data-ent-stmt="${ent.id}" class="btn-atelier-primary px-3 py-1.5 text-xs font-extrabold">كشف حساب وتسوية</button>
+                  <a href="${esc(claimUrl)}" target="_blank" rel="noopener" class="btn-atelier-sapphire px-3 py-1.5 text-xs font-bold">PDF مطالبة</a>
+                  <button type="button" data-ent-edit="${ent.id}" class="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold">تعديل</button>
+                </div>
+              </td>
+            </tr>
+          `;
+        }).join('');
+      }
+
+      function resetContractedEntityForm() {
+        byId('contractedEntityForm')?.reset();
+        byId('entity_edit_id').value = '';
+        byId('entityFormTitle').textContent = 'إضافة جهة متعاقدة جديدة';
+        byId('saveEntityBtn').textContent = 'حفظ الجهة المتعاقدة';
+        byId('resetEntityFormBtn')?.classList.add('hidden');
+      }
+
+      byId('resetEntityFormBtn')?.addEventListener('click', resetContractedEntityForm);
+      byId('refreshAdminDebtsTabBtn')?.addEventListener('click', () => loadAdminDebtsHub(false));
+
+      byId('contractedEntityForm')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const editId = byId('entity_edit_id')?.value || '';
+        const body = {
+          name: byId('entity_name_input')?.value?.trim(),
+          entity_type: byId('entity_type_select')?.value || 'company',
+          discount_percent: Number(byId('entity_discount_input')?.value) || 0,
+          contact_person: byId('entity_contact_input')?.value?.trim() || '',
+          phone: byId('entity_phone_input')?.value?.trim() || '',
+          notes: byId('entity_notes_input')?.value?.trim() || ''
+        };
+        const btn = byId('saveEntityBtn');
+        if (btn) btn.disabled = true;
+        try {
+          if (editId) {
+            await RIS.apiFetch(`/api/contracted-entities/${editId}`, { method: 'PUT', body });
+            RIS.showToast('تم تحديث بيانات الجهة المتعاقدة بنجاح', 'success');
+          } else {
+            await RIS.apiFetch('/api/contracted-entities', { method: 'POST', body });
+            RIS.showToast('تم تسجيل الجهة المتعاقدة بنجاح', 'success');
+          }
+          resetContractedEntityForm();
+          await loadAdminDebtsHub(true);
+        } catch (err) {
+          RIS.showToast(err.message || 'تعذر حفظ الجهة', 'error');
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      });
+
+      async function openEntityStatement(entityId, silent = false) {
+        admDebtsState.activeEntityId = Number(entityId);
+        try {
+          const params = getStmtQueryParams();
+          const stmt = await RIS.apiFetch(`/api/debts/entities/${entityId}/statement?${params.toString()}`);
+          admDebtsState.activeStatement = stmt;
+
+          const panel = byId('entityStatementPanel');
+          panel?.classList.remove('hidden');
+          byId('entityStatementTitle').textContent = `${stmt.entity.name} — (${stmt.from ? `من ${stmt.from} إلى ${stmt.to}` : 'جميع الفترات'})`;
+
+          const pdfLink = byId('stmtExportPdfLink');
+          if (pdfLink) pdfLink.href = `/api/debts/entities/${entityId}/claim-pdf?${params.toString()}`;
+
+          const settleBtn = byId('stmtSettleBtn');
+          if (settleBtn) settleBtn.disabled = !(Number(stmt.remaining_amount) > 0);
+
+          byId('stmtTotalsBar').innerHTML = `
+            <div>إجمالي المعاملات بالكشف: <span class="font-mono text-[#0B1F3A]">${esc(RIS.formatCurrency(stmt.total_amount))}</span></div>
+            <div>المسدد سابقاً: <span class="font-mono text-emerald-700">${esc(RIS.formatCurrency(stmt.paid_amount))}</span></div>
+            <div>صافي المطالبة المستحقة: <span class="font-mono text-rose-700 text-sm">${esc(RIS.formatCurrency(stmt.remaining_amount))} (${esc(stmt.open_items_count || 0)} بند مفتوح)</span></div>
+          `;
+
+          const statusFilter = byId('stmtStatusSelect')?.value || 'unpaid';
+          const filteredItems = statusFilter === 'unpaid'
+            ? (stmt.items || []).filter((x) => Number(x.remaining_amount) > 0)
+            : (stmt.items || []);
+
+          byId('entityStatementBody').innerHTML = filteredItems.length
+            ? filteredItems.map((it) => `
+              <tr>
+                <td class="py-2.5 px-3 font-mono text-xs text-slate-500">${esc(RIS.formatDateEn(it.created_at))}</td>
+                <td class="py-2.5 px-3">
+                  <div class="font-bold text-[#0B1F3A]">${esc(it.patient_name)}</div>
+                  <div class="font-mono text-[11px] text-slate-500">ID ${esc(it.patient_code)} · ${esc(it.ref_code)}</div>
+                </td>
+                <td class="py-2.5 px-3 font-semibold text-slate-800">${esc(it.service_name)}</td>
+                <td class="py-2.5 px-3 font-mono">${esc(RIS.formatCurrency(it.total_amount))}</td>
+                <td class="py-2.5 px-3 font-mono text-emerald-700">${esc(RIS.formatCurrency(it.paid_amount))}</td>
+                <td class="py-2.5 px-3 font-mono font-extrabold ${Number(it.remaining_amount) > 0 ? 'text-rose-700' : 'text-emerald-700'}">${esc(RIS.formatCurrency(it.remaining_amount))}</td>
+              </tr>
+            `).join('')
+            : `<tr><td colspan="6" class="py-8 text-center text-xs text-slate-400">لا توجد معاملات مطابقة في هذا النطاق</td></tr>`;
+        } catch (err) {
+          if (!silent) RIS.showToast(err.message || 'تعذر تحميل كشف الحساب', 'error');
+        }
+      }
+
+      byId('adminEntitiesTableBody')?.addEventListener('click', (e) => {
+        const stmtBtn = e.target.closest('button[data-ent-stmt]');
+        if (stmtBtn) {
+          void openEntityStatement(stmtBtn.dataset.entStmt, false);
+          byId('entityStatementPanel')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          return;
+        }
+        const editBtn = e.target.closest('button[data-ent-edit]');
+        if (editBtn) {
+          const ent = admDebtsState.entities.find((x) => String(x.id) === String(editBtn.dataset.entEdit));
+          if (!ent) return;
+          byId('entity_edit_id').value = String(ent.id);
+          byId('entity_name_input').value = ent.name || '';
+          byId('entity_type_select').value = ent.entity_type || 'company';
+          byId('entity_discount_input').value = ent.discount_percent ?? 0;
+          byId('entity_contact_input').value = ent.contact_person || '';
+          byId('entity_phone_input').value = ent.phone || '';
+          byId('entity_notes_input').value = ent.notes || '';
+          byId('entityFormTitle').textContent = `تعديل جهة: ${ent.name}`;
+          byId('saveEntityBtn').textContent = 'حفظ التعديلات';
+          byId('resetEntityFormBtn')?.classList.remove('hidden');
+          byId('contractedEntityForm')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      });
+
+      byId('stmtFilterApplyBtn')?.addEventListener('click', () => {
+        if (admDebtsState.activeEntityId) void openEntityStatement(admDebtsState.activeEntityId, false);
+      });
+      byId('stmtStatusSelect')?.addEventListener('change', () => {
+        if (admDebtsState.activeEntityId) void openEntityStatement(admDebtsState.activeEntityId, true);
+      });
+      byId('stmtCloseBtn')?.addEventListener('click', () => {
+        admDebtsState.activeEntityId = null;
+        admDebtsState.activeStatement = null;
+        byId('entityStatementPanel')?.classList.add('hidden');
+      });
+
+      byId('stmtSettleBtn')?.addEventListener('click', async () => {
+        const stmt = admDebtsState.activeStatement;
+        if (!stmt || !(Number(stmt.remaining_amount) > 0)) return;
+        const ok = await RIS.showConfirmModal({
+          title: `تسوية وتحصيل مطالبة: ${stmt.entity.name}`,
+          message: `سيتم تحصيل وتسوية كامل المطالبة المفتوحة للفترة المحددة بقيمة (${RIS.formatCurrency(stmt.remaining_amount)}) وإدراجها في وردية التحصيل الحالية مع حفظ سجل رقابي كامل. هل تريد المتابعة؟`,
+          confirmLabel: 'تأكيد التسوية والتحصيل'
+        });
+        if (!ok) return;
+        const from = byId('stmtFromDate')?.value || '';
+        const to = byId('stmtToDate')?.value || '';
+        try {
+          await RIS.apiFetch(`/api/debts/entities/${stmt.entity.id}/settle`, {
+            method: 'POST',
+            body: {
+              ...(from && to ? { period: 'custom', from, to } : { period: 'all' }),
+              amount: Number(stmt.remaining_amount),
+              payment_method: 'Cash',
+              notes: `تسوية مطالبة مجمعة — ${stmt.entity.name}`
+            }
+          });
+          RIS.showToast('تمت تسوية مطالبة الجهة المتعاقدة بنجاح وتحديث الخزينة', 'success');
+          await Promise.all([loadAdminDebtsHub(true), loadDebts(), loadDurableFinance(), refreshFinancial()]);
+        } catch (err) {
+          RIS.showToast(err.message || 'تعذر تسوية المطالبة', 'error');
+        }
+      });
+
+      function renderAdminPaymentsLedger() {
+        const tbody = byId('adminPaymentsLedgerBody');
+        if (!tbody) return;
+        const q = (byId('ledgerAuditSearch')?.value || '').trim().toLowerCase();
+        const rows = q
+          ? admDebtsState.ledgerRows.filter((r) =>
+              [r.receipt_number, r.patient_name, r.patient_code, r.service_name, r.collector_full_name, r.contracted_entity_name]
+                .some((v) => String(v || '').toLowerCase().includes(q))
+            )
+          : admDebtsState.ledgerRows;
+
+        if (!rows.length) {
+          tbody.innerHTML = `<tr><td colspan="7" class="py-8 text-center text-xs text-slate-400">لا توجد حركات تحصيل مطابقة في هذا النطاق</td></tr>`;
+          return;
+        }
+
+        const kindMap = {
+          initial: 'دفعة حجز أولى',
+          collection: 'تحصيل',
+          installment: 'تحصيل قسط / متبقي',
+          entity_settlement: 'تسوية جهة متعاقدة',
+          refund: 'استرداد',
+          correction: 'تصحيح مالي'
+        };
+
+        tbody.innerHTML = rows.map((r, idx) => `
+          <tr class="hover:bg-slate-50/80">
+            <td class="py-2.5 px-3 font-mono text-xs text-slate-600 whitespace-nowrap">${esc(RIS.formatDateTime(r.created_at))}</td>
+            <td class="py-2.5 px-3 font-mono text-xs font-bold text-teal-800 whitespace-nowrap">${esc(r.receipt_number || `#${r.id}`)}</td>
+            <td class="py-2.5 px-3">
+              <div class="font-bold text-[#0B1F3A]">${esc(r.patient_name || '—')} <span class="font-mono text-[11px] text-slate-400">${r.patient_code ? `(ID ${esc(r.patient_code)})` : ''}</span></div>
+              <div class="text-[11px] text-slate-500">${esc(r.service_name || '')} · <span class="font-semibold text-teal-700">${esc(kindMap[r.entry_kind] || r.entry_kind)}</span>${r.contracted_entity_name ? ` · جهة: ${esc(r.contracted_entity_name)}` : ''}</div>
+            </td>
+            <td class="py-2.5 px-3 font-mono font-extrabold ${Number(r.amount) < 0 ? 'text-rose-700' : 'text-emerald-700'} whitespace-nowrap">${esc(RIS.formatCurrency(r.amount))}</td>
+            <td class="py-2.5 px-3 text-xs font-semibold">${esc(RIS.paymentMethodLabel ? RIS.paymentMethodLabel(r.payment_method) : r.payment_method)}</td>
+            <td class="py-2.5 px-3 text-xs">
+              <div class="font-bold text-slate-800">${esc(r.collector_full_name || 'النظام')}</div>
+              <div class="text-[10.5px] font-mono text-slate-400">وردية #${esc(r.shift_id || '—')}</div>
+            </td>
+            <td class="py-2.5 px-3 text-left whitespace-nowrap">
+              <button type="button" data-reprint-ledger-idx="${idx}" class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold">طباعة إيصال</button>
+            </td>
+          </tr>
+        `).join('');
+
+        tbody.dataset.filteredCount = String(rows.length);
+        admDebtsState.filteredLedgerRows = rows;
+      }
+
+      byId('ledgerAuditFilterBtn')?.addEventListener('click', () => loadAdminDebtsHub(false));
+      byId('ledgerAuditSearch')?.addEventListener('input', renderAdminPaymentsLedger);
+      byId('adminPaymentsLedgerBody')?.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-reprint-ledger-idx]');
+        if (!btn || !RIS.previewInstallmentReceipt) return;
+        const row = (admDebtsState.filteredLedgerRows || admDebtsState.ledgerRows)[Number(btn.dataset.reprintLedgerIdx)];
+        if (row) RIS.previewInstallmentReceipt(row);
+      });
+
       async function bootAdminPage() {
         const user = await RIS.initAuthGuard({ allowedRoles: ['admin'] });
         if (!user) return;
@@ -3064,9 +3581,11 @@
             loadApprovals();
             loadAuditLogs();
           },
-          onStudyCreated: () => { refreshFinancial(); loadDurableFinance(); },
-          onStudyUpdated: () => { refreshFinancial(); loadDurableFinance(); },
-          onStudyDeleted: () => { refreshFinancial(); loadDurableFinance(); },
+          onStudyCreated: () => { refreshFinancial(); loadDurableFinance(); loadAdminDebtsHub(true); },
+          onStudyUpdated: () => { refreshFinancial(); loadDurableFinance(); loadAdminDebtsHub(true); },
+          onStudyDeleted: () => { refreshFinancial(); loadDurableFinance(); loadAdminDebtsHub(true); },
+          onPhysioUpdated: () => { refreshFinancial(); loadDurableFinance(); loadAdminDebtsHub(true); },
+          onFinanceUpdated: () => { refreshFinancial(); loadDurableFinance(); loadAdminDebtsHub(true); },
           onExpenseCreated: () => {
             loadAdminDailyExpenses();
             loadDurableFinance();
@@ -3084,12 +3603,13 @@
           byId('shiftScope').textContent = 'تغيرت بيانات مالية؛ حدّث الورديات قبل التقفيل.';
         });
 
-        switchAdminTab(brandingState.activeTab);
+        switchAdminTab(location.hash ? location.hash.slice(1) : brandingState.activeTab);
         loadBrandingSettings(true);
         loadExamPresets();
         loadUsers();
         loadExpenses();
         loadDebts();
+        loadAdminDebtsHub(true);
         loadDurableFinance();
         loadTemplates();
         loadNetworkInfo();

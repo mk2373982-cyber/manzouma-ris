@@ -457,7 +457,7 @@ test('valid license activation dynamically switches Lab, Clinic (Rx PDF), and Po
   assert.equal(polyActivation.data.license.facility_mode, 'polyclinic');
   assert.deepEqual(
     polyActivation.data.license.allowed_modalities,
-    ['X-Ray', 'CT', 'MRI', 'US', 'LAB', 'CLINIC']
+    ['X-Ray', 'CT', 'MRI', 'US', 'LAB', 'CLINIC', 'PHYSIO']
   );
 
   for (const [mod, name] of [['MRI', 'MRI Brain'], ['LAB', 'Lipid Profile'], ['CLINIC', 'Cardiology Consultation']]) {
