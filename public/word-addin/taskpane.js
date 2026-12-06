@@ -2,6 +2,9 @@
   'use strict';
 
   const state = {
+    mode: 'officejs', // 'companion' (Local COM Bridge) | 'officejs' (Word.run)
+    bridgePort: null,
+    bridgeUrl: '',
     studyId: null,
     launchToken: '',
     serverUrl: '',
@@ -33,6 +36,18 @@
       .replace(/"/g, '&quot;');
   }
 
+  function htmlToPlainText(html) {
+    const raw = String(html || '');
+    if (!raw) return '';
+    const tmp = document.createElement('div');
+    tmp.innerHTML = raw
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/(?:p|div|li|h[1-6]|tr)>/gi, '\n');
+    return String(tmp.textContent || tmp.innerText || '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
   function showToast(message, type) {
     const el = byId('addinToast');
     if (!el) return;
@@ -60,9 +75,68 @@
     return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
   }
 
-  // ─── Office.js / Word.run Document Bridge ─────────────────────────────────
+  // ─── Dynamic Office.js Loader (Skipped in Companion Bridge Mode for instant LAN startup) ─
+
+  function ensureOfficeJsLoadedIfNeeded() {
+    if (state.mode === 'companion') return Promise.resolve(false);
+    if (window.Office && typeof window.Office.onReady === 'function') {
+      return Promise.resolve(true);
+    }
+    // Only attempt CDN load if hosted inside an Office frame/webview query context
+    const qs = window.location.search || '';
+    if (!qs.includes('_host_Info') && typeof window.external === 'undefined') {
+      return Promise.resolve(false);
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (ok) => {
+        if (settled) return;
+        settled = true;
+        resolve(ok);
+      };
+      const timer = setTimeout(() => done(false), 2500);
+      const script = document.createElement('script');
+      script.src = 'https://appsforoffice.microsoft.com/lib/1/hosted/office.js';
+      script.crossOrigin = 'anonymous';
+      script.onload = () => {
+        clearTimeout(timer);
+        done(true);
+      };
+      script.onerror = () => {
+        clearTimeout(timer);
+        done(false);
+      };
+      document.head.appendChild(script);
+    });
+  }
+
+  // ─── Local COM Bridge Client (http://127.0.0.1:<bridgePort>) ──────────────
+
+  async function bridgeFetch(endpoint, options) {
+    const opts = options || {};
+    if (!state.bridgeUrl) {
+      throw new Error('جسر الاتصال المحلي مع Word غير مفعّل.');
+    }
+    const headers = { ...(opts.headers || {}) };
+    if (opts.jsonBody !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+    const response = await fetch(`${state.bridgeUrl}${endpoint}`, {
+      method: opts.method || 'GET',
+      headers,
+      body: opts.jsonBody !== undefined ? JSON.stringify(opts.jsonBody) : undefined
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data.error || `تعذر التواصل مع مستند Word المفتوح (${response.status}).`);
+    }
+    return data;
+  }
+
+  // ─── Hybrid Word Document Bridge (Companion COM Bridge OR Office.js Word.run) ─
 
   async function readCustomPropertiesFromWord() {
+    if (state.mode === 'companion') return {};
     if (typeof window.Word === 'undefined' || typeof window.Word.run !== 'function') {
       return {};
     }
@@ -88,6 +162,15 @@
   async function insertTextAtWordCursor(textToInsert) {
     const text = String(textToInsert || '');
     if (!text) return false;
+
+    if (state.mode === 'companion') {
+      await bridgeFetch('/insert-text', {
+        method: 'POST',
+        jsonBody: { text, replaceAll: false }
+      });
+      return true;
+    }
+
     if (typeof window.Word === 'undefined' || typeof window.Word.run !== 'function') {
       return false;
     }
@@ -105,6 +188,16 @@
   }
 
   async function insertHtmlIntoWord(htmlContent, plainFallback, replaceBody) {
+    if (state.mode === 'companion') {
+      const textPayload = String(plainFallback || '').trim() || htmlToPlainText(htmlContent);
+      if (!textPayload) return false;
+      await bridgeFetch('/insert-text', {
+        method: 'POST',
+        jsonBody: { text: `${textPayload}\n`, replaceAll: Boolean(replaceBody) }
+      });
+      return true;
+    }
+
     if (typeof window.Word === 'undefined' || typeof window.Word.run !== 'function') {
       return false;
     }
@@ -114,7 +207,7 @@
       if (typeof target.insertHtml === 'function' && htmlContent) {
         target.insertHtml(htmlContent, loc);
       } else {
-        target.insertText(plainFallback || '', loc);
+        target.insertText(plainFallback || htmlToPlainText(htmlContent), loc);
       }
       await context.sync();
     });
@@ -122,6 +215,11 @@
   }
 
   async function getSelectedTextInWord() {
+    if (state.mode === 'companion') {
+      const docState = await bridgeFetch('/document-text');
+      return String(docState.selectedText || '').trim();
+    }
+
     if (typeof window.Word === 'undefined' || typeof window.Word.run !== 'function') {
       return '';
     }
@@ -134,6 +232,14 @@
   }
 
   async function getWordDocumentContent() {
+    if (state.mode === 'companion') {
+      const docState = await bridgeFetch('/document-text');
+      return {
+        text: String(docState.text || ''),
+        html: ''
+      };
+    }
+
     if (typeof window.Word === 'undefined' || typeof window.Word.run !== 'function') {
       return { text: '', html: '' };
     }
@@ -153,6 +259,9 @@
   }
 
   function getCompressedDocxFromOffice() {
+    if (state.mode === 'companion') {
+      return Promise.resolve(null);
+    }
     return new Promise((resolve) => {
       const doc = window.Office && window.Office.context && window.Office.context.document;
       const fileType = window.Office && window.Office.FileType && window.Office.FileType.Compressed;
@@ -207,11 +316,20 @@
   }
 
   async function expandSnippetsInWordBody() {
+    const allSnippets = window.ManzoumaSnippets ? window.ManzoumaSnippets.getAllSnippets() : [];
+    if (!allSnippets.length) return 0;
+
+    if (state.mode === 'companion') {
+      const out = await bridgeFetch('/expand-codes', {
+        method: 'POST',
+        jsonBody: { snippets: allSnippets }
+      });
+      return Number(out.replacedCount || 0);
+    }
+
     if (typeof window.Word === 'undefined' || typeof window.Word.run !== 'function') {
       return 0;
     }
-    const allSnippets = window.ManzoumaSnippets ? window.ManzoumaSnippets.getAllSnippets() : [];
-    if (!allSnippets.length) return 0;
 
     return window.Word.run(async (context) => {
       const searchBatches = allSnippets.map((snippet) => {
@@ -237,7 +355,7 @@
     });
   }
 
-  // ─── Server API Client ────────────────────────────────────────────────────
+  // ─── RIS Server API Client ────────────────────────────────────────────────
 
   async function addinFetch(relativePath, options) {
     const opts = options || {};
@@ -468,19 +586,11 @@
     });
   }
 
-  // ─── Save Actions: Draft / Partial / Final / Print ────────────────────────
+  // ─── Save Actions: Draft / Partial / Final / Print (Hybrid Mode) ──────────
 
   async function executeReportSave(stage, options) {
     const opts = options || {};
     if (!state.studyId || state.busy) return;
-
-    if (stage === 'final' && !opts.overrideGuard) {
-      const evaluation = await runClinicalGuardEvaluation();
-      if (!evaluation.passed) {
-        openClinicalGuardModal(evaluation, true);
-        return;
-      }
-    }
 
     const signatureName = String(byId('doctorSignatureInput')?.value || '').trim();
     if (stage === 'final' && !signatureName) {
@@ -489,34 +599,83 @@
       return;
     }
 
+    let cachedDocContent = null;
+    if (stage === 'final' && !opts.overrideGuard) {
+      try {
+        cachedDocContent = await getWordDocumentContent();
+      } catch (err) {
+        showToast(err.message || 'تعذر قراءة نص المستند لفحص الجودة.', 'error');
+        return;
+      }
+      const evaluation = window.ManzoumaClinicalGuard.evaluateReport({
+        reportText: cachedDocContent.text || '',
+        patientGender: state.study ? state.study.gender : ''
+      });
+      if (!evaluation.passed) {
+        openClinicalGuardModal(evaluation, true);
+        return;
+      }
+    }
+
     state.busy = true;
     renderCaseCard();
     setSyncIndicator(true, `جاري حفظ ${stage.toUpperCase()}...`);
 
     try {
-      let result;
-      const docxBytes = await getCompressedDocxFromOffice();
-      if (docxBytes && docxBytes.length > 4) {
-        const qs = new URLSearchParams({ status: stage });
-        if (signatureName) qs.set('signature_name', signatureName);
-        result = await addinFetch(`/api/studies/${state.studyId}/word-sync?${qs.toString()}`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-          },
-          rawBody: docxBytes
-        });
-      } else {
-        const docContent = await getWordDocumentContent();
-        result = await addinFetch(`/api/word-addin/studies/${state.studyId}/report-action`, {
+      let result = null;
+
+      if (state.mode === 'companion') {
+        const shouldCloseWord = stage === 'final';
+        if (!shouldCloseWord && !cachedDocContent) {
+          cachedDocContent = await getWordDocumentContent().catch(() => ({ text: '', html: '' }));
+        }
+        const bridgeRes = await bridgeFetch('/save-and-close', {
           method: 'POST',
           jsonBody: {
             status: stage,
-            report_html: docContent.html || '',
-            report_text: docContent.text || '',
+            close: shouldCloseWord,
             signature_name: signatureName
           }
         });
+        if (bridgeRes && bridgeRes.syncResult && bridgeRes.syncResult.study) {
+          result = bridgeRes.syncResult;
+        } else {
+          // Fallback if bridge saved/closed Word without uploading directly
+          const docContent = cachedDocContent || { text: '', html: '' };
+          result = await addinFetch(`/api/word-addin/studies/${state.studyId}/report-action`, {
+            method: 'POST',
+            jsonBody: {
+              status: stage,
+              report_html: docContent.html || '',
+              report_text: docContent.text || '',
+              signature_name: signatureName
+            }
+          });
+        }
+      } else {
+        const docxBytes = await getCompressedDocxFromOffice();
+        if (docxBytes && docxBytes.length > 4) {
+          const qs = new URLSearchParams({ status: stage });
+          if (signatureName) qs.set('signature_name', signatureName);
+          result = await addinFetch(`/api/studies/${state.studyId}/word-sync?${qs.toString()}`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+            },
+            rawBody: docxBytes
+          });
+        } else {
+          const docContent = cachedDocContent || await getWordDocumentContent();
+          result = await addinFetch(`/api/word-addin/studies/${state.studyId}/report-action`, {
+            method: 'POST',
+            jsonBody: {
+              status: stage,
+              report_html: docContent.html || '',
+              report_text: docContent.text || '',
+              signature_name: signatureName
+            }
+          });
+        }
       }
 
       if (result && result.study) {
@@ -527,7 +686,13 @@
 
       renderCaseCard();
       setSyncIndicator(true, stage === 'final' ? 'تم الاعتماد النهائي ✓' : 'متصل ومحدّث ✓');
-      showToast(result.message || 'تم تحديث التقرير بنجاح.', 'success');
+      showToast((result && result.message) || 'تم تحديث التقرير بنجاح.', 'success');
+
+      if (state.mode === 'companion' && stage === 'final') {
+        setTimeout(() => {
+          try { window.close(); } catch { /* listener also closes companion process */ }
+        }, 450);
+      }
     } catch (err) {
       setSyncIndicator(false, 'تنبيه في الحفظ');
       showToast(err.message || 'تعذر حفظ التقرير.', 'error');
@@ -543,7 +708,7 @@
       showToast('رابط الطباعة غير جاهز بعد؛ احفظ المسودة أو اعتمد التقرير أولاً.', 'warning');
       return;
     }
-    if (window.Office && window.Office.context && window.Office.context.ui && typeof window.Office.context.ui.openBrowserWindow === 'function') {
+    if (state.mode !== 'companion' && window.Office && window.Office.context && window.Office.context.ui && typeof window.Office.context.ui.openBrowserWindow === 'function') {
       window.Office.context.ui.openBrowserWindow(targetUrl);
       return;
     }
@@ -720,7 +885,7 @@
       renderTemplatesPanel();
       renderSnippetsPanel();
       renderPriorsPanel();
-      setSyncIndicator(true, 'متصل لحظياً ✓');
+      setSyncIndicator(true, state.mode === 'companion' ? 'متصل بـ Word 2016+ ✓' : 'متصل لحظياً ✓');
     } catch (err) {
       setSyncIndicator(false, 'غير متصل');
       if (!silent) showToast(err.message, 'error');
@@ -760,11 +925,15 @@
     });
 
     byId('runClinicalGuardBtn').addEventListener('click', async () => {
-      const evaluation = await runClinicalGuardEvaluation();
-      if (evaluation.passed) {
-        showToast('فحص الجودة الذكي سليم ✓ — لا يوجد تناقض جنس وخانة الاستنتاج مستوفاة.', 'success');
-      } else {
-        openClinicalGuardModal(evaluation, false);
+      try {
+        const evaluation = await runClinicalGuardEvaluation();
+        if (evaluation.passed) {
+          showToast('فحص الجودة الذكي سليم ✓ — لا يوجد تناقض جنس وخانة الاستنتاج مستوفاة.', 'success');
+        } else {
+          openClinicalGuardModal(evaluation, false);
+        }
+      } catch (err) {
+        showToast(err.message || 'تعذر قراءة نص المستند.', 'error');
       }
     });
 
@@ -870,9 +1039,13 @@
         showToast(`لم يتم العثور على اختصار بالكود "${code}".`, 'warning');
         return;
       }
-      await insertTextAtWordCursor(snippet.text);
-      input.value = '';
-      showToast(`تم إدراج اختصار ${snippet.code} في موضع المؤشر ✓`, 'success');
+      try {
+        await insertTextAtWordCursor(snippet.text);
+        input.value = '';
+        showToast(`تم إدراج اختصار ${snippet.code} في موضع المؤشر ✓`, 'success');
+      } catch (err) {
+        showToast(err.message || 'تعذر إدراج الاختصار داخل الوورد.', 'error');
+      }
     }
 
     byId('insertCodeQuickBtn').addEventListener('click', () => { void triggerQuickCodeInsert(); });
@@ -884,11 +1057,15 @@
     });
 
     byId('expandDocumentCodesBtn').addEventListener('click', async () => {
-      const count = await expandSnippetsInWordBody();
-      showToast(
-        count > 0 ? `تم استبدال ${count} اختصار طبي داخل المستند ✓` : 'لا توجد أكواد اختصارات (#nl, #nk...) داخل نص المستند.',
-        count > 0 ? 'success' : 'info'
-      );
+      try {
+        const count = await expandSnippetsInWordBody();
+        showToast(
+          count > 0 ? `تم استبدال ${count} اختصار طبي داخل المستند ✓` : 'لا توجد أكواد اختصارات (#nl, #nk...) داخل نص المستند.',
+          count > 0 ? 'success' : 'info'
+        );
+      } catch (err) {
+        showToast(err.message || 'تعذر توسيع الأكواد داخل الوورد.', 'error');
+      }
     });
 
     byId('snippetsListContainer').addEventListener('click', async (ev) => {
@@ -898,8 +1075,12 @@
         ? window.ManzoumaSnippets.findSnippetByCode(btn.dataset.snippetCode)
         : null;
       if (!snippet) return;
-      const inserted = await insertTextAtWordCursor(snippet.text);
-      showToast(inserted ? `تم إدراج ${snippet.code} في موضع المؤشر ✓` : 'افتح الإضافة داخل Microsoft Word للإدراج.', inserted ? 'success' : 'warning');
+      try {
+        const inserted = await insertTextAtWordCursor(snippet.text);
+        showToast(inserted ? `تم إدراج ${snippet.code} في موضع المؤشر ✓` : 'افتح الإضافة أو النافذة المرافقة مع Word للإدراج.', inserted ? 'success' : 'warning');
+      } catch (err) {
+        showToast(err.message || 'تعذر إدراج الاختصار.', 'error');
+      }
     });
 
     byId('addCustomSnippetBtn').addEventListener('click', () => {
@@ -935,8 +1116,12 @@
         const prior = state.priorStudies.find((p) => String(p.id) === String(compBtn.dataset.priorCompare));
         if (prior) {
           const line = `COMPARISON: Compared with prior ${prior.study_name || prior.modality} (${prior.modality}) dated ${formatDateShort(prior.created_at)}.\n`;
-          await insertTextAtWordCursor(line);
-          showToast('تم إدراج سطر المقارنة في موضع المؤشر ✓', 'success');
+          try {
+            await insertTextAtWordCursor(line);
+            showToast('تم إدراج سطر المقارنة في موضع المؤشر ✓', 'success');
+          } catch (err) {
+            showToast(err.message || 'تعذر إدراج سطر المقارنة.', 'error');
+          }
         }
       }
     });
@@ -946,15 +1131,23 @@
     bindUiEvents();
     renderSnippetsPanel();
 
-    if (window.Office && typeof window.Office.onReady === 'function') {
-      try {
-        await window.Office.onReady();
-      } catch { /* fallback to browser mode */ }
+    const params = new URLSearchParams(window.location.search || '');
+    const rawBridgePort = (params.get('bridgePort') || '').trim();
+    if (/^[1-9]\d{0,4}$/.test(rawBridgePort) && Number(rawBridgePort) <= 65535) {
+      state.mode = 'companion';
+      state.bridgePort = Number(rawBridgePort);
+      state.bridgeUrl = `http://127.0.0.1:${state.bridgePort}`;
+    } else {
+      state.mode = 'officejs';
+      await ensureOfficeJsLoadedIfNeeded();
+      if (window.Office && typeof window.Office.onReady === 'function') {
+        try {
+          await window.Office.onReady();
+        } catch { /* fallback to browser mode */ }
+      }
     }
 
     const customProps = await readCustomPropertiesFromWord();
-    const params = new URLSearchParams(window.location.search || '');
-
     const rawStudyId = customProps.studyId || params.get('studyId') || params.get('caseId') || '';
     const rawToken = customProps.launchToken || params.get('token') || '';
     const rawServer = customProps.serverUrl || params.get('server') || window.location.origin;
