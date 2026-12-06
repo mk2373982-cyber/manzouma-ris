@@ -46,7 +46,7 @@
       const modeCfg = window.RISFacilityMode
         ? window.RISFacilityMode.getModeConfig(window.RIS && window.RIS.getCenterSettings ? window.RIS.getCenterSettings() : null)
         : null;
-      if (modUpper === 'LAB' || modUpper === 'CLINIC' || (modeCfg && !modeCfg.capabilities.wordCompanion)) {
+      if (modUpper === 'LAB' || modUpper === 'CLINIC' || modUpper === 'PHYSIO' || (modeCfg && !modeCfg.capabilities.wordCompanion)) {
         return;
       }
       const templates = Array.isArray(getTemplates()) ? getTemplates() : [];
@@ -176,7 +176,12 @@
       let previewCanvases = null;
       busy = true;
       try {
-        prepared = await RIS.apiFetch(`/api/studies/${study.id}/report-review`, { method: 'POST', body: { report_text: latestReport, expected_report_text: baseline(), signature_name: signatureName } });
+        const reviewBody = { report_text: latestReport, expected_report_text: baseline(), signature_name: signatureName };
+        if (typeof clinicalData === 'function') {
+          const cd = clinicalData();
+          if (cd !== undefined) reviewBody.clinical_data = cd;
+        }
+        prepared = await RIS.apiFetch(`/api/studies/${study.id}/report-review`, { method: 'POST', body: reviewBody });
         if (!overlay.isConnected) return;
         // WYSIWYG review: show the frozen review PDF itself (report pages + exam
         // image pages + attached PDF pages, with the server fonts and signature),
@@ -260,6 +265,10 @@
         approve.textContent = 'جاري الاعتماد والحفظ الآمن…';
         try {
           const putBody = { status: 'completed', report_text: latestReport, expected_report_text: baseline(), review_id: prepared.id, signature_name: signatureName };
+          if (typeof clinicalData === 'function') {
+            const cd = clinicalData();
+            if (cd !== undefined) putBody.clinical_data = cd;
+          }
           if (autoOutbox && autoOutbox.checked) putBody.auto_queue_whatsapp = true;
           const updated = await RIS.apiFetch(`/api/studies/${study.id}/report`, { method: 'PUT', body: putBody });
           if (printWindow) printWindow.location.replace(RIS.approvedPrintUrl(updated));

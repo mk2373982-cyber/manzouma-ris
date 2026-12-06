@@ -273,7 +273,7 @@
     merged.top_margin_mm = Number.isFinite(topM) ? Math.max(0, Math.min(120, topM)) : DEFAULT_CENTER_SETTINGS.top_margin_mm;
     merged.bottom_margin_mm = Number.isFinite(botM) ? Math.max(0, Math.min(120, botM)) : DEFAULT_CENTER_SETTINGS.bottom_margin_mm;
     const rawMode = String(merged.facility_mode || merged.facility_type || 'radiology').trim().toLowerCase();
-    const validMode = ['radiology', 'clinic', 'lab', 'polyclinic'].includes(rawMode) ? rawMode : 'radiology';
+    const validMode = ['radiology', 'clinic', 'lab', 'physio', 'polyclinic'].includes(rawMode) ? rawMode : 'radiology';
     merged.facility_type = validMode;
     merged.facility_mode = validMode;
     return merged;
@@ -290,11 +290,27 @@
         specialistTitle: 'الطبيب / الأخصائي',
         specialistPickerTitle: 'تحديد الطبيب أو أخصائي القسم المستلم',
         serviceNoun: 'الخدمة الطبية',
-        servicePlural: 'الفحوصات والتحاليل والكشوفات',
+        servicePlural: 'الفحوصات والتحاليل والكشوفات والجلسات',
         documentNoun: 'التقرير الطبي المعتمد',
         documentEnTitle: 'COMPREHENSIVE MEDICAL REPORT',
         centerEnSubtitle: 'Comprehensive Medical Polyclinic',
-        doctorPortalTitle: 'بوابة المجمع الطبي — الأشعة · المعمل · العيادات والروشتة'
+        doctorPortalTitle: 'بوابة المجمع الطبي — الأشعة · المعمل · العيادات · العلاج الطبيعي'
+      };
+    }
+    if (s.facility_type === 'physio') {
+      return {
+        facilityType: 'physio',
+        facilityLabel: 'علاج طبيعي وتأهيل',
+        sendButtonLabel: 'إرسال لأخصائي العلاج الطبيعي',
+        resendButtonLabel: 'إعادة إرسال للأخصائي',
+        specialistTitle: 'أخصائي العلاج الطبيعي',
+        specialistPickerTitle: 'تحديد أخصائي العلاج الطبيعي المستلم',
+        serviceNoun: 'الجلسة / التقييم',
+        servicePlural: 'الجلسات وبرامج التأهيل',
+        documentNoun: 'تقرير تطور الحالة والتأهيل',
+        documentEnTitle: 'PHYSIOTHERAPY & REHABILITATION REPORT',
+        centerEnSubtitle: 'Physiotherapy & Rehabilitation Center',
+        doctorPortalTitle: 'بوابة أخصائي العلاج الطبيعي — التقييم الإكلينيكي ومتابعة الجلسات'
       };
     }
     if (s.facility_type === 'clinic') {
@@ -505,7 +521,10 @@
       'X-Ray': 'أشعة عادية (X-Ray)',
       CT: 'أشعة مقطعية (CT)',
       MRI: 'رنين مغناطيسي (MRI)',
-      US: 'سونار (Ultrasound)'
+      US: 'سونار (Ultrasound)',
+      LAB: 'تحاليل طبية (LAB)',
+      CLINIC: 'عيادة وكشف طبي (CLINIC)',
+      PHYSIO: 'علاج طبيعي وتأهيل (PHYSIO)'
     };
     return map[modality] || modality;
   }
@@ -1083,6 +1102,51 @@
     });
   }
 
+  function buildInstallmentReceiptHtml(receipt) {
+    const s = getCenterSettings();
+    const r = receipt || {};
+    const dt = formatDateTime(r.created_at || new Date().toISOString());
+    const remAfter = Math.max(0, Number(r.remaining_amount_after) || 0);
+    return `
+      <div class="thermal-receipt-sheet" dir="rtl" style="font-family:'Cairo','Tajawal',sans-serif;max-width:76mm;margin:0 auto;padding:4mm;color:#0f172a;background:#fff;border:1px dashed #94a3b8;border-radius:6px;">
+        <div style="text-align:center;border-bottom:1.5px solid #0f172a;padding-bottom:6px;margin-bottom:8px;">
+          <div style="font-size:15px;font-weight:800;">${escapeHtml(s.center_name_ar || 'المركز الطبي')}</div>
+          ${s.tagline ? `<div style="font-size:11px;color:#475569;margin-top:2px;">${escapeHtml(s.tagline)}</div>` : ''}
+          <div style="display:inline-block;margin-top:6px;padding:2px 10px;background:#0f172a;color:#fff;border-radius:4px;font-size:12px;font-weight:700;">إيصال تحصيل دفعة / سداد مديونية</div>
+        </div>
+        <div style="font-size:11.5px;line-height:1.65;">
+          <div><strong>رقم الإيصال:</strong> <span style="font-family:monospace;">${escapeHtml(r.receipt_number || '—')}</span></div>
+          <div><strong>التاريخ والوقت:</strong> ${escapeHtml(dt)}</div>
+          <div><strong>اسم المريض:</strong> ${escapeHtml(r.patient_name || '—')} (${escapeHtml(r.patient_code || '—')})</div>
+          <div><strong>الخدمة / الباقة:</strong> ${escapeHtml(r.service_name || '—')}</div>
+          <div><strong>المرجع:</strong> <span style="font-family:monospace;">${escapeHtml(r.ref_code || '—')}</span></div>
+          ${r.contracted_entity_name ? `<div><strong>الجهة المتعاقدة:</strong> ${escapeHtml(r.contracted_entity_name)}</div>` : ''}
+          <div><strong>وسيلة السداد:</strong> ${escapeHtml(paymentMethodLabel(r.payment_method))}</div>
+          <div><strong>الموظف المحصّل:</strong> ${escapeHtml(r.collected_by_name || '—')}</div>
+        </div>
+        <div style="margin-top:8px;padding-top:6px;border-top:1px dashed #64748b;font-size:12px;line-height:1.75;">
+          <div style="display:flex;justify-content:space-between;"><span>إجمالي المطلوب:</span><strong>${escapeHtml(formatCurrency(r.total_amount || 0))}</strong></div>
+          <div style="display:flex;justify-content:space-between;background:#ecfdf5;padding:3px 6px;border-radius:4px;color:#047857;font-size:13px;"><span>الدفعة المحصّلة الآن:</span><strong>${escapeHtml(formatCurrency(r.amount || 0))}</strong></div>
+          <div style="display:flex;justify-content:space-between;"><span>إجمالي المدفوع حتى الآن:</span><strong>${escapeHtml(formatCurrency(r.paid_amount_after || 0))}</strong></div>
+          <div style="display:flex;justify-content:space-between;color:${remAfter > 0 ? '#b91c1c' : '#0f766e'};font-weight:800;"><span>المتبقي بعد السداد:</span><span>${remAfter > 0 ? escapeHtml(formatCurrency(remAfter)) : '0 ج.م (خالص السداد)'}</span></div>
+        </div>
+        ${r.notes ? `<div style="margin-top:6px;font-size:11px;color:#334155;"><strong>ملاحظات:</strong> ${escapeHtml(r.notes)}</div>` : ''}
+        <div style="margin-top:8px;padding-top:6px;border-top:1px solid #cbd5e1;text-align:center;font-size:10.5px;color:#475569;">
+          ${escapeHtml(s.phones || '')} ${s.receipt_footer_note ? `· ${escapeHtml(s.receipt_footer_note)}` : ''}
+        </div>
+      </div>
+    `;
+  }
+
+  function previewInstallmentReceipt(receipt) {
+    const html = buildInstallmentReceiptHtml(receipt);
+    openPrintPreviewModal({
+      title: `معاينة وطباعة إيصال سداد دفعة — ${(receipt && receipt.receipt_number) || ''}`,
+      htmlContent: html,
+      mode: 'receipt'
+    });
+  }
+
   function previewA4Report(study, doctorName = '') {
     const html = buildA4ReportHtml(study, doctorName);
     openPrintPreviewModal({
@@ -1146,6 +1210,8 @@
     bind('approval:resolved', handlers.onApprovalResolved);
     bind('expense:created', handlers.onExpenseCreated);
     bind('expense:deleted', handlers.onExpenseDeleted);
+    bind('physio:updated', handlers.onPhysioUpdated);
+    bind('finance:updated', handlers.onFinanceUpdated);
     bind('settings:updated', (data) => {
       if (data && typeof data === 'object') {
         setCenterSettings(data, true);
@@ -2627,9 +2693,14 @@
     const overlay = document.createElement('div');
     overlay.id = 'risApprovedRecipient';
     overlay.className = 'wa-share-overlay';
+    const unpaidRem = Number(initialStudy.effective_remaining_amount ?? initialStudy.remaining_amount) || 0;
+    const unpaidBannerHtml = unpaidRem > 0 && initialStudy.debtor_type !== 'entity'
+      ? `<div style="background:#fef2f2;border:1px solid #fecaca;color:#991b1b;padding:8px 12px;border-radius:8px;margin-bottom:8px;font-size:12px;font-weight:700">⚠️ تنبيه مالي: يوجد رصيد متبقٍ غير مسدد على هذه الحالة بقيمة ${escapeHtml(formatCurrency(unpaidRem))} — يُنصح بتحصيل المديونية قبل التسليم.</div>`
+      : '';
     overlay.innerHTML = `<section class="wa-share-dialog" role="dialog" aria-modal="true" aria-labelledby="waShareTitle" dir="rtl">
       <header class="wa-share-header"><div><small>من أرشيف المركز إلى واتساب ويب</small><h2 id="waShareTitle">مشاركة عبر واتساب</h2><p>${escapeHtml(initialStudy.full_name || '')} · ملف ${escapeHtml(initialStudy.patient_code || initialStudy.patient_id || '')}</p></div><button type="button" data-close aria-label="إغلاق">×</button></header>
       <div class="wa-share-body"><div class="wa-share-controls">
+        ${unpaidBannerHtml}
         <label>١. الفحص الذي تريد مشاركته<select data-study disabled><option>جاري تحميل الفحوصات المعتمدة…</option></select></label>
         <p data-list-hint class="wa-share-muted" role="status"></p>
         <label>٢. المستلم<select data-recipient><option value="patient">المريض</option><option value="doctor">الطبيب المحوّل</option><option value="custom">رقم آخر</option></select></label>
@@ -3783,8 +3854,10 @@
     resolveSignatureForStudy,
     getReportQrSource,
     buildThermalReceiptHtml,
+    buildInstallmentReceiptHtml,
     buildA4ReportHtml,
     previewThermalReceipt,
+    previewInstallmentReceipt,
     previewA4Report,
     executePrint,
     generateUnifiedCasePdf,

@@ -57,8 +57,9 @@ fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 fs.mkdirSync(BRANDING_DIR, { recursive: true });
 
 const ALLOWED_ROLES = ['admin', 'reception', 'doctor'];
-const ALLOWED_FACILITY_TYPES = ['radiology', 'clinic', 'lab', 'polyclinic'];
-const ALLOWED_MODALITIES = ['X-Ray', 'CT', 'MRI', 'US', 'LAB', 'CLINIC'];
+const ALLOWED_FACILITY_TYPES = ['radiology', 'clinic', 'lab', 'physio', 'polyclinic'];
+const ALLOWED_MODALITIES = ['X-Ray', 'CT', 'MRI', 'US', 'LAB', 'CLINIC', 'PHYSIO'];
+const ALLOWED_ENTITY_TYPES = ['company', 'syndicate', 'doctor'];
 const RADIOLOGY_MODALITIES = ['X-Ray', 'CT', 'MRI', 'US'];
 const ALLOWED_PAYMENT_METHODS = ['Cash', 'InstaPay', 'Vodafone Cash', 'Insurance'];
 const ALLOWED_STATUSES = ['waiting', 'in_progress', 'in_review', 'ready_for_review', 'completed', 'cancelled', 'rescheduled'];
@@ -1146,7 +1147,7 @@ function sanitizeClinicalDataJson(rawInput, fallbackJson = '{}') {
   const out = {};
 
   const dept = cleanText(src.department || '', 20).toLowerCase();
-  if (['radiology', 'lab', 'clinic'].includes(dept)) out.department = dept;
+  if (['radiology', 'lab', 'clinic', 'physio'].includes(dept)) out.department = dept;
 
   if (src.sample_type !== undefined) out.sample_type = cleanText(src.sample_type, 120);
   if (src.lab_comment !== undefined) out.lab_comment = cleanText(src.lab_comment, 1200);
@@ -1171,7 +1172,9 @@ function sanitizeClinicalDataJson(rawInput, fallbackJson = '{}') {
   if (src.chief_complaint !== undefined) out.chief_complaint = cleanText(src.chief_complaint, 500);
   if (src.diagnosis !== undefined) out.diagnosis = cleanText(src.diagnosis, 600);
   if (src.follow_up !== undefined) out.follow_up = cleanText(src.follow_up, 300);
-  if (src.clinical_notes !== undefined) out.clinical_notes = cleanText(src.clinical_notes, 1200);
+  if (src.clinical_notes !== undefined || src.clinic_notes !== undefined) {
+    out.clinical_notes = cleanText(src.clinical_notes ?? src.clinic_notes, 1200);
+  }
   if (src.vitals && typeof src.vitals === 'object') {
     out.vitals = {
       bp: cleanText(src.vitals.bp, 30),
@@ -1186,7 +1189,7 @@ function sanitizeClinicalDataJson(rawInput, fallbackJson = '{}') {
       .slice(0, 30)
       .map(med => {
         if (!med || typeof med !== 'object') return null;
-        const drug_name = cleanText(med.drug_name, 160);
+        const drug_name = cleanText(med.drug_name || med.name, 160);
         const dosage = cleanText(med.dosage, 120);
         const frequency = cleanText(med.frequency, 140);
         const duration = cleanText(med.duration, 80);
@@ -1196,6 +1199,32 @@ function sanitizeClinicalDataJson(rawInput, fallbackJson = '{}') {
       })
       .filter(Boolean);
   }
+
+  // Physiotherapy & Rehabilitation Assessment fields
+  if (src.physio_diagnosis !== undefined) out.physio_diagnosis = cleanText(src.physio_diagnosis, 600);
+  const rawSessionLabel = src.session_label !== undefined ? src.session_label : src.physio_session_label;
+  if (rawSessionLabel !== undefined) out.session_label = cleanText(rawSessionLabel, 160);
+  const rawPain = src.pain_scale !== undefined ? src.pain_scale : src.physio_pain_scale;
+  if (rawPain !== undefined && rawPain !== null && rawPain !== '') {
+    const ps = Math.round(Number(rawPain));
+    if (Number.isFinite(ps) && ps >= 1 && ps <= 10) out.pain_scale = ps;
+  }
+  const rawRom = src.rom !== undefined ? src.rom : src.physio_rom;
+  if (rawRom !== undefined) out.rom = cleanText(rawRom, 600);
+  const rawStrength = src.muscle_strength !== undefined ? src.muscle_strength : src.physio_muscle_strength;
+  if (rawStrength !== undefined) out.muscle_strength = cleanText(rawStrength, 300);
+  const rawDevices = src.devices_used !== undefined ? src.devices_used : src.physio_devices;
+  if (rawDevices !== undefined) {
+    if (Array.isArray(rawDevices)) {
+      out.devices_used = rawDevices.slice(0, 20).map(d => cleanText(d, 100)).filter(Boolean);
+    } else {
+      out.devices_used = cleanText(rawDevices, 600);
+    }
+  }
+  const rawExercises = src.exercises !== undefined ? src.exercises : src.physio_exercises;
+  if (rawExercises !== undefined) out.exercises = cleanText(rawExercises, 1200);
+  const rawPlan = src.progress_plan !== undefined ? src.progress_plan : src.physio_plan;
+  if (rawPlan !== undefined) out.progress_plan = cleanText(rawPlan, 1200);
 
   return JSON.stringify(out);
 }
@@ -1213,8 +1242,16 @@ function attachStudyFolderMeta(study) {
   const resolvedUid = study.study_instance_uid || studyInstanceUidFor(study);
   const viewerMeta = pacsService.buildViewerUrls({ ...study, study_instance_uid: resolvedUid });
   const pacsStatus = study.pacs_status || 'none';
+  const totalAmount = Number.isFinite(Number(study.total_amount)) && Number(study.total_amount) > 0
+    ? Number(study.total_amount)
+    : (Number(study.price) || 0);
+  const studyRem = Number(study.remaining_amount) || 0;
+  const pkgRem = Number(study.package_remaining_amount) || 0;
+  const effectiveRemaining = Math.round((studyRem + pkgRem) * 100) / 100;
   return {
     ...sanitizeStudyReport(study),
+    total_amount: totalAmount,
+    effective_remaining_amount: effectiveRemaining,
     clinical_data: parseClinicalDataJson(study.clinical_data_json),
     study_instance_uid: resolvedUid,
     pacs_status: pacsStatus,
@@ -2415,6 +2452,7 @@ const PROTECTED_STUDY_EDIT_FIELDS = new Set([
   'manager_pin', 'reason', 'modality', 'study_name', 'price', 'original_price', 'discount_amount',
   'paid_amount',
   'payment_method', 'expected_paid_amount', 'expected_price', 'technician_notes',
+  'debtor_type', 'contracted_entity_id',
   'full_name', 'age', 'phone', 'gender', 'referring_doctor'
 ]);
 function authorizeStudyEdit(mode) {
@@ -2494,11 +2532,21 @@ app.get('/api/studies', requireAuth, async (req, res) => {
               p.referring_doctor,
               doc.full_name AS assigned_doctor_name,
               doc.username AS assigned_doctor_username,
+              ce.name AS contracted_entity_name,
+              ce.entity_type AS contracted_entity_type,
+              pp.package_code,
+              pp.package_name,
+              pp.total_sessions AS package_total_sessions,
+              pp.used_sessions AS package_used_sessions,
+              pp.remaining_sessions AS package_remaining_sessions,
+              pp.remaining_amount AS package_remaining_amount,
               (SELECT COUNT(*) FROM studies s2 WHERE s2.patient_id = s.patient_id) AS patient_study_count,
               (SELECT COUNT(*) FROM approval_requests ar WHERE ar.study_id = s.id AND ar.status = 'pending') AS pending_approvals_count
        FROM studies s
        INNER JOIN patients p ON p.id = s.patient_id
        LEFT JOIN users doc ON doc.id = s.assigned_doctor_id
+       LEFT JOIN contracted_entities ce ON ce.id = s.contracted_entity_id
+       LEFT JOIN physio_packages pp ON pp.id = s.package_id
        ${whereClause}
        ORDER BY s.id DESC
        LIMIT 500`,
@@ -2528,10 +2576,20 @@ app.get('/api/studies/:id', requireAuth, async (req, res) => {
               p.referring_doctor,
               doc.full_name AS assigned_doctor_name,
               doc.username AS assigned_doctor_username,
+              ce.name AS contracted_entity_name,
+              ce.entity_type AS contracted_entity_type,
+              pp.package_code,
+              pp.package_name,
+              pp.total_sessions AS package_total_sessions,
+              pp.used_sessions AS package_used_sessions,
+              pp.remaining_sessions AS package_remaining_sessions,
+              pp.remaining_amount AS package_remaining_amount,
               (SELECT COUNT(*) FROM studies s2 WHERE s2.patient_id = s.patient_id) AS patient_study_count
        FROM studies s
        INNER JOIN patients p ON p.id = s.patient_id
        LEFT JOIN users doc ON doc.id = s.assigned_doctor_id
+       LEFT JOIN contracted_entities ce ON ce.id = s.contracted_entity_id
+       LEFT JOIN physio_packages pp ON pp.id = s.package_id
        WHERE s.id = ?`,
       [id]
     );
@@ -2892,7 +2950,10 @@ app.post('/api/studies', requireRoles('reception', 'admin'), async (req, res) =>
     if (!study_name) {
       return res.status(400).json({ error: 'اسم الفحص مطلوب.' });
     }
-    const priceRaw = parseNonNegativeNumber(req.body.price, null);
+    const rawPriceInput = req.body.price !== undefined && req.body.price !== ''
+      ? req.body.price
+      : req.body.total_amount;
+    const priceRaw = parseNonNegativeNumber(rawPriceInput, null);
     if (priceRaw === null) {
       return res.status(400).json({ error: 'التكلفة يجب أن تكون رقماً صحيحاً غير سالب.' });
     }
@@ -2914,8 +2975,9 @@ app.post('/api/studies', requireRoles('reception', 'admin'), async (req, res) =>
     if (discount_amount > original_price) {
       return res.status(400).json({ error: 'الخصم لا يمكن أن يزيد عن السعر الأصلي.' });
     }
-    // price = التكلفة الصافية بعد الخصم (يحافظ على توافق الشاشة والقيم المالية القديمة)
+    // price / total_amount = التكلفة الصافية المطلوبة بعد الخصم
     const price = Math.max(0, Math.round((original_price - discount_amount) * 100) / 100);
+    const total_amount = price;
     const paid_amount = parseNonNegativeNumber(
       req.body.paid_amount !== undefined && req.body.paid_amount !== '' ? req.body.paid_amount : price,
       null
@@ -2931,8 +2993,24 @@ app.post('/api/studies', requireRoles('reception', 'admin'), async (req, res) =>
       ? req.body.payment_method
       : 'Cash';
     const technician_notes = cleanText(req.body.technician_notes, 500);
+    const rawEntityId = req.body.contracted_entity_id !== undefined && req.body.contracted_entity_id !== '' && req.body.contracted_entity_id !== null
+      ? parsePositiveId(req.body.contracted_entity_id)
+      : null;
+    if (req.body.contracted_entity_id && !rawEntityId) {
+      return res.status(400).json({ error: 'معرّف الجهة المتعاقدة غير صالح.' });
+    }
+    const debtor_type = rawEntityId
+      ? 'entity'
+      : (req.body.debtor_type === 'entity' ? 'entity' : 'patient');
+    if (debtor_type === 'entity' && !rawEntityId) {
+      return res.status(400).json({ error: 'يرجى اختيار الجهة المتعاقدة عند تسجيل مديونية على شركة أو طبيب.' });
+    }
 
     const { createdStudy, todayCountRow } = await db.withTransaction(async tx => {
+      if (rawEntityId) {
+        const entityExists = await tx.get(`SELECT id FROM contracted_entities WHERE id = ?`, [rawEntityId]);
+        if (!entityExists) throw financeError(404, 'الجهة المتعاقدة غير موجودة.');
+      }
       let patientId = req.body.patient_id ? parsePositiveId(req.body.patient_id) : null;
       if (req.body.patient_id && !patientId) {
         throw financeError(400, 'معرّف المريض غير صالح.');
@@ -2985,19 +3063,22 @@ app.post('/api/studies', requireRoles('reception', 'admin'), async (req, res) =>
       const accession_number = await db.generateAccessionNumber(tx);
       const studyResult = await tx.run(
         `INSERT INTO studies (
-          accession_number, patient_id, modality, study_name, price, original_price, discount_amount, paid_amount,
-          remaining_amount, payment_method, status, report_text, clinical_data_json, technician_notes, collected_by
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', '', ?, ?, ?)`,
+          accession_number, patient_id, modality, study_name, price, total_amount, original_price, discount_amount, paid_amount,
+          remaining_amount, debtor_type, contracted_entity_id, payment_method, status, report_text, clinical_data_json, technician_notes, collected_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', '', ?, ?, ?)`,
         [
           accession_number,
           patientId,
           modality,
           study_name,
           price,
+          total_amount,
           original_price,
           discount_amount,
           paid_amount,
           remaining_amount,
+          debtor_type,
+          rawEntityId,
           payment_method,
           study_clinical_data_json,
           technician_notes,
@@ -3023,9 +3104,12 @@ app.post('/api/studies', requireRoles('reception', 'admin'), async (req, res) =>
                 p.age,
                 p.gender,
                 p.phone,
-                p.referring_doctor
+                p.referring_doctor,
+                ce.name AS contracted_entity_name,
+                ce.entity_type AS contracted_entity_type
          FROM studies s
          INNER JOIN patients p ON p.id = s.patient_id
+         LEFT JOIN contracted_entities ce ON ce.id = s.contracted_entity_id
          WHERE s.id = ?`,
         [studyResult.lastID]
       );
@@ -4311,7 +4395,15 @@ function computeStudyFields(existing, body, isAdmin = false) {
   const technician_notes = body.technician_notes !== undefined
     ? cleanText(body.technician_notes, 500)
     : existing.technician_notes;
-  return { modality, study_name, price, original_price, discount_amount, paid_amount, remaining_amount, payment_method, technician_notes, paymentChanged };
+  const debtor_type = body.debtor_type !== undefined
+    ? (body.debtor_type === 'entity' ? 'entity' : 'patient')
+    : (existing.debtor_type || 'patient');
+  const rawEntityVal = body.contracted_entity_id !== undefined ? body.contracted_entity_id : existing.contracted_entity_id;
+  const contracted_entity_id = debtor_type === 'entity' ? parsePositiveId(rawEntityVal) : null;
+  if (debtor_type === 'entity' && !contracted_entity_id) {
+    throw financeError(400, 'يرجى اختيار الجهة المتعاقدة عند تحديد المديونية على جهة.');
+  }
+  return { modality, study_name, price, original_price, discount_amount, paid_amount, remaining_amount, payment_method, technician_notes, debtor_type, contracted_entity_id, paymentChanged };
 }
 
 // Secretary submits an edit/cancel/reschedule request for manager approval.
@@ -4455,15 +4547,17 @@ app.put('/api/studies/:id/edit-details', requireAuth, authorizeStudyEdit('protec
         modality: existing.modality, study_name: existing.study_name, price: existing.price,
         original_price: existing.original_price, discount_amount: existing.discount_amount,
         paid_amount: existing.paid_amount, remaining_amount: existing.remaining_amount,
-        payment_method: existing.payment_method, technician_notes: existing.technician_notes, patient: patientBefore
+        payment_method: existing.payment_method, technician_notes: existing.technician_notes,
+        debtor_type: existing.debtor_type || 'patient', contracted_entity_id: existing.contracted_entity_id || null,
+        patient: patientBefore
       };
       await tx.run(
         `UPDATE studies
-         SET modality = ?, study_name = ?, price = ?, original_price = ?, discount_amount = ?, paid_amount = ?, remaining_amount = ?,
-             payment_method = ?, technician_notes = ?, collected_by = ?
+         SET modality = ?, study_name = ?, price = ?, total_amount = ?, original_price = ?, discount_amount = ?, paid_amount = ?, remaining_amount = ?,
+             payment_method = ?, technician_notes = ?, debtor_type = ?, contracted_entity_id = ?, collected_by = ?
          WHERE id = ?`,
-        [fields.modality, fields.study_name, fields.price, fields.original_price, fields.discount_amount, fields.paid_amount, fields.remaining_amount,
-          fields.payment_method, fields.technician_notes,
+        [fields.modality, fields.study_name, fields.price, fields.price, fields.original_price, fields.discount_amount, fields.paid_amount, fields.remaining_amount,
+          fields.payment_method, fields.technician_notes, fields.debtor_type, fields.contracted_entity_id,
           fields.paymentChanged ? req.user.id : existing.collected_by, id]
       );
 
@@ -4472,7 +4566,9 @@ app.put('/api/studies/:id/edit-details', requireAuth, authorizeStudyEdit('protec
         newValues: { modality: fields.modality, study_name: fields.study_name, price: fields.price,
           original_price: fields.original_price, discount_amount: fields.discount_amount,
           paid_amount: fields.paid_amount, remaining_amount: fields.remaining_amount,
-          payment_method: fields.payment_method, technician_notes: fields.technician_notes, patient: patientNew },
+          payment_method: fields.payment_method, technician_notes: fields.technician_notes,
+          debtor_type: fields.debtor_type, contracted_entity_id: fields.contracted_entity_id,
+          patient: patientNew },
         reason, actorId: req.user.id, actorRole: req.user.role, authorization: req.managerAuthorization
       });
 
@@ -4481,9 +4577,12 @@ app.put('/api/studies/:id/edit-details', requireAuth, authorizeStudyEdit('protec
 
     const full = await db.get(
       `SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor,
-              doc.full_name AS assigned_doctor_name, doc.username AS assigned_doctor_username
+              doc.full_name AS assigned_doctor_name, doc.username AS assigned_doctor_username,
+              ce.name AS contracted_entity_name, ce.entity_type AS contracted_entity_type
        FROM studies s INNER JOIN patients p ON p.id = s.patient_id
-       LEFT JOIN users doc ON doc.id = s.assigned_doctor_id WHERE s.id = ?`, [id]);
+       LEFT JOIN users doc ON doc.id = s.assigned_doctor_id
+       LEFT JOIN contracted_entities ce ON ce.id = s.contracted_entity_id
+       WHERE s.id = ?`, [id]);
     const enriched = attachStudyFolderMeta(full);
     broadcastEvent('study:updated', { study_id: enriched.id, status: enriched.status, accession_number: enriched.accession_number, full_name: enriched.full_name, modality: enriched.modality, study_name: enriched.study_name });
     res.json({ message: 'تم تعديل بيانات الفحص بنجاح.', study: enriched });
@@ -4709,10 +4808,10 @@ app.post('/api/admin/approvals/:id/approve', requireRoles('admin'), async (req, 
         }
         await tx.run(
           `UPDATE studies
-           SET modality = ?, study_name = ?, price = ?, original_price = ?, discount_amount = ?, paid_amount = ?, remaining_amount = ?,
+           SET modality = ?, study_name = ?, price = ?, total_amount = ?, original_price = ?, discount_amount = ?, paid_amount = ?, remaining_amount = ?,
                payment_method = ?, technician_notes = ?, collected_by = ?
            WHERE id = ?`,
-          [fields.modality, fields.study_name, fields.price, fields.original_price, fields.discount_amount, fields.paid_amount, fields.remaining_amount,
+          [fields.modality, fields.study_name, fields.price, fields.price, fields.original_price, fields.discount_amount, fields.paid_amount, fields.remaining_amount,
             fields.payment_method, fields.technician_notes,
             fields.paymentChanged ? reviewer.id : study.collected_by, request.study_id]
         );
@@ -5724,8 +5823,30 @@ function financeMoney(value, label = 'المبلغ') {
   if (!Number.isFinite(number) || number < 0 || number > 1e9 || Math.abs(number * 100 - Math.round(number * 100)) > 0.00001) throw financeError(400, `${label} يجب أن يكون رقماً موجباً أو صفراً بدقة منزلتين عشريتين.`);
   return Math.round(number * 100) / 100;
 }
+function formatLocalYmd(d) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
 function financePeriod(input) {
-  const from = input.from || null, to = input.to || null;
+  let from = input.from || null, to = input.to || null;
+  if (!from && !to && input.period && input.period !== 'all' && input.period !== 'custom') {
+    const now = new Date();
+    const todayStr = formatLocalYmd(now);
+    if (input.period === 'today') {
+      from = todayStr;
+      to = todayStr;
+    } else if (input.period === 'week') {
+      const weekAgo = new Date(now);
+      weekAgo.setDate(now.getDate() - 6);
+      from = formatLocalYmd(weekAgo);
+      to = todayStr;
+    } else if (input.period === 'month') {
+      from = `${todayStr.slice(0, 8)}01`;
+      to = todayStr;
+    }
+  }
   const valid = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0,10) === value;
   if ((from || to) && (!valid(from) || !valid(to) || from > to)) throw financeError(400, 'الفترة الزمنية غير صالحة؛ أرسل from وto بصيغة YYYY-MM-DD.');
   return { from, to };
@@ -5841,7 +5962,11 @@ async function shiftSummary(connection, id) {
     COALESCE(ROUND(SUM(CASE WHEN p.payment_method='Cash' THEN p.amount ELSE 0 END),2),0) AS cash_total,
     COALESCE(ROUND(SUM(CASE WHEN p.payment_method!='Cash' THEN p.amount ELSE 0 END),2),0) AS electronic_total
     FROM finance_shifts s JOIN users u ON u.id=s.employee_id LEFT JOIN users closer ON closer.id=s.closed_by
-    LEFT JOIN study_payments p ON p.shift_id=s.id WHERE s.id=? GROUP BY s.id`,[id]);
+    LEFT JOIN (
+      SELECT id, shift_id, amount, payment_method FROM study_payments
+      UNION ALL
+      SELECT id, shift_id, amount, payment_method FROM payments_ledger WHERE study_payment_id IS NULL
+    ) p ON p.shift_id=s.id WHERE s.id=? GROUP BY s.id`,[id]);
 }
 app.get('/api/finance/shifts', requireRoles('admin'), async (req,res) => {
   try {
@@ -5882,6 +6007,1128 @@ app.post('/api/finance/shifts/:id/close', requireRoles('admin'), async (req,res)
     broadcastEvent('finance:updated',{kind:'shift',shift_id:id});
     res.json({...result,message:'تم تقفيل الوردية نهائياً. التحصيل التالي يبدأ وردية جديدة تلقائياً.'});
   } catch(error) {financeFail(res,error,'تعذر تقفيل الوردية.');}
+});
+
+// ─── Physiotherapy Packages & Attendance Wallet ─────────────────────────────
+
+function generateStandaloneReceiptCode(prefix = 'RCP-P') {
+  const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const rand = crypto.randomBytes(3).toString('hex').toUpperCase();
+  return `${prefix}-${stamp}-${rand}`;
+}
+
+async function ensureOpenShiftForUser(tx, userId) {
+  await tx.run(
+    `INSERT INTO finance_shifts(employee_id)
+     SELECT ? WHERE NOT EXISTS (SELECT 1 FROM finance_shifts WHERE employee_id = ? AND closed_at IS NULL)`,
+    [userId, userId]
+  );
+  const shift = await tx.get(
+    `SELECT id FROM finance_shifts WHERE employee_id = ? AND closed_at IS NULL`,
+    [userId]
+  );
+  if (!shift) throw financeError(409, 'تعذر فتح وردية نشطة للموظف الحالي.');
+  return shift.id;
+}
+
+function enrichPhysioPackage(pkg) {
+  if (!pkg) return pkg;
+  const remainingSessions = Number(pkg.remaining_sessions) || 0;
+  const remainingAmount = Number(pkg.remaining_amount) || 0;
+  const lowAlert = pkg.status === 'active' && remainingSessions <= 2;
+  return {
+    ...pkg,
+    low_sessions_alert: lowAlert,
+    low_sessions_message: lowAlert
+      ? (remainingSessions === 0
+        ? 'اكتملت جميع جلسات الباقة — يلزم تجديد الباقة للجلسات القادمة.'
+        : `تنبيه: اقتربت الباقة من الانتهاء (متبقي ${remainingSessions} جلسة فقط).`)
+      : '',
+    has_unpaid_balance: remainingAmount > 0
+  };
+}
+
+app.get('/api/physio/packages', requireAuth, async (req, res) => {
+  try {
+    const conditions = [];
+    const params = [];
+    if (req.query.patient_id) {
+      const pid = parsePositiveId(req.query.patient_id);
+      if (!pid) return res.status(400).json({ error: 'معرّف المريض غير صالح.' });
+      conditions.push('pp.patient_id = ?');
+      params.push(pid);
+    }
+    if (req.query.status && ['active', 'completed', 'cancelled'].includes(req.query.status)) {
+      conditions.push('pp.status = ?');
+      params.push(req.query.status);
+    }
+    if (req.query.low_only === '1') {
+      conditions.push(`pp.status = 'active' AND pp.remaining_sessions <= 2`);
+    }
+    if (req.query.q) {
+      const like = `%${cleanText(req.query.q, 100)}%`;
+      conditions.push(`(p.full_name LIKE ? OR p.phone LIKE ? OR p.patient_code LIKE ? OR pp.package_code LIKE ? OR pp.package_name LIKE ?)`);
+      params.push(like, like, like, like, like);
+    }
+    const whereClause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    const rows = await db.all(
+      `SELECT pp.*,
+              p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor,
+              ce.name AS contracted_entity_name, ce.entity_type AS contracted_entity_type,
+              u.full_name AS created_by_name
+       FROM physio_packages pp
+       INNER JOIN patients p ON p.id = pp.patient_id
+       LEFT JOIN contracted_entities ce ON ce.id = pp.contracted_entity_id
+       LEFT JOIN users u ON u.id = pp.created_by
+       ${whereClause}
+       ORDER BY pp.id DESC
+       LIMIT 300`,
+      params
+    );
+    res.json({ packages: rows.map(enrichPhysioPackage) });
+  } catch (err) {
+    financeFail(res, err, 'تعذر جلب باقات جلسات العلاج الطبيعي.');
+  }
+});
+
+app.post('/api/physio/packages', requireRoles('reception', 'admin'), async (req, res) => {
+  try {
+    const licenseState = await db.getSystemLicenseState();
+    if (!licenseState.is_active) {
+      return res.status(403).json({
+        error: licenseState.message || 'يلزم تفعيل ترخيص المنظومة على هذا الجهاز للمتابعة.',
+        code: 'LICENSE_REQUIRED',
+        hardware_id: licenseState.hardware_id
+      });
+    }
+    if (!licenseState.capabilities || !licenseState.capabilities.physioRehab) {
+      return res.status(403).json({
+        error: `باقات جلسات العلاج الطبيعي غير متاحة ضمن ترخيص المنشأة الحالي (${licenseState.facility_mode_label_ar}).`,
+        code: 'CAPABILITY_NOT_LICENSED'
+      });
+    }
+
+    const package_name = cleanText(req.body.package_name, 200);
+    if (!package_name) return res.status(400).json({ error: 'اسم باقة الجلسات مطلوب.' });
+    const diagnosis_notes = cleanText(req.body.diagnosis_notes || '', 500);
+    const total_sessions = parseInt(req.body.total_sessions, 10);
+    if (!Number.isInteger(total_sessions) || total_sessions < 1 || total_sessions > 365) {
+      return res.status(400).json({ error: 'عدد جلسات الباقة يجب أن يكون رقماً صحيحاً بين 1 و 365.' });
+    }
+    const total_amount = financeMoney(
+      req.body.total_amount !== undefined && req.body.total_amount !== '' ? req.body.total_amount : req.body.price,
+      'إجمالي قيمة الباقة'
+    );
+    const paid_amount = financeMoney(
+      req.body.paid_amount !== undefined && req.body.paid_amount !== '' ? req.body.paid_amount : total_amount,
+      'المبلغ المدفوع'
+    );
+    if (paid_amount > total_amount) {
+      return res.status(400).json({ error: 'المبلغ المدفوع لا يمكن أن يزيد عن إجمالي قيمة الباقة.' });
+    }
+    const remaining_amount = Math.max(0, Math.round((total_amount - paid_amount) * 100) / 100);
+    const payment_method = ALLOWED_PAYMENT_METHODS.includes(req.body.payment_method) ? req.body.payment_method : 'Cash';
+    const rawEntityId = req.body.contracted_entity_id !== undefined && req.body.contracted_entity_id !== '' && req.body.contracted_entity_id !== null
+      ? parsePositiveId(req.body.contracted_entity_id)
+      : null;
+    if (req.body.contracted_entity_id && !rawEntityId) {
+      return res.status(400).json({ error: 'معرّف الجهة المتعاقدة غير صالح.' });
+    }
+    const debtor_type = rawEntityId ? 'entity' : (req.body.debtor_type === 'entity' ? 'entity' : 'patient');
+    if (debtor_type === 'entity' && !rawEntityId) {
+      return res.status(400).json({ error: 'يرجى اختيار الجهة المتعاقدة عند قيد المديونية على شركة أو طبيب.' });
+    }
+    const checkInNow = Boolean(req.body.check_in_now);
+
+    const out = await db.withTransaction(async (tx) => {
+      if (rawEntityId) {
+        const entityExists = await tx.get(`SELECT id FROM contracted_entities WHERE id = ?`, [rawEntityId]);
+        if (!entityExists) throw financeError(404, 'الجهة المتعاقدة غير موجودة.');
+      }
+
+      let patientId = req.body.patient_id ? parsePositiveId(req.body.patient_id) : null;
+      if (req.body.patient_id && !patientId) throw financeError(400, 'معرّف المريض غير صالح.');
+
+      if (patientId) {
+        const existingPatient = await tx.get(`SELECT * FROM patients WHERE id = ?`, [patientId]);
+        if (!existingPatient) throw financeError(404, 'المريض غير موجود.');
+        const updatedDoc = req.body.referring_doctor !== undefined
+          ? cleanText(req.body.referring_doctor, 120)
+          : existingPatient.referring_doctor;
+        const updatedPhone = req.body.phone !== undefined && cleanText(req.body.phone, 40)
+          ? cleanText(req.body.phone, 40)
+          : existingPatient.phone;
+        await tx.run(`UPDATE patients SET referring_doctor = ?, phone = ? WHERE id = ?`, [updatedDoc, updatedPhone, patientId]);
+      } else {
+        const full_name = cleanText(req.body.full_name || req.body.patient_name, 150);
+        if (!full_name) throw financeError(400, 'اسم المريض مطلوب لحجز الباقة.');
+        const ageRaw = req.body.age ?? req.body.patient_age;
+        let age = null;
+        if (ageRaw !== undefined && ageRaw !== null && ageRaw !== '') {
+          const parsedAge = parseInt(ageRaw, 10);
+          if (Number.isNaN(parsedAge) || parsedAge < 0 || parsedAge > 150) throw financeError(400, 'السن غير صالح.');
+          age = parsedAge;
+        }
+        const gender = (req.body.gender || req.body.patient_gender) === 'أنثى' ? 'أنثى' : 'ذكر';
+        const phone = cleanText(req.body.phone, 40);
+        const referring_doctor = cleanText(req.body.referring_doctor, 120);
+        const patient_code = await db.generatePatientCode(tx);
+        const patRes = await tx.run(
+          `INSERT INTO patients (patient_code, full_name, age, gender, phone, referring_doctor)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          [patient_code, full_name, age, gender, phone, referring_doctor]
+        );
+        patientId = patRes.lastID;
+      }
+
+      const package_code = await db.generatePackageCode(tx);
+      const used_sessions = checkInNow ? 1 : 0;
+      const remaining_sessions = total_sessions - used_sessions;
+      const pkgStatus = remaining_sessions === 0 ? 'completed' : 'active';
+
+      const pkgRes = await tx.run(
+        `INSERT INTO physio_packages (
+          package_code, patient_id, package_name, diagnosis_notes,
+          total_sessions, used_sessions, remaining_sessions,
+          total_amount, paid_amount, remaining_amount,
+          debtor_type, contracted_entity_id, status, created_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          package_code, patientId, package_name, diagnosis_notes,
+          total_sessions, used_sessions, remaining_sessions,
+          total_amount, paid_amount, remaining_amount,
+          debtor_type, rawEntityId, pkgStatus, req.user.id
+        ]
+      );
+      const packageId = pkgRes.lastID;
+
+      let receipt = null;
+      if (paid_amount > 0) {
+        const shiftId = await ensureOpenShiftForUser(tx, req.user.id);
+        const receiptNumber = generateStandaloneReceiptCode('RCP-P');
+        const ledgerRes = await tx.run(
+          `INSERT INTO payments_ledger (
+            receipt_number, package_id, contracted_entity_id, debtor_type,
+            amount, payment_method, entry_kind, collected_by, collected_by_name, shift_id, notes
+          ) VALUES (?, ?, ?, ?, ?, ?, 'initial', ?, ?, ?, ?)`,
+          [
+            receiptNumber, packageId, rawEntityId, debtor_type,
+            paid_amount, payment_method, req.user.id,
+            req.user.full_name || req.user.username, shiftId,
+            `دفعة حجز باقة: ${package_name}`
+          ]
+        );
+        receipt = await tx.get(`SELECT * FROM payments_ledger WHERE id = ?`, [ledgerRes.lastID]);
+      }
+
+      let checkedInStudy = null;
+      if (checkInNow) {
+        const accession = await db.generateAccessionNumber(tx);
+        const sessionLabel = `جلسة 1 من ${total_sessions}`;
+        const studyName = `${package_name} — (${sessionLabel})`;
+        const clinicalJson = sanitizeClinicalDataJson({
+          department: 'physio',
+          session_label: sessionLabel,
+          physio_diagnosis: diagnosis_notes
+        });
+        const stRes = await tx.run(
+          `INSERT INTO studies (
+            accession_number, patient_id, modality, study_name,
+            price, total_amount, original_price, discount_amount, paid_amount, remaining_amount,
+            debtor_type, contracted_entity_id, package_id, payment_method, status, clinical_data_json, technician_notes
+          ) VALUES (?, ?, 'PHYSIO', ?, 0, 0, 0, 0, 0, 0, ?, ?, ?, ?, 'waiting', ?, ?)`,
+          [accession, patientId, studyName, debtor_type, rawEntityId, packageId, payment_method, clinicalJson, diagnosis_notes]
+        );
+        const uid = studyInstanceUidFor({ id: stRes.lastID, accession_number: accession });
+        await tx.run(`UPDATE studies SET study_instance_uid = ? WHERE id = ?`, [uid, stRes.lastID]);
+        await logStudyTransition(tx, { id: stRes.lastID, status: null }, req.user, 'waiting', 'register');
+        checkedInStudy = await tx.get(
+          `SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor,
+                  pp.package_code, pp.package_name, pp.total_sessions AS package_total_sessions,
+                  pp.used_sessions AS package_used_sessions, pp.remaining_sessions AS package_remaining_sessions,
+                  pp.remaining_amount AS package_remaining_amount
+           FROM studies s
+           INNER JOIN patients p ON p.id = s.patient_id
+           LEFT JOIN physio_packages pp ON pp.id = s.package_id
+           WHERE s.id = ?`,
+          [stRes.lastID]
+        );
+      }
+
+      await db.createAuditLog({
+        study_id: checkedInStudy ? checkedInStudy.id : null,
+        action_type: 'edit',
+        old_values: '{}',
+        new_values: JSON.stringify({
+          package_id: packageId,
+          package_code,
+          package_name,
+          total_sessions,
+          total_amount,
+          paid_amount,
+          remaining_amount,
+          debtor_type,
+          contracted_entity_id: rawEntityId
+        }),
+        reason: 'physio_package_created',
+        changed_by: req.user.id,
+        approved_by: null
+      }, tx);
+
+      const pkgRow = await tx.get(
+        `SELECT pp.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor,
+                ce.name AS contracted_entity_name, ce.entity_type AS contracted_entity_type
+         FROM physio_packages pp
+         INNER JOIN patients p ON p.id = pp.patient_id
+         LEFT JOIN contracted_entities ce ON ce.id = pp.contracted_entity_id
+         WHERE pp.id = ?`,
+        [packageId]
+      );
+      return { package: enrichPhysioPackage(pkgRow), receipt, study: checkedInStudy ? attachStudyFolderMeta(checkedInStudy) : null };
+    });
+
+    broadcastEvent('physio:updated', { package_id: out.package.id });
+    if (out.study) {
+      broadcastEvent('study:created', {
+        study_id: out.study.id,
+        accession_number: out.study.accession_number,
+        full_name: out.study.full_name,
+        modality: 'PHYSIO',
+        study_name: out.study.study_name,
+        status: 'waiting'
+      });
+    }
+    res.status(201).json({
+      ...out,
+      message: `تم حجز باقة (${out.package.package_name}) بنجاح — المتبقي ${out.package.remaining_sessions} جلسة.`
+    });
+  } catch (err) {
+    financeFail(res, err, 'تعذر حجز باقة الجلسات.');
+  }
+});
+
+app.post('/api/physio/packages/:id/check-in', requireRoles('reception', 'admin'), async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف الباقة غير صالح.' });
+
+    const licenseState = await db.getSystemLicenseState();
+    if (!licenseState.is_active) {
+      return res.status(403).json({
+        error: licenseState.message || 'يلزم تفعيل ترخيص المنظومة للمتابعة.',
+        code: 'LICENSE_REQUIRED',
+        hardware_id: licenseState.hardware_id
+      });
+    }
+    if (!licenseState.capabilities || !licenseState.capabilities.physioRehab) {
+      return res.status(403).json({
+        error: 'قسم العلاج الطبيعي غير مفعل في الترخيص الحالي.',
+        code: 'CAPABILITY_NOT_LICENSED'
+      });
+    }
+
+    const sessionNotes = cleanText(req.body.notes || '', 400);
+
+    const out = await db.withTransaction(async (tx) => {
+      const pkg = await tx.get(`SELECT * FROM physio_packages WHERE id = ?`, [id]);
+      if (!pkg) throw financeError(404, 'باقة الجلسات غير موجودة.');
+      if (pkg.status === 'cancelled') throw financeError(409, 'هذه الباقة ملغاة ولا يمكن خصم جلسات منها.');
+      if (pkg.remaining_sessions <= 0 || pkg.status === 'completed') {
+        throw financeError(409, 'تم استهلاك جميع جلسات الباقة بالكامل (الرصيد المتبقي 0 جلسة). يرجى حجز باقة جديدة.');
+      }
+
+      const newUsed = pkg.used_sessions + 1;
+      const newRemaining = pkg.remaining_sessions - 1;
+      const newStatus = newRemaining === 0 ? 'completed' : 'active';
+
+      await tx.run(
+        `UPDATE physio_packages
+         SET used_sessions = ?, remaining_sessions = ?, status = ?, updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?`,
+        [newUsed, newRemaining, newStatus, id]
+      );
+
+      const accession = await db.generateAccessionNumber(tx);
+      const sessionLabel = `جلسة ${newUsed} من ${pkg.total_sessions}`;
+      const studyName = `${pkg.package_name} — (${sessionLabel})`;
+      const clinicalJson = sanitizeClinicalDataJson({
+        department: 'physio',
+        session_label: sessionLabel,
+        physio_diagnosis: pkg.diagnosis_notes || ''
+      });
+      const stRes = await tx.run(
+        `INSERT INTO studies (
+          accession_number, patient_id, modality, study_name,
+          price, total_amount, original_price, discount_amount, paid_amount, remaining_amount,
+          debtor_type, contracted_entity_id, package_id, payment_method, status, clinical_data_json, technician_notes
+        ) VALUES (?, ?, 'PHYSIO', ?, 0, 0, 0, 0, 0, 0, ?, ?, ?, 'Cash', 'waiting', ?, ?)`,
+        [
+          accession, pkg.patient_id, studyName,
+          pkg.debtor_type || 'patient', pkg.contracted_entity_id, pkg.id,
+          clinicalJson, sessionNotes || pkg.diagnosis_notes || ''
+        ]
+      );
+      const uid = studyInstanceUidFor({ id: stRes.lastID, accession_number: accession });
+      await tx.run(`UPDATE studies SET study_instance_uid = ? WHERE id = ?`, [uid, stRes.lastID]);
+      await logStudyTransition(tx, { id: stRes.lastID, status: null }, req.user, 'waiting', 'register');
+
+      await db.createAuditLog({
+        study_id: stRes.lastID,
+        action_type: 'edit',
+        old_values: JSON.stringify({ used_sessions: pkg.used_sessions, remaining_sessions: pkg.remaining_sessions }),
+        new_values: JSON.stringify({ package_id: pkg.id, package_code: pkg.package_code, used_sessions: newUsed, remaining_sessions: newRemaining }),
+        reason: 'physio_session_checkin',
+        changed_by: req.user.id,
+        approved_by: null
+      }, tx);
+
+      const updatedPkg = await tx.get(
+        `SELECT pp.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor,
+                ce.name AS contracted_entity_name, ce.entity_type AS contracted_entity_type
+         FROM physio_packages pp
+         INNER JOIN patients p ON p.id = pp.patient_id
+         LEFT JOIN contracted_entities ce ON ce.id = pp.contracted_entity_id
+         WHERE pp.id = ?`,
+        [id]
+      );
+      const createdStudy = await tx.get(
+        `SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor,
+                pp.package_code, pp.package_name, pp.total_sessions AS package_total_sessions,
+                pp.used_sessions AS package_used_sessions, pp.remaining_sessions AS package_remaining_sessions,
+                pp.remaining_amount AS package_remaining_amount
+         FROM studies s
+         INNER JOIN patients p ON p.id = s.patient_id
+         LEFT JOIN physio_packages pp ON pp.id = s.package_id
+         WHERE s.id = ?`,
+        [stRes.lastID]
+      );
+      return {
+        package: enrichPhysioPackage(updatedPkg),
+        study: attachStudyFolderMeta(createdStudy)
+      };
+    });
+
+    broadcastEvent('physio:updated', { package_id: out.package.id });
+    broadcastEvent('study:created', {
+      study_id: out.study.id,
+      accession_number: out.study.accession_number,
+      full_name: out.study.full_name,
+      modality: 'PHYSIO',
+      study_name: out.study.study_name,
+      status: 'waiting'
+    });
+
+    const rem = out.package.remaining_sessions;
+    const lowAlert = rem <= 2;
+    res.status(201).json({
+      ...out,
+      low_sessions_alert: lowAlert,
+      alert_message: rem === 0
+        ? 'تنبيه: هذه آخر جلسة في الباقة (المتبقي 0 جلسة) — يرجى إخطار المريض بتجديد الباقة.'
+        : (lowAlert ? `تنبيه: اقتربت الباقة من الانتهاء — متبقي ${rem} جلسة فقط!` : ''),
+      message: `تم تسجيل حضور الجلسة (${out.package.used_sessions}/${out.package.total_sessions}) وإرسال الحالة لشاشة الأخصائي.`
+    });
+  } catch (err) {
+    financeFail(res, err, 'تعذر تسجيل حضور الجلسة.');
+  }
+});
+
+// ─── Unified Debts, Installments & Contracted Entities Ledger ───────────────
+
+app.get('/api/contracted-entities', requireAuth, async (req, res) => {
+  try {
+    const activeOnly = req.query.active_only === '1';
+    const rows = await db.all(
+      `SELECT ce.*,
+              COALESCE((SELECT ROUND(SUM(s.remaining_amount), 2) FROM studies s WHERE s.contracted_entity_id = ce.id AND s.status NOT IN ('cancelled', 'rescheduled')), 0) +
+              COALESCE((SELECT ROUND(SUM(pp.remaining_amount), 2) FROM physio_packages pp WHERE pp.contracted_entity_id = ce.id AND pp.status != 'cancelled'), 0) AS open_balance
+       FROM contracted_entities ce
+       ${activeOnly ? 'WHERE ce.is_active = 1' : ''}
+       ORDER BY ce.name ASC`
+    );
+    res.json({ entities: rows });
+  } catch (err) {
+    financeFail(res, err, 'تعذر جلب الجهات المتعاقدة.');
+  }
+});
+
+app.post('/api/contracted-entities', requireRoles('admin', 'reception'), async (req, res) => {
+  try {
+    const name = cleanText(req.body.name, 160);
+    if (!name) return res.status(400).json({ error: 'اسم الجهة المتعاقدة مطلوب.' });
+    const entity_type = ALLOWED_ENTITY_TYPES.includes(req.body.entity_type) ? req.body.entity_type : 'company';
+    const contact_person = cleanText(req.body.contact_person || '', 120);
+    const phone = cleanText(req.body.phone || '', 40);
+    const discount_percent = req.body.discount_percent !== undefined && req.body.discount_percent !== ''
+      ? financeMoney(req.body.discount_percent, 'نسبة الخصم')
+      : 0;
+    if (discount_percent > 100) return res.status(400).json({ error: 'نسبة الخصم لا تزيد عن 100%.' });
+    const notes = cleanText(req.body.notes || '', 400);
+
+    const existing = await db.get(`SELECT id FROM contracted_entities WHERE name = ? COLLATE NOCASE`, [name]);
+    if (existing) return res.status(409).json({ error: 'يوجد جهة متعاقدة مسجلة بنفس الاسم مسبقاً.' });
+
+    const result = await db.run(
+      `INSERT INTO contracted_entities (name, entity_type, contact_person, phone, discount_percent, notes)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [name, entity_type, contact_person, phone, discount_percent, notes]
+    );
+    const created = await db.get(`SELECT * FROM contracted_entities WHERE id = ?`, [result.lastID]);
+    res.status(201).json({ entity: created, message: 'تم تسجيل الجهة المتعاقدة بنجاح.' });
+  } catch (err) {
+    financeFail(res, err, 'تعذر حفظ الجهة المتعاقدة.');
+  }
+});
+
+app.put('/api/contracted-entities/:id', requireRoles('admin'), async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف الجهة غير صالح.' });
+    const existing = await db.get(`SELECT * FROM contracted_entities WHERE id = ?`, [id]);
+    if (!existing) return res.status(404).json({ error: 'الجهة المتعاقدة غير موجودة.' });
+
+    const name = req.body.name !== undefined ? cleanText(req.body.name, 160) : existing.name;
+    if (!name) return res.status(400).json({ error: 'اسم الجهة مطلوب.' });
+    const entity_type = req.body.entity_type !== undefined && ALLOWED_ENTITY_TYPES.includes(req.body.entity_type)
+      ? req.body.entity_type
+      : existing.entity_type;
+    const contact_person = req.body.contact_person !== undefined ? cleanText(req.body.contact_person, 120) : existing.contact_person;
+    const phone = req.body.phone !== undefined ? cleanText(req.body.phone, 40) : existing.phone;
+    const discount_percent = req.body.discount_percent !== undefined
+      ? financeMoney(req.body.discount_percent, 'نسبة الخصم')
+      : existing.discount_percent;
+    if (discount_percent > 100) return res.status(400).json({ error: 'نسبة الخصم لا تزيد عن 100%.' });
+    const notes = req.body.notes !== undefined ? cleanText(req.body.notes, 400) : existing.notes;
+    const is_active = req.body.is_active !== undefined ? (req.body.is_active ? 1 : 0) : existing.is_active;
+
+    await db.run(
+      `UPDATE contracted_entities
+       SET name = ?, entity_type = ?, contact_person = ?, phone = ?, discount_percent = ?, notes = ?, is_active = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`,
+      [name, entity_type, contact_person, phone, discount_percent, notes, is_active, id]
+    );
+    res.json({ entity: await db.get(`SELECT * FROM contracted_entities WHERE id = ?`, [id]), message: 'تم تحديث بيانات الجهة المتعاقدة.' });
+  } catch (err) {
+    financeFail(res, err, 'تعذر تعديل الجهة المتعاقدة.');
+  }
+});
+
+app.get('/api/debts/open', requireRoles('reception', 'admin'), async (req, res) => {
+  try {
+    const debtorType = ['patient', 'entity'].includes(req.query.debtor_type) ? req.query.debtor_type : '';
+    const entityId = req.query.contracted_entity_id ? parsePositiveId(req.query.contracted_entity_id) : null;
+    const q = req.query.q ? `%${cleanText(req.query.q, 100)}%` : '';
+
+    const studyConds = [`s.status NOT IN ('cancelled', 'rescheduled')`, `ROUND(s.remaining_amount, 2) > 0`];
+    const studyParams = [];
+    const pkgConds = [`pp.status != 'cancelled'`, `ROUND(pp.remaining_amount, 2) > 0`];
+    const pkgParams = [];
+
+    if (debtorType) {
+      studyConds.push(`s.debtor_type = ?`);
+      studyParams.push(debtorType);
+      pkgConds.push(`pp.debtor_type = ?`);
+      pkgParams.push(debtorType);
+    }
+    if (entityId) {
+      studyConds.push(`s.contracted_entity_id = ?`);
+      studyParams.push(entityId);
+      pkgConds.push(`pp.contracted_entity_id = ?`);
+      pkgParams.push(entityId);
+    }
+    if (q) {
+      studyConds.push(`(p.full_name LIKE ? OR p.phone LIKE ? OR p.patient_code LIKE ? OR s.accession_number LIKE ? OR s.study_name LIKE ? OR COALESCE(ce.name, '') LIKE ?)`);
+      studyParams.push(q, q, q, q, q, q);
+      pkgConds.push(`(p.full_name LIKE ? OR p.phone LIKE ? OR p.patient_code LIKE ? OR pp.package_code LIKE ? OR pp.package_name LIKE ? OR COALESCE(ce.name, '') LIKE ?)`);
+      pkgParams.push(q, q, q, q, q, q);
+    }
+
+    const items = await db.all(
+      `SELECT * FROM (
+        SELECT
+          'study' AS item_type,
+          s.id AS item_id,
+          s.id AS study_id,
+          NULL AS package_id,
+          s.accession_number AS ref_code,
+          s.modality,
+          s.study_name AS service_name,
+          CASE WHEN ROUND(s.total_amount, 2) > 0 THEN s.total_amount ELSE s.price END AS total_amount,
+          s.paid_amount,
+          s.remaining_amount,
+          s.debtor_type,
+          s.contracted_entity_id,
+          ce.name AS contracted_entity_name,
+          ce.entity_type AS contracted_entity_type,
+          p.id AS patient_id,
+          p.patient_code,
+          p.full_name AS patient_name,
+          p.phone AS patient_phone,
+          s.created_at
+        FROM studies s
+        INNER JOIN patients p ON p.id = s.patient_id
+        LEFT JOIN contracted_entities ce ON ce.id = s.contracted_entity_id
+        WHERE ${studyConds.join(' AND ')}
+        UNION ALL
+        SELECT
+          'package' AS item_type,
+          pp.id AS item_id,
+          NULL AS study_id,
+          pp.id AS package_id,
+          pp.package_code AS ref_code,
+          'PHYSIO' AS modality,
+          pp.package_name || ' (' || pp.used_sessions || '/' || pp.total_sessions || ' جلسة)' AS service_name,
+          pp.total_amount,
+          pp.paid_amount,
+          pp.remaining_amount,
+          pp.debtor_type,
+          pp.contracted_entity_id,
+          ce.name AS contracted_entity_name,
+          ce.entity_type AS contracted_entity_type,
+          p.id AS patient_id,
+          p.patient_code,
+          p.full_name AS patient_name,
+          p.phone AS patient_phone,
+          pp.created_at
+        FROM physio_packages pp
+        INNER JOIN patients p ON p.id = pp.patient_id
+        LEFT JOIN contracted_entities ce ON ce.id = pp.contracted_entity_id
+        WHERE ${pkgConds.join(' AND ')}
+      )
+      ORDER BY created_at DESC
+      LIMIT 500`,
+      [...studyParams, ...pkgParams]
+    );
+
+    const summaryRow = await db.get(
+      `SELECT
+        COALESCE(ROUND(SUM(CASE WHEN debtor_type = 'patient' THEN remaining_amount ELSE 0 END), 2), 0) AS patient_debts_total,
+        COALESCE(SUM(CASE WHEN debtor_type = 'patient' THEN 1 ELSE 0 END), 0) AS patient_debts_count,
+        COALESCE(ROUND(SUM(CASE WHEN debtor_type = 'entity' THEN remaining_amount ELSE 0 END), 2), 0) AS entity_claims_total,
+        COALESCE(SUM(CASE WHEN debtor_type = 'entity' THEN 1 ELSE 0 END), 0) AS entity_claims_count
+       FROM (
+         SELECT debtor_type, remaining_amount FROM studies WHERE status NOT IN ('cancelled', 'rescheduled') AND ROUND(remaining_amount, 2) > 0
+         UNION ALL
+         SELECT debtor_type, remaining_amount FROM physio_packages WHERE status != 'cancelled' AND ROUND(remaining_amount, 2) > 0
+       )`
+    );
+
+    res.json({
+      items,
+      summary: {
+        patient_debts_total: Number(summaryRow?.patient_debts_total || 0),
+        patient_debts_count: Number(summaryRow?.patient_debts_count || 0),
+        entity_claims_total: Number(summaryRow?.entity_claims_total || 0),
+        entity_claims_count: Number(summaryRow?.entity_claims_count || 0),
+        total_open_receivables: Math.round(((Number(summaryRow?.patient_debts_total || 0)) + (Number(summaryRow?.entity_claims_total || 0))) * 100) / 100
+      }
+    });
+  } catch (err) {
+    financeFail(res, err, 'تعذر جلب سجل المديونيات المفتوحة.');
+  }
+});
+
+app.post('/api/debts/collect', requireRoles('reception', 'admin'), async (req, res) => {
+  try {
+    const studyId = req.body.study_id ? parsePositiveId(req.body.study_id) : null;
+    const packageId = req.body.package_id ? parsePositiveId(req.body.package_id) : null;
+    if ((!studyId && !packageId) || (studyId && packageId)) {
+      return res.status(400).json({ error: 'يرجى تحديد الفحص أو الباقة المراد تحصيل الدفعة لها.' });
+    }
+
+    const amount = financeMoney(req.body.amount, 'مبلغ الدفعة المحصلة');
+    if (amount <= 0) return res.status(400).json({ error: 'مبلغ التحصيل يجب أن يكون أكبر من صفر.' });
+    const payment_method = ALLOWED_PAYMENT_METHODS.includes(req.body.payment_method)
+      ? req.body.payment_method
+      : 'Cash';
+    const notes = cleanText(req.body.notes || '', 300);
+
+    const result = await db.withTransaction(async (tx) => {
+      if (studyId) {
+        const study = await tx.get(
+          `SELECT s.*, p.full_name AS patient_name, p.patient_code, p.phone AS patient_phone,
+                  ce.name AS contracted_entity_name
+           FROM studies s
+           INNER JOIN patients p ON p.id = s.patient_id
+           LEFT JOIN contracted_entities ce ON ce.id = s.contracted_entity_id
+           WHERE s.id = ?`,
+          [studyId]
+        );
+        if (!study) throw financeError(404, 'الفحص غير موجود.');
+        if (study.status === 'cancelled') throw financeError(409, 'لا يمكن تحصيل دفعة لفحص ملغى.');
+        const currentRemaining = Math.round((Number(study.remaining_amount) || 0) * 100) / 100;
+        if (currentRemaining <= 0) throw financeError(409, 'تم سداد هذا الفحص بالكامل مسبقاً.');
+        if (amount > currentRemaining) {
+          throw financeError(400, `مبلغ الدفعة (${amount}) يتجاوز المتبقي المستحق (${currentRemaining}).`);
+        }
+
+        const nextPaid = Math.round(((Number(study.paid_amount) || 0) + amount) * 100) / 100;
+        const nextRemaining = Math.max(0, Math.round((currentRemaining - amount) * 100) / 100);
+
+        // Updating studies.paid_amount atomically opens/uses req.user.id's active finance_shift,
+        // appends to study_payments, and mirrors to payments_ledger via SQLite triggers.
+        await tx.run(
+          `UPDATE studies
+           SET paid_amount = ?, remaining_amount = ?, payment_method = ?, collected_by = ?
+           WHERE id = ?`,
+          [nextPaid, nextRemaining, payment_method, req.user.id, studyId]
+        );
+
+        const ledgerEntry = await tx.get(
+          `SELECT * FROM payments_ledger WHERE study_id = ? ORDER BY id DESC LIMIT 1`,
+          [studyId]
+        );
+
+        await db.createAuditLog({
+          study_id: studyId,
+          action_type: 'edit',
+          old_values: JSON.stringify({ paid_amount: study.paid_amount, remaining_amount: study.remaining_amount }),
+          new_values: JSON.stringify({
+            paid_amount: nextPaid,
+            remaining_amount: nextRemaining,
+            collected_installment: amount,
+            payment_method,
+            receipt_number: ledgerEntry ? ledgerEntry.receipt_number : null,
+            shift_id: ledgerEntry ? ledgerEntry.shift_id : null,
+            collector_name: req.user.full_name || req.user.username,
+            notes
+          }),
+          reason: 'debt_installment_collected',
+          changed_by: req.user.id,
+          approved_by: null
+        }, tx);
+
+        return {
+          item_type: 'study',
+          receipt: {
+            ...(ledgerEntry || {}),
+            patient_name: study.patient_name,
+            patient_code: study.patient_code,
+            patient_phone: study.patient_phone,
+            ref_code: study.accession_number,
+            service_name: study.study_name,
+            contracted_entity_name: study.contracted_entity_name || '',
+            total_amount: Number(study.total_amount || study.price || 0),
+            paid_amount_after: nextPaid,
+            remaining_amount_after: nextRemaining,
+            notes
+          }
+        };
+      }
+
+      // Package installment collection
+      const pkg = await tx.get(
+        `SELECT pp.*, p.full_name AS patient_name, p.patient_code, p.phone AS patient_phone,
+                ce.name AS contracted_entity_name
+         FROM physio_packages pp
+         INNER JOIN patients p ON p.id = pp.patient_id
+         LEFT JOIN contracted_entities ce ON ce.id = pp.contracted_entity_id
+         WHERE pp.id = ?`,
+        [packageId]
+      );
+      if (!pkg) throw financeError(404, 'باقة الجلسات غير موجودة.');
+      if (pkg.status === 'cancelled') throw financeError(409, 'لا يمكن تحصيل دفعة لباقة ملغاة.');
+      const currentRemaining = Math.round((Number(pkg.remaining_amount) || 0) * 100) / 100;
+      if (currentRemaining <= 0) throw financeError(409, 'تم سداد قيمة هذه الباقة بالكامل مسبقاً.');
+      if (amount > currentRemaining) {
+        throw financeError(400, `مبلغ الدفعة (${amount}) يتجاوز المتبقي على الباقة (${currentRemaining}).`);
+      }
+
+      const nextPaid = Math.round(((Number(pkg.paid_amount) || 0) + amount) * 100) / 100;
+      const nextRemaining = Math.max(0, Math.round((currentRemaining - amount) * 100) / 100);
+      const shiftId = await ensureOpenShiftForUser(tx, req.user.id);
+      const receiptNumber = generateStandaloneReceiptCode('RCP-P');
+      const entryKind = pkg.debtor_type === 'entity' ? 'entity_settlement' : 'installment';
+
+      await tx.run(
+        `UPDATE physio_packages
+         SET paid_amount = ?, remaining_amount = ?, updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?`,
+        [nextPaid, nextRemaining, packageId]
+      );
+
+      const ledgerRes = await tx.run(
+        `INSERT INTO payments_ledger (
+          receipt_number, package_id, contracted_entity_id, debtor_type,
+          amount, payment_method, entry_kind, collected_by, collected_by_name, shift_id, notes
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          receiptNumber, packageId, pkg.contracted_entity_id, pkg.debtor_type || 'patient',
+          amount, payment_method, entryKind, req.user.id,
+          req.user.full_name || req.user.username, shiftId,
+          notes || `تحصيل قسط باقة: ${pkg.package_name}`
+        ]
+      );
+      const ledgerEntry = await tx.get(`SELECT * FROM payments_ledger WHERE id = ?`, [ledgerRes.lastID]);
+
+      await db.createAuditLog({
+        study_id: null,
+        action_type: 'edit',
+        old_values: JSON.stringify({ package_id: packageId, paid_amount: pkg.paid_amount, remaining_amount: pkg.remaining_amount }),
+        new_values: JSON.stringify({
+          package_id: packageId,
+          package_code: pkg.package_code,
+          paid_amount: nextPaid,
+          remaining_amount: nextRemaining,
+          collected_installment: amount,
+          payment_method,
+          receipt_number: receiptNumber,
+          shift_id: shiftId,
+          collector_name: req.user.full_name || req.user.username,
+          notes
+        }),
+        reason: 'debt_installment_collected',
+        changed_by: req.user.id,
+        approved_by: null
+      }, tx);
+
+      return {
+        item_type: 'package',
+        receipt: {
+          ...(ledgerEntry || {}),
+          patient_name: pkg.patient_name,
+          patient_code: pkg.patient_code,
+          patient_phone: pkg.patient_phone,
+          ref_code: pkg.package_code,
+          service_name: pkg.package_name,
+          contracted_entity_name: pkg.contracted_entity_name || '',
+          total_amount: Number(pkg.total_amount || 0),
+          paid_amount_after: nextPaid,
+          remaining_amount_after: nextRemaining,
+          notes
+        }
+      };
+    });
+
+    broadcastEvent('finance:updated', { kind: 'debt_collected', study_id: studyId, package_id: packageId });
+    if (studyId) broadcastEvent('study:updated', { study_id: studyId });
+    if (packageId) broadcastEvent('physio:updated', { package_id: packageId });
+
+    res.status(201).json({
+      ...result,
+      message: `تم تحصيل دفعة بقيمة ${amount} ج.م بنجاح وإضافتها لوردية (${req.user.full_name || req.user.username}).`
+    });
+  } catch (err) {
+    financeFail(res, err, 'تعذر تسجيل تحصيل الدفعة.');
+  }
+});
+
+app.get('/api/debts/ledger', requireRoles('reception', 'admin'), async (req, res) => {
+  try {
+    const period = financePeriod(req.query);
+    const conds = [`pl.entry_kind NOT IN ('legacy', 'legacy_refund')`];
+    const params = [];
+    if (period.from) {
+      conds.push(`date(pl.created_at, 'localtime') BETWEEN ? AND ?`);
+      params.push(period.from, period.to);
+    }
+    if (req.query.debtor_type && ['patient', 'entity'].includes(req.query.debtor_type)) {
+      conds.push(`pl.debtor_type = ?`);
+      params.push(req.query.debtor_type);
+    }
+    if (req.query.contracted_entity_id) {
+      const eid = parsePositiveId(req.query.contracted_entity_id);
+      if (!eid) return res.status(400).json({ error: 'معرّف الجهة غير صالح.' });
+      conds.push(`pl.contracted_entity_id = ?`);
+      params.push(eid);
+    }
+
+    const rows = await db.all(
+      `SELECT pl.*,
+              COALESCE(u.full_name, pl.collected_by_name) AS collector_full_name,
+              COALESCE(s.accession_number, pp.package_code) AS ref_code,
+              COALESCE(s.study_name, pp.package_name) AS service_name,
+              p.full_name AS patient_name,
+              p.patient_code,
+              ce.name AS contracted_entity_name
+       FROM payments_ledger pl
+       LEFT JOIN users u ON u.id = pl.collected_by
+       LEFT JOIN studies s ON s.id = pl.study_id
+       LEFT JOIN physio_packages pp ON pp.id = pl.package_id
+       LEFT JOIN patients p ON p.id = COALESCE(s.patient_id, pp.patient_id)
+       LEFT JOIN contracted_entities ce ON ce.id = pl.contracted_entity_id
+       WHERE ${conds.join(' AND ')}
+       ORDER BY pl.id DESC
+       LIMIT 300`,
+      params
+    );
+
+    const periodSum = await db.get(
+      `SELECT COALESCE(ROUND(SUM(pl.amount), 2), 0) AS collected_total,
+              COUNT(*) AS movements_count
+       FROM payments_ledger pl
+       WHERE ${conds.join(' AND ')}`,
+      params
+    );
+
+    const openSummary = await db.get(
+      `SELECT
+        COALESCE(ROUND(SUM(CASE WHEN debtor_type = 'patient' THEN remaining_amount ELSE 0 END), 2), 0) AS patient_debts_total,
+        COALESCE(ROUND(SUM(CASE WHEN debtor_type = 'entity' THEN remaining_amount ELSE 0 END), 2), 0) AS entity_claims_total
+       FROM (
+         SELECT debtor_type, remaining_amount FROM studies WHERE status NOT IN ('cancelled', 'rescheduled') AND ROUND(remaining_amount, 2) > 0
+         UNION ALL
+         SELECT debtor_type, remaining_amount FROM physio_packages WHERE status != 'cancelled' AND ROUND(remaining_amount, 2) > 0
+       )`
+    );
+
+    const auditLogs = await db.all(
+      `SELECT sal.*, u.full_name AS changed_by_name
+       FROM study_audit_logs sal
+       LEFT JOIN users u ON u.id = sal.changed_by
+       WHERE sal.reason IN ('debt_installment_collected', 'entity_claim_settled', 'physio_package_created', 'physio_session_checkin')
+       ORDER BY sal.id DESC
+       LIMIT 150`
+    );
+
+    res.json({
+      ledger: rows,
+      summary: {
+        collected_in_period: Number(periodSum?.collected_total || 0),
+        movements_count: Number(periodSum?.movements_count || 0),
+        patient_debts_total: Number(openSummary?.patient_debts_total || 0),
+        entity_claims_total: Number(openSummary?.entity_claims_total || 0)
+      },
+      audit_logs: auditLogs
+    });
+  } catch (err) {
+    financeFail(res, err, 'تعذر جلب دفتر حركات التحصيل والمديونيات.');
+  }
+});
+
+async function buildContractedEntityStatement(connection, entityId, period) {
+  const entity = await connection.get(`SELECT * FROM contracted_entities WHERE id = ?`, [entityId]);
+  if (!entity) throw financeError(404, 'الجهة المتعاقدة غير موجودة.');
+
+  const studyDateSql = period.from ? `AND date(s.created_at, 'localtime') BETWEEN ? AND ?` : '';
+  const pkgDateSql = period.from ? `AND date(pp.created_at, 'localtime') BETWEEN ? AND ?` : '';
+  const itemParams = period.from
+    ? [entityId, period.from, period.to, entityId, period.from, period.to]
+    : [entityId, entityId];
+
+  const items = await connection.all(
+    `SELECT * FROM (
+      SELECT
+        'study' AS item_type,
+        s.id AS item_id,
+        s.accession_number AS ref_code,
+        p.full_name AS patient_name,
+        p.patient_code,
+        s.study_name AS service_name,
+        s.modality,
+        CASE WHEN ROUND(s.total_amount, 2) > 0 THEN s.total_amount ELSE s.price END AS total_amount,
+        s.paid_amount,
+        s.remaining_amount,
+        s.created_at
+      FROM studies s
+      INNER JOIN patients p ON p.id = s.patient_id
+      WHERE s.contracted_entity_id = ? AND s.status NOT IN ('cancelled', 'rescheduled') ${studyDateSql}
+      UNION ALL
+      SELECT
+        'package' AS item_type,
+        pp.id AS item_id,
+        pp.package_code AS ref_code,
+        p.full_name AS patient_name,
+        p.patient_code,
+        pp.package_name || ' (' || pp.total_sessions || ' جلسة)' AS service_name,
+        'PHYSIO' AS modality,
+        pp.total_amount,
+        pp.paid_amount,
+        pp.remaining_amount,
+        pp.created_at
+      FROM physio_packages pp
+      INNER JOIN patients p ON p.id = pp.patient_id
+      WHERE pp.contracted_entity_id = ? AND pp.status != 'cancelled' ${pkgDateSql}
+    )
+    ORDER BY created_at ASC, item_type ASC, item_id ASC`,
+    itemParams
+  );
+
+  const payDateSql = period.from ? `AND date(pl.created_at, 'localtime') BETWEEN ? AND ?` : '';
+  const payments = await connection.all(
+    `SELECT pl.*, COALESCE(u.full_name, pl.collected_by_name) AS collector_name
+     FROM payments_ledger pl
+     LEFT JOIN users u ON u.id = pl.collected_by
+     WHERE pl.contracted_entity_id = ? ${payDateSql}
+     ORDER BY pl.id DESC`,
+    period.from ? [entityId, period.from, period.to] : [entityId]
+  );
+
+  const total_amount = Math.round(items.reduce((acc, r) => acc + (Number(r.total_amount) || 0), 0) * 100) / 100;
+  const paid_amount = Math.round(items.reduce((acc, r) => acc + (Number(r.paid_amount) || 0), 0) * 100) / 100;
+  const remaining_amount = Math.round(items.reduce((acc, r) => acc + (Number(r.remaining_amount) || 0), 0) * 100) / 100;
+  const open_items_count = items.filter(r => Number(r.remaining_amount) > 0).length;
+
+  return {
+    entity,
+    from: period.from,
+    to: period.to,
+    items,
+    payments,
+    total_amount,
+    paid_amount,
+    remaining_amount,
+    open_items_count
+  };
+}
+
+app.get('/api/debts/entities/:id/statement', requireRoles('admin'), async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف الجهة غير صالح.' });
+    const period = financePeriod(req.query);
+    const statement = await db.withTransaction(tx => buildContractedEntityStatement(tx, id, period));
+    res.json(statement);
+  } catch (err) {
+    financeFail(res, err, 'تعذر جلب كشف حساب الجهة المتعاقدة.');
+  }
+});
+
+app.get('/api/debts/entities/:id/claim-pdf', requireRoles('admin'), async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف الجهة غير صالح.' });
+    const period = financePeriod(req.query);
+    const statement = await db.withTransaction(tx => buildContractedEntityStatement(tx, id, period));
+    const settings = await db.getCenterSettings();
+    const qr = settings.social_qr_mode !== 'disabled' && settings.social_qr_path ? resolvePublicAssetFile(settings.social_qr_path) : null;
+    const letterhead = settings.use_custom_letterhead && settings.print_mode !== 'preprinted_paper'
+      ? resolvePublicAssetFile(settings.letterhead_path)
+      : null;
+    const pdfBytes = await reportDocuments.renderEntityClaimPdf(
+      statement.entity,
+      statement,
+      settings,
+      qr,
+      resolvePublicAssetFile(settings.logo_path),
+      letterhead
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Disposition', `inline; filename="entity-claim-${id}.pdf"`);
+    res.type('application/pdf').send(pdfBytes);
+  } catch (err) {
+    financeFail(res, err, 'تعذر تصدير مطالبة الجهة المتعاقدة بصيغة PDF.');
+  }
+});
+
+app.post('/api/debts/entities/:id/settle', requireRoles('admin'), async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف الجهة غير صالح.' });
+    const period = financePeriod(req.body || {});
+    const amount = financeMoney(req.body.amount, 'مبلغ السداد');
+    if (amount <= 0) return res.status(400).json({ error: 'مبلغ السداد يجب أن يكون أكبر من صفر.' });
+    const payment_method = ALLOWED_PAYMENT_METHODS.includes(req.body.payment_method)
+      ? req.body.payment_method
+      : 'Cash';
+    const notes = cleanText(req.body.notes || '', 300);
+
+    const out = await db.withTransaction(async (tx) => {
+      const statement = await buildContractedEntityStatement(tx, id, period);
+      const openItems = statement.items.filter(r => Math.round((Number(r.remaining_amount) || 0) * 100) > 0);
+      if (!openItems.length) {
+        throw financeError(409, 'لا توجد مطالبات مفتوحة غير مسددة لهذه الجهة ضمن الفترة المحددة.');
+      }
+      if (amount > statement.remaining_amount) {
+        throw financeError(400, `مبلغ السداد (${amount}) يتجاوز إجمالي المطالبة المفتوحة (${statement.remaining_amount}).`);
+      }
+
+      let leftToAllocate = Math.round(amount * 100) / 100;
+      const settledAllocations = [];
+      let shiftId = null;
+
+      for (const item of openItems) {
+        if (leftToAllocate <= 0) break;
+        const itemDue = Math.round((Number(item.remaining_amount) || 0) * 100) / 100;
+        const applied = Math.min(leftToAllocate, itemDue);
+        if (applied <= 0) continue;
+
+        const nextPaid = Math.round(((Number(item.paid_amount) || 0) + applied) * 100) / 100;
+        const nextRemaining = Math.max(0, Math.round((itemDue - applied) * 100) / 100);
+
+        if (item.item_type === 'study') {
+          await tx.run(
+            `UPDATE studies
+             SET paid_amount = ?, remaining_amount = ?, payment_method = ?, collected_by = ?
+             WHERE id = ?`,
+            [nextPaid, nextRemaining, payment_method, req.user.id, item.item_id]
+          );
+          const ledgerRow = await tx.get(
+            `SELECT receipt_number, shift_id FROM payments_ledger WHERE study_id = ? ORDER BY id DESC LIMIT 1`,
+            [item.item_id]
+          );
+          if (ledgerRow && ledgerRow.shift_id) shiftId = ledgerRow.shift_id;
+          settledAllocations.push({
+            item_type: 'study',
+            item_id: item.item_id,
+            ref_code: item.ref_code,
+            applied,
+            receipt_number: ledgerRow ? ledgerRow.receipt_number : null
+          });
+        } else {
+          if (!shiftId) shiftId = await ensureOpenShiftForUser(tx, req.user.id);
+          const receiptNumber = generateStandaloneReceiptCode('RCP-E');
+          await tx.run(
+            `UPDATE physio_packages
+             SET paid_amount = ?, remaining_amount = ?, updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?`,
+            [nextPaid, nextRemaining, item.item_id]
+          );
+          await tx.run(
+            `INSERT INTO payments_ledger (
+              receipt_number, package_id, contracted_entity_id, debtor_type,
+              amount, payment_method, entry_kind, collected_by, collected_by_name, shift_id, notes
+            ) VALUES (?, ?, ?, 'entity', ?, ?, 'entity_settlement', ?, ?, ?, ?)`,
+            [
+              receiptNumber, item.item_id, id, applied, payment_method,
+              req.user.id, req.user.full_name || req.user.username, shiftId,
+              notes || `سداد مطالبة جهة متعاقدة: ${statement.entity.name}`
+            ]
+          );
+          settledAllocations.push({
+            item_type: 'package',
+            item_id: item.item_id,
+            ref_code: item.ref_code,
+            applied,
+            receipt_number: receiptNumber
+          });
+        }
+
+        leftToAllocate = Math.max(0, Math.round((leftToAllocate - applied) * 100) / 100);
+      }
+
+      await db.createAuditLog({
+        study_id: null,
+        action_type: 'edit',
+        old_values: JSON.stringify({ entity_id: id, entity_name: statement.entity.name, previous_due: statement.remaining_amount }),
+        new_values: JSON.stringify({
+          entity_id: id,
+          entity_name: statement.entity.name,
+          settled_amount: amount,
+          remaining_after: Math.max(0, Math.round((statement.remaining_amount - amount) * 100) / 100),
+          payment_method,
+          shift_id: shiftId,
+          collector_name: req.user.full_name || req.user.username,
+          allocations: settledAllocations,
+          notes
+        }),
+        reason: 'entity_claim_settled',
+        changed_by: req.user.id,
+        approved_by: req.user.id
+      }, tx);
+
+      const updatedStatement = await buildContractedEntityStatement(tx, id, period);
+      return { statement: updatedStatement, settled_amount: amount, allocations: settledAllocations };
+    });
+
+    broadcastEvent('finance:updated', { kind: 'entity_settled', entity_id: id });
+    res.status(201).json({
+      ...out,
+      message: `تم تسجيل سداد دفعة بقيمة ${amount} ج.م من (${out.statement.entity.name}) بنجاح.`
+    });
+  } catch (err) {
+    financeFail(res, err, 'تعذر تسجيل سداد مطالبة الجهة المتعاقدة.');
+  }
 });
 
 // ─── Expenses CRUD ──────────────────────────────────────────────────────────
@@ -6081,9 +7328,17 @@ app.get('/api/admin/finance-period', requireRoles('admin'), async (req, res) => 
       const payment = await tx.get(`SELECT ROUND(COALESCE(SUM(amount),0),2) AS total_collection,
         ROUND(COALESCE(SUM(CASE WHEN payment_method='Cash' THEN amount ELSE 0 END),0),2) AS cash_collection,
         ROUND(COALESCE(SUM(CASE WHEN kind IN ('refund','legacy_refund') THEN -amount ELSE 0 END),0),2) AS refunds
-        FROM study_payments WHERE date(created_at,'localtime') BETWEEN ? AND ?`, bounds);
-      const methods = await tx.all(`SELECT payment_method, COUNT(DISTINCT study_id) AS count, SUM(amount) AS collected
-        FROM study_payments WHERE date(created_at,'localtime') BETWEEN ? AND ? GROUP BY payment_method`, bounds);
+        FROM (
+          SELECT amount, payment_method, kind, created_at FROM study_payments
+          UNION ALL
+          SELECT amount, payment_method, entry_kind AS kind, created_at FROM payments_ledger WHERE study_payment_id IS NULL
+        ) WHERE date(created_at,'localtime') BETWEEN ? AND ?`, bounds);
+      const methods = await tx.all(`SELECT payment_method, COUNT(DISTINCT ref_key) AS count, SUM(amount) AS collected
+        FROM (
+          SELECT payment_method, 's:' || study_id AS ref_key, amount, created_at FROM study_payments
+          UNION ALL
+          SELECT payment_method, 'p:' || COALESCE(package_id, id) AS ref_key, amount, created_at FROM payments_ledger WHERE study_payment_id IS NULL
+        ) WHERE date(created_at,'localtime') BETWEEN ? AND ? GROUP BY payment_method`, bounds);
       const general = await tx.get(`SELECT COALESCE(SUM(amount),0) AS amount, COUNT(*) AS count
         FROM expenses WHERE date(created_at,'localtime') BETWEEN ? AND ?`, bounds);
       const daily = await tx.get(`SELECT COALESCE(SUM(amount),0) AS amount, COUNT(*) AS count
@@ -6096,6 +7351,14 @@ app.get('/api/admin/finance-period', requireRoles('admin'), async (req, res) => 
           LEFT JOIN users u ON u.id=sp.collected_by
         WHERE date(sp.created_at,'localtime') BETWEEN ? AND ?
         UNION ALL
+        SELECT 'payment' AS source, pl.id, pl.created_at AS date, pl.amount, pl.payment_method AS category,
+          pl.entry_kind AS kind, pp.package_name AS study_name, pp.package_code AS accession_number,
+          p.full_name, COALESCE(u.full_name, pl.collected_by_name) AS actor_name,
+          NULL AS title, NULL AS doctor_payout_id
+        FROM payments_ledger pl JOIN physio_packages pp ON pp.id=pl.package_id JOIN patients p ON p.id=pp.patient_id
+          LEFT JOIN users u ON u.id=pl.collected_by
+        WHERE pl.study_payment_id IS NULL AND date(pl.created_at,'localtime') BETWEEN ? AND ?
+        UNION ALL
         SELECT 'expense', e.id, e.created_at, e.amount, e.category, NULL, NULL, NULL, NULL, NULL, e.title, dp.id
         FROM expenses e LEFT JOIN doctor_payouts dp ON dp.expense_id=e.id
         WHERE date(e.created_at,'localtime') BETWEEN ? AND ?
@@ -6103,7 +7366,7 @@ app.get('/api/admin/finance-period', requireRoles('admin'), async (req, res) => 
         SELECT 'daily_expense', de.id, de.expense_date || ' 12:00:00', de.amount, de.category, NULL,
           NULL, NULL, NULL, de.recorded_by, de.description, NULL
         FROM daily_expenses de WHERE de.expense_date BETWEEN ? AND ?
-      ) ORDER BY date DESC, source, id DESC LIMIT 10001`, [...bounds, ...bounds, ...bounds]);
+      ) ORDER BY date DESC, source, id DESC LIMIT 10001`, [...bounds, ...bounds, ...bounds, ...bounds]);
       const expenses = Math.round((Number(general.amount) + Number(daily.amount)) * 100) / 100;
       return {
         totals: { ...summary, ...payment, total_expenses: expenses, expenses_count: general.count + daily.count,
@@ -6169,14 +7432,19 @@ app.get('/api/stats', requireRoles('reception', 'admin'), async (req, res) => {
       const dateCondition = (column) => period === 'today'
         ? ` AND date(${column}, 'localtime') = date('now', 'localtime')`
         : period === 'month' ? ` AND strftime('%Y-%m', ${column}, 'localtime') = strftime('%Y-%m', 'now', 'localtime')` : '';
+      const unifiedMovementsSql = `(
+        SELECT amount, payment_method, kind, 's:' || study_id AS ref_key, created_at FROM study_payments
+        UNION ALL
+        SELECT amount, payment_method, entry_kind AS kind, 'p:' || COALESCE(package_id, id) AS ref_key, created_at FROM payments_ledger WHERE study_payment_id IS NULL
+      )`;
       const refundRow = await tx.get(
-        `SELECT COALESCE(SUM(-amount), 0) AS refunds FROM study_payments
+        `SELECT COALESCE(SUM(-amount), 0) AS refunds FROM ${unifiedMovementsSql}
          WHERE kind IN ('refund', 'legacy_refund') ${dateCondition('created_at')}`
       );
       const collectionRow = await tx.get(
         `SELECT COALESCE(SUM(amount), 0) AS collected,
                 COALESCE(SUM(CASE WHEN payment_method = 'Cash' THEN amount ELSE 0 END), 0) AS cash_collected
-         FROM study_payments WHERE 1=1 ${dateCondition('created_at')}`
+         FROM ${unifiedMovementsSql} WHERE 1=1 ${dateCondition('created_at')}`
       );
 
       // Daily expenses recorded by the secretary in daily_expenses for today.
@@ -6197,10 +7465,22 @@ app.get('/api/stats', requireRoles('reception', 'admin'), async (req, res) => {
       );
 
       const paymentRows = await tx.all(
-        `SELECT payment_method, COUNT(DISTINCT study_id) AS count,
+        `SELECT payment_method, COUNT(DISTINCT ref_key) AS count,
                 COALESCE(SUM(amount), 0) AS collected
-         FROM study_payments WHERE 1=1 ${dateCondition('created_at')}
+         FROM ${unifiedMovementsSql} WHERE 1=1 ${dateCondition('created_at')}
          GROUP BY payment_method`
+      );
+
+      const debtsSummaryRow = await tx.get(
+        `SELECT
+          COALESCE(ROUND(SUM(CASE WHEN debtor_type = 'patient' THEN remaining_amount ELSE 0 END), 2), 0) AS patient_debts_total,
+          COALESCE(ROUND(SUM(CASE WHEN debtor_type = 'entity' THEN remaining_amount ELSE 0 END), 2), 0) AS entity_claims_total,
+          COALESCE(SUM(CASE WHEN ROUND(remaining_amount, 2) > 0 THEN 1 ELSE 0 END), 0) AS open_debts_count
+         FROM (
+           SELECT debtor_type, remaining_amount FROM studies WHERE status NOT IN ('cancelled', 'rescheduled') AND ROUND(remaining_amount, 2) > 0
+           UNION ALL
+           SELECT debtor_type, remaining_amount FROM physio_packages WHERE status != 'cancelled' AND ROUND(remaining_amount, 2) > 0
+         )`
       );
 
       const totalPatientsRow = await tx.get(`SELECT COUNT(*) AS total_patients FROM patients`);
@@ -6256,6 +7536,9 @@ app.get('/api/stats', requireRoles('reception', 'admin'), async (req, res) => {
         daily_expenses_count: dailyExpRow.daily_expenses_count || 0,
         net_cash: netCash,
         net_profit: netProfit,
+        patient_debts_total: Number(debtsSummaryRow?.patient_debts_total || 0),
+        entity_claims_total: Number(debtsSummaryRow?.entity_claims_total || 0),
+        open_debts_count: Number(debtsSummaryRow?.open_debts_count || 0),
         by_status: {
           waiting: summary.waiting_count || 0,
           in_progress: summary.in_progress_count || 0,
