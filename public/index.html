@@ -773,8 +773,11 @@
             <div id="folderPhoneMeta" class="text-xs text-slate-500 tabular-nums"></div>
           </div>
           <div class="flex flex-wrap items-center gap-2 shrink-0">
+            <button type="button" id="folderQueueOutboxBtn" class="hidden px-3.5 py-2.5 text-xs font-bold rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-300 transition-colors whitespace-nowrap">
+              إضافة PDF لصندوق واتساب
+            </button>
             <button type="button" id="folderPrintReportBtn" class="btn-atelier-sapphire px-4 py-2.5 text-xs font-bold whitespace-nowrap">
-              طباعة التقرير الطبي
+              طباعة التقرير النهائي (PDF)
             </button>
           </div>
         </div>
@@ -1068,6 +1071,7 @@
         folderImageCountText: document.getElementById('folderImageCountText'),
         folderPhoneMeta: document.getElementById('folderPhoneMeta'),
         folderPrintReportBtn: document.getElementById('folderPrintReportBtn'),
+        folderQueueOutboxBtn: document.getElementById('folderQueueOutboxBtn'),
         folderWhatsappLink: document.getElementById('folderWhatsappLink'),
         folderDownloadPdfBtn: document.getElementById('folderDownloadPdfBtn'),
         folderDownloadPdfLabel: document.getElementById('folderDownloadPdfLabel'),
@@ -2377,7 +2381,12 @@
         els.folderApprovedPdfLink.classList.toggle('hidden', !readyPdfUrl);
 
         const imgCount = Number(study.image_count ?? state.activeFolderImages.length) || 0;
-        els.folderImageCountText.textContent = `${imgCount} صورة مرفوعة`;
+        const pacsBadge = study.images_ready || study.pacs_status === 'Images Ready'
+          ? ' · صور PACS جاهزة (Images Ready)'
+          : study.pacs_status === 'mwl_pushed'
+            ? ' · تم إرسال الفحص لقائمة عمل الجهاز (MWL)'
+            : '';
+        els.folderImageCountText.textContent = `${imgCount} صورة مرفوعة${pacsBadge}`;
         els.folderGallerySubCount.textContent = `${imgCount} صورة`;
         els.folderPhoneMeta.textContent = study.phone
           ? `هاتف المريض: ${study.phone}`
@@ -2395,10 +2404,15 @@
           els.folderMissingPhoneBar.classList.remove('hidden');
         }
 
-        // Print PDF / A4 button state
-        els.folderPrintReportBtn.disabled = !study.report_text || !study.report_text.trim();
+        // Print PDF button state — Single Source of Truth (server-generated Final PDF only)
+        const hasFinalPdf = Boolean(study.status === 'completed' && (study.comprehensive_pdf_url || study.approved_pdf_revision));
+        els.folderPrintReportBtn.disabled = !hasFinalPdf;
         els.folderPrintReportBtn.classList.toggle('opacity-50', els.folderPrintReportBtn.disabled);
         els.folderPrintReportBtn.classList.toggle('cursor-not-allowed', els.folderPrintReportBtn.disabled);
+        els.folderQueueOutboxBtn?.classList.toggle('hidden', !hasFinalPdf);
+        els.folderDownloadPdfLabel.textContent = hasFinalPdf
+          ? 'طباعة / فتح ملف PDF النهائي المعتمد'
+          : 'تجهيز أرشيف الصور وملفات PDF';
 
         // Dynamic Send-to-Specialist button state
         const notifySpan = els.folderNotifyDoctorBtn.querySelector('span');
@@ -2677,12 +2691,22 @@
 
       els.folderPrintReportBtn?.addEventListener('click', () => {
         const study = state.studiesMap.get(String(state.activeFolderStudyId));
-        if (!study || !study.report_text || !study.report_text.trim()) {
-          RIS.showToast('لم يتم كتابة التقرير الطبي لهذه الحالة بعد', 'warning');
+        if (!study || study.status !== 'completed' || !(study.comprehensive_pdf_url || study.approved_pdf_revision)) {
+          RIS.showToast('ملف PDF النهائي لم يُعتمد من الطبيب بعد — تُتاح الطباعة الفورية فور اعتماد التقرير.', 'warning');
           return;
         }
-        if (study.status === 'completed' && study.comprehensive_pdf_url) RIS.openApprovedPrint(study);
-        else RIS.previewA4Report(study);
+        RIS.openApprovedPrint(study);
+      });
+
+      els.folderQueueOutboxBtn?.addEventListener('click', async () => {
+        const study = state.studiesMap.get(String(state.activeFolderStudyId));
+        if (!study) return;
+        try {
+          const res = await RIS.queueApprovedPdfToWhatsAppOutbox(study, { recipient: 'patient' });
+          if (res) RIS.showToast(res.duplicate ? 'التقرير موجود مسبقاً في صندوق واتساب.' : 'تمت إضافة ملف PDF النهائي لصندوق واتساب المؤجل.', 'success');
+        } catch (err) {
+          RIS.showToast(err.message || 'تعذر إضافة الملف لصندوق واتساب.', 'error');
+        }
       });
 
       let reportApprovedTimer = null;
@@ -3209,11 +3233,24 @@
               if (fresh) syncFolderModalHeader(fresh);
             }
           },
-          onReportCompleted: async (data) => {
+          onPacsImagesReady: async (data) => {
             await Promise.all([loadStudies(true), loadStats()]);
             if (data && String(data.study_id) === String(state.activeFolderStudyId)) {
               const fresh = state.studiesMap.get(String(data.study_id));
               if (fresh) syncFolderModalHeader(fresh);
+            }
+            if (data && data.full_name) {
+              RIS.showToast(`وصلت صور الفحص من PACS (Images Ready) للمريض ${data.full_name}`, 'info', 4000);
+            }
+          },
+          onReportCompleted: async (data) => {
+            await Promise.all([loadStudies(true), loadStats()]);
+            if (data && data.study_id) {
+              const fresh = state.studiesMap.get(String(data.study_id));
+              if (fresh) {
+                if (String(data.study_id) === String(state.activeFolderStudyId)) syncFolderModalHeader(fresh);
+                if (fresh.approved_pdf_revision) showReportApprovedAlert(fresh);
+              }
             }
           },
           onApprovedPdfReady: async (data) => {

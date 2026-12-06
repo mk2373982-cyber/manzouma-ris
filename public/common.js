@@ -1112,6 +1112,13 @@
     bind('study:ready_for_review', handlers.onReadyForReview);
     bind('study:report_completed', handlers.onReportCompleted);
     bind('study:approved_pdf_ready', handlers.onApprovedPdfReady);
+    bind('pacs:images_ready', handlers.onPacsImagesReady);
+    bind('whatsapp:outbox_updated', (data) => {
+      void refreshWhatsAppOutbox().catch(() => {});
+      if (typeof handlers.onWhatsAppOutboxUpdated === 'function') {
+        handlers.onWhatsAppOutboxUpdated(data);
+      }
+    });
     bind('patient:archive_updated', handlers.onPatientArchiveUpdated);
     bind('presets:updated', handlers.onPresetsUpdated);
     bind('approval:new', handlers.onApprovalNew);
@@ -1223,13 +1230,20 @@
 
   // ─── Save a client-generated compiled PDF into the patient archive folder ──
 
-  function approvedPrintUrl(study) {
+  function approvedPrintUrl(study, options = {}) {
     if (!study || study.status !== 'completed' || !study.approved_pdf_revision) return '';
-    return `/approved-print.html?study=${encodeURIComponent(study.id)}&revision=${encodeURIComponent(study.approved_pdf_revision)}&auto=1`;
+    const autoParam = options.auto === false ? '' : '&auto=1';
+    return `/approved-print.html?study=${encodeURIComponent(study.id)}&revision=${encodeURIComponent(study.approved_pdf_revision)}${autoParam}`;
   }
-  function openApprovedPrint(study) {
-    const url = approvedPrintUrl(study);
-    if (!url) return showToast('النسخة المعتمدة غير متاحة للطباعة.', 'warning');
+  function openApprovedPrint(study, options = {}) {
+    const url = approvedPrintUrl(study, options);
+    if (!url) {
+      if (study && (study.final_pdf_url || study.comprehensive_pdf_url)) {
+        window.open(study.final_pdf_url || study.comprehensive_pdf_url, '_blank', 'noopener');
+        return;
+      }
+      return showToast('النسخة المعتمدة غير متاحة للطباعة.', 'warning');
+    }
     const opened = window.open(url, '_blank', 'noopener');
     // A noopener tab may legitimately return null; keep a visible fallback link.
     if (!opened) showToast('إذا لم تظهر نافذة الطباعة، افتح رابط النسخة المعتمدة من ملف الحالة.', 'info');
@@ -2117,6 +2131,30 @@
       return;
     }
     openWhatsAppOutbox();
+  }
+
+  async function queueApprovedPdfToWhatsAppOutbox(study, options = {}) {
+    if (!study || !study.id) {
+      showToast('اختر الحالة أولاً.', 'warning');
+      return null;
+    }
+    if (study.status !== 'completed') {
+      showToast('اعتمد التقرير النهائي أولاً قبل إرسال ملف PDF.', 'warning');
+      return null;
+    }
+    const payload = {
+      study_id: Number(study.id),
+      recipient: options.recipient || 'patient'
+    };
+    if (options.phone) payload.phone = options.phone;
+    if (options.message) payload.message = options.message;
+    const result = await apiFetch(`${outboxUrl}/from-study`, {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+    await refreshWhatsAppOutbox().catch(() => {});
+    if (options.openDrawer) openWhatsAppOutbox();
+    return result;
   }
 
   // Open WhatsApp Web in a fixed named window so repeated sends reuse the same
@@ -3755,6 +3793,7 @@
     sendOutboxDraftViaWhatsApp,
     openWhatsAppWeb,
     queueWhatsAppDraft,
+    queueApprovedPdfToWhatsAppOutbox,
     getWhatsAppTemplates,
     buildWhatsAppTemplateMessage,
     buildReceiptWhatsAppMessage,

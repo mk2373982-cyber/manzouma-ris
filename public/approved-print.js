@@ -2,9 +2,39 @@
   'use strict';
   const status = document.getElementById('printStatus');
   const print = document.getElementById('printButton');
+  const waOutbox = document.getElementById('whatsappOutboxButton');
   const retry = document.getElementById('retryButton');
+  let loadedStudy = null;
   print.addEventListener('click', () => window.print());
   retry.addEventListener('click', () => window.location.reload());
+  if (waOutbox) {
+    waOutbox.addEventListener('click', async () => {
+      if (!loadedStudy || waOutbox.disabled) return;
+      const originalLabel = waOutbox.textContent;
+      waOutbox.disabled = true;
+      waOutbox.textContent = 'جاري الإضافة لصندوق واتساب…';
+      try {
+        const meRes = await fetch('/api/me', { cache: 'no-store' });
+        if (!meRes.ok) throw new Error('انتهت الجلسة؛ أعد تسجيل الدخول.');
+        const me = await meRes.json();
+        const outboxRes = await fetch('/api/whatsapp-outbox/from-study', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-CSRF-Token': me.csrf_token || ''
+          },
+          body: JSON.stringify({ study_id: Number(loadedStudy.id), recipient: 'patient' })
+        });
+        const payload = await outboxRes.json().catch(() => ({}));
+        if (!outboxRes.ok) throw new Error(payload.error || 'تعذر إضافة الملف لصندوق واتساب.');
+        waOutbox.textContent = payload.duplicate ? 'مضاف مسبقاً في صندوق واتساب ✓' : 'تمت الإضافة لصندوق واتساب ✓';
+      } catch (err) {
+        status.textContent = err.message;
+        waOutbox.disabled = false;
+        waOutbox.textContent = originalLabel;
+      }
+    });
+  }
   async function load() {
     let pdf;
     try {
@@ -15,6 +45,7 @@
       if (!response.ok) throw new Error('تعذر الوصول إلى الحالة. تأكد من تسجيل الدخول والصلاحيات.');
       const study = await response.json();
       if (study.status !== 'completed' || study.approved_pdf_revision !== revision) throw new Error('النسخة المطلوبة غير معتمدة أو تغيرت؛ أعد فتحها من ملف المريض.');
+      loadedStudy = { ...study, id: Number(study.id) || Number(id) };
       const url = `/api/studies/${id}/approved-pdf?v=${encodeURIComponent(revision)}`;
       const link = document.getElementById('pdfLink'); link.href = study.comprehensive_pdf_url; link.hidden = false;
       const file = await fetch(url, { cache:'no-store' });
@@ -45,6 +76,7 @@
       status.textContent = `${study.full_name} · ملف ${study.patient_code} · ${pdf.numPages} صفحة · نسخة معتمدة`;
       document.title = `طباعة ${study.patient_code} — ${study.study_name}`;
       print.disabled = false;
+      if (waOutbox && study.phone) waOutbox.hidden = false;
       if (query.get('auto') === '1') requestAnimationFrame(() => requestAnimationFrame(() => window.print()));
     } catch (error) { status.textContent = error.message; retry.hidden = false; }
     finally { if (pdf) await pdf.destroy(); }

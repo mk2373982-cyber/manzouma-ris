@@ -10,7 +10,24 @@ const uploadDraft = multer({
   limits: { fileSize: maxPdfSize, files: 1, fields: 3, fieldSize: 24000, fieldNestingDepth: 0 }
 }).single('pdf');
 
-module.exports = function registerWhatsAppOutbox(app, { db, requireAuth, uploadsDir, broadcastEvent }) {
+function normalizeWhatsAppPhone(rawPhone) {
+  const digits = String(rawPhone || '').replace(/\D/g, '');
+  if (!digits || digits.length < 8) return '';
+  let normalized = digits;
+  if (normalized.startsWith('00')) normalized = normalized.slice(2);
+  else if (normalized.startsWith('0')) normalized = `2${normalized}`;
+  else if (normalized.length === 10 && normalized.startsWith('1')) normalized = `20${normalized}`;
+  return /^\d{8,15}$/.test(normalized) ? normalized : '';
+}
+
+function safePdfFilename(rawName) {
+  return String(rawName || 'report')
+    .replace(/[\\/:*?"<>|\x00-\x1f]/g, '_')
+    .slice(0, 160)
+    .replace(/\.pdf$/i, '') + '.pdf';
+}
+
+module.exports = function registerWhatsAppOutbox(app, { db, requireAuth, uploadsDir, broadcastEvent, getFinalPdfPath }) {
   const folder = path.join(uploadsDir, 'whatsapp-outbox');
   const route = '/api/whatsapp-outbox';
   const pathFor = id => path.join(folder, `${id}.pdf`);
@@ -21,6 +38,94 @@ module.exports = function registerWhatsAppOutbox(app, { db, requireAuth, uploads
     } catch (error) {
       console.error('WhatsApp draft attachment cleanup failed:', error.message);
     }
+  }
+
+  async function enqueueApprovedStudyPdf({ studyId, userId, phone: rawPhone, message: rawMessage, recipient = 'patient' }) {
+    const parsedId = Number(studyId);
+    if (!Number.isSafeInteger(parsedId) || parsedId <= 0) {
+      throw Object.assign(new Error('معرّف الفحص غير صالح.'), { status: 400 });
+    }
+    const study = await db.get(
+      `SELECT s.*, p.patient_code, p.full_name, p.phone, p.referring_doctor
+       FROM studies s
+       INNER JOIN patients p ON p.id = s.patient_id
+       WHERE s.id = ?`,
+      [parsedId]
+    );
+    if (!study) throw Object.assign(new Error('الفحص غير موجود.'), { status: 404 });
+    if (study.status !== 'completed' || !study.signed_at) {
+      throw Object.assign(new Error('التقرير النهائي لم يُعتمد بعد؛ اعتمد التقرير أولاً قبل إرساله.'), { status: 409 });
+    }
+    const finalPdfFile = typeof getFinalPdfPath === 'function' ? getFinalPdfPath(study) : null;
+    if (!finalPdfFile) {
+      throw Object.assign(new Error('ملف PDF النهائي غير متاح على السيرفر.'), { status: 409 });
+    }
+    let pdfBytes;
+    try {
+      pdfBytes = await fs.readFile(finalPdfFile);
+    } catch {
+      throw Object.assign(new Error('تعذر قراءة ملف PDF النهائي من التخزين.'), { status: 409 });
+    }
+    if (pdfBytes.length < 5 || !pdfBytes.subarray(0, 5).equals(Buffer.from('%PDF-'))) {
+      throw Object.assign(new Error('ملف PDF النهائي المحفوظ غير صالح.'), { status: 409 });
+    }
+    if (pdfBytes.length > maxPdfSize) {
+      throw Object.assign(new Error('حجم ملف PDF النهائي يتجاوز حد الإرسال (50 ميجابايت).'), { status: 400 });
+    }
+
+    let candidatePhone = rawPhone;
+    if (!candidatePhone) {
+      if (recipient === 'doctor' && study.referring_doctor) {
+        const contact = await db.get(
+          `SELECT whatsapp_phone FROM referring_doctor_contacts WHERE doctor_name = ? COLLATE NOCASE`,
+          [study.referring_doctor]
+        );
+        candidatePhone = contact ? contact.whatsapp_phone : '';
+      } else {
+        candidatePhone = study.phone || '';
+      }
+    }
+    const phone = normalizeWhatsAppPhone(candidatePhone);
+    if (!phone) {
+      throw Object.assign(new Error('أدخل رقم واتساب صالحاً للمريض أو الطبيب قبل الإرسال.'), { status: 400 });
+    }
+
+    const settings = await db.getCenterSettings();
+    const centerTitle = settings.center_name_ar || settings.center_name_en || 'المركز الطبي';
+    const pdfName = safePdfFilename(`${study.full_name || 'Patient'}-${study.study_name || study.modality || 'Report'}-${study.accession_number || study.id}`);
+    const defaultMessage = recipient === 'doctor'
+      ? `السيد الدكتور ${study.referring_doctor || 'المحترم'}، تحية طيبة من ${centerTitle}. مرفق لحضرتكم التقرير النهائي المعتمد لفحص (${study.study_name}) للمريض ${study.full_name}.`
+      : `أهلاً أ/ ${study.full_name}، تحية طيبة من ${centerTitle}. مرفق لحضرتك التقرير النهائي المعتمد لفحص (${study.study_name}). مع تمنياتنا لكم بدوام الصحة والعافية.`;
+    const message = typeof rawMessage === 'string' && rawMessage.trim()
+      ? rawMessage.trim().slice(0, 6000)
+      : defaultMessage;
+
+    const studyIdsJson = JSON.stringify([study.id]);
+    const existing = await db.get(
+      `SELECT id, phone, pdf_name FROM whatsapp_outbox
+       WHERE user_id = ? AND phone = ? AND study_ids = ? AND created_at > datetime('now', '-2 minutes')
+       ORDER BY created_at DESC LIMIT 1`,
+      [userId, phone, studyIdsJson]
+    );
+    if (existing) {
+      return { id: existing.id, phone: existing.phone, pdf_name: existing.pdf_name, duplicate: true };
+    }
+
+    const id = randomUUID();
+    await fs.mkdir(folder, { recursive: true });
+    await fs.writeFile(pathFor(id), pdfBytes, { flag: 'wx', mode: 0o600 });
+    try {
+      await db.run(
+        `INSERT INTO whatsapp_outbox (id, user_id, phone, message, study_ids, pdf_name)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [id, userId, phone, message, studyIdsJson, pdfName]
+      );
+    } catch (error) {
+      await removePdf(id);
+      throw error;
+    }
+    broadcastEvent('whatsapp:outbox_updated', { user_id: userId, study_id: study.id, draft_id: id });
+    return { id, phone, pdf_name: pdfName, duplicate: false };
   }
 
   app.use(route, requireAuth, (_req, res, next) => {
@@ -34,6 +139,23 @@ module.exports = function registerWhatsAppOutbox(app, { db, requireAuth, uploads
         FROM whatsapp_outbox WHERE user_id = ? ORDER BY created_at DESC, rowid DESC`, [req.user.id]);
       res.json({ drafts });
     } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post(`${route}/from-study`, async (req, res, next) => {
+    try {
+      const { study_id, phone, message, recipient } = req.body || {};
+      const queued = await enqueueApprovedStudyPdf({
+        studyId: study_id,
+        userId: req.user.id,
+        phone,
+        message,
+        recipient: ['patient', 'doctor', 'custom'].includes(recipient) ? recipient : 'patient'
+      });
+      res.status(queued.duplicate ? 200 : 201).json(queued);
+    } catch (error) {
+      if (error.status) return res.status(error.status).json({ error: error.message });
       next(error);
     }
   });
@@ -64,9 +186,7 @@ module.exports = function registerWhatsAppOutbox(app, { db, requireAuth, uploads
 
     const uniqueStudyIds = [...new Set(studyIds)];
     const id = randomUUID();
-    const pdfName = req.file
-      ? req.file.originalname.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').slice(0, 160).replace(/\.pdf$/i, '') + '.pdf'
-      : '';
+    const pdfName = req.file ? safePdfFilename(req.file.originalname) : '';
     try {
       if (req.file) {
         await fs.mkdir(folder, { recursive: true });
@@ -131,4 +251,6 @@ module.exports = function registerWhatsAppOutbox(app, { db, requireAuth, uploads
 
   app.post(`${route}/:id/sent`, (req, res, next) => finishDraft(req, res, next, true));
   app.delete(`${route}/:id`, (req, res, next) => finishDraft(req, res, next, false));
+
+  return { enqueueApprovedStudyPdf, normalizeWhatsAppPhone };
 };

@@ -395,8 +395,16 @@
     priorReportModal(study,options);
     const button=document.querySelector('#risPriorReportModal [data-prior-action="print"]');
     if(button) {
-      button.textContent='طباعة حسب إعدادات المنشأة';
-      button.addEventListener('click',event=>{event.stopImmediatePropagation();printReport(study).catch(error=>RIS.showToast(error.message,'error'));},true);
+      const hasApprovedPdf = Boolean(study && study.status === 'completed' && (study.approved_pdf_revision || study.comprehensive_pdf_url));
+      button.textContent = hasApprovedPdf ? 'طباعة PDF المعتمد' : 'طباعة حسب إعدادات المنشأة';
+      button.addEventListener('click',event=>{
+        event.stopImmediatePropagation();
+        if (hasApprovedPdf) {
+          RIS.openApprovedPrint(study);
+          return;
+        }
+        printReport(study).catch(error=>RIS.showToast(error.message,'error'));
+      },true);
     }
   };
   // NOTE: the smart WhatsApp delivery lives entirely in RIS.openSelectiveWhatsAppModal

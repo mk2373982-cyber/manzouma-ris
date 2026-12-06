@@ -11,10 +11,10 @@
 </head>
 <body>
   <header>
-    <div><strong>النسخة المعتمدة من أرشيف المريض</strong><p id="printStatus" role="status">جاري التحقق من النسخة وتجهيز الصفحات…</p></div>
-    <nav aria-label="خيارات الملف"><button id="printButton" type="button" disabled>طباعة</button><a id="pdfLink" hidden target="_blank" rel="noopener">فتح PDF الأصلي</a><button id="retryButton" type="button" hidden>إعادة المحاولة</button></nav>
+    <div><strong>النسخة النهائية المعتمدة (PDF السيرفر الموحّد)</strong><p id="printStatus" role="status">جاري التحقق من النسخة وتجهيز الصفحات…</p></div>
+    <nav aria-label="خيارات الملف"><button id="printButton" type="button" disabled>طباعة فورية</button><button id="whatsappOutboxButton" type="button" class="wa-btn" hidden>إرسال لصندوق واتساب</button><a id="pdfLink" hidden target="_blank" rel="noopener">فتح PDF الأصلي</a><button id="retryButton" type="button" hidden>إعادة المحاولة</button></nav>
   </header>
-  <p class="notice">تتم طباعة صفحات الملف المعتمد نفسه دون إعادة إنشاء التقرير. اختيار الطابعة وعدد النسخ من نافذة الطباعة؛ إلغاء الطباعة لا يلغي الاعتماد.</p>
+  <p class="notice">المصدر الوحيد المعتمد للطباعة: تتم طباعة صفحات ملف PDF النهائي المحفوظ على السيرفر مباشرة دون إعادة رسم HTML. إلغاء الطباعة لا يلغي الاعتماد.</p>
   <main id="pages" aria-label="صفحات الملف المعتمد"></main>
 </body>
 </html>
