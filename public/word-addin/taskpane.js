@@ -1,0 +1,981 @@
+(function () {
+  'use strict';
+
+  const state = {
+    studyId: null,
+    launchToken: '',
+    serverUrl: '',
+    study: null,
+    doctor: null,
+    templates: { personal: [], center: [] },
+    priorStudies: [],
+    activeTab: 'templates',
+    templateScope: 'personal',
+    modalityFilter: '',
+    printPdfUrl: '',
+    printViewUrl: '',
+    sseSource: null,
+    recognition: null,
+    isDictating: false,
+    toastTimer: null,
+    busy: false
+  };
+
+  function byId(id) {
+    return document.getElementById(id);
+  }
+
+  function escapeHtml(value) {
+    return String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function showToast(message, type) {
+    const el = byId('addinToast');
+    if (!el) return;
+    el.textContent = String(message || '');
+    el.className = `toast-banner toast-${type || 'info'}`;
+    el.hidden = false;
+    if (state.toastTimer) clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => {
+      el.hidden = true;
+    }, 3600);
+  }
+
+  function setSyncIndicator(online, text) {
+    const dot = byId('syncStatusDot');
+    const lbl = byId('syncStatusText');
+    if (dot) dot.classList.toggle('is-offline', !online);
+    if (lbl) lbl.textContent = text;
+  }
+
+  function formatDateShort(value) {
+    const raw = String(value || '');
+    if (!raw) return '—';
+    const d = new Date(raw.includes('T') ? raw : `${raw.replace(' ', 'T')}Z`);
+    if (Number.isNaN(d.getTime())) return raw.slice(0, 10);
+    return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+  }
+
+  // ─── Office.js / Word.run Document Bridge ─────────────────────────────────
+
+  async function readCustomPropertiesFromWord() {
+    if (typeof window.Word === 'undefined' || typeof window.Word.run !== 'function') {
+      return {};
+    }
+    try {
+      return await window.Word.run(async (context) => {
+        const customProps = context.document.properties.customProperties;
+        customProps.load('items');
+        await context.sync();
+        const found = {};
+        const items = Array.isArray(customProps.items) ? customProps.items : [];
+        for (const prop of items) {
+          if (prop && prop.key) {
+            found[prop.key] = String(prop.value ?? '');
+          }
+        }
+        return found;
+      });
+    } catch {
+      return {};
+    }
+  }
+
+  async function insertTextAtWordCursor(textToInsert) {
+    const text = String(textToInsert || '');
+    if (!text) return false;
+    if (typeof window.Word === 'undefined' || typeof window.Word.run !== 'function') {
+      return false;
+    }
+    await window.Word.run(async (context) => {
+      const loc = (window.Word.InsertLocation && window.Word.InsertLocation.replace) || 'Replace';
+      const sel = context.document.getSelection();
+      const insertedRange = sel.insertText(text, loc);
+      if (insertedRange && typeof insertedRange.select === 'function') {
+        const endMode = (window.Word.SelectionMode && window.Word.SelectionMode.end) || 'End';
+        insertedRange.select(endMode);
+      }
+      await context.sync();
+    });
+    return true;
+  }
+
+  async function insertHtmlIntoWord(htmlContent, plainFallback, replaceBody) {
+    if (typeof window.Word === 'undefined' || typeof window.Word.run !== 'function') {
+      return false;
+    }
+    await window.Word.run(async (context) => {
+      const target = replaceBody ? context.document.body : context.document.getSelection();
+      const loc = (window.Word.InsertLocation && window.Word.InsertLocation.replace) || 'Replace';
+      if (typeof target.insertHtml === 'function' && htmlContent) {
+        target.insertHtml(htmlContent, loc);
+      } else {
+        target.insertText(plainFallback || '', loc);
+      }
+      await context.sync();
+    });
+    return true;
+  }
+
+  async function getSelectedTextInWord() {
+    if (typeof window.Word === 'undefined' || typeof window.Word.run !== 'function') {
+      return '';
+    }
+    return window.Word.run(async (context) => {
+      const selection = context.document.getSelection();
+      selection.load('text');
+      await context.sync();
+      return String(selection.text || '').trim();
+    });
+  }
+
+  async function getWordDocumentContent() {
+    if (typeof window.Word === 'undefined' || typeof window.Word.run !== 'function') {
+      return { text: '', html: '' };
+    }
+    return window.Word.run(async (context) => {
+      const body = context.document.body;
+      body.load('text');
+      let htmlResult = null;
+      if (typeof body.getHtml === 'function') {
+        htmlResult = body.getHtml();
+      }
+      await context.sync();
+      return {
+        text: String(body.text || ''),
+        html: htmlResult && typeof htmlResult.value === 'string' ? htmlResult.value : ''
+      };
+    });
+  }
+
+  function getCompressedDocxFromOffice() {
+    return new Promise((resolve) => {
+      const doc = window.Office && window.Office.context && window.Office.context.document;
+      const fileType = window.Office && window.Office.FileType && window.Office.FileType.Compressed;
+      const succeeded = window.Office && window.Office.AsyncResultStatus
+        ? window.Office.AsyncResultStatus.Succeeded
+        : 'succeeded';
+      if (!doc || typeof doc.getFileAsync !== 'function' || !fileType) {
+        resolve(null);
+        return;
+      }
+      doc.getFileAsync(fileType, { sliceSize: 65536 }, (result) => {
+        if (!result || result.status !== succeeded || !result.value) {
+          resolve(null);
+          return;
+        }
+        const file = result.value;
+        const sliceCount = file.sliceCount || 0;
+        const slices = [];
+        let idx = 0;
+
+        function nextSlice() {
+          if (idx >= sliceCount) {
+            file.closeAsync(() => {});
+            const totalLen = slices.reduce((acc, chunk) => acc + chunk.length, 0);
+            const merged = new Uint8Array(totalLen);
+            let offset = 0;
+            for (const chunk of slices) {
+              merged.set(chunk, offset);
+              offset += chunk.length;
+            }
+            resolve(merged);
+            return;
+          }
+          file.getSliceAsync(idx, (sliceRes) => {
+            if (!sliceRes || sliceRes.status !== succeeded || !sliceRes.value) {
+              file.closeAsync(() => {});
+              resolve(null);
+              return;
+            }
+            const data = sliceRes.value.data;
+            const arr = data instanceof Uint8Array
+              ? data
+              : (Array.isArray(data) ? Uint8Array.from(data) : new Uint8Array(data));
+            slices.push(arr);
+            idx += 1;
+            nextSlice();
+          });
+        }
+        nextSlice();
+      });
+    });
+  }
+
+  async function expandSnippetsInWordBody() {
+    if (typeof window.Word === 'undefined' || typeof window.Word.run !== 'function') {
+      return 0;
+    }
+    const allSnippets = window.ManzoumaSnippets ? window.ManzoumaSnippets.getAllSnippets() : [];
+    if (!allSnippets.length) return 0;
+
+    return window.Word.run(async (context) => {
+      const searchBatches = allSnippets.map((snippet) => {
+        const matches = context.document.body.search(snippet.code, { matchCase: false, matchWholeWord: false });
+        matches.load('items');
+        return { snippet, matches };
+      });
+      await context.sync();
+
+      const loc = (window.Word.InsertLocation && window.Word.InsertLocation.replace) || 'Replace';
+      let replacedCount = 0;
+      for (const batch of searchBatches) {
+        const items = Array.isArray(batch.matches.items) ? batch.matches.items : [];
+        for (const item of items) {
+          item.insertText(batch.snippet.text, loc);
+          replacedCount += 1;
+        }
+      }
+      if (replacedCount > 0) {
+        await context.sync();
+      }
+      return replacedCount;
+    });
+  }
+
+  // ─── Server API Client ────────────────────────────────────────────────────
+
+  async function addinFetch(relativePath, options) {
+    const opts = options || {};
+    const base = state.serverUrl || window.location.origin;
+    const url = `${base}${relativePath}`;
+    const headers = { ...(opts.headers || {}) };
+    if (state.launchToken) {
+      headers.Authorization = `Bearer ${state.launchToken}`;
+    }
+    if (opts.jsonBody !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+    const response = await fetch(url, {
+      method: opts.method || 'GET',
+      headers,
+      credentials: state.launchToken ? 'omit' : 'same-origin',
+      body: opts.rawBody !== undefined
+        ? opts.rawBody
+        : (opts.jsonBody !== undefined ? JSON.stringify(opts.jsonBody) : undefined)
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data.error || `خطأ في الاتصال بالسيرفر (${response.status})`);
+    }
+    return data;
+  }
+
+  // ─── UI Rendering ─────────────────────────────────────────────────────────
+
+  function resolveStageMeta(study) {
+    if (!study) return { label: 'غير متصل', cls: 'status-none' };
+    if (study.status === 'completed' || study.report_stage === 'final') {
+      return { label: 'Final · معتمد ✓', cls: 'status-final' };
+    }
+    if (study.report_stage === 'partial') {
+      return { label: 'Partial · تقرير مبدئي', cls: 'status-partial' };
+    }
+    if (study.status === 'in_progress' || study.report_stage === 'draft') {
+      return { label: 'Draft · مسودة محفوظة', cls: 'status-draft' };
+    }
+    return { label: 'قيد الكتابة', cls: 'status-none' };
+  }
+
+  function renderCaseCard() {
+    const s = state.study;
+    if (!s) return;
+
+    byId('patientNameLabel').textContent = s.full_name || 'مريض غير مسمى';
+    const stageMeta = resolveStageMeta(s);
+    const badge = byId('reportStageBadge');
+    badge.textContent = stageMeta.label;
+    badge.className = `status-badge ${stageMeta.cls}`;
+
+    const normGender = window.ManzoumaClinicalGuard
+      ? window.ManzoumaClinicalGuard.normalizeGender(s.gender)
+      : 'unknown';
+    const genderLabel = normGender === 'male'
+      ? 'Male · ذكر'
+      : (normGender === 'female' ? 'Female · أنثى' : (s.gender || '—'));
+    const ageGenderEl = byId('patientAgeGenderChip');
+    ageGenderEl.textContent = `${s.age ?? '—'} Y · ${genderLabel}`;
+    ageGenderEl.className = `meta-chip ${normGender === 'male' ? 'gender-male' : (normGender === 'female' ? 'gender-female' : '')}`;
+
+    byId('studyModalityNameChip').textContent = `${s.modality || ''} · ${s.study_name || ''}`;
+    byId('accessionChip').textContent = `${s.patient_code || ''} ${s.accession_number ? `· ${s.accession_number}` : ''}`.trim();
+
+    const sigInput = byId('doctorSignatureInput');
+    if (sigInput && !sigInput.value) {
+      sigInput.value = s.signed_by_name || (state.doctor && state.doctor.default_signature) || '';
+    }
+
+    const isLocked = s.status === 'completed';
+    byId('btnActionDraft').disabled = isLocked || state.busy;
+    byId('btnActionPartial').disabled = isLocked || state.busy;
+    byId('btnActionFinal').disabled = isLocked || state.busy;
+    byId('btnActionPrint').disabled = state.busy;
+    if (sigInput) sigInput.disabled = isLocked;
+
+    const pacsBtn = byId('openPacsBtn');
+    if (pacsBtn) {
+      pacsBtn.hidden = !s.pacs_viewer_url;
+      pacsBtn.textContent = s.images_ready ? '🩻 صور PACS جاهزة ✓' : '🩻 عارض PACS';
+    }
+  }
+
+  function renderTemplatesPanel() {
+    const personal = Array.isArray(state.templates.personal) ? state.templates.personal : [];
+    const center = Array.isArray(state.templates.center) ? state.templates.center : [];
+
+    byId('personalTemplatesCount').textContent = String(personal.length);
+    byId('centerTemplatesCount').textContent = String(center.length);
+    byId('templatesTotalCount').textContent = String(personal.length + center.length);
+
+    byId('scopePersonalBtn').classList.toggle('is-active', state.templateScope === 'personal');
+    byId('scopeCenterBtn').classList.toggle('is-active', state.templateScope === 'center');
+
+    document.querySelectorAll('#templateModalityPills .mod-pill').forEach((pill) => {
+      pill.classList.toggle('is-active', (pill.dataset.mod || '') === state.modalityFilter);
+    });
+
+    const sourceList = state.templateScope === 'personal' ? personal : center;
+    const filtered = state.modalityFilter
+      ? sourceList.filter((t) => t.modality === state.modalityFilter)
+      : sourceList;
+
+    const container = byId('templatesListContainer');
+    if (!filtered.length) {
+      container.innerHTML = `<div style="text-align:center; padding:14px 8px; color:#64748b; font-size:11.5px;">
+        لا توجد قوالب مطابقة في قسم "${state.templateScope === 'personal' ? 'قوالبي الخاصة' : 'قوالب المركز'}".
+        حدد نصاً داخل الوورد واضغط "حفظ النص المحدد كقالب جديد".
+      </div>`;
+      return;
+    }
+
+    container.innerHTML = filtered.map((tpl) => {
+      const preview = tpl.plain_text || '';
+      return `<article class="item-card" data-tpl-card="${tpl.id}">
+        <div class="item-card-head">
+          <span class="item-title">${escapeHtml(tpl.title)}</span>
+          <span class="meta-chip exam-chip">${escapeHtml(tpl.modality)}</span>
+        </div>
+        ${preview ? `<p class="item-snippet" dir="auto">${escapeHtml(preview.slice(0, 140))}</p>` : ''}
+        <div style="display:flex; gap:5px; margin-top:2px;">
+          <button type="button" class="btn btn-final" style="flex:1;" data-tpl-insert="${tpl.id}">إدراج بالمؤشر</button>
+          <button type="button" class="btn btn-ghost" data-tpl-replace="${tpl.id}" title="استبدال كامل محتوى التقرير بهذا القالب">استبدال الكل</button>
+        </div>
+      </article>`;
+    }).join('');
+  }
+
+  function renderSnippetsPanel() {
+    const list = window.ManzoumaSnippets ? window.ManzoumaSnippets.getAllSnippets() : [];
+    const container = byId('snippetsListContainer');
+    container.innerHTML = list.map((sn) => `
+      <article class="item-card">
+        <div class="item-card-head">
+          <span class="item-title">${escapeHtml(sn.title)}</span>
+          <span class="snippet-code">${escapeHtml(sn.code)}</span>
+        </div>
+        <p class="item-snippet" dir="auto">${escapeHtml(sn.text)}</p>
+        <button type="button" class="btn btn-draft" data-snippet-code="${escapeHtml(sn.code)}">
+          ⚡ إدراج في موضع المؤشر (${escapeHtml(sn.code)})
+        </button>
+      </article>
+    `).join('');
+  }
+
+  function renderPriorsPanel() {
+    const priors = Array.isArray(state.priorStudies) ? state.priorStudies : [];
+    byId('priorsTotalCount').textContent = String(priors.length);
+    const container = byId('priorsListContainer');
+    const summaryHeader = byId('priorSummaryHeader');
+
+    if (!priors.length) {
+      summaryHeader.textContent = 'لا توجد فحوصات أو تقارير سابقة مسجلة لهذا المريض.';
+      container.innerHTML = `<div style="text-align:center; padding:14px 8px; color:#64748b; font-size:11.5px;">
+        هذا هو الفحص الأول للمريض في السجل الطبي.
+      </div>`;
+      return;
+    }
+
+    summaryHeader.textContent = `إجمالي التقارير السابقة للمريض: ${priors.length} فحص`;
+    container.innerHTML = priors.map((p) => {
+      const hasReport = Boolean(p.report_plain_text && p.report_plain_text.trim());
+      return `<article class="item-card" data-prior-card="${p.id}">
+        <div class="item-card-head">
+          <span class="item-title">${escapeHtml(p.modality)} · ${escapeHtml(p.study_name)}</span>
+          <span class="meta-chip" dir="ltr">${escapeHtml(formatDateShort(p.created_at))}</span>
+        </div>
+        <div style="font-size:11px; color:#0f766e; font-weight:700;" dir="auto">
+          الملخص: ${escapeHtml(p.summary || 'لا يوجد تقرير نصي')}
+        </div>
+        ${hasReport ? `<details>
+          <summary style="cursor:pointer; font-size:11px; color:#0f3b68; font-weight:700;">عرض النص الكامل للتقرير</summary>
+          <div class="prior-full-text" dir="auto" style="margin-top:4px;">${escapeHtml(p.report_plain_text)}</div>
+        </details>` : ''}
+        <div style="display:flex; gap:5px; margin-top:2px;">
+          <button type="button" class="btn btn-draft" style="flex:1;" data-prior-copy="${p.id}" ${hasReport ? '' : 'disabled'}>
+            📋 نسخ سريع
+          </button>
+          <button type="button" class="btn btn-ghost" data-prior-compare="${p.id}">
+            + إدراج مقارنة
+          </button>
+        </div>
+      </article>`;
+    }).join('');
+  }
+
+  function switchActiveTab(tabName) {
+    state.activeTab = tabName;
+    document.querySelectorAll('[data-addin-tab]').forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.addinTab === tabName);
+    });
+    byId('panelTemplates').hidden = tabName !== 'templates';
+    byId('panelSnippets').hidden = tabName !== 'snippets';
+    byId('panelPriors').hidden = tabName !== 'priors';
+  }
+
+  // ─── Smart Clinical Guard Execution ───────────────────────────────────────
+
+  function openClinicalGuardModal(evaluation, showOverride) {
+    const modal = byId('clinicalGuardModal');
+    const listEl = byId('guardIssuesList');
+    const overrideBtn = byId('guardOverrideFinalBtn');
+
+    listEl.innerHTML = evaluation.issues.map((issue) => `
+      <div class="guard-issue is-${escapeHtml(issue.severity || 'warning')}">
+        <div style="font-weight:800; margin-bottom:2px;">⚠️ ${escapeHtml(issue.title)}</div>
+        <div>${escapeHtml(issue.message)}</div>
+      </div>
+    `).join('');
+
+    overrideBtn.hidden = !showOverride || !evaluation.canOverride;
+    modal.hidden = false;
+  }
+
+  function closeClinicalGuardModal() {
+    byId('clinicalGuardModal').hidden = true;
+  }
+
+  async function runClinicalGuardEvaluation() {
+    const docContent = await getWordDocumentContent();
+    const reportText = docContent.text || '';
+    const patientGender = state.study ? state.study.gender : '';
+    return window.ManzoumaClinicalGuard.evaluateReport({
+      reportText,
+      patientGender
+    });
+  }
+
+  // ─── Save Actions: Draft / Partial / Final / Print ────────────────────────
+
+  async function executeReportSave(stage, options) {
+    const opts = options || {};
+    if (!state.studyId || state.busy) return;
+
+    if (stage === 'final' && !opts.overrideGuard) {
+      const evaluation = await runClinicalGuardEvaluation();
+      if (!evaluation.passed) {
+        openClinicalGuardModal(evaluation, true);
+        return;
+      }
+    }
+
+    const signatureName = String(byId('doctorSignatureInput')?.value || '').trim();
+    if (stage === 'final' && !signatureName) {
+      showToast('يرجى إدخال اسم الطبيب الموقّع قبل الاعتماد النهائي.', 'warning');
+      byId('doctorSignatureInput')?.focus();
+      return;
+    }
+
+    state.busy = true;
+    renderCaseCard();
+    setSyncIndicator(true, `جاري حفظ ${stage.toUpperCase()}...`);
+
+    try {
+      let result;
+      const docxBytes = await getCompressedDocxFromOffice();
+      if (docxBytes && docxBytes.length > 4) {
+        const qs = new URLSearchParams({ status: stage });
+        if (signatureName) qs.set('signature_name', signatureName);
+        result = await addinFetch(`/api/studies/${state.studyId}/word-sync?${qs.toString()}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+          },
+          rawBody: docxBytes
+        });
+      } else {
+        const docContent = await getWordDocumentContent();
+        result = await addinFetch(`/api/word-addin/studies/${state.studyId}/report-action`, {
+          method: 'POST',
+          jsonBody: {
+            status: stage,
+            report_html: docContent.html || '',
+            report_text: docContent.text || '',
+            signature_name: signatureName
+          }
+        });
+      }
+
+      if (result && result.study) {
+        state.study = result.study;
+      }
+      if (result && result.print_pdf_url) state.printPdfUrl = result.print_pdf_url;
+      if (result && result.print_view_url) state.printViewUrl = result.print_view_url;
+
+      renderCaseCard();
+      setSyncIndicator(true, stage === 'final' ? 'تم الاعتماد النهائي ✓' : 'متصل ومحدّث ✓');
+      showToast(result.message || 'تم تحديث التقرير بنجاح.', 'success');
+    } catch (err) {
+      setSyncIndicator(false, 'تنبيه في الحفظ');
+      showToast(err.message || 'تعذر حفظ التقرير.', 'error');
+    } finally {
+      state.busy = false;
+      renderCaseCard();
+    }
+  }
+
+  function handlePrintReport() {
+    const targetUrl = state.printViewUrl || state.printPdfUrl;
+    if (!targetUrl) {
+      showToast('رابط الطباعة غير جاهز بعد؛ احفظ المسودة أو اعتمد التقرير أولاً.', 'warning');
+      return;
+    }
+    if (window.Office && window.Office.context && window.Office.context.ui && typeof window.Office.context.ui.openBrowserWindow === 'function') {
+      window.Office.context.ui.openBrowserWindow(targetUrl);
+      return;
+    }
+    window.open(targetUrl, '_blank', 'noopener');
+  }
+
+  // ─── Built-in Voice-to-Text Medical Dictation (Web Speech API) ────────────
+
+  function normalizeDictatedPunctuation(transcript, lang) {
+    let text = String(transcript || '');
+    if (String(lang || '').startsWith('ar')) {
+      text = text
+        .replace(/\s*(?:سطر جديد|فقرة جديدة)\s*/g, '\n')
+        .replace(/\s*نقطة\s*/g, '. ')
+        .replace(/\s*فاصلة\s*/g, '، ')
+        .replace(/\s*نقطتان\s*/g, ': ');
+    } else {
+      text = text
+        .replace(/\s*\bnew\s+(?:line|paragraph)\b\s*/gi, '\n')
+        .replace(/\s*\b(?:full\s+stop|period)\b\s*/gi, '. ')
+        .replace(/\s*\bcomma\b\s*/gi, ', ')
+        .replace(/\s*\bcolon\b\s*/gi, ': ');
+    }
+    return text;
+  }
+
+  function toggleVoiceDictation() {
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const btn = byId('dictationToggleBtn');
+    const label = byId('dictationBtnLabel');
+    const preview = byId('dictationPreviewBox');
+
+    if (!SpeechRec) {
+      showToast('محرك Web Speech API غير مدعوم في هذا المتصفح/البيئة.', 'warning');
+      return;
+    }
+
+    if (state.isDictating && state.recognition) {
+      state.isDictating = false;
+      try { state.recognition.stop(); } catch { /* ignore */ }
+      btn.classList.remove('is-recording');
+      label.textContent = '🎤 إملاء صوتي';
+      preview.textContent = 'تم إيقاف الإملاء الصوتي.';
+      return;
+    }
+
+    const rec = new SpeechRec();
+    const lang = byId('dictationLangSelect').value || 'en-US';
+    rec.lang = lang;
+    rec.continuous = true;
+    rec.interimResults = true;
+
+    rec.onstart = () => {
+      state.isDictating = true;
+      btn.classList.add('is-recording');
+      label.textContent = '⏹ إيقاف الإملاء';
+      preview.textContent = lang.startsWith('ar')
+        ? 'جاري الاستماع الآن... تحدث لإدراج النص في الوورد'
+        : 'Listening... Speak medical findings to insert at cursor';
+    };
+
+    rec.onresult = async (event) => {
+      let interim = '';
+      let finalChunk = '';
+      const startIndex = event.resultIndex || 0;
+      for (let i = startIndex; i < event.results.length; i += 1) {
+        const res = event.results[i];
+        const transcript = res && res[0] ? res[0].transcript : '';
+        if (res.isFinal) {
+          finalChunk += transcript;
+        } else {
+          interim += transcript;
+        }
+      }
+      if (interim) {
+        preview.textContent = `🎙 ${interim}`;
+      }
+      if (finalChunk.trim()) {
+        const formatted = normalizeDictatedPunctuation(finalChunk, lang);
+        const toInsert = formatted.endsWith('\n') ? formatted : `${formatted.trim()} `;
+        preview.textContent = `✓ أُدرج: ${formatted.trim()}`;
+        try {
+          await insertTextAtWordCursor(toInsert);
+        } catch (err) {
+          showToast(err.message || 'تعذر إدراج النص المُملى داخل الوورد.', 'error');
+        }
+      }
+    };
+
+    rec.onerror = (ev) => {
+      state.isDictating = false;
+      btn.classList.remove('is-recording');
+      label.textContent = '🎤 إملاء صوتي';
+      showToast(`تنبيه الميكروفون: ${(ev && ev.error) || 'تعذر الوصول للميكروفون'}`, 'warning');
+    };
+
+    rec.onend = () => {
+      if (state.isDictating) {
+        try {
+          rec.start();
+          return;
+        } catch { /* ended cleanly */ }
+      }
+      state.isDictating = false;
+      btn.classList.remove('is-recording');
+      label.textContent = '🎤 إملاء صوتي';
+    };
+
+    state.recognition = rec;
+    rec.start();
+  }
+
+  // ─── Context Loading & Real-time SSE Sync ─────────────────────────────────
+
+  function subscribeStudyRealtime() {
+    if (state.sseSource) {
+      try { state.sseSource.close(); } catch { /* ignore */ }
+      state.sseSource = null;
+    }
+    if (typeof EventSource === 'undefined' || !state.studyId) return;
+    const base = state.serverUrl || window.location.origin;
+    const qs = state.launchToken ? `?token=${encodeURIComponent(state.launchToken)}` : '';
+    const es = new EventSource(`${base}/api/word-addin/studies/${state.studyId}/events${qs}`);
+
+    const refresh = () => { void loadCaseContext(true); };
+    es.addEventListener('study:updated', (ev) => {
+      try {
+        const payload = JSON.parse(ev.data || '{}');
+        if (state.study && payload.report_stage) {
+          state.study.report_stage = payload.report_stage;
+          if (payload.status) state.study.status = payload.status;
+          renderCaseCard();
+        } else {
+          refresh();
+        }
+      } catch {
+        refresh();
+      }
+    });
+    es.addEventListener('study:report_completed', () => {
+      refresh();
+    });
+    es.addEventListener('pacs:images_ready', () => {
+      showToast('وصلت صور الفحص على PACS وأصبحت جاهزة للعرض!', 'info');
+      refresh();
+    });
+    state.sseSource = es;
+  }
+
+  async function loadCaseContext(silent) {
+    if (!state.studyId) {
+      setSyncIndicator(false, 'بانتظار فتح حالة');
+      byId('patientNameLabel').textContent = 'افتح ملف التقرير من شاشة الطبيب للربط التلقائي';
+      return;
+    }
+    try {
+      const ctx = await addinFetch(`/api/word-addin/studies/${state.studyId}/context`);
+      const firstLoad = !state.study;
+      state.study = ctx.study || null;
+      state.doctor = ctx.doctor || null;
+      state.templates = ctx.templates || { personal: [], center: [] };
+      state.priorStudies = Array.isArray(ctx.prior_studies) ? ctx.prior_studies : [];
+      state.printPdfUrl = ctx.print_pdf_url || '';
+      state.printViewUrl = ctx.print_view_url || '';
+
+      if (firstLoad && state.study && state.study.modality) {
+        state.modalityFilter = state.study.modality;
+        if (!state.templates.personal.length && state.templates.center.length) {
+          state.templateScope = 'center';
+        }
+      }
+
+      renderCaseCard();
+      renderTemplatesPanel();
+      renderSnippetsPanel();
+      renderPriorsPanel();
+      setSyncIndicator(true, 'متصل لحظياً ✓');
+    } catch (err) {
+      setSyncIndicator(false, 'غير متصل');
+      if (!silent) showToast(err.message, 'error');
+    }
+  }
+
+  async function copyTextQuick(text) {
+    const val = String(text || '');
+    if (!val) return;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(val);
+      return;
+    }
+    const ta = document.createElement('textarea');
+    ta.value = val;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+  }
+
+  // ─── Event Listeners ──────────────────────────────────────────────────────
+
+  function bindUiEvents() {
+    byId('btnActionDraft').addEventListener('click', () => { void executeReportSave('draft'); });
+    byId('btnActionPartial').addEventListener('click', () => { void executeReportSave('partial'); });
+    byId('btnActionFinal').addEventListener('click', () => { void executeReportSave('final'); });
+    byId('btnActionPrint').addEventListener('click', handlePrintReport);
+    byId('refreshContextBtn').addEventListener('click', () => { void loadCaseContext(false); });
+
+    byId('openPacsBtn').addEventListener('click', () => {
+      if (state.study && state.study.pacs_viewer_url) {
+        window.open(state.study.pacs_viewer_url, '_blank', 'noopener');
+      }
+    });
+
+    byId('runClinicalGuardBtn').addEventListener('click', async () => {
+      const evaluation = await runClinicalGuardEvaluation();
+      if (evaluation.passed) {
+        showToast('فحص الجودة الذكي سليم ✓ — لا يوجد تناقض جنس وخانة الاستنتاج مستوفاة.', 'success');
+      } else {
+        openClinicalGuardModal(evaluation, false);
+      }
+    });
+
+    byId('guardBackToEditBtn').addEventListener('click', closeClinicalGuardModal);
+    byId('guardOverrideFinalBtn').addEventListener('click', () => {
+      closeClinicalGuardModal();
+      void executeReportSave('final', { overrideGuard: true });
+    });
+
+    byId('dictationToggleBtn').addEventListener('click', toggleVoiceDictation);
+    byId('dictationLangSelect').addEventListener('change', () => {
+      if (state.isDictating && state.recognition) {
+        toggleVoiceDictation();
+        toggleVoiceDictation();
+      }
+    });
+
+    document.querySelectorAll('[data-addin-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => switchActiveTab(btn.dataset.addinTab));
+    });
+
+    byId('scopePersonalBtn').addEventListener('click', () => {
+      state.templateScope = 'personal';
+      renderTemplatesPanel();
+    });
+    byId('scopeCenterBtn').addEventListener('click', () => {
+      state.templateScope = 'center';
+      renderTemplatesPanel();
+    });
+
+    byId('templateModalityPills').addEventListener('click', (ev) => {
+      const pill = ev.target.closest('.mod-pill');
+      if (!pill) return;
+      state.modalityFilter = pill.dataset.mod || '';
+      renderTemplatesPanel();
+    });
+
+    // Save selected Word text as a new Personal or Center template in 1 click
+    byId('saveSelectionTemplateBtn').addEventListener('click', async () => {
+      if (!state.studyId) {
+        showToast('اربط الحالة أولاً قبل حفظ القالب.', 'warning');
+        return;
+      }
+      try {
+        const selectedText = await getSelectedTextInWord();
+        if (!selectedText) {
+          showToast('ظلل النص المطلوب داخل مستند الوورد أولاً ثم اضغط حفظ كقالب.', 'warning');
+          return;
+        }
+        const customTitle = byId('newTemplateTitleInput').value.trim();
+        const scope = byId('newTemplateScopeSelect').value === 'center' ? 'center' : 'personal';
+        const modality = state.modalityFilter || (state.study && state.study.modality) || 'CT';
+
+        const created = await addinFetch(`/api/word-addin/studies/${state.studyId}/templates`, {
+          method: 'POST',
+          jsonBody: {
+            title: customTitle,
+            modality,
+            template_scope: scope,
+            selected_text: selectedText
+          }
+        });
+
+        byId('newTemplateTitleInput').value = '';
+        if (created && created.template) {
+          if (scope === 'personal') {
+            state.templates.personal.unshift(created.template);
+          } else {
+            state.templates.center.unshift(created.template);
+          }
+          state.templateScope = scope;
+          renderTemplatesPanel();
+        }
+        showToast(created.message || 'تم حفظ النص المحدد كقالب جديد ✓', 'success');
+      } catch (err) {
+        showToast(err.message || 'تعذر حفظ القالب.', 'error');
+      }
+    });
+
+    byId('templatesListContainer').addEventListener('click', async (ev) => {
+      const insertBtn = ev.target.closest('[data-tpl-insert]');
+      const replaceBtn = ev.target.closest('[data-tpl-replace]');
+      const targetId = insertBtn ? insertBtn.dataset.tplInsert : (replaceBtn ? replaceBtn.dataset.tplReplace : null);
+      if (!targetId) return;
+      const all = [...(state.templates.personal || []), ...(state.templates.center || [])];
+      const tpl = all.find((t) => String(t.id) === String(targetId));
+      if (!tpl) return;
+      try {
+        const ok = await insertHtmlIntoWord(tpl.template_body, tpl.plain_text, Boolean(replaceBtn));
+        showToast(ok ? `تم إدراج القالب "${tpl.title}" في الوورد ✓` : 'بيئة Word غير متصلة للإدراج المباشر.', ok ? 'success' : 'warning');
+      } catch (err) {
+        showToast(err.message || 'تعذر إدراج القالب.', 'error');
+      }
+    });
+
+    // Snippets / Macros insertion
+    async function triggerQuickCodeInsert() {
+      const input = byId('snippetCodeQuickInput');
+      const code = input.value.trim();
+      if (!code) return;
+      const snippet = window.ManzoumaSnippets ? window.ManzoumaSnippets.findSnippetByCode(code) : null;
+      if (!snippet) {
+        showToast(`لم يتم العثور على اختصار بالكود "${code}".`, 'warning');
+        return;
+      }
+      await insertTextAtWordCursor(snippet.text);
+      input.value = '';
+      showToast(`تم إدراج اختصار ${snippet.code} في موضع المؤشر ✓`, 'success');
+    }
+
+    byId('insertCodeQuickBtn').addEventListener('click', () => { void triggerQuickCodeInsert(); });
+    byId('snippetCodeQuickInput').addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        void triggerQuickCodeInsert();
+      }
+    });
+
+    byId('expandDocumentCodesBtn').addEventListener('click', async () => {
+      const count = await expandSnippetsInWordBody();
+      showToast(
+        count > 0 ? `تم استبدال ${count} اختصار طبي داخل المستند ✓` : 'لا توجد أكواد اختصارات (#nl, #nk...) داخل نص المستند.',
+        count > 0 ? 'success' : 'info'
+      );
+    });
+
+    byId('snippetsListContainer').addEventListener('click', async (ev) => {
+      const btn = ev.target.closest('[data-snippet-code]');
+      if (!btn) return;
+      const snippet = window.ManzoumaSnippets
+        ? window.ManzoumaSnippets.findSnippetByCode(btn.dataset.snippetCode)
+        : null;
+      if (!snippet) return;
+      const inserted = await insertTextAtWordCursor(snippet.text);
+      showToast(inserted ? `تم إدراج ${snippet.code} في موضع المؤشر ✓` : 'افتح الإضافة داخل Microsoft Word للإدراج.', inserted ? 'success' : 'warning');
+    });
+
+    byId('addCustomSnippetBtn').addEventListener('click', () => {
+      try {
+        const added = window.ManzoumaSnippets.addCustomSnippet({
+          code: byId('customSnippetCode').value,
+          title: byId('customSnippetTitle').value,
+          text: byId('customSnippetText').value
+        });
+        byId('customSnippetCode').value = '';
+        byId('customSnippetTitle').value = '';
+        byId('customSnippetText').value = '';
+        renderSnippetsPanel();
+        showToast(`تمت إضافة الاختصار ${added.code} بنجاح ✓`, 'success');
+      } catch (err) {
+        showToast(err.message, 'warning');
+      }
+    });
+
+    // Prior Reports quick copy & comparison insert
+    byId('priorsListContainer').addEventListener('click', async (ev) => {
+      const copyBtn = ev.target.closest('[data-prior-copy]');
+      if (copyBtn) {
+        const prior = state.priorStudies.find((p) => String(p.id) === String(copyBtn.dataset.priorCopy));
+        if (prior && prior.report_plain_text) {
+          await copyTextQuick(prior.report_plain_text);
+          showToast('تم نسخ التقرير السابق إلى الحافظة (Clipboard) ✓', 'success');
+        }
+        return;
+      }
+      const compBtn = ev.target.closest('[data-prior-compare]');
+      if (compBtn) {
+        const prior = state.priorStudies.find((p) => String(p.id) === String(compBtn.dataset.priorCompare));
+        if (prior) {
+          const line = `COMPARISON: Compared with prior ${prior.study_name || prior.modality} (${prior.modality}) dated ${formatDateShort(prior.created_at)}.\n`;
+          await insertTextAtWordCursor(line);
+          showToast('تم إدراج سطر المقارنة في موضع المؤشر ✓', 'success');
+        }
+      }
+    });
+  }
+
+  async function initTaskpane() {
+    bindUiEvents();
+    renderSnippetsPanel();
+
+    if (window.Office && typeof window.Office.onReady === 'function') {
+      try {
+        await window.Office.onReady();
+      } catch { /* fallback to browser mode */ }
+    }
+
+    const customProps = await readCustomPropertiesFromWord();
+    const params = new URLSearchParams(window.location.search || '');
+
+    const rawStudyId = customProps.studyId || params.get('studyId') || params.get('caseId') || '';
+    const rawToken = customProps.launchToken || params.get('token') || '';
+    const rawServer = customProps.serverUrl || params.get('server') || window.location.origin;
+
+    if (/^[1-9]\d*$/.test(String(rawStudyId).trim())) {
+      state.studyId = Number(String(rawStudyId).trim());
+    }
+    state.launchToken = String(rawToken || '').trim();
+    try {
+      state.serverUrl = new URL(rawServer).origin;
+    } catch {
+      state.serverUrl = window.location.origin;
+    }
+
+    await loadCaseContext(false);
+    subscribeStudyRealtime();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => { void initTaskpane(); });
+  } else {
+    void initTaskpane();
+  }
+})();

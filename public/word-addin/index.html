@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Manzouma RIS — المساعد الطبي الذكي داخل Word</title>
+  <link rel="stylesheet" href="taskpane.css">
+  <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js" crossorigin="anonymous"></script>
+</head>
+<body>
+  <header class="addin-topbar">
+    <div class="addin-brand">
+      <span>⚡ Manzouma RIS</span>
+    </div>
+    <div class="sync-pill" id="syncStatusPill">
+      <span class="sync-dot" id="syncStatusDot"></span>
+      <span id="syncStatusText">جاري الربط...</span>
+    </div>
+  </header>
+
+  <main class="addin-container">
+    <!-- 1. Case Card & Report Controls -->
+    <section class="card" aria-label="بطاقة الحالة وأزرار التحكم">
+      <div class="case-header-row">
+        <h1 class="patient-name" id="patientNameLabel">جاري قراءة بيانات الحالة...</h1>
+        <span class="status-badge status-none" id="reportStageBadge">قيد التحميل</span>
+      </div>
+
+      <div class="demographics-row">
+        <span class="meta-chip" id="patientAgeGenderChip">—</span>
+        <span class="meta-chip exam-chip" id="studyModalityNameChip">—</span>
+        <span class="meta-chip" id="accessionChip" dir="ltr">—</span>
+      </div>
+
+      <div class="sig-row">
+        <label for="doctorSignatureInput">التوقيع:</label>
+        <input id="doctorSignatureInput" type="text" class="input-sm" placeholder="اسم الطبيب الموقّع...">
+      </div>
+
+      <div class="control-grid">
+        <button type="button" id="btnActionDraft" class="btn btn-draft" title="حفظ كمسودة (Draft)">Draft</button>
+        <button type="button" id="btnActionPartial" class="btn btn-partial" title="حفظ كتقرير مبدئي (Partial)">Partial</button>
+        <button type="button" id="btnActionFinal" class="btn btn-final" title="اعتماد نهائي وتوليد PDF (Final)">Final ✓</button>
+        <button type="button" id="btnActionPrint" class="btn btn-print" title="فتح وطباعة ملف PDF المعتمد">Print 🖨</button>
+      </div>
+
+      <div class="sub-actions-row">
+        <button type="button" id="runClinicalGuardBtn" class="btn btn-ghost">🛡 فحص الجودة الذكي</button>
+        <button type="button" id="openPacsBtn" class="btn btn-ghost" hidden>🩻 عرض صور PACS</button>
+        <button type="button" id="refreshContextBtn" class="btn btn-ghost" title="تحديث بيانات الحالة">↻</button>
+      </div>
+    </section>
+
+    <!-- 2. Built-in Voice-to-Text Dictation -->
+    <section class="card" aria-label="الإملاء الصوتي المدمج">
+      <div class="dictation-bar">
+        <button type="button" id="dictationToggleBtn" class="btn btn-mic">
+          <span id="dictationBtnLabel">🎤 إملاء صوتي</span>
+        </button>
+        <select id="dictationLangSelect" class="input-sm" aria-label="لغة الإملاء الصوتي">
+          <option value="en-US">English (Medical Dictation)</option>
+          <option value="ar-EG">العربية (إملاء طبي)</option>
+        </select>
+      </div>
+      <div id="dictationPreviewBox" class="dictation-preview" dir="auto">
+        اضغط الميكروفون للتحدث وإدراج النص مباشرة في موضع المؤشر داخل الوورد...
+      </div>
+    </section>
+
+    <!-- 3. Smart Workspace Tabs -->
+    <nav class="tabs-nav" role="tablist" aria-label="أدوات كتابة التقرير">
+      <button type="button" class="tab-btn is-active" data-addin-tab="templates" id="tabBtnTemplates" role="tab">
+        القوالب (<span id="templatesTotalCount">0</span>)
+      </button>
+      <button type="button" class="tab-btn" data-addin-tab="snippets" id="tabBtnSnippets" role="tab">
+        الاختصارات #
+      </button>
+      <button type="button" class="tab-btn" data-addin-tab="priors" id="tabBtnPriors" role="tab">
+        السابقة (<span id="priorsTotalCount">0</span>)
+      </button>
+    </nav>
+
+    <!-- Tab Panel 1: Personal & Center Templates -->
+    <section class="card tab-panel" id="panelTemplates" role="tabpanel">
+      <div class="scope-switch">
+        <button type="button" id="scopePersonalBtn" class="scope-btn is-active">
+          قوالبي الخاصة (<span id="personalTemplatesCount">0</span>)
+        </button>
+        <button type="button" id="scopeCenterBtn" class="scope-btn">
+          قوالب المركز (<span id="centerTemplatesCount">0</span>)
+        </button>
+      </div>
+
+      <div class="modality-pills" id="templateModalityPills">
+        <button type="button" class="mod-pill is-active" data-mod="">الكل</button>
+        <button type="button" class="mod-pill" data-mod="CT">CT</button>
+        <button type="button" class="mod-pill" data-mod="MRI">MRI</button>
+        <button type="button" class="mod-pill" data-mod="US">US</button>
+        <button type="button" class="mod-pill" data-mod="X-Ray">X-Ray</button>
+      </div>
+
+      <div class="save-selection-box">
+        <div style="display:flex; gap:5px;">
+          <input type="text" id="newTemplateTitleInput" class="input-sm" placeholder="عنوان القالب (اختياري — يُولّد تلقائياً)...">
+          <select id="newTemplateScopeSelect" class="input-sm" style="width:118px; flex-shrink:0;">
+            <option value="personal">قوالبي الخاصة</option>
+            <option value="center">قوالب المركز</option>
+          </select>
+        </div>
+        <button type="button" id="saveSelectionTemplateBtn" class="btn btn-final" style="width:100%;">
+          ＋ حفظ النص المحدد في الوورد كقالب جديد
+        </button>
+      </div>
+
+      <div id="templatesListContainer" class="list-stack"></div>
+    </section>
+
+    <!-- Tab Panel 2: Smart Text Snippets / Macros -->
+    <section class="card tab-panel" id="panelSnippets" role="tabpanel" hidden>
+      <div style="display:flex; gap:5px; margin-bottom:8px;">
+        <input type="text" id="snippetCodeQuickInput" class="input-sm" dir="ltr" placeholder="اكتب كود مثل #nl أو #nk أو #nbrain...">
+        <button type="button" id="insertCodeQuickBtn" class="btn btn-final" style="flex-shrink:0;">إدراج</button>
+        <button type="button" id="expandDocumentCodesBtn" class="btn btn-ghost" style="flex-shrink:0;" title="استبدال الأكواد المكتوبة داخل المستند تلقائياً">توسيع بالمستند</button>
+      </div>
+
+      <div id="snippetsListContainer" class="list-stack"></div>
+
+      <details style="margin-top:9px; border-top:1px solid #e2e8f0; padding-top:8px;">
+        <summary style="cursor:pointer; font-weight:800; font-size:11.5px; color:#0f3b68;">＋ إضافة اختصار طبي خاص</summary>
+        <div style="display:flex; flex-direction:column; gap:5px; margin-top:6px;">
+          <div style="display:flex; gap:5px;">
+            <input type="text" id="customSnippetCode" class="input-sm" dir="ltr" placeholder="#ncard" style="width:95px;">
+            <input type="text" id="customSnippetTitle" class="input-sm" placeholder="اسم الاختصار...">
+          </div>
+          <textarea id="customSnippetText" class="input-sm" rows="2" dir="auto" placeholder="النص الطبي الكامل الذي سيُدرج في الوورد..."></textarea>
+          <button type="button" id="addCustomSnippetBtn" class="btn btn-draft">حفظ الاختصار</button>
+        </div>
+      </details>
+    </section>
+
+    <!-- Tab Panel 3: Prior Reports -->
+    <section class="card tab-panel" id="panelPriors" role="tabpanel" hidden>
+      <div id="priorSummaryHeader" style="font-size:11px; color:#475569; margin-bottom:8px; font-weight:700;">
+        سجل الفحوصات والتقارير السابقة للمريض:
+      </div>
+      <div id="priorsListContainer" class="list-stack"></div>
+    </section>
+  </main>
+
+  <!-- Smart Clinical Guard Pre-Approval Modal -->
+  <div class="guard-modal-backdrop" id="clinicalGuardModal" hidden role="dialog" aria-modal="true" aria-labelledby="guardModalTitle">
+    <div class="guard-modal">
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+        <strong id="guardModalTitle" style="color:#b45309; font-size:13px;">🛡 تنبيه مدقق الجودة الذكي (Smart Clinical Guard)</strong>
+      </div>
+      <div id="guardIssuesList" style="display:flex; flex-direction:column; gap:6px;"></div>
+      <div style="display:flex; flex-direction:column; gap:6px; margin-top:4px;">
+        <button type="button" id="guardBackToEditBtn" class="btn btn-print" style="width:100%;">
+          العودة لتصحيح التقرير في الوورد
+        </button>
+        <button type="button" id="guardOverrideFinalBtn" class="btn btn-partial" style="width:100%;">
+          تجاوز التنبيه والاعتماد النهائي على مسؤوليتي
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <div id="addinToast" class="toast-banner toast-info" hidden role="status"></div>
+
+  <script src="clinical-guard.js"></script>
+  <script src="snippets.js"></script>
+  <script src="taskpane.js"></script>
+</body>
+</html>

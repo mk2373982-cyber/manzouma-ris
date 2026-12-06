@@ -447,6 +447,11 @@ async function createExtensionTablesIfNeeded() {
   if (!studyCols.has('mwl_pushed_at')) {
     await run('ALTER TABLE studies ADD COLUMN mwl_pushed_at DATETIME DEFAULT NULL');
   }
+  if (!studyCols.has('report_stage')) {
+    await run("ALTER TABLE studies ADD COLUMN report_stage TEXT NOT NULL DEFAULT 'none'");
+  }
+  await run("UPDATE studies SET report_stage = 'final' WHERE status = 'completed' AND report_stage = 'none'");
+  await run("UPDATE studies SET report_stage = 'draft' WHERE status = 'in_progress' AND report_stage = 'none'");
   await run('CREATE INDEX IF NOT EXISTS idx_studies_uid ON studies(study_instance_uid)');
   await run('CREATE INDEX IF NOT EXISTS idx_studies_accession ON studies(accession_number)');
 
@@ -454,6 +459,13 @@ async function createExtensionTablesIfNeeded() {
   if (!templateCols.has('exam_name')) {
     await run(`ALTER TABLE report_templates ADD COLUMN exam_name TEXT NOT NULL DEFAULT ''`);
   }
+  if (!templateCols.has('template_scope')) {
+    await run(`ALTER TABLE report_templates ADD COLUMN template_scope TEXT NOT NULL DEFAULT 'center'`);
+  }
+  if (!templateCols.has('owner_user_id')) {
+    await run(`ALTER TABLE report_templates ADD COLUMN owner_user_id INTEGER DEFAULT NULL REFERENCES users(id) ON DELETE CASCADE`);
+  }
+  await run(`CREATE INDEX IF NOT EXISTS idx_report_templates_scope_owner ON report_templates(template_scope, owner_user_id, modality)`);
 
   await run(`CREATE TABLE IF NOT EXISTS word_launch_tokens (
     token_hash TEXT PRIMARY KEY,
@@ -461,11 +473,16 @@ async function createExtensionTablesIfNeeded() {
     study_id INTEGER NOT NULL,
     template_id INTEGER DEFAULT NULL,
     signature_name TEXT NOT NULL DEFAULT '',
+    finalized_at DATETIME DEFAULT NULL,
     expires_at DATETIME NOT NULL,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
     FOREIGN KEY (study_id) REFERENCES studies(id) ON DELETE CASCADE
   )`);
+  const wltCols = new Set((await all(`PRAGMA table_info(word_launch_tokens)`)).map((c) => c.name));
+  if (!wltCols.has('finalized_at')) {
+    await run(`ALTER TABLE word_launch_tokens ADD COLUMN finalized_at DATETIME DEFAULT NULL`);
+  }
   await run(`CREATE INDEX IF NOT EXISTS idx_word_launch_tokens_study ON word_launch_tokens(study_id, expires_at)`);
 }
 
