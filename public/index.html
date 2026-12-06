@@ -52,7 +52,10 @@
         <a href="admin.html" class="text-slate-600 hover:text-[#0B1F3A] py-5 transition-colors whitespace-nowrap shrink-0">الإدارة والحسابات</a>
       </nav>
 
-      <div class="flex items-center gap-3 shrink-0">
+      <div class="flex items-center gap-2.5 shrink-0">
+        <button type="button" id="openShiftZReportModalBtn" class="px-3.5 py-2 text-xs font-extrabold rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-900 border border-teal-300 transition-colors whitespace-nowrap shrink-0">
+          تقفيل الوردية والمصروفات (Z-Report)
+        </button>
         <a href="/api/dicom/worklist-export?download=1" class="btn-atelier-sapphire px-3.5 py-2 text-xs font-semibold whitespace-nowrap shrink-0 hidden lg:inline-flex">
           تصدير Worklist
         </a>
@@ -224,6 +227,7 @@
 
         <form id="studyForm" class="space-y-4">
           <input type="hidden" id="selected_patient_id" value="">
+          <input type="hidden" id="selected_preset_id" value="">
           <input type="hidden" id="modality" value="X-Ray">
           <input type="hidden" id="payment_method" value="Cash">
 
@@ -361,6 +365,15 @@
             </datalist>
           </div>
 
+          <!-- Performing Provider (Dynamic Label per facility_mode / Polyclinic Department) -->
+          <div id="performingProviderFieldWrap" class="rounded-xl border border-teal-200/80 bg-teal-50/35 p-3 space-y-1.5">
+            <label id="performingProviderLabel" for="performing_provider_id" class="block text-xs font-bold text-[#0B1F3A]">طبيب / أخصائي الأشعة (اختياري)</label>
+            <select id="performing_provider_id" class="atelier-input bg-white text-xs py-2 font-semibold">
+              <option value="">— قائمة الانتظار العامة / تحديد الطبيب لاحقاً —</option>
+            </select>
+            <div class="text-[11px] text-slate-500">في المجمعات الطبية يوجّه الاختيار الحالة لقائمة الطبيب/الأخصائي المختار فقط.</div>
+          </div>
+
           <!-- Financial Trio + Live Progress -->
           <div class="space-y-3 pt-1">
             <!-- Debtor Type: Cash/Partial Patient vs Contracted Entity (Company / Syndicate / Doctor) -->
@@ -417,9 +430,11 @@
             <!-- Interactive Payment Method Selector -->
             <div>
               <div class="text-xs font-semibold text-slate-700 mb-1.5">طريقة السداد</div>
-              <div class="grid grid-cols-4 gap-2" role="radiogroup" aria-label="طريقة السداد">
-                <button type="button" data-pay-pick="Cash" class="pay-chip is-selected py-2 px-1 text-[11px] font-semibold whitespace-nowrap">نقدي</button>
+              <div class="grid grid-cols-3 gap-2" role="radiogroup" aria-label="طريقة السداد">
+                <button type="button" data-pay-pick="Cash" class="pay-chip is-selected py-2 px-1 text-[11px] font-semibold whitespace-nowrap">نقدي (Cash)</button>
                 <button type="button" data-pay-pick="InstaPay" class="pay-chip py-2 px-1 text-[11px] font-semibold text-slate-700 whitespace-nowrap">InstaPay</button>
+                <button type="button" data-pay-pick="Card" class="pay-chip py-2 px-1 text-[11px] font-semibold text-slate-700 whitespace-nowrap">بطاقة / فيزا (Card)</button>
+                <button type="button" data-pay-pick="Wallet" class="pay-chip py-2 px-1 text-[11px] font-semibold text-slate-700 whitespace-nowrap">محفظة (Wallet)</button>
                 <button type="button" data-pay-pick="Vodafone Cash" class="pay-chip py-2 px-1 text-[11px] font-semibold text-slate-700 whitespace-nowrap">فودافون كاش</button>
                 <button type="button" data-pay-pick="Insurance" class="pay-chip py-2 px-1 text-[11px] font-semibold text-slate-700 whitespace-nowrap">تأمين طبي</button>
               </div>
@@ -607,6 +622,8 @@
                 <select id="pkg_payment_method" class="atelier-input bg-white text-xs py-2">
                   <option value="Cash">نقدي (Cash)</option>
                   <option value="InstaPay">إنستاباي (InstaPay)</option>
+                  <option value="Card">بطاقة بنكية / فيزا (Card)</option>
+                  <option value="Wallet">محفظة إلكترونية (Wallet)</option>
                   <option value="Vodafone Cash">فودافون كاش (Vodafone Cash)</option>
                   <option value="Insurance">تأمين طبي (Insurance)</option>
                 </select>
@@ -804,6 +821,8 @@
           <select id="dc_payment_method" class="atelier-input bg-[#f8fafc]">
             <option value="Cash">نقدي (Cash)</option>
             <option value="InstaPay">إنستاباي (InstaPay)</option>
+            <option value="Card">بطاقة بنكية / فيزا (Card)</option>
+            <option value="Wallet">محفظة إلكترونية (Wallet)</option>
             <option value="Vodafone Cash">فودافون كاش (Vodafone Cash)</option>
             <option value="Insurance">تأمين طبي / شيك (Insurance)</option>
           </select>
@@ -923,6 +942,8 @@
               <select id="rc_payment_method" class="atelier-input bg-[#f8fafc]">
                 <option value="Cash">نقدي (Cash)</option>
                 <option value="InstaPay">إنستاباي (InstaPay)</option>
+                <option value="Card">بطاقة بنكية / فيزا (Card)</option>
+                <option value="Wallet">محفظة إلكترونية (Wallet)</option>
                 <option value="Vodafone Cash">فودافون كاش (Vodafone Cash)</option>
                 <option value="Insurance">تأمين طبي (Insurance)</option>
               </select>
@@ -961,6 +982,8 @@
             <select id="rc_refund_method" class="atelier-input bg-[#f8fafc]">
               <option value="Cash">نقدي (Cash)</option>
               <option value="InstaPay">إنستاباي (InstaPay)</option>
+              <option value="Card">بطاقة بنكية / فيزا (Card)</option>
+              <option value="Wallet">محفظة إلكترونية (Wallet)</option>
               <option value="Vodafone Cash">فودافون كاش (Vodafone Cash)</option>
               <option value="Insurance">تأمين طبي (Insurance)</option>
             </select>
@@ -1264,6 +1287,105 @@
     </div>
   </div>
 
+  <!-- Shift Closing (Z-Report) & Petty Cash Modal -->
+  <div id="shiftZReportModal" class="hidden fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto" role="dialog" aria-modal="true" aria-labelledby="shiftZReportModalTitle">
+    <div class="bg-white rounded-2xl border border-slate-200 max-w-3xl w-full max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
+      <div class="flex items-center justify-between gap-3 px-6 py-4 border-b border-slate-200 bg-gradient-to-l from-slate-50 to-teal-50/40">
+        <div>
+          <h3 id="shiftZReportModalTitle" class="font-display text-base sm:text-lg font-extrabold text-[#0B1F3A]">تقفيل الوردية والمصروفات النثرية (Z-Report)</h3>
+          <p id="zReportShiftMeta" class="text-xs text-slate-500 mt-0.5">مطابقة الدرج النقدي الفعلي وفصل طرق التحصيل الإلكترونية</p>
+        </div>
+        <div class="flex items-center gap-2">
+          <button type="button" id="printShiftHandoverBtn" class="px-3.5 py-2 text-xs font-bold bg-[#0B1F3A] hover:bg-slate-800 text-white rounded-xl transition-colors whitespace-nowrap">
+            طباعة إيصال التسليم (80mm)
+          </button>
+          <button type="button" id="closeShiftZReportModalBtn" class="px-3 py-2 text-xs font-bold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors">إغلاق</button>
+        </div>
+      </div>
+
+      <div class="p-6 overflow-y-auto space-y-5 ris-scroll">
+        <!-- Net Drawer Formula Summary Cards -->
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+            <div class="text-[11px] font-semibold text-slate-500">نقدي كشوفات جديدة</div>
+            <div id="zrCashInitial" class="font-mono text-sm font-extrabold text-[#0B1F3A] mt-1">0 ج.م</div>
+          </div>
+          <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+            <div class="text-[11px] font-semibold text-slate-500">(+) نقدي تحصيل مديونيات</div>
+            <div id="zrCashInstallments" class="font-mono text-sm font-extrabold text-teal-800 mt-1">0 ج.م</div>
+          </div>
+          <div class="p-3.5 rounded-xl bg-amber-50 border border-amber-200">
+            <div class="text-[11px] font-semibold text-amber-800">(-) مصروفات نثرية</div>
+            <div id="zrPettyCashTotal" class="font-mono text-sm font-extrabold text-amber-900 mt-1">0 ج.م</div>
+          </div>
+          <div class="p-3.5 rounded-xl bg-emerald-50 border-2 border-emerald-300">
+            <div class="text-[11px] font-bold text-emerald-800">(=) صافي النقدية بالدرج</div>
+            <div id="zrNetDrawerCash" class="font-mono text-base font-black text-emerald-900 mt-1">0 ج.م</div>
+          </div>
+        </div>
+
+        <!-- Collections Separated by Payment Method -->
+        <div class="rounded-xl border border-slate-200 p-4 space-y-3">
+          <div class="flex items-center justify-between">
+            <h4 class="text-xs font-extrabold text-[#0B1F3A]">تفصيل التحصيلات حسب وسيلة الدفع (Cash · InstaPay · Card · Wallet)</h4>
+            <span id="zrTotalCollectionsBadge" class="text-xs font-mono font-bold text-teal-800">إجمالي: 0 ج.م</span>
+          </div>
+          <div id="zrPaymentMethodsGrid" class="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs"></div>
+        </div>
+
+        <!-- Quick Petty Cash Entry + List -->
+        <div class="rounded-xl border border-amber-200/90 bg-amber-50/30 p-4 space-y-3">
+          <div class="text-xs font-extrabold text-[#0B1F3A]">تسجيل مصروف نثري سريع من الدرج (Petty Cash)</div>
+          <form id="quickPettyCashForm" class="grid grid-cols-1 sm:grid-cols-5 gap-2.5 items-end">
+            <div>
+              <label for="petty_amount" class="block text-[11px] font-bold text-slate-700 mb-1">المبلغ (ج.م) *</label>
+              <input type="number" id="petty_amount" min="0.5" step="0.5" required placeholder="50" class="atelier-input text-xs font-mono bg-white">
+            </div>
+            <div>
+              <label for="petty_category" class="block text-[11px] font-bold text-slate-700 mb-1">البند</label>
+              <select id="petty_category" class="atelier-input text-xs bg-white">
+                <option value="مستلزمات طبية">مستلزمات طبية</option>
+                <option value="نظافة وضيافة">نظافة وضيافة</option>
+                <option value="انتقالات وشحن">انتقالات وشحن</option>
+                <option value="صيانة طارئة">صيانة طارئة</option>
+                <option value="أدوات مكتبية ومطبوعات">مطبوعات وأدوات مكتبية</option>
+                <option value="أخرى">نثريات أخرى</option>
+              </select>
+            </div>
+            <div class="sm:col-span-2">
+              <label for="petty_reason" class="block text-[11px] font-bold text-slate-700 mb-1">السبب واسم المستلم / البيان *</label>
+              <input type="text" id="petty_reason" required placeholder="مثال: شراء سرنجات / ضيافة — أ. محمد" class="atelier-input text-xs bg-white">
+            </div>
+            <button type="submit" id="pettySubmitBtn" class="btn-atelier-primary py-2 px-3 text-xs font-bold whitespace-nowrap">خصم من الدرج</button>
+          </form>
+          <div id="zrPettyCashList" class="space-y-1.5 max-h-36 overflow-y-auto ris-scroll text-xs"></div>
+        </div>
+
+        <!-- Close Shift & Handover Form -->
+        <form id="handoverCloseShiftForm" class="rounded-xl border border-teal-200 bg-teal-50/35 p-4 space-y-3">
+          <div class="text-xs font-extrabold text-[#0B1F3A]">تقفيل الوردية وتسليم عهدة الدرج</div>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+            <div>
+              <label for="zr_handed_amount" class="block text-[11px] font-bold text-slate-700 mb-1">النقدية الفعلية المسلّمة من الدرج *</label>
+              <input type="number" id="zr_handed_amount" min="0" step="0.01" required class="atelier-input text-xs font-mono font-bold bg-white">
+            </div>
+            <div>
+              <label for="zr_manager_pin" class="block text-[11px] font-bold text-slate-700 mb-1">الرقم السري للمدير (PIN) *</label>
+              <input type="password" id="zr_manager_pin" autocomplete="off" placeholder="PIN لتأكيد الاستلام" class="atelier-input text-xs font-mono bg-white">
+            </div>
+            <div>
+              <label for="zr_close_note" class="block text-[11px] font-bold text-slate-700 mb-1">ملاحظة التسليم</label>
+              <input type="text" id="zr_close_note" placeholder="مثال: تسليم وردية صباحية" class="atelier-input text-xs bg-white">
+            </div>
+          </div>
+          <button type="submit" id="zrCloseShiftSubmitBtn" class="btn-atelier-primary w-full py-2.5 text-xs font-extrabold">
+            اعتماد تقفيل الوردية وطباعة إيصال تسليم العهدة
+          </button>
+        </form>
+      </div>
+    </div>
+  </div>
+
   <script src="common.js"></script>
   <script src="facility-mode.js"></script>
   <script src="print-engine.js"></script>
@@ -1483,6 +1605,9 @@
             svg.classList.toggle('text-slate-500', !active);
           }
         });
+        if (RIS.facilityMode && typeof RIS.facilityMode.updatePerformingProviderFieldUI === 'function') {
+          RIS.facilityMode.updatePerformingProviderFieldUI(document, RIS.getCenterSettings(), mod);
+        }
       }
 
       document.querySelectorAll('[data-modality-pick]').forEach((tile) => {
@@ -1607,6 +1732,8 @@
       function resetFormCompletely() {
         clearSelectedPatient();
         els.studyForm.reset();
+        const presetHidden = document.getElementById('selected_preset_id');
+        if (presetHidden) presetHidden.value = '';
         const defaultMod = RIS.facilityMode?.getModeConfig?.()?.modalities?.[0] || 'X-Ray';
         setSelectedModality(defaultMod);
         setSelectedPaymentMethod('Cash');
@@ -1735,6 +1862,8 @@
         if (!preset) return;
 
         setSelectedModality(preset.modality);
+        const presetHidden = document.getElementById('selected_preset_id');
+        if (presetHidden) presetHidden.value = String(preset.id);
         els.studyName.value = preset.study_name || '';
         els.originalPrice.value = preset.default_price ?? 0;
         els.discountAmount.value = '';
@@ -1757,6 +1886,11 @@
           els.submitStudyBtn.focus();
         }
         RIS.showToast(`تم تطبيق الفورم السريع: ${preset.preset_name} (${RIS.formatCurrency(preset.default_price)})`, 'info', 2200);
+      });
+
+      els.studyName?.addEventListener('input', () => {
+        const presetHidden = document.getElementById('selected_preset_id');
+        if (presetHidden) presetHidden.value = '';
       });
 
       // Ctrl+Enter rapid submit on registration form
@@ -1997,7 +2131,9 @@
                   ${s.phone ? ` · <span class="font-mono">${RIS.escapeHtml(s.phone)}</span>` : ''}
                 </div>
                 ${s.contracted_entity_name ? `<div class="inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-[10.5px] font-bold text-amber-900">جهة: ${RIS.escapeHtml(s.contracted_entity_name)}</div>` : ''}
+                ${s.performing_provider_name ? `<div class="text-[11px] text-teal-800 font-bold mt-0.5">المنفذ: ${RIS.escapeHtml(s.performing_provider_name)}</div>` : ''}
                 ${s.referring_doctor ? `<div class="text-[11px] text-slate-500 mt-0.5">تحويل: ${RIS.escapeHtml(s.referring_doctor)}</div>` : ''}
+                ${s.receipt_locked ? `<div class="inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded-md bg-slate-100 border border-slate-300 text-[10px] font-bold text-slate-700" title="تم طباعة الإيصال؛ تعديل السعر أو الحذف متاح للمدير فقط">🔒 إيصال مطبوع</div>` : ''}
               </td>
               <td class="py-3.5 px-3.5">
                 <div class="flex items-center gap-2 flex-wrap">
@@ -2085,6 +2221,20 @@
         try {
           const rows = await RIS.apiFetch('/api/doctors');
           state.activeDoctors = Array.isArray(rows) ? rows : [];
+          const provSelect = document.getElementById('performing_provider_id');
+          if (provSelect) {
+            const currentVal = provSelect.value;
+            const firstOpt = provSelect.querySelector('option[value=""]');
+            const emptyLabel = firstOpt ? firstOpt.textContent : '— قائمة الانتظار العامة —';
+            provSelect.innerHTML = `<option value="">${RIS.escapeHtml(emptyLabel)}</option>` +
+              state.activeDoctors.map((d) => `<option value="${d.id}">${RIS.escapeHtml(d.full_name)}</option>`).join('');
+            if (currentVal && state.activeDoctors.some((d) => String(d.id) === String(currentVal))) {
+              provSelect.value = currentVal;
+            }
+            if (RIS.facilityMode && typeof RIS.facilityMode.updatePerformingProviderFieldUI === 'function') {
+              RIS.facilityMode.updatePerformingProviderFieldUI(document, RIS.getCenterSettings(), els.modality.value);
+            }
+          }
         } catch (err) {
           if (!silent && !(err && err.isNavigationAbort)) {
             RIS.showToast(err.message || 'تعذر تحميل قائمة الأطباء', 'warning');
@@ -2359,6 +2509,14 @@
         els.rcStudyName.value = study.study_name || '';
         els.rcOriginalPrice.value = study.original_price ?? study.price ?? 0;
         els.rcDiscountAmount.value = study.discount_amount ?? 0;
+        const currentUser = RIS.getCurrentUser ? RIS.getCurrentUser() : null;
+        const toggles = RIS.facilityMode?.getEffectiveFeatureToggles?.() || {};
+        const lockedForReception = Boolean(study.receipt_locked && toggles.lock_after_receipt_print !== false && (!currentUser || currentUser.role !== 'admin'));
+        els.rcOriginalPrice.disabled = lockedForReception;
+        els.rcDiscountAmount.disabled = lockedForReception;
+        if (lockedForReception) {
+          els.requestChangeSubtitle.textContent = `${study.full_name} · ${study.accession_number} — 🔒 تم طباعة الإيصال (تعديل السعر/الخصم مقفل لغير المدير)`;
+        }
         els.rcPrice.value = RIS.formatCurrency(Math.max(0, Math.round((Number(study.original_price ?? study.price ?? 0) - Number(study.discount_amount ?? 0)) * 100) / 100));
         els.rcPaid.value = study.paid_amount || 0;
         els.rcPaymentMethod.value = study.payment_method || 'Cash';
@@ -2638,6 +2796,8 @@
         try {
           const debtorTypeVal = document.getElementById('debtor_type')?.value || 'patient';
           const contractedEntityRaw = document.getElementById('contracted_entity_id')?.value || '';
+          const providerRaw = document.getElementById('performing_provider_id')?.value || '';
+          const presetRaw = document.getElementById('selected_preset_id')?.value || '';
           const payload = {
             patient_id: els.selectedPatientId.value || undefined,
             full_name: els.fullName.value.trim(),
@@ -2647,6 +2807,8 @@
             referring_doctor: refDocName,
             modality: els.modality.value,
             study_name: els.studyName.value.trim(),
+            performing_provider_id: providerRaw ? Number(providerRaw) : null,
+            preset_id: presetRaw ? Number(presetRaw) : undefined,
             original_price: Number(els.originalPrice.value),
             discount_amount: els.discountAmount.value !== '' ? Number(els.discountAmount.value) : 0,
             price: netPrice(),
@@ -4255,15 +4417,20 @@
         }
       });
 
-      // Unpaid Balance Warning Before Report Delivery
+      // Unpaid Balance Warning / Strict Block Before Report Delivery
       function guardUnpaidStudyDelivery(study, proceedFn) {
         const rem = Number(study?.effective_remaining_amount ?? study?.remaining_amount) || 0;
         if (rem <= 0) {
           proceedFn();
           return;
         }
+        const currentUser = RIS.getCurrentUser ? RIS.getCurrentUser() : null;
+        const toggles = RIS.facilityMode?.getEffectiveFeatureToggles?.() || {};
+        const strictlyBlocked = Boolean(toggles.block_unpaid_delivery && study?.debtor_type !== 'entity' && (!currentUser || currentUser.role !== 'admin'));
+        const proceedBtn = document.getElementById('unpaidDeliveryProceedBtn');
+        if (proceedBtn) proceedBtn.classList.toggle('hidden', strictlyBlocked);
         recExtraState.pendingDeliveryStudy = study;
-        recExtraState.pendingDeliveryCallback = proceedFn;
+        recExtraState.pendingDeliveryCallback = strictlyBlocked ? null : proceedFn;
         const summaryEl = document.getElementById('unpaidDeliverySummary');
         if (summaryEl) {
           summaryEl.innerHTML = `
@@ -4271,6 +4438,7 @@
             <div>الخدمة / الفحص: <strong>${RIS.escapeHtml(study.study_name || '')}</strong></div>
             ${study.contracted_entity_name ? `<div class="text-amber-900 font-bold">جهة متعاقدة: ${RIS.escapeHtml(study.contracted_entity_name)}</div>` : ''}
             <div class="pt-1 text-sm font-extrabold text-rose-700">المبلغ المتبقي غير المسدد: ${RIS.escapeHtml(RIS.formatCurrency(rem))}</div>
+            ${strictlyBlocked ? `<div class="mt-2 p-2 rounded-lg bg-rose-100 border border-rose-300 text-xs font-extrabold text-rose-900">⛔ التسليم مقفل من الإدارة لحين سداد المديونية بالكامل.</div>` : ''}
           `;
         }
         document.getElementById('unpaidDeliveryModal')?.classList.remove('hidden');
@@ -4296,6 +4464,139 @@
 
       window.addEventListener('ris:settings-updated', (ev) => {
         if (RIS.facilityMode) RIS.facilityMode.applyReceptionModeUI(document, (ev && ev.detail) || RIS.getCenterSettings());
+      });
+
+      window.addEventListener('ris:receipt-printed', () => {
+        renderStudiesTable(state.studies);
+      });
+
+      // ─── Shift Closing (Z-Report) & Petty Cash Workflow ─────────────────────
+      let latestZReport = null;
+
+      async function loadShiftZReport() {
+        try {
+          const z = await RIS.apiFetch('/api/shifts/z-report');
+          latestZReport = z;
+          const cb = z.cash_breakdown || {};
+          const sh = z.shift || {};
+          document.getElementById('zReportShiftMeta').textContent = z.has_open_shift
+            ? `وردية نشطة رقم #${sh.id} — الموظف: ${sh.employee_name || ''} · عدد الحركات: ${z.payments_count || 0}`
+            : `لا توجد وردية مفتوحة حالياً (${sh.employee_name || ''}) — تبدأ الوردية تلقائياً مع أول حركة تحصيل`;
+          document.getElementById('zrCashInitial').textContent = RIS.formatCurrency(cb.cash_initial || 0);
+          document.getElementById('zrCashInstallments').textContent = RIS.formatCurrency(cb.cash_debt_installments || 0);
+          document.getElementById('zrPettyCashTotal').textContent = RIS.formatCurrency(z.petty_cash_total || 0);
+          document.getElementById('zrNetDrawerCash').textContent = RIS.formatCurrency(z.net_drawer_cash || 0);
+          document.getElementById('zrTotalCollectionsBadge').textContent = `إجمالي التحصيل: ${RIS.formatCurrency(z.total_collections || 0)}`;
+
+          const handedInput = document.getElementById('zr_handed_amount');
+          if (handedInput && !handedInput.dataset.touched) {
+            handedInput.value = String(Math.max(0, Number(z.net_drawer_cash) || 0));
+          }
+
+          const pmGrid = document.getElementById('zrPaymentMethodsGrid');
+          if (pmGrid) {
+            pmGrid.innerHTML = Object.entries(z.by_payment_method || {}).map(([pm, val]) => `
+              <div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
+                <div>
+                  <div class="font-bold text-[#0B1F3A]">${RIS.escapeHtml(RIS.paymentMethodLabel(pm))}</div>
+                  <div class="text-[10.5px] text-slate-500">${Number(val.count || 0)} عملية</div>
+                </div>
+                <div class="font-mono font-extrabold text-teal-800">${RIS.escapeHtml(RIS.formatCurrency(val.amount || 0))}</div>
+              </div>
+            `).join('');
+          }
+
+          const pettyList = document.getElementById('zrPettyCashList');
+          if (pettyList) {
+            const items = z.petty_cash_items || [];
+            pettyList.innerHTML = items.length
+              ? items.map((it) => `
+                  <div class="flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-white border border-amber-200/80">
+                    <div>
+                      <span class="font-bold text-[#0B1F3A]">${RIS.escapeHtml(it.category)}</span>
+                      ${it.description ? ` · <span class="text-slate-600">${RIS.escapeHtml(it.description)}</span>` : ''}
+                      <span class="text-[10.5px] text-slate-400"> (${RIS.escapeHtml(it.recorded_by || '')})</span>
+                    </div>
+                    <span class="font-mono font-bold text-amber-800">${RIS.escapeHtml(RIS.formatCurrency(it.amount))}</span>
+                  </div>
+                `).join('')
+              : `<div class="text-[11px] text-slate-400 py-1">لا توجد مصروفات نثرية مسجلة في هذه الوردية.</div>`;
+          }
+
+          const closeBtn = document.getElementById('zrCloseShiftSubmitBtn');
+          if (closeBtn) closeBtn.disabled = !z.has_open_shift;
+        } catch (err) {
+          RIS.showToast(err.message || 'تعذر تحميل تقرير الوردية', 'error');
+        }
+      }
+
+      document.getElementById('openShiftZReportModalBtn')?.addEventListener('click', () => {
+        const handedInput = document.getElementById('zr_handed_amount');
+        if (handedInput) delete handedInput.dataset.touched;
+        document.getElementById('shiftZReportModal')?.classList.remove('hidden');
+        loadShiftZReport();
+      });
+      document.getElementById('closeShiftZReportModalBtn')?.addEventListener('click', () => {
+        document.getElementById('shiftZReportModal')?.classList.add('hidden');
+      });
+      document.getElementById('zr_handed_amount')?.addEventListener('input', (e) => {
+        e.target.dataset.touched = '1';
+      });
+      document.getElementById('printShiftHandoverBtn')?.addEventListener('click', () => {
+        if (latestZReport && RIS.previewShiftHandoverReceipt) {
+          RIS.previewShiftHandoverReceipt(latestZReport);
+        }
+      });
+
+      document.getElementById('quickPettyCashForm')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const btn = document.getElementById('pettySubmitBtn');
+        const amount = Number(document.getElementById('petty_amount').value || 0);
+        const category = document.getElementById('petty_category').value;
+        const description = document.getElementById('petty_reason').value.trim();
+        if (!(amount > 0) || !description) return;
+        btn.disabled = true;
+        try {
+          await RIS.apiFetch('/api/daily-expenses', {
+            method: 'POST',
+            body: { amount, category, description, expense_kind: 'petty_cash' }
+          });
+          document.getElementById('petty_amount').value = '';
+          document.getElementById('petty_reason').value = '';
+          const handedInput = document.getElementById('zr_handed_amount');
+          if (handedInput) delete handedInput.dataset.touched;
+          RIS.showToast('تم خصم المصروف النثري من الدرج وتحديث صافي الوردية', 'success');
+          await Promise.all([loadShiftZReport(), loadStats(true)]);
+        } catch (err) {
+          RIS.showToast(err.message || 'تعذر تسجيل المصروف النثري', 'error');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      document.getElementById('handoverCloseShiftForm')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const btn = document.getElementById('zrCloseShiftSubmitBtn');
+        const handed_amount = Number(document.getElementById('zr_handed_amount').value || 0);
+        const manager_pin = document.getElementById('zr_manager_pin').value.trim();
+        const note = document.getElementById('zr_close_note').value.trim();
+        btn.disabled = true;
+        try {
+          const closedReport = await RIS.apiFetch('/api/shifts/handover-close', {
+            method: 'POST',
+            body: { handed_amount, manager_pin, note }
+          });
+          latestZReport = closedReport;
+          document.getElementById('zr_manager_pin').value = '';
+          document.getElementById('zr_close_note').value = '';
+          RIS.showToast(closedReport.message || 'تم تقفيل الوردية بنجاح', 'success');
+          document.getElementById('shiftZReportModal')?.classList.add('hidden');
+          if (RIS.previewShiftHandoverReceipt) RIS.previewShiftHandoverReceipt(closedReport);
+        } catch (err) {
+          RIS.showToast(err.message || 'تعذر تقفيل الوردية', 'error');
+        } finally {
+          btn.disabled = false;
+        }
       });
 
       // Init with RBAC Auth Guard

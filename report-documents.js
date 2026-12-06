@@ -1204,6 +1204,154 @@ async function renderEntityClaimPdf(entity, claimData, settings, qrPath, logoPat
   return done;
 }
 
+async function renderCommissionStatementPdf(statementData, settings, qrPath, logoPath, letterheadPath) {
+  const doc = new PDFDocument({ size: 'A4', margin: 45, bufferPages: false });
+  const stream = new PassThrough();
+  const chunks = [];
+  stream.on('data', chunk => chunks.push(chunk));
+  const done = new Promise((resolve, reject) => {
+    stream.on('end', () => resolve(Buffer.concat(chunks)));
+    stream.on('error', reject);
+    doc.on('error', reject);
+  });
+  doc.pipe(stream);
+  doc.font(fontPath);
+
+  try {
+    const kindLabel = statementData.kind === 'referring'
+      ? 'Referring Doctor · طبيب مُحوِّل'
+      : 'Performing Provider · القائم بالخدمة (طبيب / أخصائي)';
+    const periodText = statementData.from && statementData.to
+      ? `${statementData.from}  →  ${statementData.to}`
+      : 'All Eligible Cases · كشف شامل';
+    const items = Array.isArray(statementData.items) ? statementData.items : [];
+    const syntheticStudy = {
+      modality: 'COMMISSION',
+      _customDocumentTitle: 'PROVIDER & DOCTOR COMMISSION STATEMENT · كشف حساب مستحقات ونسب الأطباء والأخصائيين',
+      _customFields: [
+        [
+          ['Beneficiary · المستفيد', statementData.target_name || '—'],
+          ['Category · الصفة', kindLabel],
+          ['Statement Period · الفترة الزمنية', periodText]
+        ],
+        [
+          ['Default Rule · القاعدة الافتراضية', statementData.default_rule_label || '—'],
+          ['Cases Count · عدد الحالات', String(items.length)],
+          ['Issue Date · تاريخ الإصدار', new Date().toISOString().slice(0, 10)]
+        ]
+      ]
+    };
+
+    const layout = await require('./lib/pdf-letterhead').createPdfLetterhead(
+      doc,
+      syntheticStudy,
+      { ...settings, report_paper_size: 'A4' },
+      { qr: qrPath, logo: logoPath, letterhead: letterheadPath },
+      { text: fallbackText, height: fallbackHeight }
+    );
+    const paintPage = () => {
+      doc.page.margins.top = layout.bodyTop;
+      doc.page.margins.bottom = doc.page.height - layout.bodyBottom;
+      doc.page.margins.left = doc.page.margins.right = layout.side;
+      layout.paint();
+      doc.fillColor('#1e293b');
+      doc.x = layout.side;
+      doc.y = layout.bodyTop;
+    };
+    paintPage();
+    doc.on('pageAdded', paintPage);
+
+    let curY = layout.bodyTop;
+    const x0 = layout.side;
+    const w = layout.contentWidth;
+    const fmtAmt = (n) => `${(Math.round((Number(n) || 0) * 100) / 100).toFixed(2)} EGP`;
+
+    const boxGap = 8;
+    const boxW = (w - boxGap * 2) / 3;
+    const boxH = 38;
+    const cards = [
+      { label: 'Total Service Value · إجمالي قيمة الخدمات', val: fmtAmt(statementData.total_revenue), bg: '#f8fafc', stroke: '#cbd5e1', color: '#0f172a' },
+      { label: 'Total Entitlement · إجمالي المستحقات', val: fmtAmt(statementData.total_commission), bg: '#f0fdfa', stroke: '#99f6e4', color: '#0f766e' },
+      { label: 'Unpaid Balance · الرصيد غير المسوّى', val: fmtAmt(statementData.unpaid_commission), bg: '#fffbeb', stroke: '#fde68a', color: '#b45309' }
+    ];
+    cards.forEach((c, idx) => {
+      const bx = x0 + idx * (boxW + boxGap);
+      doc.rect(bx, curY, boxW, boxH).fillAndStroke(c.bg, c.stroke);
+      doc.fillColor('#475569').fontSize(7.4);
+      fallbackText(doc, c.label, bx + 6, curY + 5, boxW - 12, 'center', { paginate: false });
+      doc.fillColor(c.color).fontSize(10.5);
+      fallbackText(doc, c.val, bx + 6, curY + 19, boxW - 12, 'center', { paginate: false });
+    });
+    curY += boxH + 10;
+
+    const colFracs = [0.13, 0.16, 0.21, 0.22, 0.09, 0.10, 0.09];
+    const colWidths = colFracs.map(f => f * w);
+    const headers = ['Date', 'Accession', 'Patient · المريض', 'Service · الخدمة', 'Price', 'Rule · النسبة', 'Commission'];
+
+    const drawHeader = (topY) => {
+      const hH = 22;
+      doc.rect(x0, topY, w, hH).fillAndStroke('#0b1f3a', '#0b1f3a');
+      let cx = x0;
+      headers.forEach((h, idx) => {
+        doc.fillColor('#ffffff').fontSize(7.6);
+        fallbackText(doc, h, cx + 3, topY + 6, colWidths[idx] - 6, 'center', { paginate: false });
+        cx += colWidths[idx];
+      });
+      return topY + hH;
+    };
+
+    curY = drawHeader(curY);
+    if (!items.length) {
+      doc.rect(x0, curY, w, 24).fillAndStroke('#ffffff', '#cbd5e1');
+      doc.fillColor('#64748b').fontSize(9);
+      fallbackText(doc, 'لا توجد حالات ضمن الفترة المحددة · No cases in selected range', x0 + 8, curY + 6, w - 16, 'center', { paginate: false });
+      curY += 24;
+    } else {
+      items.forEach((it, idx) => {
+        const cells = [
+          String(it.created_at || '').slice(0, 10) || '—',
+          it.accession_number || '—',
+          it.patient_name || '—',
+          it.study_name || '—',
+          String(Math.round((Number(it.price) || 0) * 100) / 100),
+          it.rule_label || '—',
+          String(Math.round((Number(it.commission_amount) || 0) * 100) / 100)
+        ];
+        doc.fontSize(8.2);
+        const heights = cells.map((v, cIdx) => fallbackHeight(doc, String(v), colWidths[cIdx] - 6));
+        const rowH = Math.max(20, Math.max(...heights) + 8);
+        if (curY + rowH > layout.bodyBottom - 48) {
+          doc.addPage();
+          curY = drawHeader(layout.bodyTop);
+        }
+        doc.rect(x0, curY, w, rowH).fillAndStroke(idx % 2 === 0 ? '#ffffff' : '#f8fafc', '#e2e8f0');
+        let cx = x0;
+        cells.forEach((v, cIdx) => {
+          doc.fillColor(cIdx === 6 ? '#0f766e' : '#1e293b').fontSize(8.2);
+          fallbackText(doc, String(v), cx + 3, curY + 4, colWidths[cIdx] - 6, cIdx === 2 || cIdx === 3 ? undefined : 'center', { paginate: false });
+          cx += colWidths[cIdx];
+        });
+        curY += rowH;
+      });
+    }
+
+    if (curY + 42 > layout.bodyBottom) {
+      doc.addPage();
+      curY = layout.bodyTop;
+    }
+    const sigY = Math.max(curY + 14, layout.bodyBottom - 36);
+    doc.fillColor('#334155').fontSize(8.8);
+    fallbackText(doc, 'Financial Administration · اعتماد الإدارة المالية: ______________________', x0, sigY, w * 0.48, 'left', { paginate: false });
+    fallbackText(doc, 'Beneficiary Signature · توقيع المستفيد بالاستلام: ______________________', x0 + w * 0.52, sigY, w * 0.48, 'right', { paginate: false });
+  } catch (error) {
+    doc.end();
+    await done;
+    throw error;
+  }
+  doc.end();
+  return done;
+}
+
 async function renderReport(study, settings, html, signer, qrPath, logoPath, letterheadPath, options = null) {
   const clinicalData = options && options.clinicalData && typeof options.clinicalData === 'object'
     ? options.clinicalData
@@ -1309,4 +1457,4 @@ async function mergeAttachments(report, images = [], documents = []) {
   }
   return Buffer.from(await output.save());
 }
-module.exports = { makeDocx, importDocx, renderReport, renderEntityClaimPdf, mergeAttachments, plainText, readDocxCustomProperties, parseReportTypography };
+module.exports = { makeDocx, importDocx, renderReport, renderEntityClaimPdf, renderCommissionStatementPdf, mergeAttachments, plainText, readDocxCustomProperties, parseReportTypography };

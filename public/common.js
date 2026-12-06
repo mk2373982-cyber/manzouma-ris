@@ -510,6 +510,8 @@
     const map = {
       Cash: 'نقدي (Cash)',
       InstaPay: 'إنستاباي (InstaPay)',
+      Card: 'بطاقة بنكية / فيزا (Card)',
+      Wallet: 'محفظة إلكترونية (Wallet)',
       'Vodafone Cash': 'فودافون كاش',
       Insurance: 'تأمين طبي'
     };
@@ -1033,7 +1035,7 @@
     `;
   }
 
-  function openPrintPreviewModal({ title, htmlContent, mode }) {
+  function openPrintPreviewModal({ title, htmlContent, mode, onPrint }) {
     const existing = document.getElementById('risPrintModal');
     if (existing) existing.remove();
 
@@ -1073,6 +1075,9 @@
     });
 
     overlay.querySelector('[data-action="print"]')?.addEventListener('click', () => {
+      if (typeof onPrint === 'function') {
+        try { onPrint(); } catch (_) { /* ignore */ }
+      }
       executePrint(htmlContent, mode);
     });
 
@@ -1097,6 +1102,96 @@
     const html = buildThermalReceiptHtml(study, queueNumber);
     openPrintPreviewModal({
       title: `معاينة إيصال حراري (80mm) — ${study.accession_number || ''}`,
+      htmlContent: html,
+      mode: 'receipt',
+      onPrint: () => {
+        if (study && study.id) {
+          apiFetch(`/api/studies/${encodeURIComponent(study.id)}/receipt-printed`, {
+            method: 'POST',
+            body: JSON.stringify({})
+          })
+            .then((resp) => {
+              if (resp && resp.study) {
+                study.receipt_printed_count = resp.study.receipt_printed_count;
+                study.receipt_locked = resp.study.receipt_locked;
+              } else {
+                study.receipt_printed_count = (Number(study.receipt_printed_count) || 0) + 1;
+                study.receipt_locked = true;
+              }
+              window.dispatchEvent(new CustomEvent('ris:receipt-printed', { detail: { study_id: study.id, study } }));
+            })
+            .catch(() => {});
+        }
+      }
+    });
+  }
+
+  function buildShiftHandoverReceiptHtml(zReport) {
+    const s = getCenterSettings();
+    const z = zReport || {};
+    const sh = z.shift || {};
+    const cb = z.cash_breakdown || {};
+    const pm = z.by_payment_method || {};
+    const dt = formatDateTime(sh.closed_at || new Date().toISOString());
+    const pmRows = Object.entries(pm)
+      .filter(([, v]) => Number(v && v.count) > 0 || Number(v && v.amount) !== 0)
+      .map(([k, v]) => `
+        <tr>
+          <td style="padding:2px 0;">${escapeHtml(paymentMethodLabel(k))} (${Number(v.count || 0)})</td>
+          <td style="padding:2px 0; text-align:left; font-weight:700;" class="font-mono">${escapeHtml(formatCurrency(v.amount || 0))}</td>
+        </tr>`)
+      .join('') || `<tr><td colspan="2" style="padding:2px 0; color:#64748b;">لا توجد حركات مسجلة</td></tr>`;
+    return `
+      <div class="thermal-receipt-sheet" dir="rtl" style="font-family:'Cairo','Tajawal',sans-serif;max-width:76mm;margin:0 auto;padding:4mm;color:#0f172a;background:#fff;border:1px dashed #94a3b8;border-radius:6px;">
+        <div style="text-align:center;margin-bottom:6px;">
+          <div style="font-size:13px;font-weight:800;color:#0f3b68;">${escapeHtml(s.center_name_ar || 'المنشأة الطبية')}</div>
+          <div style="font-size:11px;font-weight:800;color:#0f766e;margin-top:2px;">تقرير تقفيل الوردية وتسليم العهدة (Z-Report)</div>
+          <div style="font-size:10px;color:#475569;margin-top:2px;">وردية رقم #${escapeHtml(String(sh.id || 'الحالية'))} — ${escapeHtml(dt)}</div>
+          <div style="font-size:10.5px;font-weight:700;color:#1e293b;margin-top:2px;">الموظف: ${escapeHtml(sh.employee_name || '—')}</div>
+        </div>
+        <div class="receipt-divider"></div>
+        <div style="font-size:10.5px;font-weight:800;color:#0f3b68;margin-bottom:3px;">تفصيل التحصيل حسب طريقة الدفع:</div>
+        <table style="width:100%;font-size:11px;border-collapse:collapse;">
+          ${pmRows}
+        </table>
+        <div class="receipt-divider"></div>
+        <table style="width:100%;font-size:11px;border-collapse:collapse;">
+          <tr>
+            <td style="padding:2px 0;">نقدي كشوفات/خدمات جديدة:</td>
+            <td style="padding:2px 0;text-align:left;" class="font-mono">${escapeHtml(formatCurrency(cb.cash_initial || 0))}</td>
+          </tr>
+          <tr>
+            <td style="padding:2px 0;">نقدي تحصيل مديونيات سابقة:</td>
+            <td style="padding:2px 0;text-align:left;" class="font-mono">${escapeHtml(formatCurrency(cb.cash_debt_installments || 0))}</td>
+          </tr>
+          ${Number(cb.cash_refunds || 0) !== 0 ? `<tr><td style="padding:2px 0;color:#be123c;">مرتجعات نقدية:</td><td style="padding:2px 0;text-align:left;color:#be123c;" class="font-mono">${escapeHtml(formatCurrency(cb.cash_refunds || 0))}</td></tr>` : ''}
+          <tr>
+            <td style="padding:2px 0;color:#b45309;">(-) مصروفات نثرية بالوردية:</td>
+            <td style="padding:2px 0;text-align:left;color:#b45309;font-weight:700;" class="font-mono">${escapeHtml(formatCurrency(z.petty_cash_total || 0))}</td>
+          </tr>
+          <tr style="border-top:1px solid #cbd5e1;">
+            <td style="padding:4px 0;font-weight:800;color:#0f766e;">صافي النقدية الفعلية بالدرج:</td>
+            <td style="padding:4px 0;text-align:left;font-weight:900;font-size:12.5px;color:#0f766e;" class="font-mono">${escapeHtml(formatCurrency(z.net_drawer_cash || 0))}</td>
+          </tr>
+          ${sh.handed_amount != null ? `
+          <tr>
+            <td style="padding:2px 0;font-weight:700;">المُسلّم الفعلي للإدارة:</td>
+            <td style="padding:2px 0;text-align:left;font-weight:800;" class="font-mono">${escapeHtml(formatCurrency(sh.handed_amount))}</td>
+          </tr>` : ''}
+        </table>
+        <div class="receipt-divider"></div>
+        <div style="display:flex;justify-content:space-between;font-size:10px;color:#475569;margin-top:10px;padding-top:6px;">
+          <div>توقيع المسلّم: ....................</div>
+          <div>توقيع المستلم: ....................</div>
+        </div>
+      </div>
+    `;
+  }
+
+  function previewShiftHandoverReceipt(zReport) {
+    const html = buildShiftHandoverReceiptHtml(zReport);
+    openPrintPreviewModal({
+      title: `إيصال تسليم عهدة وتقفيل وردية (Z-Report)`,
       htmlContent: html,
       mode: 'receipt'
     });
@@ -3858,6 +3953,8 @@
     buildA4ReportHtml,
     previewThermalReceipt,
     previewInstallmentReceipt,
+    previewShiftHandoverReceipt,
+    buildShiftHandoverReceiptHtml,
     previewA4Report,
     executePrint,
     generateUnifiedCasePdf,

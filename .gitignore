@@ -4,6 +4,7 @@ node_modules/
 !/.env.example
 /uploads/
 /public/uploads/
+/backups/
 *.db
 *.db-*
 *.sqlite

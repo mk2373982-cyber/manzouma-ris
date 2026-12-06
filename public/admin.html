@@ -71,6 +71,7 @@
       <div class="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="أقسام لوحة الإدارة">
 <button type="button" role="tab" aria-selected="false" data-admin-tab="daily" aria-controls="adminTabDashboard" class="admin-tab-btn px-4 py-2.5 text-sm rounded-xl">اليومية والخزينة</button>
 <button type="button" role="tab" aria-selected="false" data-admin-tab="debts" aria-controls="adminTabDebts" class="admin-tab-btn px-4 py-2.5 text-sm rounded-xl">المالية والمديونيات</button>
+<button type="button" role="tab" aria-selected="false" data-admin-tab="commissions" aria-controls="adminTabCommissions" class="admin-tab-btn px-4 py-2.5 text-sm rounded-xl">مستحقات الأطباء والأخصائيين</button>
 <button type="button" role="tab" aria-selected="false" data-admin-tab="approvals" aria-controls="adminTabChanges" class="admin-tab-btn px-4 py-2.5 text-sm rounded-xl">الموافقات والرقابة</button>
 <button type="button" role="tab" aria-selected="false" data-admin-tab="studies" aria-controls="adminTabPresets" class="admin-tab-btn px-4 py-2.5 text-sm rounded-xl">الفحوصات والأسعار</button>
 <button type="button" role="tab" aria-selected="false" data-admin-tab="settings" aria-controls="adminTabBranding" class="admin-tab-btn px-4 py-2.5 text-sm rounded-xl">الإعدادات والأمان</button>
@@ -380,18 +381,25 @@
 
       <div class="grid grid-cols-1 md:grid-cols-3 gap-6 divide-y md:divide-y-0 md:divide-x md:divide-x-reverse divide-slate-200/80">
         <div class="pt-4 md:pt-0 space-y-3">
-          <h3 class="font-display text-sm font-bold text-[#0B1F3A]">1. تحميل نسخة احتياطية شاملة</h3>
+          <h3 class="font-display text-sm font-bold text-[#0B1F3A]">1. تحميل نسخة احتياطية شاملة أو فورية</h3>
           <p class="text-xs text-slate-600 leading-relaxed">
-            تحميل أرشيف <span class="font-mono font-semibold">ZIP</span> كامل يضم قاعدة البيانات (<span class="font-mono font-semibold">radiology.db</span>) وجميع صور الفحوصات (<span class="font-mono font-semibold">uploads/</span>) والهوية لحفظه خارج الجهاز بضغطة واحدة.
+            يحتفظ النظام بنسخة تلقائية يومية لقاعدة البيانات، ويمكنك تحميل أرشيف <span class="font-mono font-semibold">ZIP</span> كامل يضم قاعدة البيانات وجميع صور الفحوصات والهوية بضغطة واحدة.
           </p>
+          <div id="autoBackupStatusBadge" class="px-3 py-2 rounded-xl bg-teal-50 border border-teal-200 text-[11px] font-bold text-teal-800">
+            جاري التحقق من النسخ الاحتياطي التلقائي اليومي...
+          </div>
           <div class="flex flex-col sm:flex-row sm:flex-wrap gap-2">
             <a href="/api/backup/full" class="btn-atelier-primary inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-bold text-center">
               تحميل نسخة شاملة (قاعدة البيانات + المرفقات + الهوية)
             </a>
+            <button type="button" id="runImmediateAutoBackupBtn" class="inline-flex items-center justify-center px-3.5 py-2 text-xs font-bold text-teal-800 bg-teal-100 hover:bg-teal-200 rounded-xl transition-colors text-center">
+              حفظ لقطة فورية على الخادم (.db)
+            </button>
             <a href="/api/backup" class="inline-flex items-center justify-center px-3.5 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors text-center">
               قاعدة البيانات فقط (.db)
             </a>
           </div>
+          <div id="storedAutoBackupsList" class="space-y-1.5 pt-2 max-h-40 overflow-y-auto ris-scroll text-xs"></div>
         </div>
 
         <div class="pt-4 md:pt-0 md:pr-6 space-y-3">
@@ -480,13 +488,123 @@
       </div>
     </section>
     <section id="adminTabCommissions" class="hidden space-y-6" role="tabpanel">
-      <div class="atelier-card p-6 space-y-4"><h2 class="font-bold">حسابات ونسب الأطباء / الأخصائيين</h2>
-        <p class="text-sm text-slate-600 bg-slate-50 p-4 rounded-xl">احفظ نسبة أو مبلغ كل طبيب، ثم اصرف المستحقات للحالات المعتمدة غير المسوّاة ضمن الفترة المحددة في المالية. يتم إنشاء مصروف خزينة تلقائياً لكل صرف، مع حفظ الحالات والنسبة وقت التسوية ومنع الصرف المكرر. النسبة على قيمة الفحص لا المدفوع؛ التقريب لأقرب قرش لكل حالة.</p>
-        <button id="reloadDurableFinance" class="btn-atelier-primary px-4 py-2">تحديث المستحقات وسجل الصرف</button>
-        <div class="overflow-x-auto"><table class="w-full text-right text-sm"><thead><tr><th>الطبيب</th><th>نوع الحساب</th><th>النسبة / مبلغ للحالة</th><th>المعتمد / غير المسوّى</th><th>قيمة الفحوصات المعتمدة</th><th>المتبقي للصرف</th><th>مصروف سابقاً (كل الفترات)</th><th>التسوية</th></tr></thead><tbody id="commissionsBody"></tbody></table></div>
+      <div class="atelier-card p-6 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="font-display text-lg font-extrabold text-[#0B1F3A]">مستحقات الأطباء والأخصائيين المنفذين</h2>
+            <p class="text-xs text-slate-500 mt-0.5">عمولات الأطباء والأخصائيين المنفذين (تُحسب عمولة الخدمة المخصصة في قائمة الأسعار أولاً، وإلا تطبق النسبة/المبلغ العام للطبيب)</p>
+          </div>
+          <button id="reloadDurableFinance" class="btn-atelier-primary px-4 py-2 text-xs font-bold">تحديث المستحقات وسجل الصرف</button>
+        </div>
+        <p class="text-sm text-slate-600 bg-slate-50 p-4 rounded-xl">احفظ نسبة أو مبلغ كل طبيب، ثم اصرف المستحقات للحالات المعتمدة غير المسوّاة ضمن الفترة المحددة في المالية. يتم إنشاء مصروف خزينة تلقائياً لكل صرف، مع حفظ الحالات والنسبة وقت التسوية ومنع الصرف المكرر. النسبة على قيمة الفحص أو الجلسة لا المدفوع؛ التقريب لأقرب قرش لكل حالة.</p>
+        <div class="overflow-x-auto"><table class="w-full text-right text-sm"><thead><tr><th>الطبيب / الأخصائي</th><th>نوع الحساب</th><th>النسبة / مبلغ للحالة</th><th>المعتمد / غير المسوّى</th><th>قيمة الفحوصات المعتمدة</th><th>المتبقي للصرف</th><th>مصروف سابقاً (كل الفترات)</th><th>التسوية</th></tr></thead><tbody id="commissionsBody"></tbody></table></div>
         <p id="commissionScope" class="text-xs" role="status"></p>
         <h3 class="font-bold">سجل صرف المستحقات</h3><p id="payoutHistoryScope" class="text-xs"></p>
         <div class="overflow-x-auto"><table class="w-full text-right text-sm"><thead><tr><th>رقم</th><th>الطبيب</th><th>المبلغ</th><th>الحالات</th><th>بيان الفترة</th><th>تاريخ الصرف</th><th>صرف بواسطة</th><th>مصروف الخزينة</th></tr></thead><tbody id="payoutHistoryBody"></tbody></table></div>
+      </div>
+
+      <!-- Referring Doctors Commissions -->
+      <div id="referringCommissionsSection" class="atelier-card p-6 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200/80">
+          <div>
+            <h3 class="font-display text-base font-extrabold text-[#0B1F3A]">عمولات الأطباء المحوّلين الخارجيين (Referring Doctors)</h3>
+            <p class="text-xs text-slate-500 mt-0.5">احتساب تلقائي لنسب ومبالغ الأطباء المحولين للحالات المحولة خلال الفترة</p>
+          </div>
+          <button type="button" id="reloadReferringCommissionsBtn" class="px-3.5 py-2 text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl transition-colors">تحديث الأطباء المحولين</button>
+        </div>
+
+        <form id="addReferringCommissionForm" class="grid grid-cols-1 sm:grid-cols-5 gap-2.5 bg-slate-50 p-3.5 rounded-xl border border-slate-200/80 items-end">
+          <div class="sm:col-span-2">
+            <label for="ref_doc_name" class="block text-[11px] font-bold text-slate-700 mb-1">اسم الطبيب المحول *</label>
+            <input type="text" id="ref_doc_name" required placeholder="مثال: د. أحمد عبد العزيز" class="atelier-input text-xs bg-white">
+          </div>
+          <div>
+            <label for="ref_doc_comm_type" class="block text-[11px] font-bold text-slate-700 mb-1">نوع العمولة</label>
+            <select id="ref_doc_comm_type" class="atelier-input text-xs bg-white">
+              <option value="percentage">نسبة %</option>
+              <option value="fixed">مبلغ ثابت ج.م</option>
+            </select>
+          </div>
+          <div>
+            <label for="ref_doc_comm_val" class="block text-[11px] font-bold text-slate-700 mb-1">القيمة *</label>
+            <input type="number" id="ref_doc_comm_val" min="0" step="0.01" value="10" required class="atelier-input text-xs font-mono bg-white">
+          </div>
+          <button type="submit" class="btn-atelier-primary py-2 px-3 text-xs font-bold">حفظ الطبيب المحول</button>
+        </form>
+
+        <div class="overflow-x-auto border border-slate-200/80 rounded-xl">
+          <table class="w-full text-right text-sm">
+            <thead class="bg-slate-50 border-b border-slate-200/80 text-xs font-bold text-slate-600">
+              <tr>
+                <th class="py-2.5 px-3">الطبيب المحول</th>
+                <th class="py-2.5 px-3">نوع العمولة</th>
+                <th class="py-2.5 px-3">القيمة</th>
+                <th class="py-2.5 px-3">عدد الحالات</th>
+                <th class="py-2.5 px-3">إجمالي قيمة الفحوصات</th>
+                <th class="py-2.5 px-3">إجمالي العمولة المستحقة</th>
+                <th class="py-2.5 px-3">إجراء</th>
+              </tr>
+            </thead>
+            <tbody id="referringCommissionsBody" class="divide-y divide-slate-100 bg-white">
+              <tr><td colspan="7" class="py-6 text-center text-xs text-slate-400">جاري تحميل عمولات الأطباء المحولين...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Detailed Commission Statement & PDF Generator -->
+      <div class="atelier-card p-6 space-y-4">
+        <div class="pb-3 border-b border-slate-200/80">
+          <h3 class="font-display text-base font-extrabold text-[#0B1F3A]">كشف حساب مستحقات تفصيلي وتصدير PDF</h3>
+          <p class="text-xs text-slate-500 mt-0.5">ولّد كشف حساب رسمي مفصل بالحالات والأسعار والعمولات لأي فترة زمنية مع تصدير PDF جاهز للطباعة</p>
+        </div>
+
+        <form id="commissionStatementForm" class="grid grid-cols-1 sm:grid-cols-6 gap-3 items-end bg-teal-50/40 p-4 rounded-xl border border-teal-200/70">
+          <div>
+            <label for="stmt_kind" class="block text-xs font-bold text-slate-700 mb-1">فئة المستفيد</label>
+            <select id="stmt_kind" class="atelier-input text-xs bg-white">
+              <option value="performing">طبيب / أخصائي منفذ</option>
+              <option value="referring">طبيب محوّل خارجي</option>
+            </select>
+          </div>
+          <div class="sm:col-span-2">
+            <label for="stmt_target_select" class="block text-xs font-bold text-slate-700 mb-1">اختر الطبيب / الأخصائي</label>
+            <select id="stmt_target_select" class="atelier-input text-xs bg-white"></select>
+          </div>
+          <div>
+            <label for="stmt_from" class="block text-xs font-bold text-slate-700 mb-1">من تاريخ</label>
+            <input type="date" id="stmt_from" class="atelier-input text-xs font-mono bg-white">
+          </div>
+          <div>
+            <label for="stmt_to" class="block text-xs font-bold text-slate-700 mb-1">إلى تاريخ</label>
+            <input type="date" id="stmt_to" class="atelier-input text-xs font-mono bg-white">
+          </div>
+          <div class="flex gap-2">
+            <button type="submit" class="btn-atelier-primary flex-1 py-2 px-3 text-xs font-bold whitespace-nowrap">عرض الكشف</button>
+            <button type="button" id="exportCommissionStatementPdfBtn" class="px-3 py-2 text-xs font-bold bg-[#0B1F3A] hover:bg-slate-800 text-white rounded-xl transition-colors whitespace-nowrap">PDF</button>
+          </div>
+        </form>
+
+        <div id="commissionStatementPreviewWrap" class="hidden space-y-3">
+          <div id="commissionStatementSummaryBar" class="grid grid-cols-2 sm:grid-cols-4 gap-3"></div>
+          <div class="overflow-x-auto border border-slate-200/80 rounded-xl max-h-96 overflow-y-auto ris-scroll">
+            <table class="w-full text-right text-xs">
+              <thead class="sticky top-0 bg-slate-50 border-b border-slate-200 font-bold text-slate-600">
+                <tr>
+                  <th class="py-2.5 px-3">المرجع</th>
+                  <th class="py-2.5 px-3">التاريخ</th>
+                  <th class="py-2.5 px-3">المريض</th>
+                  <th class="py-2.5 px-3">الخدمة / الفحص</th>
+                  <th class="py-2.5 px-3">قيمة الخدمة</th>
+                  <th class="py-2.5 px-3">قاعدة العمولة</th>
+                  <th class="py-2.5 px-3">العمولة المستحقة</th>
+                  <th class="py-2.5 px-3">الحالة</th>
+                </tr>
+              </thead>
+              <tbody id="commissionStatementBody" class="divide-y divide-slate-100 bg-white"></tbody>
+            </table>
+          </div>
+        </div>
       </div>
     </section>
     <!-- TAB 2: Quick Registration Ready Forms (Exam Presets Manager) -->
@@ -516,6 +634,7 @@
                 <option value="US">US</option>
                 <option value="LAB">LAB — تحاليل</option>
                 <option value="CLINIC">CLINIC — عيادة</option>
+                <option value="PHYSIO">PHYSIO — علاج طبيعي</option>
               </select>
               <span class="text-xs text-slate-500 font-mono tabular-nums" id="adminPresetCount">0 فورمة</span>
             </div>
@@ -583,6 +702,28 @@
             <div>
               <label for="preset_notes" class="block text-xs font-semibold text-slate-700 mb-1">ملاحظات افتراضية للفني / الطبيب (اختياري)</label>
               <input type="text" id="preset_notes" placeholder="مثال: صيام 6 ساعات / بدون صبغة / التأكد من خلو المعادن" class="atelier-input">
+            </div>
+
+            <div class="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 space-y-2.5">
+              <div class="text-[11px] font-bold text-[#0B1F3A]">عمولات مخصصة لهذه الخدمة (اختياري — تتجاوز النسبة العامة للطبيب)</div>
+              <div class="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label for="preset_commission_percent" class="block text-[11px] font-semibold text-slate-600 mb-1">عمولة المنفذ (%)</label>
+                  <input type="number" id="preset_commission_percent" min="0" max="100" step="0.01" value="0" class="atelier-input text-xs font-mono bg-white">
+                </div>
+                <div>
+                  <label for="preset_commission_fixed" class="block text-[11px] font-semibold text-slate-600 mb-1">أو مبلغ ثابت للمنفذ (ج.م)</label>
+                  <input type="number" id="preset_commission_fixed" min="0" step="0.01" value="0" class="atelier-input text-xs font-mono bg-white">
+                </div>
+                <div>
+                  <label for="preset_referring_commission_percent" class="block text-[11px] font-semibold text-slate-600 mb-1">عمولة الطبيب المحوّل (%)</label>
+                  <input type="number" id="preset_referring_commission_percent" min="0" max="100" step="0.01" value="0" class="atelier-input text-xs font-mono bg-white">
+                </div>
+                <div>
+                  <label for="preset_referring_commission_fixed" class="block text-[11px] font-semibold text-slate-600 mb-1">أو ثابت للمحوّل (ج.م)</label>
+                  <input type="number" id="preset_referring_commission_fixed" min="0" step="0.01" value="0" class="atelier-input text-xs font-mono bg-white">
+                </div>
+              </div>
             </div>
 
             <div class="grid grid-cols-3 gap-3">
@@ -676,6 +817,22 @@
           </div>
           <p id="licenseFeedbackMsg" class="hidden text-xs font-semibold pt-1"></p>
         </form>
+      </div>
+
+      <!-- Operational Feature Toggles (Auto-Adaptive to facility_mode) -->
+      <div id="operationalFeatureTogglesCard" class="atelier-card p-5 sm:p-6 border border-teal-200/80 bg-white space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200/80">
+          <div>
+            <h3 class="font-display text-base sm:text-lg font-extrabold text-[#0B1F3A]">تخصيص ميزات التشغيل</h3>
+            <p id="adminModeOperationalSummary" class="text-xs text-teal-700 font-bold mt-0.5">يتم عرض الخيارات والمزايا المناسبة لنوع المنشأة المفعل فقط</p>
+          </div>
+          <button type="button" id="saveFeatureTogglesBtn" class="btn-atelier-primary px-4 py-2 text-xs font-extrabold whitespace-nowrap">
+            حفظ ميزات التشغيل
+          </button>
+        </div>
+        <div id="featureTogglesGrid" class="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div class="text-xs text-slate-400 py-4">جاري تحميل ميزات التشغيل المناسبة لنوع المنشأة...</div>
+        </div>
       </div>
 
       <div class="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
@@ -1292,10 +1449,6 @@
           if (child.id !== 'expenseMount') dailyPanel.appendChild(child);
         });
       }
-      const commPanel = document.getElementById('adminTabCommissions');
-      if (commPanel) {
-        [...commPanel.children].forEach((child) => dailyPanel.appendChild(child));
-      }
       // Studies & prices tab.
       document.getElementById('adminTabPresets').appendChild(document.getElementById('templateSection'));
       // Settings & security tab.
@@ -1814,7 +1967,7 @@
       };
 
       const brandingState = {
-        activeTab: ({users:'settings', licenseSystemCard:'settings'}[location.hash.slice(1)] || (['daily','approvals','studies','settings'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'daily')),
+        activeTab: ({users:'settings', licenseSystemCard:'settings'}[location.hash.slice(1)] || (['daily','debts','commissions','approvals','studies','settings'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'daily')),
         previewType: 'a4',
         saved: RIS.getCenterSettings(),
         logoFile: null,
@@ -1826,8 +1979,8 @@
       };
 
       function switchAdminTab(tabName) {
-        brandingState.activeTab = ['daily', 'debts', 'approvals', 'studies', 'settings'].includes(tabName) ? tabName : 'daily';
-        for (const [key, id] of Object.entries({daily:'adminTabDashboard', debts:'adminTabDebts', approvals:'adminTabChanges', studies:'adminTabPresets', settings:'adminTabBranding'})) {
+        brandingState.activeTab = ['daily', 'debts', 'commissions', 'approvals', 'studies', 'settings'].includes(tabName) ? tabName : 'daily';
+        for (const [key, id] of Object.entries({daily:'adminTabDashboard', debts:'adminTabDebts', commissions:'adminTabCommissions', approvals:'adminTabChanges', studies:'adminTabPresets', settings:'adminTabBranding'})) {
           document.getElementById(id)?.classList.toggle('hidden', key !== brandingState.activeTab);
         }
         document.querySelectorAll('.admin-tab-btn').forEach((btn) => {
@@ -1842,6 +1995,7 @@
         history.replaceState(null, '', '#' + brandingState.activeTab);
         if (brandingState.activeTab === 'settings') requestAnimationFrame(renderBrandingPreview);
         if (brandingState.activeTab === 'debts' && typeof loadAdminDebtsHub === 'function') loadAdminDebtsHub(true);
+        if (brandingState.activeTab === 'commissions' && typeof loadReferringCommissions === 'function') loadReferringCommissions();
       }
       window.addEventListener('hashchange', () => switchAdminTab(location.hash.slice(1)));
 
@@ -2399,6 +2553,10 @@
         price: document.getElementById('preset_price'),
         studyName: document.getElementById('preset_study_name'),
         notes: document.getElementById('preset_notes'),
+        commissionPercent: document.getElementById('preset_commission_percent'),
+        commissionFixed: document.getElementById('preset_commission_fixed'),
+        referringCommissionPercent: document.getElementById('preset_referring_commission_percent'),
+        referringCommissionFixed: document.getElementById('preset_referring_commission_fixed'),
         templateId: document.getElementById('preset_template_id'),
         sortOrder: document.getElementById('preset_sort_order'),
         saveBtn: document.getElementById('savePresetBtn')
@@ -2436,13 +2594,22 @@
           return;
         }
 
-        presetEls.tbody.innerHTML = filtered.map((p) => `
+        presetEls.tbody.innerHTML = filtered.map((p) => {
+          const perfRule = Number(p.commission_fixed) > 0
+            ? `عمولة منفذ: ${p.commission_fixed} ج.م`
+            : (Number(p.commission_percent) > 0 ? `عمولة منفذ: ${p.commission_percent}%` : '');
+          const refRule = Number(p.referring_commission_fixed) > 0
+            ? `محوّل: ${p.referring_commission_fixed} ج.م`
+            : (Number(p.referring_commission_percent) > 0 ? `محوّل: ${p.referring_commission_percent}%` : '');
+          const commTag = [perfRule, refRule].filter(Boolean).join(' · ');
+          return `
           <tr class="hover:bg-teal-50/35 transition-colors align-top">
             <td class="py-3 px-3 font-mono text-xs font-bold text-teal-700 whitespace-nowrap">${RIS.escapeHtml(p.modality)}</td>
             <td class="py-3 px-3">
               <div class="text-xs font-bold text-[#0B1F3A]">${RIS.escapeHtml(p.preset_name)}</div>
               <div class="text-[11px] text-slate-500 font-mono mt-0.5" dir="ltr">${RIS.escapeHtml(p.study_name)}</div>
               ${p.default_notes ? `<div class="text-[11px] text-slate-500 mt-0.5">${RIS.escapeHtml(p.default_notes)}</div>` : ''}
+              ${commTag ? `<div class="inline-block mt-1 px-2 py-0.5 rounded-md bg-teal-50 border border-teal-200 text-[10.5px] font-bold text-teal-800">${RIS.escapeHtml(commTag)}</div>` : ''}
             </td>
             <td class="py-3 px-3 font-mono text-xs font-bold text-[#0B1F3A] whitespace-nowrap tabular-nums">${RIS.escapeHtml(RIS.formatCurrency(p.default_price))}</td>
             <td class="py-3 px-3 text-left whitespace-nowrap">
@@ -2452,12 +2619,17 @@
               </div>
             </td>
           </tr>
-        `).join('');
+        `;
+        }).join('');
       }
 
       function resetPresetForm() {
         presetEls.id.value = '';
         presetEls.form.reset();
+        if (presetEls.commissionPercent) presetEls.commissionPercent.value = '0';
+        if (presetEls.commissionFixed) presetEls.commissionFixed.value = '0';
+        if (presetEls.referringCommissionPercent) presetEls.referringCommissionPercent.value = '0';
+        if (presetEls.referringCommissionFixed) presetEls.referringCommissionFixed.value = '0';
         presetEls.sortOrder.value = String((presetState.presets.length || 0) + 1);
         presetEls.heading.textContent = 'إضافة فورمة تسجيل سريعة';
         presetEls.saveBtn.textContent = 'حفظ الفورمة الجاهزة';
@@ -2482,6 +2654,10 @@
           presetEls.price.value = item.default_price;
           presetEls.studyName.value = item.study_name;
           presetEls.notes.value = item.default_notes || '';
+          if (presetEls.commissionPercent) presetEls.commissionPercent.value = String(item.commission_percent ?? 0);
+          if (presetEls.commissionFixed) presetEls.commissionFixed.value = String(item.commission_fixed ?? 0);
+          if (presetEls.referringCommissionPercent) presetEls.referringCommissionPercent.value = String(item.referring_commission_percent ?? 0);
+          if (presetEls.referringCommissionFixed) presetEls.referringCommissionFixed.value = String(item.referring_commission_fixed ?? 0);
           presetEls.templateId.value = item.default_template_id ? String(item.default_template_id) : '';
           presetEls.sortOrder.value = String(item.sort_order ?? 0);
           presetEls.heading.textContent = `تعديل الفورمة (#${item.id})`;
@@ -2522,6 +2698,10 @@
           study_name: presetEls.studyName.value.trim(),
           default_price: Number(presetEls.price.value),
           default_notes: presetEls.notes.value.trim(),
+          commission_percent: Number(presetEls.commissionPercent?.value || 0),
+          commission_fixed: Number(presetEls.commissionFixed?.value || 0),
+          referring_commission_percent: Number(presetEls.referringCommissionPercent?.value || 0),
+          referring_commission_fixed: Number(presetEls.referringCommissionFixed?.value || 0),
           default_template_id: presetEls.templateId.value ? Number(presetEls.templateId.value) : null,
           sort_order: Number(presetEls.sortOrder.value) || 0
         };
@@ -2781,7 +2961,7 @@
 
       // Cash movement totals and the ledger come from one server-side period snapshot.
       const finance = { durableReady:false, shiftRows:new Map(), ledger: [], expenses: [], pending: null, revision: 0, doctors: [], debts: new Map(), complete: false };
-      const byId = id => document.getElementById(id);
+      const byId = id => (typeof document !== 'undefined' && document ? document.getElementById(id) : null);
       const esc = RIS.escapeHtml;
       const money = value => esc(RIS.formatCurrency(value));
       const localDay = date => `${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')}`;
@@ -2911,7 +3091,7 @@
           const [summary,shiftData,history] = await Promise.all([
             RIS.apiFetch('/api/finance/doctors?' + query), RIS.apiFetch('/api/finance/shifts?' + query), RIS.apiFetch('/api/doctor-payouts?' + query)
           ]);
-          if (revision !== financeViewRevision) return;
+          if (revision !== financeViewRevision || typeof document === 'undefined' || !document || !byId('commissionScope')) return;
           finance.doctors = summary.doctors;
           finance.shiftRows = new Map(shiftData.shifts.map(shift => [String(shift.id),shift]));
           finance.durablePeriod = {from,to};
@@ -2922,7 +3102,7 @@
           byId('payoutHistoryBody').innerHTML = history.payouts.map(payout => `<tr class="border-b"><td class="p-3">#${payout.id}</td><td>${esc(payout.doctor_name)}</td><td>${money(payout.amount)}</td><td>${payout.cases_count}</td><td>${esc(payout.period_note || '—')}</td><td>${esc(RIS.formatDateTime(payout.paid_at))}</td><td>${esc(payout.paid_by_name)}</td><td>#${payout.expense_id}</td></tr>`).join('') || '<tr><td colspan="8" class="p-4">لا يوجد صرف في الفترة المحددة.</td></tr>';
           byId('payoutHistoryScope').textContent = `أحدث ${history.limit} عملية كحد أقصى، حسب تاريخ الصرف الفعلي وليس تاريخ الحالات.`;
         } catch (error) {
-          if (revision !== financeViewRevision) return;
+          if (revision !== financeViewRevision || typeof document === 'undefined' || !document || !byId('commissionScope')) return;
           finance.durableReady = false;
           byId('commissionScope').textContent = error.message;
           byId('shiftScope').textContent = error.message;
@@ -3557,6 +3737,282 @@
         if (row) RIS.previewInstallmentReceipt(row);
       });
 
+      // ─── Operational Feature Toggles, Referring Commissions & Auto-Backups ─
+
+      const opsAdminState = {
+        availableToggles: [],
+        featureToggles: {},
+        referringDoctors: []
+      };
+
+      async function loadFeatureTogglesUI() {
+        const grid = byId('featureTogglesGrid');
+        if (!grid) return;
+        try {
+          const s = await RIS.apiFetch('/api/settings');
+          if (typeof document === 'undefined' || !document || !byId('featureTogglesGrid')) return;
+          if (window.RISFacilityMode && typeof window.RISFacilityMode.applyAdminModeUI === 'function') {
+            window.RISFacilityMode.applyAdminModeUI(document, s);
+          }
+          opsAdminState.availableToggles = Array.isArray(s.available_feature_toggles) ? s.available_feature_toggles : [];
+          opsAdminState.featureToggles = s.feature_toggles || {};
+          const refSection = byId('referringCommissionsSection');
+          if (refSection) {
+            refSection.classList.toggle('hidden', opsAdminState.featureToggles.enable_referring_commissions === false);
+          }
+          if (!opsAdminState.availableToggles.length) {
+            grid.innerHTML = `<div class="text-xs text-slate-400 py-3">لا توجد ميزات إضافية متاحة حالياً.</div>`;
+            return;
+          }
+          grid.innerHTML = opsAdminState.availableToggles.map((item) => {
+            const checked = Boolean(opsAdminState.featureToggles[item.key]);
+            return `
+              <label class="flex items-start gap-3 p-3.5 rounded-xl border ${checked ? 'border-teal-300 bg-teal-50/40' : 'border-slate-200 bg-slate-50/50'} cursor-pointer transition-colors hover:border-teal-400">
+                <input type="checkbox" data-feature-toggle-key="${esc(item.key)}" ${checked ? 'checked' : ''} class="mt-1 w-4 h-4 accent-teal-700 rounded">
+                <span class="space-y-0.5">
+                  <span class="block text-xs font-extrabold text-[#0B1F3A]">${esc(item.label_ar)}</span>
+                  <span class="block text-[11px] text-slate-500 leading-relaxed">${esc(item.desc_ar || '')}</span>
+                </span>
+              </label>
+            `;
+          }).join('');
+        } catch (err) {
+          grid.innerHTML = `<div class="text-xs text-rose-600 py-3">${esc(err.message || 'تعذر تحميل ميزات التشغيل')}</div>`;
+        }
+      }
+
+      byId('saveFeatureTogglesBtn')?.addEventListener('click', async () => {
+        const btn = byId('saveFeatureTogglesBtn');
+        const payload = {};
+        document.querySelectorAll('input[data-feature-toggle-key]').forEach((chk) => {
+          payload[chk.dataset.featureToggleKey] = Boolean(chk.checked);
+        });
+        btn.disabled = true;
+        try {
+          const resp = await RIS.apiFetch('/api/admin/feature-toggles', {
+            method: 'PUT',
+            body: { feature_toggles: payload }
+          });
+          RIS.showToast(resp.message || 'تم حفظ ميزات التشغيل بنجاح', 'success');
+          await RIS.loadCenterSettings(true).catch(() => {});
+          await loadFeatureTogglesUI();
+          await loadAdminBackups();
+        } catch (err) {
+          RIS.showToast(err.message || 'تعذر حفظ ميزات التشغيل', 'error');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      function syncStatementTargetSelect() {
+        const kind = byId('stmt_kind')?.value || 'performing';
+        const sel = byId('stmt_target_select');
+        if (!sel) return;
+        const prev = sel.value;
+        if (kind === 'performing') {
+          const docs = (finance.doctors && finance.doctors.length)
+            ? finance.doctors
+            : userState.users.filter((u) => u.role === 'doctor' || u.role === 'admin');
+          sel.innerHTML = docs.map((d) => `<option value="${esc(String(d.id))}">${esc(d.full_name)}</option>`).join('')
+            || '<option value="">— لا يوجد أطباء / أخصائيون —</option>';
+        } else {
+          sel.innerHTML = opsAdminState.referringDoctors.map((r) => `<option value="${esc(r.name)}">${esc(r.name)} (${r.cases_count} حالة)</option>`).join('')
+            || '<option value="">— لا يوجد أطباء محولون —</option>';
+        }
+        if (prev && Array.from(sel.options).some((o) => o.value === prev)) sel.value = prev;
+      }
+
+      async function loadReferringCommissions() {
+        const tbody = byId('referringCommissionsBody');
+        if (!tbody) return;
+        const [from, to] = dateBounds();
+        const q = new URLSearchParams({ from, to }).toString();
+        try {
+          const data = await RIS.apiFetch('/api/referring-doctors/commissions?' + q);
+          if (typeof document === 'undefined' || !document || !byId('referringCommissionsBody')) return;
+          opsAdminState.referringDoctors = data.referring_doctors || [];
+          syncStatementTargetSelect();
+          if (!opsAdminState.referringDoctors.length) {
+            tbody.innerHTML = `<tr><td colspan="7" class="py-6 text-center text-xs text-slate-400">لا توجد حالات مرتبطة بأطباء محولين خلال الفترة — يمكنك إضافة طبيب محول أعلاه.</td></tr>`;
+            return;
+          }
+          tbody.innerHTML = opsAdminState.referringDoctors.map((doc) => `
+            <tr data-ref-name="${esc(doc.name)}" class="hover:bg-slate-50/80">
+              <td class="py-2.5 px-3 font-bold text-xs text-[#0B1F3A]">${esc(doc.name)}</td>
+              <td class="py-2.5 px-3">
+                <select data-ref-type class="atelier-input text-xs py-1">
+                  <option value="percentage" ${doc.commission_type === 'percentage' ? 'selected' : ''}>نسبة %</option>
+                  <option value="fixed" ${doc.commission_type === 'fixed' ? 'selected' : ''}>مبلغ ثابت</option>
+                </select>
+              </td>
+              <td class="py-2.5 px-3">
+                <input type="number" data-ref-val min="0" step="0.01" value="${Number(doc.commission_value || 0)}" class="atelier-input text-xs font-mono py-1 w-24">
+              </td>
+              <td class="py-2.5 px-3 font-mono text-xs">${Number(doc.cases_count || 0)}</td>
+              <td class="py-2.5 px-3 font-mono text-xs">${money(doc.total_revenue || 0)}</td>
+              <td class="py-2.5 px-3 font-mono text-xs font-extrabold text-teal-800">${money(doc.due_amount || 0)}</td>
+              <td class="py-2.5 px-3 whitespace-nowrap">
+                <button type="button" data-save-ref-comm class="text-xs font-bold text-teal-700 hover:underline ml-2">حفظ</button>
+                <button type="button" data-open-ref-stmt="${esc(doc.name)}" class="text-xs font-bold text-[#0B1F3A] hover:underline">كشف PDF</button>
+              </td>
+            </tr>
+          `).join('');
+        } catch (err) {
+          tbody.innerHTML = `<tr><td colspan="7" class="py-4 text-center text-xs text-rose-600">${esc(err.message)}</td></tr>`;
+        }
+      }
+
+      byId('reloadReferringCommissionsBtn')?.addEventListener('click', loadReferringCommissions);
+      byId('addReferringCommissionForm')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const name = byId('ref_doc_name').value.trim();
+        const commission_type = byId('ref_doc_comm_type').value;
+        const commission_value = Number(byId('ref_doc_comm_val').value || 0);
+        if (!name) return;
+        try {
+          await RIS.apiFetch('/api/referring-doctors/commission', {
+            method: 'PUT',
+            body: { name, commission_type, commission_value }
+          });
+          byId('ref_doc_name').value = '';
+          RIS.showToast('تم حفظ عمولة الطبيب المحول بنجاح', 'success');
+          await loadReferringCommissions();
+        } catch (err) {
+          RIS.showToast(err.message, 'error');
+        }
+      });
+
+      byId('referringCommissionsBody')?.addEventListener('click', async (e) => {
+        const saveBtn = e.target.closest('button[data-save-ref-comm]');
+        if (saveBtn) {
+          const tr = saveBtn.closest('tr[data-ref-name]');
+          if (!tr) return;
+          const name = tr.dataset.refName;
+          const commission_type = tr.querySelector('[data-ref-type]').value;
+          const commission_value = Number(tr.querySelector('[data-ref-val]').value || 0);
+          try {
+            await RIS.apiFetch('/api/referring-doctors/commission', {
+              method: 'PUT',
+              body: { name, commission_type, commission_value }
+            });
+            RIS.showToast('تم تحديث عمولة الطبيب المحول', 'success');
+            await loadReferringCommissions();
+          } catch (err) {
+            RIS.showToast(err.message, 'error');
+          }
+          return;
+        }
+        const pdfBtn = e.target.closest('button[data-open-ref-stmt]');
+        if (pdfBtn) {
+          const [from, to] = dateBounds();
+          const qs = new URLSearchParams({ kind: 'referring', doctor_name: pdfBtn.dataset.openRefStmt, from, to }).toString();
+          window.open('/api/commissions/statement-pdf?' + qs, '_blank', 'noopener');
+        }
+      });
+
+      byId('stmt_kind')?.addEventListener('change', syncStatementTargetSelect);
+
+      function buildStatementQueryParams() {
+        const kind = byId('stmt_kind')?.value || 'performing';
+        const target = byId('stmt_target_select')?.value || '';
+        const [defFrom, defTo] = dateBounds();
+        const from = byId('stmt_from')?.value || defFrom;
+        const to = byId('stmt_to')?.value || defTo;
+        const params = { kind, from, to };
+        if (kind === 'performing') params.provider_id = target;
+        else params.doctor_name = target;
+        return params;
+      }
+
+      byId('commissionStatementForm')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const params = buildStatementQueryParams();
+        if ((params.kind === 'performing' && !params.provider_id) || (params.kind === 'referring' && !params.doctor_name)) {
+          RIS.showToast('يرجى اختيار الطبيب / الأخصائي أولاً', 'warning');
+          return;
+        }
+        try {
+          const qs = new URLSearchParams(params).toString();
+          const st = await RIS.apiFetch('/api/commissions/statement?' + qs);
+          const wrap = byId('commissionStatementPreviewWrap');
+          const bar = byId('commissionStatementSummaryBar');
+          const tbody = byId('commissionStatementBody');
+          wrap.classList.remove('hidden');
+          bar.innerHTML = `
+            <div class="p-3 rounded-xl bg-slate-50 border border-slate-200"><div class="text-[11px] text-slate-500">المستفيد</div><div class="text-xs font-extrabold text-[#0B1F3A] mt-0.5">${esc(st.subject_name)}</div></div>
+            <div class="p-3 rounded-xl bg-slate-50 border border-slate-200"><div class="text-[11px] text-slate-500">عدد الحالات</div><div class="text-xs font-extrabold font-mono text-[#0B1F3A] mt-0.5">${Number(st.cases_count || 0)}</div></div>
+            <div class="p-3 rounded-xl bg-slate-50 border border-slate-200"><div class="text-[11px] text-slate-500">إجمالي قيمة الخدمات</div><div class="text-xs font-extrabold font-mono text-[#0B1F3A] mt-0.5">${money(st.total_revenue || 0)}</div></div>
+            <div class="p-3 rounded-xl bg-teal-50 border border-teal-200"><div class="text-[11px] text-teal-700 font-bold">إجمالي المستحقات بالفترة</div><div class="text-sm font-black font-mono text-teal-900 mt-0.5">${money(st.total_commission || 0)}</div></div>
+          `;
+          tbody.innerHTML = (st.items || []).map((it) => `
+            <tr>
+              <td class="py-2 px-3 font-mono">${esc(it.ref_code)}</td>
+              <td class="py-2 px-3 font-mono">${esc(it.date)}</td>
+              <td class="py-2 px-3 font-bold">${esc(it.patient_name)}</td>
+              <td class="py-2 px-3">[${esc(it.modality)}] ${esc(it.service_name)}</td>
+              <td class="py-2 px-3 font-mono">${money(it.service_price)}</td>
+              <td class="py-2 px-3">${esc(it.rule_label)}</td>
+              <td class="py-2 px-3 font-mono font-extrabold text-teal-800">${money(it.commission_amount)}</td>
+              <td class="py-2 px-3">${it.settled ? '<span class="text-emerald-700 font-bold">تم الصرف</span>' : '<span class="text-amber-700 font-bold">غير مسوّى</span>'}</td>
+            </tr>
+          `).join('') || '<tr><td colspan="8" class="py-6 text-center text-slate-400">لا توجد حالات ضمن الفترة المختارة.</td></tr>';
+        } catch (err) {
+          RIS.showToast(err.message, 'error');
+        }
+      });
+
+      byId('exportCommissionStatementPdfBtn')?.addEventListener('click', () => {
+        const params = buildStatementQueryParams();
+        if ((params.kind === 'performing' && !params.provider_id) || (params.kind === 'referring' && !params.doctor_name)) {
+          RIS.showToast('يرجى اختيار الطبيب / الأخصائي أولاً لتصدير PDF', 'warning');
+          return;
+        }
+        const qs = new URLSearchParams(params).toString();
+        window.open('/api/commissions/statement-pdf?' + qs, '_blank', 'noopener');
+      });
+
+      async function loadAdminBackups() {
+        const badge = byId('autoBackupStatusBadge');
+        const listEl = byId('storedAutoBackupsList');
+        if (!badge || !listEl) return;
+        try {
+          const data = await RIS.apiFetch('/api/admin/backups');
+          if (typeof document === 'undefined' || !document || !byId('autoBackupStatusBadge')) return;
+          const statusText = data.auto_backup_enabled
+            ? (data.has_today_backup
+              ? `النسخ التلقائي اليومي مفعل — نسخة اليوم (${data.today}) محفوظة بنجاح`
+              : `النسخ التلقائي اليومي مفعل — الاحتفاظ بآخر ${data.retention_days} يوماً`)
+            : 'النسخ الاحتياطي التلقائي اليومي متوقف من ميزات التشغيل';
+          badge.textContent = statusText;
+          const items = (data.backups || []).slice(0, 6);
+          listEl.innerHTML = items.map((b) => {
+            const kb = Math.max(1, Math.round((Number(b.size_bytes) || 0) / 1024));
+            return `
+              <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200">
+                <span class="font-mono text-[11px] text-slate-700 truncate" dir="ltr">${esc(b.filename)} (${kb} KB)</span>
+                <a href="/api/admin/backups/${encodeURIComponent(b.filename)}" class="text-[11px] font-bold text-teal-700 hover:underline shrink-0">تحميل</a>
+              </div>
+            `;
+          }).join('');
+        } catch (_) {
+          badge.textContent = 'النسخ الاحتياطي اليدوي والشامل جاهز';
+        }
+      }
+
+      byId('runImmediateAutoBackupBtn')?.addEventListener('click', async () => {
+        const btn = byId('runImmediateAutoBackupBtn');
+        btn.disabled = true;
+        try {
+          const resp = await RIS.apiFetch('/api/admin/backups/run-now', { method: 'POST', body: {} });
+          RIS.showToast(resp.message || 'تم حفظ لقطة احتياطية فورية', 'success');
+          await loadAdminBackups();
+        } catch (err) {
+          RIS.showToast(err.message || 'تعذر حفظ اللقطة الفورية', 'error');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
       async function bootAdminPage() {
         const user = await RIS.initAuthGuard({ allowedRoles: ['admin'] });
         if (!user) return;
@@ -3605,12 +4061,15 @@
 
         switchAdminTab(location.hash ? location.hash.slice(1) : brandingState.activeTab);
         loadBrandingSettings(true);
+        loadFeatureTogglesUI();
+        loadAdminBackups();
         loadExamPresets();
-        loadUsers();
+        loadUsers().then(() => syncStatementTargetSelect());
         loadExpenses();
         loadDebts();
         loadAdminDebtsHub(true);
-        loadDurableFinance();
+        loadDurableFinance().then(() => syncStatementTargetSelect());
+        loadReferringCommissions();
         loadTemplates();
         loadNetworkInfo();
         loadApprovals();
