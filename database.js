@@ -1,9 +1,11 @@
 const sqlite3 = require('sqlite3').verbose();
+const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const licensing = require('./lib/licensing');
+const { resolveRuntimePaths } = require('./lib/runtime-paths');
 
-const DB_PATH = path.resolve(process.env.RIS_DB_PATH || path.join(__dirname, 'radiology.db'));
+const DB_PATH = resolveRuntimePaths().dbPath;
 
 let db = null;
 let closingConnection = false;
@@ -32,19 +34,43 @@ const DEFAULT_CENTER_SETTINGS = Object.freeze({
   receipt_paper_size: 'a4_split',
   report_paper_size: 'A4',
   print_mode: 'digital_letterhead',
+  auto_prune_images: 0,
+  min_free_disk_gb: 15,
+  prune_min_age_days: 180,
   manager_pin: ''
 });
 
+function applyConnectionPragmas(conn) {
+  return new Promise((resolve, reject) => {
+    conn.serialize(() => {
+      conn.configure('busyTimeout', 5000);
+      conn.run('PRAGMA busy_timeout = 5000');
+      conn.run('PRAGMA journal_mode = WAL');
+      conn.run('PRAGMA synchronous = NORMAL');
+      conn.run('PRAGMA foreign_keys = ON', (err) => {
+        if (err) reject(err);
+        else resolve();
+      });
+    });
+  });
+}
+
 function openConnection() {
   return new Promise((resolve, reject) => {
+    try {
+      fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+    } catch (_) {}
     const conn = new sqlite3.Database(DB_PATH, (err) => {
       if (err) {
         return reject(err);
       }
-      conn.configure('busyTimeout', 5000);
-      db = conn;
-      closingConnection = false;
-      resolve(conn);
+      applyConnectionPragmas(conn)
+        .then(() => {
+          db = conn;
+          closingConnection = false;
+          resolve(conn);
+        })
+        .catch(reject);
     });
   });
 }
@@ -524,6 +550,16 @@ async function createExtensionTablesIfNeeded() {
   if (!studyCols.has('receipt_printed_by')) {
     await run('ALTER TABLE studies ADD COLUMN receipt_printed_by INTEGER DEFAULT NULL REFERENCES users(id) ON DELETE SET NULL');
   }
+  try {
+    if (!studyCols.has('images_purged')) {
+      await run('ALTER TABLE studies ADD COLUMN images_purged INTEGER DEFAULT 0');
+    }
+  } catch (_) {}
+  try {
+    if (!studyCols.has('images_purged_at')) {
+      await run('ALTER TABLE studies ADD COLUMN images_purged_at TEXT');
+    }
+  } catch (_) {}
   await run('UPDATE studies SET performing_provider_id = assigned_doctor_id WHERE performing_provider_id IS NULL AND assigned_doctor_id IS NOT NULL');
   await run('UPDATE studies SET total_amount = price WHERE ROUND(total_amount, 2) = 0 AND ROUND(price, 2) > 0');
   await run("UPDATE studies SET report_stage = 'final' WHERE status = 'completed' AND report_stage = 'none'");
@@ -582,9 +618,16 @@ async function createExtensionTablesIfNeeded() {
     license_key TEXT NOT NULL DEFAULT '',
     trial_started_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     activated_at DATETIME DEFAULT NULL,
+    last_activity_at TEXT DEFAULT NULL,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
   )`);
   await run(`INSERT OR IGNORE INTO system_license (id, license_key) VALUES (1, '')`);
+  try {
+    const sysLicCols = new Set((await all('PRAGMA table_info(system_license)')).map((c) => c.name));
+    if (!sysLicCols.has('last_activity_at')) {
+      await run('ALTER TABLE system_license ADD COLUMN last_activity_at TEXT DEFAULT NULL');
+    }
+  } catch (_) {}
 
   const templateCols = new Set((await all(`PRAGMA table_info(report_templates)`)).map((c) => c.name));
   if (!templateCols.has('exam_name')) {
@@ -643,6 +686,21 @@ async function migrateCenterSettingsFacilityTypeIfNeeded() {
   for (const [name, defaultValue] of [['social_qr_mode', 'disabled'], ['social_qr_url', ''], ['social_qr_path', ''], ['social_qr_label', ''], ['feature_toggles_json', '{}']]) {
     if (!colNames.has(name)) await run(`ALTER TABLE center_settings ADD COLUMN ${name} TEXT NOT NULL DEFAULT '${defaultValue}'`);
   }
+  try {
+    if (!colNames.has('auto_prune_images')) {
+      await run('ALTER TABLE center_settings ADD COLUMN auto_prune_images INTEGER NOT NULL DEFAULT 0');
+    }
+  } catch (_) {}
+  try {
+    if (!colNames.has('min_free_disk_gb')) {
+      await run('ALTER TABLE center_settings ADD COLUMN min_free_disk_gb REAL NOT NULL DEFAULT 15');
+    }
+  } catch (_) {}
+  try {
+    if (!colNames.has('prune_min_age_days')) {
+      await run('ALTER TABLE center_settings ADD COLUMN prune_min_age_days INTEGER NOT NULL DEFAULT 180');
+    }
+  } catch (_) {}
 }
 
 // Rebuild once for any old status constraint or missing columns. Legacy alter mode
@@ -865,6 +923,60 @@ async function seedCenterSettingsIfEmpty() {
   }
 }
 
+function parseDbTimestampMs(raw) {
+  if (!raw) return null;
+  const s = String(raw).trim();
+  if (!s) return null;
+  const ms = Date.parse(s.includes('T') ? s : `${s.replace(' ', 'T')}Z`);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function getEffectiveNowMs(options = null) {
+  if (options && Number.isFinite(options.nowMs)) return options.nowMs;
+  const envNow = String(process.env.RIS_SYSTEM_CLOCK_NOW_ISO || '').trim();
+  if (envNow) {
+    const parsed = Date.parse(envNow);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return Date.now();
+}
+
+async function getLatestObservedTimestampMs() {
+  try {
+    const row = await get(
+      `SELECT
+         (SELECT last_activity_at FROM system_license WHERE id = 1) AS lic_last,
+         (SELECT MAX(created_at) FROM studies) AS max_study,
+         (SELECT MAX(created_at) FROM study_audit_logs) AS max_audit,
+         (SELECT MAX(created_at) FROM payments_ledger) AS max_payment`
+    );
+    if (!row) return null;
+    const candidates = [row.lic_last, row.max_study, row.max_audit, row.max_payment]
+      .map(parseDbTimestampMs)
+      .filter((v) => v !== null);
+    if (!candidates.length) return null;
+    return Math.max(...candidates);
+  } catch (_) {
+    return null;
+  }
+}
+
+async function recordSystemClockActivity(customNowMs = null) {
+  try {
+    const nowMs = Number.isFinite(customNowMs) ? customNowMs : getEffectiveNowMs();
+    const nowIso = new Date(nowMs).toISOString();
+    await run(
+      `UPDATE system_license
+       SET last_activity_at = CASE
+         WHEN last_activity_at IS NULL OR last_activity_at = '' OR ? > last_activity_at THEN ?
+         ELSE last_activity_at
+       END
+       WHERE id = 1`,
+      [nowIso, nowIso]
+    );
+  } catch (_) {}
+}
+
 async function getSystemLicenseState(options = null) {
   let licRow = await get(`SELECT * FROM system_license WHERE id = 1`).catch(() => null);
   if (!licRow) {
@@ -873,22 +985,43 @@ async function getSystemLicenseState(options = null) {
       license_key TEXT NOT NULL DEFAULT '',
       trial_started_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
       activated_at DATETIME DEFAULT NULL,
+      last_activity_at TEXT DEFAULT NULL,
       updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )`);
     await run(`INSERT OR IGNORE INTO system_license (id, license_key) VALUES (1, '')`);
     licRow = await get(`SELECT * FROM system_license WHERE id = 1`);
   }
-  const countRow = await get(`SELECT COUNT(*) AS count FROM studies`);
+  const [countRow, observedMaxMs] = await Promise.all([
+    get(`SELECT COUNT(*) AS count FROM studies`),
+    getLatestObservedTimestampMs()
+  ]);
+  const nowMs = getEffectiveNowMs(options);
+  const lastActivityMs = options && options.lastActivityMs !== undefined
+    ? options.lastActivityMs
+    : observedMaxMs;
+
   return licensing.resolveLicenseState({
     licenseKey: licRow ? licRow.license_key : '',
     trialStartedAt: licRow ? licRow.trial_started_at : null,
     studyCount: countRow ? Number(countRow.count) || 0 : 0,
+    nowMs,
+    lastActivityMs,
     ...(options || {})
   });
 }
 
 async function activateLicenseKey(rawKey, options = null) {
-  const verified = licensing.verifyLicenseKey(rawKey, options);
+  const nowMs = getEffectiveNowMs(options);
+  const observedMaxMs = await getLatestObservedTimestampMs();
+  const lastActivityMs = options && options.lastActivityMs !== undefined
+    ? options.lastActivityMs
+    : observedMaxMs;
+
+  const verified = licensing.verifyLicenseKey(rawKey, {
+    nowMs,
+    lastActivityMs,
+    ...(options || {})
+  });
   if (!verified.valid) {
     const err = new Error(verified.error || 'مفتاح الترخيص غير صالح.');
     err.status = 400;
@@ -896,21 +1029,31 @@ async function activateLicenseKey(rawKey, options = null) {
     throw err;
   }
   const compactKey = String(rawKey).replace(/\s+/g, '');
+  const nowIso = new Date(nowMs).toISOString();
   await run(`CREATE TABLE IF NOT EXISTS system_license (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     license_key TEXT NOT NULL DEFAULT '',
     trial_started_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     activated_at DATETIME DEFAULT NULL,
+    last_activity_at TEXT DEFAULT NULL,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
   )`);
+  try {
+    await run('ALTER TABLE system_license ADD COLUMN last_activity_at TEXT DEFAULT NULL');
+  } catch (_) {}
   await run(
-    `INSERT INTO system_license (id, license_key, activated_at, updated_at)
-     VALUES (1, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+    `INSERT INTO system_license (id, license_key, activated_at, last_activity_at, updated_at)
+     VALUES (1, ?, CURRENT_TIMESTAMP, ?, CURRENT_TIMESTAMP)
      ON CONFLICT(id) DO UPDATE SET
        license_key = excluded.license_key,
        activated_at = CURRENT_TIMESTAMP,
+       last_activity_at = CASE
+         WHEN system_license.last_activity_at IS NULL OR system_license.last_activity_at = '' OR excluded.last_activity_at > system_license.last_activity_at
+           THEN excluded.last_activity_at
+         ELSE system_license.last_activity_at
+       END,
        updated_at = CURRENT_TIMESTAMP`,
-    [compactKey]
+    [compactKey, nowIso]
   );
 
   // Mirror facility_mode into center_settings for export/display convenience,
@@ -933,7 +1076,7 @@ async function activateLicenseKey(rawKey, options = null) {
     );
   }
 
-  return getSystemLicenseState(options);
+  return getSystemLicenseState({ nowMs, ...(options || {}) });
 }
 
 async function getCenterSettings() {
@@ -948,6 +1091,8 @@ async function getCenterSettings() {
   // cryptographically verified license state, NEVER from raw DB column edits.
   return {
     ...safe,
+    app_brand: 'MedCore',
+    powered_by: 'Powered by MK',
     facility_type: licenseState.facility_mode,
     facility_mode: licenseState.facility_mode,
     facility_mode_label_ar: licenseState.facility_mode_label_ar,
@@ -963,6 +1108,10 @@ async function getCenterSettings() {
     license_expires_at: licenseState.expires_at,
     license_is_lifetime: licenseState.is_lifetime,
     license_days_remaining: licenseState.days_remaining,
+    license_renewal_warning: Boolean(licenseState.renewal_warning),
+    license_in_grace_period: Boolean(licenseState.in_grace_period),
+    license_grace_days_remaining: Number(licenseState.grace_days_remaining) || 0,
+    license_clock_rollback: Boolean(licenseState.clock_rollback),
     license_trial: licenseState.trial,
     manager_pin_set: Boolean(manager_pin)
   };
@@ -1050,6 +1199,8 @@ async function runTransaction(work) {
   };
   let began = false;
   try {
+    await tx.run('PRAGMA busy_timeout = 5000');
+    await tx.run('PRAGMA synchronous = NORMAL');
     await tx.run('PRAGMA foreign_keys = ON');
     await tx.run('BEGIN IMMEDIATE'); began = true;
     const result = await work(tx);
@@ -1332,8 +1483,10 @@ async function initDatabase() {
   if (!db) {
     await openConnection();
   }
+  await run(`PRAGMA busy_timeout = 5000`);
   await run(`PRAGMA foreign_keys = ON`);
   await run(`PRAGMA journal_mode = WAL`);
+  await run(`PRAGMA synchronous = NORMAL`);
   await migrateLegacyStudiesIfNeeded();
   await createSchemaTables();
   await migrateCenterSettingsFacilityTypeIfNeeded();
@@ -1580,6 +1733,8 @@ module.exports = {
   all,
   getCenterSettings,
   getSystemLicenseState,
+  getLatestObservedTimestampMs,
+  recordSystemClockActivity,
   activateLicenseKey,
   generatePatientCode,
   generateAccessionNumber,

@@ -5,6 +5,8 @@ node_modules/
 /uploads/
 /public/uploads/
 /backups/
+/logs/
+/dist/
 *.db
 *.db-*
 *.sqlite
@@ -26,8 +28,10 @@ node_modules/
 desktop-listener/node-path.txt
 desktop-listener/dist/
 
-# Local developer-only license signing CLI & private keys (never ship to clients).
+# Local developer-only license signing CLI, MK customer store & private keys (never ship to clients).
 scripts/generate-license.js
+vendor-portal/customers.json
+vendor-portal/keys/
 *.private.pem
 *.priv.key
 

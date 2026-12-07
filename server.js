@@ -24,8 +24,13 @@ const { createWordAddinRouter } = require('./routes/word-addin');
 const { studyInstanceUidFor, isValidDicomUid } = require('./lib/worklist-format');
 const { createOrthancPacsService } = require('./lib/orthanc-pacs');
 const whatsappCloud = require('./lib/whatsapp-cloud');
+const { resolveRuntimePaths, ensureRuntimeDirectories } = require('./lib/runtime-paths');
+const { createRotatingErrorLogger } = require('./lib/error-logger');
+const { spawn: spawnChildProcess } = require('child_process');
 
 const pacsService = createOrthancPacsService();
+const runtimePaths = ensureRuntimeDirectories(resolveRuntimePaths());
+const errorLogger = createRotatingErrorLogger({ logsDir: runtimePaths.logsDir });
 
 const app = express();
 // Direct LAN connections must not trust client-supplied forwarding headers.
@@ -50,11 +55,16 @@ const PORT = parseInt(process.env.PORT, 10) || 3000;
 app.disable('x-powered-by');
 app.use(securityHeaders({ frameAncestors: process.env.RIS_FRAME_ANCESTORS }));
 
-const UPLOADS_DIR = path.resolve(process.env.RIS_UPLOADS_DIR || path.join(__dirname, 'uploads'));
-const PUBLIC_DIR = path.resolve(__dirname, 'public');
-const BRANDING_DIR = path.resolve(process.env.RIS_BRANDING_DIR || path.join(PUBLIC_DIR, 'uploads', 'branding'));
+const UPLOADS_DIR = runtimePaths.uploadsDir;
+const PUBLIC_DIR = runtimePaths.publicDir;
+const BRANDING_DIR = runtimePaths.brandingDir;
+const LOGS_DIR = runtimePaths.logsDir;
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 fs.mkdirSync(BRANDING_DIR, { recursive: true });
+fs.mkdirSync(LOGS_DIR, { recursive: true });
+if (BRANDING_DIR !== path.join(PUBLIC_DIR, 'uploads', 'branding')) {
+  app.use('/uploads/branding', express.static(BRANDING_DIR));
+}
 
 const ALLOWED_ROLES = ['admin', 'reception', 'doctor'];
 const ALLOWED_FACILITY_TYPES = ['radiology', 'clinic', 'lab', 'physio', 'polyclinic'];
@@ -838,8 +848,8 @@ app.get(['/manifest.json', '/manifest.webmanifest'], async (_req, res) => {
   try {
     const s = await db.getCenterSettings();
     const version = encodeURIComponent(String(s.updated_at || '1'));
-    const fullName = [s.center_name_ar, s.center_name_en].filter(Boolean).join(' — ') || 'Radiology Center';
-    const shortName = String(s.center_name_en || s.center_name_ar || 'RIS').slice(0, 24);
+    const fullName = [s.center_name_ar, s.center_name_en].filter(Boolean).join(' — ') || 'MedCore — Powered by MK';
+    const shortName = String(s.center_name_en || s.center_name_ar || 'MedCore').slice(0, 24);
     res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache');
     res.send(JSON.stringify({
@@ -1409,8 +1419,14 @@ function attachStudyFolderMeta(study) {
   const providerId = study.performing_provider_id || study.assigned_doctor_id || null;
   const providerName = study.performing_provider_name || study.assigned_doctor_name || '';
   const printedCount = Number(study.receipt_printed_count) || 0;
+  const imagesPurged = Boolean(Number(study.images_purged));
   return {
     ...sanitizeStudyReport(study),
+    images_purged: imagesPurged,
+    images_purged_at: study.images_purged_at || null,
+    images_purged_notice_ar: imagesPurged
+      ? 'ملف المريض والتقرير الطبي مكتملان، وتمت أرشفة الصور الخام تلقائياً لتوفير المساحة'
+      : null,
     performing_provider_id: providerId,
     performing_provider_name: providerName,
     receipt_printed_count: printedCount,
@@ -2224,6 +2240,16 @@ app.post(
       const top_margin_mm = parseClampedMargin(body.top_margin_mm, current.top_margin_mm);
       const bottom_margin_mm = parseClampedMargin(body.bottom_margin_mm, current.bottom_margin_mm);
 
+      const auto_prune_images = body.auto_prune_images !== undefined
+        ? ((body.auto_prune_images === 1 || body.auto_prune_images === '1' || body.auto_prune_images === true || body.auto_prune_images === 'true') ? 1 : 0)
+        : (Number(current.auto_prune_images) ? 1 : 0);
+      const min_free_disk_gb = body.min_free_disk_gb !== undefined && Number.isFinite(Number(body.min_free_disk_gb))
+        ? Math.max(1, Math.min(2000, Math.round(Number(body.min_free_disk_gb) * 10) / 10))
+        : (Number.isFinite(Number(current.min_free_disk_gb)) && Number(current.min_free_disk_gb) > 0 ? Number(current.min_free_disk_gb) : 15);
+      const prune_min_age_days = body.prune_min_age_days !== undefined && Number.isFinite(Number(body.prune_min_age_days))
+        ? Math.max(1, Math.min(3650, Math.round(Number(body.prune_min_age_days))))
+        : (Number.isFinite(Number(current.prune_min_age_days)) && Number(current.prune_min_age_days) > 0 ? Number(current.prune_min_age_days) : 180);
+
       await db.run(
         `UPDATE center_settings
          SET center_name_ar = ?,
@@ -2243,6 +2269,9 @@ app.post(
              receipt_paper_size = ?,
              report_paper_size = ?,
              print_mode = ?,
+             auto_prune_images = ?,
+             min_free_disk_gb = ?,
+             prune_min_age_days = ?,
              manager_pin = COALESCE(?, manager_pin),
              updated_at = CURRENT_TIMESTAMP
          WHERE id = 1`,
@@ -2264,6 +2293,9 @@ app.post(
           receipt_paper_size,
           report_paper_size,
           print_mode,
+          auto_prune_images,
+          min_free_disk_gb,
+          prune_min_age_days,
           body.manager_pin !== undefined ? db.hashManagerPin(cleanText(body.manager_pin, 120)) : null
         ]
       );
@@ -3475,6 +3507,7 @@ app.post('/api/studies', requireRoles('reception', 'admin'), async (req, res) =>
     } catch (err) {
       console.warn('Study folder creation will be retried when accessed:', err.message);
     }
+    void db.recordSystemClockActivity();
 
     // Automatic DICOM Modality Worklist (MWL) push to Orthanc PACS for CT, MRI, X-Ray, US
     const pacsCfg = pacsService.getConfig();
@@ -5429,12 +5462,18 @@ function requireEditableMedia(req, res, next) {
 app.get('/api/studies/:id/images', requireAuth, resolveStudyMiddleware, (req, res) => {
   const images = listStudyImages(req.studyRecord);
   const documents = listStudyDocuments(req.studyRecord);
+  const imagesPurged = Boolean(Number(req.studyRecord.images_purged));
   res.json({
     study_id: req.studyRecord.id,
     patient_id: req.studyRecord.patient_id,
     folder_path: req.studyDirInfo.relativePath,
     image_count: images.length,
     document_count: documents.length,
+    images_purged: imagesPurged,
+    images_purged_at: req.studyRecord.images_purged_at || null,
+    images_purged_notice_ar: imagesPurged
+      ? 'ملف المريض والتقرير الطبي مكتملان، وتمت أرشفة الصور الخام تلقائياً لتوفير المساحة'
+      : null,
     images,
     documents
   });
@@ -9005,7 +9044,7 @@ const AUTO_BACKUP_RETENTION_DAYS = 14;
 let autoBackupTimer = null;
 
 function getAutoBackupDir() {
-  const dir = path.join(path.dirname(db.DB_PATH), 'backups', 'auto');
+  const dir = path.join(runtimePaths.backupsDir, 'auto');
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
@@ -9299,6 +9338,412 @@ app.post('/api/restore', requireRoles('admin'), (_req, res) => {
   res.status(410).json({ error: 'استعادة قاعدة البيانات وحدها معطلة؛ استخدم الاستعادة الشاملة بصيغة ZIP.' });
 });
 
+// ─── Health Monitoring, External Timeout Isolation & Smart Image-Only Pruning ─
+
+function getDiskSpaceMetrics(targetDir = UPLOADS_DIR, simulatedFreeGb = null) {
+  let freeBytes = 0;
+  let totalBytes = 0;
+  try {
+    if (typeof fs.statfsSync === 'function') {
+      const stats = fs.statfsSync(targetDir);
+      const blockSize = Number(stats.bsize) || 4096;
+      const availBlocks = Number(stats.bavail ?? stats.bfree) || 0;
+      const totalBlocks = Number(stats.blocks) || 0;
+      freeBytes = availBlocks * blockSize;
+      totalBytes = totalBlocks * blockSize;
+    }
+  } catch (_) {}
+
+  const envSimulated = process.env.RIS_SIMULATED_FREE_DISK_GB !== undefined && process.env.RIS_SIMULATED_FREE_DISK_GB !== ''
+    ? Number(process.env.RIS_SIMULATED_FREE_DISK_GB)
+    : null;
+  const effectiveSim = Number.isFinite(simulatedFreeGb)
+    ? simulatedFreeGb
+    : (Number.isFinite(envSimulated) ? envSimulated : null);
+
+  if (effectiveSim !== null && effectiveSim >= 0) {
+    freeBytes = Math.round(effectiveSim * (1024 ** 3));
+    if (totalBytes < freeBytes) totalBytes = Math.max(freeBytes, 100 * (1024 ** 3));
+  }
+
+  return {
+    free_bytes: freeBytes,
+    total_bytes: totalBytes,
+    free_gb: Math.round((freeBytes / (1024 ** 3)) * 100) / 100,
+    total_gb: Math.round((totalBytes / (1024 ** 3)) * 100) / 100
+  };
+}
+
+async function probeWordHelperDaemon() {
+  const helperPort = Number(process.env.MANZOUMA_DAEMON_PORT) || 54320;
+  const helperUrl = String(process.env.MANZOUMA_HELPER_HEALTH_URL || `http://127.0.0.1:${helperPort}/health`).trim();
+  try {
+    const res = await fetch(helperUrl, {
+      method: 'GET',
+      signal: AbortSignal.timeout(4000)
+    });
+    if (!res.ok) {
+      return { reachable: false, status: `http_${res.status}`, port: helperPort };
+    }
+    const body = await res.json().catch(() => ({}));
+    return {
+      reachable: Boolean(body && body.ok),
+      status: body && body.ok ? 'online' : 'degraded',
+      version: body && body.version ? body.version : null,
+      port: helperPort
+    };
+  } catch (_) {
+    return { reachable: false, status: 'not_running', port: helperPort };
+  }
+}
+
+app.get('/api/health', async (req, res) => {
+  const startedAt = Date.now();
+  try {
+    const [aliveRow, journalRow, syncRow, fkRow, busyRow] = await Promise.all([
+      db.get('SELECT 1 AS alive'),
+      db.get('PRAGMA journal_mode'),
+      db.get('PRAGMA synchronous'),
+      db.get('PRAGMA foreign_keys'),
+      db.get('PRAGMA busy_timeout')
+    ]);
+    if (String(req.query.fast || '') === '1') {
+      return res.json({
+        ok: Boolean(aliveRow && aliveRow.alive === 1),
+        app: 'MedCore',
+        powered_by: 'Powered by MK',
+        response_ms: Date.now() - startedAt
+      });
+    }
+    const settingsRow = await db.get('SELECT auto_prune_images, min_free_disk_gb, prune_min_age_days FROM center_settings WHERE id = 1').catch(() => null);
+    const minFreeGb = settingsRow && Number(settingsRow.min_free_disk_gb) > 0 ? Number(settingsRow.min_free_disk_gb) : 15;
+    const autoPruneEnabled = Boolean(settingsRow && Number(settingsRow.auto_prune_images));
+    const pruneMinAgeDays = settingsRow && Number(settingsRow.prune_min_age_days) > 0 ? Number(settingsRow.prune_min_age_days) : 180;
+    const disk = getDiskSpaceMetrics(UPLOADS_DIR);
+
+    const [pacsHealth, wordHelperHealth] = await Promise.all([
+      pacsService.checkHealth().catch((err) => ({ configured: true, reachable: false, status: 'offline', error: err.message })),
+      probeWordHelperDaemon().catch(() => ({ reachable: false, status: 'not_running' }))
+    ]);
+
+    res.json({
+      ok: Boolean(aliveRow && aliveRow.alive === 1),
+      app: 'MedCore',
+      powered_by: 'Powered by MK',
+      uptime_sec: Math.round(process.uptime()),
+      response_ms: Date.now() - startedAt,
+      timestamp: new Date().toISOString(),
+      database: {
+        ok: Boolean(aliveRow && aliveRow.alive === 1),
+        journal_mode: journalRow ? String(Object.values(journalRow)[0] || '').toLowerCase() : 'unknown',
+        synchronous: syncRow ? Number(Object.values(syncRow)[0]) : null,
+        foreign_keys: fkRow ? Boolean(Number(Object.values(fkRow)[0])) : false,
+        busy_timeout_ms: busyRow ? Number(Object.values(busyRow)[0]) : 0
+      },
+      storage: {
+        ...disk,
+        min_free_gb: minFreeGb,
+        auto_prune_enabled: autoPruneEnabled,
+        prune_min_age_days: pruneMinAgeDays,
+        low_disk_warning: disk.total_bytes > 0 && disk.free_gb < minFreeGb
+      },
+      services: {
+        orthanc_pacs: pacsHealth,
+        word_helper: wordHelperHealth
+      }
+    });
+  } catch (err) {
+    errorLogger.logServerError('healthEndpoint', err);
+    res.status(503).json({
+      ok: false,
+      app: 'MedCore',
+      error: 'قاعدة البيانات غير جاهزة حالياً.',
+      code: 'HEALTH_DEGRADED'
+    });
+  }
+});
+
+function measureDirectoryBytesSync(targetPath) {
+  try {
+    if (!fs.existsSync(targetPath)) return 0;
+    const stat = fs.statSync(targetPath);
+    if (stat.isFile()) return stat.size;
+    if (!stat.isDirectory()) return 0;
+    let total = 0;
+    for (const entry of fs.readdirSync(targetPath, { withFileTypes: true })) {
+      total += measureDirectoryBytesSync(path.join(targetPath, entry.name));
+    }
+    return total;
+  } catch (_) {
+    return 0;
+  }
+}
+
+/**
+ * Purges ONLY raw image files (local `images/` directory + legacy top-level image files
+ * + Orthanc PACS raw DICOM study if present) for a completed study.
+ * NEVER touches `approved/` PDFs, `drafts/`, `.pdf`, `.docx`, `patient_*_archive/`,
+ * `report_text`, `patients`, or any financial ledger tables.
+ */
+async function purgeSingleStudyRawImages(study, actorUserId = null) {
+  const dirInfo = getStudyUploadDir(study.patient_id, study.id);
+  let freedBytes = 0;
+  let removedFilesCount = 0;
+
+  if (dirInfo && fs.existsSync(dirInfo.fullPath)) {
+    const imagesSubdir = path.join(dirInfo.fullPath, 'images');
+    if (fs.existsSync(imagesSubdir)) {
+      freedBytes += measureDirectoryBytesSync(imagesSubdir);
+      try {
+        for (const sub of fs.readdirSync(imagesSubdir)) {
+          if (sub) removedFilesCount += 1;
+        }
+      } catch (_) {}
+      fs.rmSync(imagesSubdir, { recursive: true, force: true });
+    }
+
+    // Remove only legacy top-level raw image files; strictly forbid touching PDFs/Word/approved/drafts
+    for (const entry of fs.readdirSync(dirInfo.fullPath, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const ext = path.extname(entry.name).toLowerCase();
+      if (!ALLOWED_IMAGE_EXTS.has(ext)) continue;
+      const absImg = path.resolve(dirInfo.fullPath, entry.name);
+      if (!absImg.startsWith(dirInfo.fullPath + path.sep)) continue;
+      try {
+        freedBytes += fs.statSync(absImg).size;
+        fs.rmSync(absImg, { force: true });
+        removedFilesCount += 1;
+      } catch (_) {}
+    }
+  }
+
+  let orthancPurged = false;
+  if (study.orthanc_study_id) {
+    try {
+      const orthancRes = await pacsService.deleteOrthancStudy(study.orthanc_study_id);
+      orthancPurged = Boolean(orthancRes && orthancRes.deleted);
+    } catch (_) {
+      orthancPurged = false;
+    }
+  }
+
+  const purgedAt = new Date().toISOString();
+  await db.run(
+    `UPDATE studies
+     SET images_purged = 1,
+         images_purged_at = ?
+     WHERE id = ?`,
+    [purgedAt, study.id]
+  );
+
+  await db.createAuditLog({
+    study_id: study.id,
+    action_type: 'edit',
+    old_values: JSON.stringify({ images_purged: 0 }),
+    new_values: JSON.stringify({ images_purged: 1, images_purged_at: purgedAt, freed_bytes: freedBytes, orthanc_purged: orthancPurged }),
+    reason: 'smart_image_pruning',
+    changed_by: actorUserId,
+    approved_by: actorUserId
+  }).catch(() => {});
+
+  return {
+    study_id: study.id,
+    freed_bytes: freedBytes,
+    removed_images: removedFilesCount,
+    orthanc_purged: orthancPurged,
+    images_purged_at: purgedAt
+  };
+}
+
+let smartPruneInFlight = null;
+
+async function runSmartImagePruning({
+  manual = false,
+  respectThreshold = !manual,
+  simulatedFreeGb = null,
+  minFreeGbOverride = null,
+  minAgeDaysOverride = null,
+  actorUserId = null
+} = {}) {
+  if (smartPruneInFlight) return smartPruneInFlight;
+  smartPruneInFlight = (async () => {
+    const settingsRow = await db.get('SELECT auto_prune_images, min_free_disk_gb, prune_min_age_days FROM center_settings WHERE id = 1').catch(() => null);
+    const autoEnabled = Boolean(settingsRow && Number(settingsRow.auto_prune_images));
+    const minFreeGb = Number.isFinite(minFreeGbOverride) && minFreeGbOverride > 0
+      ? minFreeGbOverride
+      : (settingsRow && Number(settingsRow.min_free_disk_gb) > 0 ? Number(settingsRow.min_free_disk_gb) : 15);
+    const minAgeDays = Number.isFinite(minAgeDaysOverride) && minAgeDaysOverride >= 0
+      ? minAgeDaysOverride
+      : (settingsRow && Number(settingsRow.prune_min_age_days) > 0 ? Number(settingsRow.prune_min_age_days) : 180);
+
+    const initialDisk = getDiskSpaceMetrics(UPLOADS_DIR, simulatedFreeGb);
+    if (!manual && !autoEnabled) {
+      return {
+        ok: true,
+        skipped: true,
+        reason: 'auto_prune_disabled',
+        pruned_count: 0,
+        freed_bytes: 0,
+        free_gb: initialDisk.free_gb,
+        min_free_gb: minFreeGb
+      };
+    }
+
+    if (respectThreshold && initialDisk.total_bytes > 0 && initialDisk.free_gb >= minFreeGb) {
+      return {
+        ok: true,
+        skipped: true,
+        reason: 'sufficient_disk_space',
+        pruned_count: 0,
+        freed_bytes: 0,
+        free_gb: initialDisk.free_gb,
+        min_free_gb: minFreeGb
+      };
+    }
+
+    const candidates = await db.all(
+      `SELECT id, patient_id, accession_number, status, orthanc_study_id, created_at, images_purged
+       FROM studies
+       WHERE status = 'completed'
+         AND COALESCE(images_purged, 0) = 0
+         AND (julianday('now') - julianday(created_at)) >= ?
+       ORDER BY created_at ASC, id ASC`,
+      [minAgeDays]
+    );
+
+    let totalFreedBytes = 0;
+    const prunedStudies = [];
+    for (const candidate of candidates) {
+      if (respectThreshold && prunedStudies.length > 0) {
+        const currentFreeGb = Number.isFinite(simulatedFreeGb) || process.env.RIS_SIMULATED_FREE_DISK_GB
+          ? initialDisk.free_gb + (totalFreedBytes / (1024 ** 3))
+          : getDiskSpaceMetrics(UPLOADS_DIR).free_gb;
+        if (currentFreeGb >= minFreeGb) break;
+      }
+
+      const itemResult = await purgeSingleStudyRawImages(candidate, actorUserId);
+      totalFreedBytes += itemResult.freed_bytes;
+      prunedStudies.push(itemResult);
+    }
+
+    const finalFreeGb = Number.isFinite(simulatedFreeGb) || process.env.RIS_SIMULATED_FREE_DISK_GB
+      ? Math.round((initialDisk.free_gb + (totalFreedBytes / (1024 ** 3))) * 100) / 100
+      : getDiskSpaceMetrics(UPLOADS_DIR).free_gb;
+
+    return {
+      ok: true,
+      skipped: false,
+      manual,
+      pruned_count: prunedStudies.length,
+      pruned_study_ids: prunedStudies.map((s) => s.study_id),
+      freed_bytes: totalFreedBytes,
+      freed_mb: Math.round((totalFreedBytes / (1024 * 1024)) * 100) / 100,
+      free_gb_before: initialDisk.free_gb,
+      free_gb_after: finalFreeGb,
+      min_free_gb: minFreeGb,
+      prune_min_age_days: minAgeDays
+    };
+  })();
+
+  try {
+    return await smartPruneInFlight;
+  } finally {
+    smartPruneInFlight = null;
+  }
+}
+
+app.get('/api/admin/storage-pruning/status', requireRoles('admin'), async (_req, res) => {
+  try {
+    const settings = await db.getCenterSettings();
+    const minFreeGb = Number(settings.min_free_disk_gb) > 0 ? Number(settings.min_free_disk_gb) : 15;
+    const minAgeDays = Number(settings.prune_min_age_days) > 0 ? Number(settings.prune_min_age_days) : 180;
+    const disk = getDiskSpaceMetrics(UPLOADS_DIR);
+    const [eligibleRow, purgedRow] = await Promise.all([
+      db.get(
+        `SELECT COUNT(*) AS count FROM studies
+         WHERE status = 'completed'
+           AND COALESCE(images_purged, 0) = 0
+           AND (julianday('now') - julianday(created_at)) >= ?`,
+        [minAgeDays]
+      ),
+      db.get(`SELECT COUNT(*) AS count FROM studies WHERE COALESCE(images_purged, 0) = 1`)
+    ]);
+    res.json({
+      ok: true,
+      auto_prune_images: Boolean(Number(settings.auto_prune_images)),
+      min_free_disk_gb: minFreeGb,
+      prune_min_age_days: minAgeDays,
+      eligible_completed_studies: eligibleRow ? Number(eligibleRow.count) || 0 : 0,
+      already_purged_studies: purgedRow ? Number(purgedRow.count) || 0 : 0,
+      storage: disk
+    });
+  } catch (err) {
+    errorLogger.logServerError('storagePruningStatus', err);
+    res.status(500).json({ error: 'تعذر قراءة حالة المساحة والأرشفة الذكية.' });
+  }
+});
+
+app.put('/api/admin/storage-pruning/settings', requireRoles('admin'), async (req, res) => {
+  try {
+    const body = req.body || {};
+    const current = await db.getCenterSettings();
+    const auto_prune_images = body.auto_prune_images !== undefined
+      ? ((body.auto_prune_images === 1 || body.auto_prune_images === '1' || body.auto_prune_images === true || body.auto_prune_images === 'true') ? 1 : 0)
+      : (Number(current.auto_prune_images) ? 1 : 0);
+    const min_free_disk_gb = body.min_free_disk_gb !== undefined && Number.isFinite(Number(body.min_free_disk_gb))
+      ? Math.max(1, Math.min(2000, Math.round(Number(body.min_free_disk_gb) * 10) / 10))
+      : (Number(current.min_free_disk_gb) > 0 ? Number(current.min_free_disk_gb) : 15);
+    const prune_min_age_days = body.prune_min_age_days !== undefined && Number.isFinite(Number(body.prune_min_age_days))
+      ? Math.max(1, Math.min(3650, Math.round(Number(body.prune_min_age_days))))
+      : (Number(current.prune_min_age_days) > 0 ? Number(current.prune_min_age_days) : 180);
+
+    await db.run(
+      `UPDATE center_settings
+       SET auto_prune_images = ?,
+           min_free_disk_gb = ?,
+           prune_min_age_days = ?,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = 1`,
+      [auto_prune_images, min_free_disk_gb, prune_min_age_days]
+    );
+    const updated = await db.getCenterSettings();
+    broadcastEvent('settings:updated', updated);
+    res.json({
+      ok: true,
+      auto_prune_images: Boolean(auto_prune_images),
+      min_free_disk_gb,
+      prune_min_age_days,
+      message: 'تم حفظ إعدادات الأرشفة الذكية للصور بنجاح.'
+    });
+  } catch (err) {
+    errorLogger.logServerError('storagePruningSettings', err);
+    res.status(500).json({ error: 'تعذر حفظ إعدادات الأرشفة الذكية.' });
+  }
+});
+
+app.post('/api/admin/storage-pruning/run', requireRoles('admin'), async (req, res) => {
+  try {
+    const body = req.body || {};
+    const result = await runSmartImagePruning({
+      manual: body.manual !== false,
+      respectThreshold: Boolean(body.respect_threshold),
+      simulatedFreeGb: body.simulated_free_gb !== undefined ? Number(body.simulated_free_gb) : null,
+      minFreeGbOverride: body.min_free_disk_gb !== undefined ? Number(body.min_free_disk_gb) : null,
+      minAgeDaysOverride: body.prune_min_age_days !== undefined ? Number(body.prune_min_age_days) : null,
+      actorUserId: req.user.id
+    });
+    res.json({
+      ...result,
+      message: result.pruned_count > 0
+        ? `تمت أرشفة ومسح الصور الخام لعدد ${result.pruned_count} حالة قديمة وتوفير ${result.freed_mb} MB مع الحفاظ التام على جميع التقارير وملفات PDF.`
+        : 'لا توجد حالات قديمة مستحقة لتنظيف الصور حالياً — كافة التقارير والملفات محفوظة.'
+    });
+  } catch (err) {
+    errorLogger.logServerError('storagePruningRun', err);
+    res.status(500).json({ error: 'تعذر تنفيذ عملية تنظيف الصور القديمة.' });
+  }
+});
+
 // ─── Global Error Fallback ──────────────────────────────────────────────────
 
 app.use('/api', (req, res) => {
@@ -9316,36 +9761,102 @@ app.use((err, req, res, _next) => {
     };
     return res.status(status).json({ error: messages[err.type] || 'الطلب غير صالح.', code: err.type || 'BAD_REQUEST' });
   }
+  errorLogger.logServerError('expressGlobalError', err, {
+    method: req ? req.method : '',
+    path: req ? req.originalUrl : ''
+  });
   console.error('Unhandled server error:', err);
   if (res.headersSent) return res.end();
-  res.status(500).json({ error: 'حدث خطأ داخلي في الخادم.' });
+  res.status(500).json({ ok: false, error: 'حدث خطأ داخلي في الخادم.', code: 'INTERNAL_SERVER_ERROR' });
 });
 
-// ─── Startup ────────────────────────────────────────────────────────────────
+// ─── Startup & Single-Instance Lock ─────────────────────────────────────────
 
 let httpServer = null;
 let shuttingDown = false;
 
+async function probeRunningServerInstance(port = PORT) {
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/api/health?fast=1`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(1500)
+    });
+    if (res.ok) {
+      const data = await res.json().catch(() => null);
+      if (data && data.ok) return { running: true, app: data.app || 'MedCore' };
+    }
+    const fallback = await fetch(`http://127.0.0.1:${port}/api/settings`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(1500)
+    });
+    return { running: Boolean(fallback.ok) };
+  } catch (_) {
+    return { running: false };
+  }
+}
+
+function openSystemBrowser(targetUrl) {
+  if (process.env.RIS_NO_AUTO_BROWSER === '1' || process.env.MEDCORE_SERVICE_MODE === '1' || process.env.CI) {
+    return false;
+  }
+  try {
+    if (process.platform === 'win32') {
+      const child = spawnChildProcess('cmd.exe', ['/c', 'start', '""', targetUrl], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true
+      });
+      child.unref();
+      return true;
+    }
+    if (process.platform === 'darwin') {
+      const child = spawnChildProcess('open', [targetUrl], { detached: true, stdio: 'ignore' });
+      child.unref();
+      return true;
+    }
+    const child = spawnChildProcess('xdg-open', [targetUrl], { detached: true, stdio: 'ignore' });
+    child.unref();
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 async function startServer() {
   try {
+    // Single-Instance Lock: if MedCore is already listening on PORT, open browser & exit cleanly without EADDRINUSE
+    if (require.main === module) {
+      const existing = await probeRunningServerInstance(PORT);
+      if (existing.running) {
+        const localUrl = `http://localhost:${PORT}/`;
+        console.log(`نسخة من نظام MedCore تعمل بالفعل على المنفذ ${PORT} — يتم فتح المتصفح على ${localUrl}`);
+        openSystemBrowser(localUrl);
+        process.exit(0);
+        return;
+      }
+    }
+
     fullRestore.recover([db.DB_PATH, UPLOADS_DIR, BRANDING_DIR]);
     await db.initDatabase();
     const initialToggles = await getEffectiveFeatureToggles().catch(() => ({}));
     if (initialToggles.enable_daily_auto_backup) {
       await ensureDailyAutoBackup({ force: false }).catch((err) => console.warn('Initial daily auto-backup warning:', err.message));
     }
+    await runSmartImagePruning({ manual: false, respectThreshold: true }).catch((err) => console.warn('Initial smart image pruning warning:', err.message));
     if (!autoBackupTimer) {
       autoBackupTimer = setInterval(() => {
         getEffectiveFeatureToggles()
           .then((toggles) => (toggles.enable_daily_auto_backup ? ensureDailyAutoBackup({ force: false }) : null))
           .catch((err) => console.warn('Scheduled daily auto-backup warning:', err.message));
+        runSmartImagePruning({ manual: false, respectThreshold: true })
+          .catch((err) => console.warn('Scheduled smart image pruning warning:', err.message));
       }, 6 * 60 * 60 * 1000);
       autoBackupTimer.unref();
     }
     httpServer = app.listen(PORT, '0.0.0.0', () => {
       const ips = getLocalNetworkIPs();
       console.log('\n============================================================');
-      console.log('  نظام إدارة مركز الأشعة التشخيصي (RIS Local Server)');
+      console.log('  MedCore — نظام إدارة المنشآت الطبية المتكامل (Powered by MK)');
       console.log('============================================================');
       console.log(`  الجهاز المحلي (Localhost):`);
       console.log(`    - الريسبشن : http://localhost:${PORT}/`);
@@ -9364,15 +9875,26 @@ async function startServer() {
       }
       console.log('============================================================\n');
     });
-    httpServer.on('error', (err) => {
+    httpServer.on('error', async (err) => {
       if (err.code === 'EADDRINUSE') {
+        const existing = await probeRunningServerInstance(PORT);
+        if (existing.running) {
+          const localUrl = `http://localhost:${PORT}/`;
+          console.log(`نسخة من نظام MedCore تعمل بالفعل على المنفذ ${PORT} — يتم فتح المتصفح على ${localUrl}`);
+          openSystemBrowser(localUrl);
+          await db.closeConnection().catch(() => {});
+          process.exit(0);
+          return;
+        }
         console.error(`المنفذ ${PORT} مستخدم بالفعل (ربما توجد نسخة أخرى من الخادم تعمل). أغلقها أو اضبط PORT على منفذ آخر.`);
       } else {
+        errorLogger.logServerError('httpServerError', err);
         console.error('HTTP server error:', err);
       }
       process.exit(1);
     });
   } catch (err) {
+    errorLogger.logServerError('fatalStartupError', err);
     console.error('Fatal startup error:', err);
     process.exit(1);
   }
@@ -9414,11 +9936,24 @@ async function shutdown(signal) {
 if (require.main === module) {
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
-  // A stray rejected promise must not take the whole center offline; log it.
+  // Fault isolation: log uncaught exceptions & unhandled rejections to rotating logs/server-errors.log without taking the center offline.
+  process.on('uncaughtException', (err) => {
+    errorLogger.logServerError('uncaughtException', err);
+    console.error('Uncaught exception (isolated):', err);
+  });
   process.on('unhandledRejection', (reason) => {
-    console.error('Unhandled promise rejection:', reason);
+    errorLogger.logServerError('unhandledRejection', reason);
+    console.error('Unhandled promise rejection (isolated):', reason);
   });
   startServer();
 }
 
-module.exports = { app, startServer, shutdown };
+module.exports = {
+  app,
+  startServer,
+  shutdown,
+  runSmartImagePruning,
+  probeRunningServerInstance,
+  openSystemBrowser,
+  errorLogger
+};

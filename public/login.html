@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>تسجيل الدخول — نظام إدارة مركز الأشعة</title>
-  <meta name="description" content="شاشة تسجيل الدخول الموحدة لنظام إدارة مركز الأشعة التشخيصي وصلاحيات المستخدمين">
+  <title>تسجيل الدخول — MedCore</title>
+  <meta name="description" content="شاشة تسجيل الدخول الموحدة لنظام MedCore لإدارة المنشآت الطبية وصلاحيات المستخدمين">
   <link rel="stylesheet" href="/fonts.css">
   <link rel="stylesheet" href="/tailwind.css">
   <link rel="stylesheet" href="/styles.css">
@@ -63,9 +63,10 @@
           </div>
           <div class="min-w-0">
             <h1 id="loginCenterNameAr" class="font-display text-2xl sm:text-3xl font-extrabold tracking-tight text-white leading-snug" style="text-wrap: balance;">
-              مركز الأشعة التشخيصي
+              MedCore
             </h1>
             <div id="loginCenterNameEn" class="font-mono text-xs sm:text-sm font-semibold text-teal-300 tracking-wide mt-0.5" dir="ltr">
+              Powered by MK
             </div>
           </div>
         </div>
@@ -176,7 +177,7 @@
 
         <div class="text-xs text-slate-500 flex items-center justify-between gap-4 border-t border-slate-200/80 pt-4">
           <span>اتصال آمن ومشفّر داخل النظام</span>
-          <span class="font-mono text-slate-400">RIS Access Control</span>
+          <span class="font-mono text-slate-400">MedCore · Powered by MK</span>
         </div>
 
         <!-- Developer Promo & Support Banner -->
@@ -228,8 +229,8 @@
 
       function applyCenterBranding(settings) {
         const s = RIS.getCenterSettings(settings);
-        els.nameAr.textContent = s.center_name_ar || 'مركز الأشعة التشخيصي';
-        els.nameEn.textContent = s.center_name_en || '';
+        els.nameAr.textContent = s.center_name_ar || 'MedCore';
+        els.nameEn.textContent = s.center_name_en || (s.center_name_ar ? '' : 'Powered by MK');
         els.tagline.textContent = s.tagline || '';
         els.tagline.classList.toggle('hidden', !s.tagline);
         els.address.textContent = s.address || '';

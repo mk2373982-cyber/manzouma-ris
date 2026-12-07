@@ -12,6 +12,8 @@
     "build": "npm run build:css && npm run lint",
     "build:css": "tailwindcss -o public/tailwind.css --minify",
     "build:word-helper": "npm --prefix desktop-listener run build:word-helper",
+    "build:medcore": "node scripts/build-medcore.js",
+    "license-studio": "node vendor-portal/server.js",
     "lint": "eslint . --max-warnings=0 && node scripts/lint-inline.js",
     "test": "node --test --test-concurrency=1 tests/*.test.js",
     "check:css": "node scripts/check-css.js",

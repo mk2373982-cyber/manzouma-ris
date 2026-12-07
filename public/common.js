@@ -262,7 +262,11 @@
     default_doctor_name: '',
     default_doctor_title: '',
     receipt_footer_note: '',
-    facility_type: 'radiology'
+    facility_type: 'radiology',
+    print_mode: 'digital_letterhead',
+    auto_prune_images: 0,
+    min_free_disk_gb: 15,
+    prune_min_age_days: 180
   };
 
   function normalizeCenterSettings(raw) {
@@ -272,6 +276,15 @@
     const botM = Number(merged.bottom_margin_mm);
     merged.top_margin_mm = Number.isFinite(topM) ? Math.max(0, Math.min(120, topM)) : DEFAULT_CENTER_SETTINGS.top_margin_mm;
     merged.bottom_margin_mm = Number.isFinite(botM) ? Math.max(0, Math.min(120, botM)) : DEFAULT_CENTER_SETTINGS.bottom_margin_mm;
+    const rawPrintMode = String(merged.print_mode || 'digital_letterhead').trim().toLowerCase();
+    merged.print_mode = ['digital_letterhead', 'preprinted_paper'].includes(rawPrintMode) ? rawPrintMode : 'digital_letterhead';
+    merged.auto_prune_images = Number(merged.auto_prune_images) ? 1 : 0;
+    merged.min_free_disk_gb = Number.isFinite(Number(merged.min_free_disk_gb)) && Number(merged.min_free_disk_gb) > 0
+      ? Number(merged.min_free_disk_gb)
+      : 15;
+    merged.prune_min_age_days = Number.isFinite(Number(merged.prune_min_age_days)) && Number(merged.prune_min_age_days) > 0
+      ? Math.round(Number(merged.prune_min_age_days))
+      : 180;
     const rawMode = String(merged.facility_mode || merged.facility_type || 'radiology').trim().toLowerCase();
     const validMode = ['radiology', 'clinic', 'lab', 'physio', 'polyclinic'].includes(rawMode) ? rawMode : 'radiology';
     merged.facility_type = validMode;
@@ -404,16 +417,27 @@
 
       const span = document.createElement('span');
       span.className = 'truncate max-w-[240px] sm:max-w-[320px]';
-      span.textContent = s.center_name_ar || 'نظام إدارة المركز';
+      span.textContent = s.center_name_ar || 'MedCore';
       link.appendChild(span);
     });
 
     if (document.title && document.title.includes('—')) {
       const pagePrefix = document.title.split('—')[0].trim();
-      const brandLabel = s.center_name_en ? `${s.center_name_ar} (${s.center_name_en})` : s.center_name_ar;
+      const brandLabel = s.center_name_ar
+        ? (s.center_name_en ? `${s.center_name_ar} (${s.center_name_en})` : s.center_name_ar)
+        : 'MedCore';
       if (pagePrefix && brandLabel) {
         document.title = `${pagePrefix} — ${brandLabel}`;
       }
+    }
+
+    if (document.body && !document.getElementById('medcorePoweredFooter')) {
+      const footer = document.createElement('div');
+      footer.id = 'medcorePoweredFooter';
+      footer.className = 'no-print text-center py-2 px-4 text-[11px] font-medium text-slate-400 select-none';
+      footer.setAttribute('dir', 'ltr');
+      footer.textContent = 'MedCore · Powered by MK';
+      document.body.appendChild(footer);
     }
   }
 
@@ -996,14 +1020,16 @@
   function buildA4ReportHtml(study, doctorName = '', settingsOverride = null, previewOptions = {}) {
     const s = getCenterSettings(settingsOverride);
     const safeReport = sanitizeReportHtml(study.report_text || '<p>No report findings recorded.</p>');
-    const isCustom = Boolean(s.use_custom_letterhead && s.letterhead_path);
+    const isPreprinted = s.print_mode === 'preprinted_paper';
+    const isCustom = !isPreprinted && Boolean(s.use_custom_letterhead && s.letterhead_path);
+    const usesMargins = isPreprinted || isCustom;
     const topMm = Number(s.top_margin_mm) || 0;
-    const bottomMm = Math.max(Number(s.bottom_margin_mm) || 0, isCustom && getReportQrSource(null, s) ? 27 : 0);
-    const innerPaddingStyle = isCustom ? `padding: ${topMm}mm 15mm ${bottomMm}mm 15mm;` : '';
+    const bottomMm = Math.max(Number(s.bottom_margin_mm) || 0, usesMargins && getReportQrSource(null, s) ? 27 : 0);
+    const innerPaddingStyle = usesMargins ? `padding: ${topMm}mm 15mm ${bottomMm}mm 15mm;` : '';
     const sig = resolveSignatureForStudy(study, doctorName, s);
     if (previewOptions && previewOptions.includeSignature !== undefined) sig.signed = Boolean(previewOptions.includeSignature);
 
-    const marginGuidesHtml = isCustom && previewOptions.showMarginGuides
+    const marginGuidesHtml = usesMargins && previewOptions.showMarginGuides
       ? `
         <div class="letterhead-margin-guide letterhead-margin-guide-top" style="height:${topMm}mm;">
           <span>الهامش العلوي: ${topMm} mm</span>
@@ -1017,13 +1043,13 @@
     // NOTE: page-local print adapters rely on this structure: header elements first,
     // then the metadata TABLE, and the signature block as the LAST child of .alamal-a4-inner.
     return `
-      <div class="alamal-a4-sheet${isCustom ? ' is-custom-letterhead' : ''}">
+      <div class="alamal-a4-sheet${usesMargins ? ' is-custom-letterhead' : ''}${isPreprinted ? ' is-preprinted-paper' : ''}">
         ${isCustom ? `<img src="${escapeHtml(s.letterhead_path)}" alt="" crossorigin="anonymous" class="alamal-custom-letterhead-bg">` : ''}
         ${marginGuidesHtml}
-        ${isCustom ? '' : buildAlamalWatermarkHtml(s)}
+        ${usesMargins ? '' : buildAlamalWatermarkHtml(s)}
 
         <div class="alamal-a4-inner" style="${innerPaddingStyle}">
-          ${isCustom ? '' : buildAlamalHeaderHtml(s)}
+          ${usesMargins ? '' : buildAlamalHeaderHtml(s)}
           ${buildReportMetaTableHtml(study)}
           ${buildReportTitleHtml(s)}
           <div class="report-rendered" style="flex:1; min-height:320px;">
@@ -1032,7 +1058,7 @@
           ${buildDoctorSignatureHtml(sig)}
         </div>
 
-        ${isCustom ? buildContactQrOverlayHtml(s) : buildAlamalFooterHtml(s, study)}
+        ${usesMargins ? buildContactQrOverlayHtml(s) : buildAlamalFooterHtml(s, study)}
       </div>
     `;
   }
