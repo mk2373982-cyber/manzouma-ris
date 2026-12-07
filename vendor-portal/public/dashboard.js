@@ -5,8 +5,14 @@
     filter: 'all',
     query: '',
     customers: [],
-    modes: []
+    modes: [],
+    plans: {},
+    customPlanDays: { min: 1, max: 3650 }
   };
+
+  // Fallback mirror of vendor-portal/server.js PLAN_PRESETS; refreshed from
+  // GET /api/studio/summary so the preview always matches server-side signing.
+  const BUILTIN_PLAN_DAYS = { '14d': 14, '30d': 30, '90d': 90, '365d': 365, lifetime: null };
 
   const els = {
     keypairBadge: document.getElementById('keypairMatchBadge'),
@@ -28,6 +34,10 @@
     hardwareId: document.getElementById('custHardwareId'),
     facilityMode: document.getElementById('custFacilityMode'),
     planType: document.getElementById('custPlanType'),
+    planShortcuts: document.getElementById('custPlanShortcuts'),
+    customDaysWrap: document.getElementById('custCustomDaysWrap'),
+    customDays: document.getElementById('custCustomDays'),
+    expiryPreview: document.getElementById('custExpiryPreview'),
     priorStudiesArchive: document.getElementById('custPriorStudiesArchive'),
     notes: document.getElementById('custNotes'),
     searchInput: document.getElementById('customerSearchInput'),
@@ -72,6 +82,46 @@
     els.whatsappLink.href = whatsappUrl || '#';
     els.resultCard.classList.remove('hidden');
     els.resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  function planDurationDays(planValue) {
+    if (planValue === 'lifetime') return null;
+    if (planValue === 'custom_days') return Math.floor(Number(els.customDays && els.customDays.value));
+    const preset = state.plans[planValue];
+    if (preset && preset.duration_days !== undefined) return preset.duration_days;
+    return BUILTIN_PLAN_DAYS[planValue];
+  }
+
+  function formatArabicDate(isoDate) {
+    try {
+      return new Intl.DateTimeFormat('ar-EG', { dateStyle: 'long', timeZone: 'UTC' }).format(new Date(`${isoDate}T00:00:00Z`));
+    } catch (_) {
+      return isoDate;
+    }
+  }
+
+  // Live expiry preview: exactly what signLicensePayload will bake into the key.
+  function renderExpiryPreview() {
+    if (!els.expiryPreview) return;
+    const planValue = els.planType ? els.planType.value : '365d';
+    if (planValue === 'lifetime') {
+      els.expiryPreview.textContent = 'رخصة دائمة — مدى الحياة (بدون تاريخ انتهاء، تُوقّع كـ expires_at=lifetime).';
+      return;
+    }
+    const days = planDurationDays(planValue);
+    const { min, max } = state.customPlanDays || { min: 1, max: 3650 };
+    if (!Number.isInteger(days) || days < min || days > max) {
+      els.expiryPreview.textContent = `أدخل عدد أيام صحيحاً بين ${min} و ${max} لحساب تاريخ الانتهاء.`;
+      return;
+    }
+    const expiresIso = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    els.expiryPreview.textContent = `تاريخ انتهاء الرخصة المحسوب: ${expiresIso} (${formatArabicDate(expiresIso)}) — بعد ${days} يوم من اليوم، ويُوقّع داخل المفتاح قبل الإرسال.`;
+  }
+
+  function syncCustomDaysVisibility() {
+    if (!els.planType || !els.customDaysWrap) return;
+    els.customDaysWrap.classList.toggle('hidden', els.planType.value !== 'custom_days');
+    renderExpiryPreview();
   }
 
   function badgeClassesForRadar(color) {
@@ -140,6 +190,10 @@
     ]);
 
     state.modes = summary.modes || [];
+    if (Array.isArray(summary.plans) && summary.plans.length) {
+      state.plans = Object.fromEntries(summary.plans.map((plan) => [plan.key || plan.code, plan]));
+    }
+    if (summary.custom_plan_days) state.customPlanDays = summary.custom_plan_days;
     if (els.governorate && !els.governorate.options.length) {
       els.governorate.innerHTML = ['<option value="">اختر المحافظة</option>']
         .concat((summary.governorates || []).map((g) => `<option value="${escapeHtml(g)}">${escapeHtml(g)}</option>`))
@@ -177,20 +231,31 @@
 
   els.form?.addEventListener('submit', async (ev) => {
     ev.preventDefault();
+    const { min, max } = state.customPlanDays || { min: 1, max: 3650 };
+    const payload = {
+      facility_name: els.facilityName.value.trim(),
+      doctor_name: els.doctorName.value.trim(),
+      governorate: els.governorate.value,
+      whatsapp_phone: els.whatsappPhone.value.trim(),
+      hardware_id: els.hardwareId.value.trim(),
+      facility_mode: els.facilityMode.value,
+      plan_type: els.planType.value,
+      features: els.priorStudiesArchive?.checked ? ['prior_studies_archive'] : [],
+      notes: els.notes.value.trim()
+    };
+    if (payload.plan_type === 'custom_days') {
+      const days = Math.floor(Number(els.customDays?.value));
+      if (!Number.isInteger(days) || days < min || days > max) {
+        showToast(`عدد أيام الصلاحية المخصص يجب أن يكون رقماً صحيحاً بين ${min} و ${max} يوماً.`);
+        els.customDays?.focus();
+        return;
+      }
+      payload.duration_days = days;
+    }
     try {
       const resp = await apiJson('/api/customers', {
         method: 'POST',
-        body: JSON.stringify({
-          facility_name: els.facilityName.value.trim(),
-          doctor_name: els.doctorName.value.trim(),
-          governorate: els.governorate.value,
-          whatsapp_phone: els.whatsappPhone.value.trim(),
-          hardware_id: els.hardwareId.value.trim(),
-          facility_mode: els.facilityMode.value,
-          plan_type: els.planType.value,
-          features: els.priorStudiesArchive?.checked ? ['prior_studies_archive'] : [],
-          notes: els.notes.value.trim()
-        })
+        body: JSON.stringify(payload)
       });
       els.form.reset();
       showGeneratedKeyBanner(resp.customer, resp.license_key, resp.whatsapp_url);
@@ -200,6 +265,17 @@
       showToast(err.message);
     }
   });
+
+  // Duration shortcuts: one click picks the plan; custom_days reveals the precise input.
+  els.planShortcuts?.addEventListener('click', (ev) => {
+    const pickBtn = ev.target.closest('[data-plan-pick]');
+    if (!pickBtn || !els.planType) return;
+    els.planType.value = pickBtn.getAttribute('data-plan-pick');
+    syncCustomDaysVisibility();
+  });
+  els.planType?.addEventListener('change', syncCustomDaysVisibility);
+  els.customDays?.addEventListener('input', renderExpiryPreview);
+  syncCustomDaysVisibility();
 
   els.copyKeyBtn?.addEventListener('click', async () => {
     const text = els.resultTextarea.value.trim();

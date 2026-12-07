@@ -21,11 +21,15 @@ const EGYPT_GOVERNORATES = Object.freeze([
 ]);
 
 const PLAN_PRESETS = Object.freeze({
+  '14d': { code: '14d', label_ar: 'تجريبي (14 يوم)', duration_days: 14 },
   '30d': { code: '30d', label_ar: 'اشتراك شهري (30 يوم)', duration_days: 30 },
   '90d': { code: '90d', label_ar: 'اشتراك ربع سنوي (90 يوم)', duration_days: 90 },
   '365d': { code: '365d', label_ar: 'اشتراك سنوي (365 يوم)', duration_days: 365 },
   lifetime: { code: 'lifetime', label_ar: 'ترخيص مدى الحياة (Lifetime)', duration_days: null }
 });
+
+const CUSTOM_PLAN_DAYS_MIN = 1;
+const CUSTOM_PLAN_DAYS_MAX = 3650;
 
 function normalizeEgyptWhatsAppPhone(rawPhone) {
   const digits = String(rawPhone || '').replace(/\D+/g, '');
@@ -256,10 +260,18 @@ function createVendorPortalApp(options = {}) {
     };
   }
 
-  function resolvePlanExpiry(planType, customExpiresAt, baseMs) {
+  function resolvePlanExpiry(planType, customExpiresAt, baseMs, durationDays) {
     const cleanPlan = String(planType || '365d').trim().toLowerCase();
     if (cleanPlan === 'lifetime') {
       return { license_type: 'lifetime', duration_days: null, expires_at: 'lifetime' };
+    }
+    if (cleanPlan === 'custom_days') {
+      // Precise validity: the vendor types the exact number of days (or lifetime).
+      const days = Number(durationDays);
+      if (!Number.isInteger(days) || days < CUSTOM_PLAN_DAYS_MIN || days > CUSTOM_PLAN_DAYS_MAX) {
+        return { error: `عدد أيام الصلاحية المخصص يجب أن يكون رقماً صحيحاً بين ${CUSTOM_PLAN_DAYS_MIN} و ${CUSTOM_PLAN_DAYS_MAX} يوماً.` };
+      }
+      return { license_type: 'custom_days', duration_days: days, expires_at: licensing.computeExpiresAtFromDays(days, baseMs) };
     }
     if (cleanPlan === 'custom' && customExpiresAt && /^\d{4}-\d{2}-\d{2}$/.test(String(customExpiresAt).trim())) {
       return { license_type: 'custom', duration_days: null, expires_at: String(customExpiresAt).trim() };
@@ -299,7 +311,8 @@ function createVendorPortalApp(options = {}) {
         label_ar: m.label_ar,
         badge_ar: m.badge_ar
       })),
-      plans: Object.values(PLAN_PRESETS)
+      plans: Object.entries(PLAN_PRESETS).map(([key, preset]) => ({ key, ...preset })),
+      custom_plan_days: { min: CUSTOM_PLAN_DAYS_MIN, max: CUSTOM_PLAN_DAYS_MAX }
     });
   });
 
@@ -346,7 +359,8 @@ function createVendorPortalApp(options = {}) {
       const facility_mode = resolveModeKey(body.facility_mode || 'radiology');
       const nowMs = getNowMs();
       const todayIso = new Date(nowMs).toISOString().slice(0, 10);
-      const planInfo = resolvePlanExpiry(body.plan_type || '365d', body.expires_at, nowMs);
+      const planInfo = resolvePlanExpiry(body.plan_type || '365d', body.expires_at, nowMs, body.duration_days);
+      if (planInfo.error) return res.status(400).json({ error: planInfo.error });
       const signing = getSigningMaterial();
       const features = licensing.normalizeLicenseFeatures(body.features);
 
@@ -467,7 +481,8 @@ function createVendorPortalApp(options = {}) {
         }
       }
 
-      const planInfo = resolvePlanExpiry(body.plan_type || current.license_type || '365d', body.expires_at, baseRenewalMs);
+      const planInfo = resolvePlanExpiry(body.plan_type || current.license_type || '365d', body.expires_at, baseRenewalMs, body.duration_days);
+      if (planInfo.error) return res.status(400).json({ error: planInfo.error });
       const signing = getSigningMaterial();
       const todayIso = new Date(nowMs).toISOString().slice(0, 10);
       // Renewals keep the customer's existing paid add-ons unless the body

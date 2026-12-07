@@ -1,0 +1,77 @@
+name: Release Windows Installers
+
+# Commercial release pipeline: whenever a version tag (v1.0.0, v1.0.1, ...) is
+# pushed, build BOTH Windows installers (MedCore server + Manzouma Word helper)
+# and publish them on the official GitHub Release with auto-generated notes.
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    name: Build & publish Windows installers (${{ github.ref_name }})
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js (engines minimum)
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22.12.0'
+          cache: npm
+
+      - name: Install server dependencies
+        run: npm ci
+
+      # The @yao-pkg/pkg bundler lives in the desktop-listener workspace and is
+      # used by both build:medcore and build:word-helper (see scripts/build-medcore.js).
+      - name: Install desktop-listener dependencies
+        run: npm ci --prefix desktop-listener
+
+      - name: Lint & verify release bundle integrity
+        run: |
+          npm run lint
+          npm run build:medcore -- --verify-only
+
+      - name: Install Inno Setup 6
+        run: choco install innosetup -y
+
+      - name: Compile MedCore-Setup.exe (main server installer)
+        shell: pwsh
+        run: |
+          npm run build:medcore
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "installer\medcore-setup.iss"
+
+      - name: Compile Manzouma-Word-Setup.exe (Word helper installer)
+        shell: pwsh
+        run: |
+          npm run build:word-helper
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "desktop-listener\installer\setup.iss"
+
+      - name: Verify installer artifacts exist and are non-trivial
+        shell: pwsh
+        run: |
+          $artifacts = @("dist\installer\MedCore-Setup.exe", "desktop-listener\dist\Manzouma-Word-Setup.exe")
+          foreach ($artifact in $artifacts) {
+            if (-not (Test-Path $artifact)) { throw "Missing installer artifact: $artifact" }
+            $sizeMb = [math]::Round((Get-Item $artifact).Length / 1MB, 1)
+            if ($sizeMb -lt 1) { throw "Installer artifact looks too small: $artifact ($sizeMb MB)" }
+            Write-Host "OK  $artifact  ($sizeMb MB)"
+          }
+
+      - name: Publish GitHub Release with installers (auto-generated notes)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          gh release create "$env:GITHUB_REF_NAME" `
+            --title "MedCore $env:GITHUB_REF_NAME" `
+            --generate-notes `
+            "dist/installer/MedCore-Setup.exe#MedCore-Setup.exe (MedCore Server Installer)" `
+            "desktop-listener/dist/Manzouma-Word-Setup.exe#Manzouma-Word-Setup.exe (Word Helper Installer)"
