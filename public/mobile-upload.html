@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="robots" content="noindex">
+  <title>تصوير أوراق المريض — MedCore Mobile Scan</title>
+  <link rel="stylesheet" href="/tailwind.css">
+  <link rel="icon" href="/app-icon-192.png">
+</head>
+<body class="min-h-screen bg-gradient-to-b from-[#0B1F3A] to-[#115e59] text-white">
+  <main class="mx-auto max-w-md px-4 py-8 space-y-5">
+    <header class="text-center space-y-1.5">
+      <div class="text-3xl">📷</div>
+      <h1 class="text-lg font-extrabold">تصوير أوراق المريض بالموبايل</h1>
+      <p class="text-[11px] text-teal-200/90">أرشيف الفحوصات السابقة والتحاليل — رفع مباشر إلى ملف المريض</p>
+    </header>
+
+    <!-- Token error / expired state -->
+    <section id="muErrorState" class="hidden bg-white/10 border border-white/20 rounded-2xl p-5 text-center space-y-2">
+      <div class="text-2xl">⛔</div>
+      <div id="muErrorText" class="text-sm font-bold leading-relaxed">رمز التصوير غير صالح أو منتهي الصلاحية.</div>
+      <p class="text-[11px] text-teal-200/80">اطلب من موظف الاستقبال رمزاً جديداً (QR) ثم امسحه مرة أخرى.</p>
+    </section>
+
+    <!-- Ready state -->
+    <section id="muReadyState" class="hidden space-y-4">
+      <div class="bg-white/10 border border-white/20 rounded-2xl p-4 space-y-1.5">
+        <div id="muPatientName" class="text-sm font-extrabold"></div>
+        <div id="muPatientMeta" class="text-[11px] text-teal-200/90 font-mono tabular-nums"></div>
+        <div class="text-[11px] text-teal-200/90">بواسطة: <span id="muCreatedBy" class="font-bold"></span></div>
+      </div>
+
+      <label id="muPickZone" class="block bg-white rounded-2xl p-6 text-center cursor-pointer select-none active:scale-[0.99] transition-transform">
+        <input type="file" id="muFileInput" class="hidden" multiple accept="image/jpeg,image/png,image/webp,application/pdf" capture="environment">
+        <div class="text-3xl mb-1.5">📄</div>
+        <div class="text-sm font-extrabold text-[#0B1F3A]">اضغط لتصوير / اختيار الملفات</div>
+        <div class="text-[11px] text-slate-500 mt-1">الكاميرا تفتح مباشرة على الهاتف — يمكن اختيار عدة صور</div>
+        <div class="text-[11px] text-slate-400 mt-0.5 font-mono">PDF / JPG / PNG / WebP · حتى 15MB</div>
+      </label>
+
+      <div id="muProgressWrap" class="hidden bg-white/10 border border-white/20 rounded-2xl p-4 space-y-1.5">
+        <div class="flex items-center justify-between text-[11px] font-bold text-teal-100">
+          <span id="muProgressLabel">جاري الرفع...</span>
+          <span id="muProgressPct" class="font-mono tabular-nums">0%</span>
+        </div>
+        <div class="w-full h-2.5 bg-white/20 rounded-full overflow-hidden">
+          <div id="muProgressBar" class="h-full bg-gradient-to-l from-teal-400 to-teal-200 transition-all duration-150" style="width: 0%"></div>
+        </div>
+      </div>
+
+      <div id="muSuccessBanner" class="hidden bg-emerald-500/20 border border-emerald-300/40 rounded-2xl p-4 text-center text-sm font-bold text-emerald-100"></div>
+
+      <div class="bg-white/10 border border-white/20 rounded-2xl p-4 space-y-2">
+        <div class="flex items-center justify-between text-[11px] font-bold text-teal-100">
+          <span>الملفات المرفوعة في هذا الجلسة</span>
+          <span id="muSessionCount" class="font-mono tabular-nums">0</span>
+        </div>
+        <ul id="muUploadedList" class="space-y-1.5 text-xs"></ul>
+        <div id="muRemainingNote" class="text-[10px] text-teal-200/80 font-mono tabular-nums"></div>
+      </div>
+
+      <p class="text-center text-[10px] text-teal-200/70 leading-relaxed">تُحفظ الصور مباشرة في ملف المريض المحمي على خادم المركز — لا تُشارك مع أي خدمة خارجية.</p>
+    </section>
+  </main>
+
+  <script>
+  'use strict';
+  (function () {
+    const token = new URLSearchParams(window.location.search).get('token') || '';
+    const els = {
+      errorState: document.getElementById('muErrorState'),
+      errorText: document.getElementById('muErrorText'),
+      readyState: document.getElementById('muReadyState'),
+      patientName: document.getElementById('muPatientName'),
+      patientMeta: document.getElementById('muPatientMeta'),
+      createdBy: document.getElementById('muCreatedBy'),
+      pickZone: document.getElementById('muPickZone'),
+      fileInput: document.getElementById('muFileInput'),
+      progressWrap: document.getElementById('muProgressWrap'),
+      progressLabel: document.getElementById('muProgressLabel'),
+      progressPct: document.getElementById('muProgressPct'),
+      progressBar: document.getElementById('muProgressBar'),
+      successBanner: document.getElementById('muSuccessBanner'),
+      uploadedList: document.getElementById('muUploadedList'),
+      sessionCount: document.getElementById('muSessionCount'),
+      remainingNote: document.getElementById('muRemainingNote')
+    };
+    let sessionUploads = 0;
+    let remainingFiles = null;
+
+    function showError(message) {
+      els.errorText.textContent = message || 'رمز التصوير غير صالح أو منتهي الصلاحية.';
+      els.errorState.classList.remove('hidden');
+    }
+
+    function renderSession() {
+      els.sessionCount.textContent = String(sessionUploads);
+      els.remainingNote.textContent = remainingFiles === null
+        ? ''
+        : `متباح لهذا الرمز: ${remainingFiles} ملف متبقٍ`;
+    }
+
+    async function loadInfo() {
+      if (!token) {
+        showError('لا يوجد رمز تصوير في الرابط. امسح رمز QR من شاشة الاستقبال.');
+        return;
+      }
+      try {
+        const response = await fetch(`/api/mobile-scan/${encodeURIComponent(token)}/info`, { cache: 'no-store' });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          showError(data.error);
+          return;
+        }
+        els.patientName.textContent = data.patient.full_name;
+        els.patientMeta.textContent = `ملف ${data.patient.patient_code} · ${data.existing_count} ملف موجود بالأرشيف`;
+        els.createdBy.textContent = data.created_by || 'موظف الاستقبال';
+        remainingFiles = Number.isFinite(data.max_files) ? data.max_files : null;
+        renderSession();
+        els.readyState.classList.remove('hidden');
+      } catch (_) {
+        showError('تعذر الاتصال بخادم المركز. تأكد من اتصال الهاتف بنفس شبكة المركز.');
+      }
+    }
+
+    function uploadFiles(fileList) {
+      const files = Array.from(fileList || []).filter((f) => f && f.size > 0);
+      if (!files.length) return;
+      const formData = new FormData();
+      files.forEach((file) => formData.append('files', file, file.name));
+      els.progressWrap.classList.remove('hidden');
+      els.progressLabel.textContent = `جاري رفع ${files.length} ملف...`;
+      els.progressBar.style.width = '0%';
+      els.progressPct.textContent = '0%';
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `/api/mobile-scan/${encodeURIComponent(token)}/attachments`, true);
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable) {
+          const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+          els.progressBar.style.width = `${pct}%`;
+          els.progressPct.textContent = `${pct}%`;
+        }
+      };
+      xhr.onload = () => {
+        els.progressWrap.classList.add('hidden');
+        let data = {};
+        try { data = JSON.parse(xhr.responseText || '{}'); } catch (_) {}
+        if (xhr.status >= 200 && xhr.status < 300) {
+          sessionUploads += (Array.isArray(data.created) ? data.created.length : files.length);
+          if (typeof data.remaining_files === 'number') remainingFiles = data.remaining_files;
+          els.successBanner.textContent = data.message || 'تم رفع الملفات بنجاح.';
+          els.successBanner.classList.remove('hidden');
+          setTimeout(() => els.successBanner.classList.add('hidden'), 4200);
+          for (const item of (data.created || [])) {
+            const li = document.createElement('li');
+            li.className = 'flex items-center justify-between gap-2 bg-white/10 border border-white/15 rounded-lg px-2.5 py-1.5';
+            const nameSpan = document.createElement('span');
+            nameSpan.className = 'font-bold truncate';
+            nameSpan.textContent = item.title;
+            const sizeSpan = document.createElement('span');
+            sizeSpan.className = 'font-mono text-[10px] text-teal-200 shrink-0 tabular-nums';
+            sizeSpan.textContent = `${Math.round((item.file_size || 0) / 1024)} KB`;
+            li.appendChild(nameSpan);
+            li.appendChild(sizeSpan);
+            els.uploadedList.prepend(li);
+          }
+          renderSession();
+          if (remainingFiles === 0) {
+            els.pickZone.classList.add('opacity-50', 'pointer-events-none');
+          }
+        } else {
+          alert(data.error || `فشل رفع الملفات (${xhr.status}).`);
+        }
+        els.fileInput.value = '';
+      };
+      xhr.onerror = () => {
+        els.progressWrap.classList.add('hidden');
+        alert('تعذر الاتصال بالخادم. تأكد من اتصال الهاتف بنفس شبكة المركز.');
+      };
+      xhr.send(formData);
+    }
+
+    els.fileInput.addEventListener('change', (e) => uploadFiles(e.target.files));
+    loadInfo();
+  })();
+  </script>
+</body>
+</html>

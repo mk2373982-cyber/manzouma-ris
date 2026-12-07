@@ -28,6 +28,7 @@
     hardwareId: document.getElementById('custHardwareId'),
     facilityMode: document.getElementById('custFacilityMode'),
     planType: document.getElementById('custPlanType'),
+    priorStudiesArchive: document.getElementById('custPriorStudiesArchive'),
     notes: document.getElementById('custNotes'),
     searchInput: document.getElementById('customerSearchInput'),
     refreshBtn: document.getElementById('refreshCustomersBtn'),
@@ -107,6 +108,7 @@
           <td class="py-3 px-2 space-y-1">
             <code dir="ltr" class="inline-block font-mono text-[11px] font-bold bg-slate-100 px-2 py-0.5 rounded border border-slate-200">${escapeHtml(c.hardware_id)}</code>
             <div class="text-[11px] font-bold text-slate-700">${escapeHtml(c.facility_mode_label_ar)}</div>
+            ${(Array.isArray(c.features) && c.features.length) ? `<div class="inline-block px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-800 border border-indigo-200">Pro: ${c.features.includes('prior_studies_archive') ? 'أرشيف الفحوصات السابقة + تصوير الموبايل' : escapeHtml(c.features.join(', '))}</div>` : ''}
           </td>
           <td class="py-3 px-2 space-y-1">
             <span class="inline-block px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${badgeCls}">${escapeHtml(radar.radar_label_ar || '')}</span>
@@ -186,6 +188,7 @@
           hardware_id: els.hardwareId.value.trim(),
           facility_mode: els.facilityMode.value,
           plan_type: els.planType.value,
+          features: els.priorStudiesArchive?.checked ? ['prior_studies_archive'] : [],
           notes: els.notes.value.trim()
         })
       });

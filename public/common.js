@@ -394,6 +394,64 @@
     return { ...currentCenterSettings };
   }
 
+  // Paid add-on features baked into the active signed license payload.
+  // The server includes `licensed_features` in /api/settings; anything not in
+  // that array (trial / basic / legacy license) is treated as locked.
+  const LICENSED_FEATURE_META = {
+    prior_studies_archive: {
+      key: 'prior_studies_archive',
+      title: 'أرشيف الفحوصات السابقة والتصوير بالموبايل',
+      badge: 'Pro Add-on',
+      description: 'اربط تحاليل وأشعة وأوراق المريض السابقة (ملفات PDF أو صور) بملفه مباشرة، وصوّر مستنداته الجديدة بكاميرا هاتفك عبر رمز QR على الشبكة المحلية — تظهر جميعها للطبيب بجانب محرر التقرير مع عارض مكبّر.'
+    }
+  };
+
+  function isFeatureLicensed(featureKey, settingsOverride) {
+    const s = getCenterSettings(settingsOverride);
+    return Array.isArray(s.licensed_features) && s.licensed_features.includes(featureKey);
+  }
+
+  // Informative upsell modal for locked Pro add-ons — never an error, just a
+  // clear path for the center owner to request activation from the vendor.
+  function openProFeatureModal(featureKey) {
+    const meta = LICENSED_FEATURE_META[featureKey] || { title: featureKey, badge: 'Pro Add-on', description: 'ميزة إضافية مدفوعة غير مفعّلة في الترخيص الحالي.' };
+    const existing = document.getElementById('risProFeatureModal');
+    if (existing) existing.remove();
+    const overlay = document.createElement('div');
+    overlay.id = 'risProFeatureModal';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-label', meta.title);
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:9998;display:flex;align-items:center;justify-content:center;background:rgba(4,12,26,0.62);backdrop-filter:blur(3px);padding:1rem;';
+    overlay.innerHTML = `
+      <div dir="rtl" style="background:#fff;border-radius:1.25rem;max-width:29rem;width:100%;overflow:hidden;box-shadow:0 30px 70px -20px rgba(15,23,42,0.55);border:1px solid rgba(15,23,42,0.1);">
+        <div style="background:linear-gradient(135deg,#0b1f3a,#115e59);color:#fff;padding:1.15rem 1.4rem;display:flex;align-items:center;gap:.75rem;">
+          <span style="width:2.4rem;height:2.4rem;border-radius:.8rem;background:rgba(255,255,255,.14);display:inline-flex;align-items:center;justify-content:center;font-size:1.15rem;flex-shrink:0;">🔒</span>
+          <div style="min-width:0;">
+            <div style="font-size:.95rem;font-weight:800;">${meta.title}</div>
+            <span style="display:inline-block;margin-top:.3rem;padding:.1rem .6rem;border-radius:999px;background:#fbbf24;color:#3f2d00;font-size:.68rem;font-weight:800;">${meta.badge} — إضافة مدفوعة</span>
+          </div>
+        </div>
+        <div style="padding:1.15rem 1.4rem 1.35rem;">
+          <p style="font-size:.82rem;line-height:1.9;color:#334155;margin:0 0 1rem;">${meta.description}</p>
+          <div style="background:#f0fdfa;border:1px solid #99f6e4;border-radius:.9rem;padding:.7rem .9rem;font-size:.74rem;line-height:1.8;color:#115e59;margin-bottom:1rem;">
+            لتفعيل الميزة: تواصل مع مزوّد المنظومة وأرسل بصمة الجهاز (Hardware ID) لإصدار مفتاح تفعيل يتضمن الإضافة، ثم فعّل المفتاح من شاشة الإدارة — تعمل الميزة فوراً دون إعادة تثبيت.
+          </div>
+          <button type="button" data-pro-modal-close style="width:100%;padding:.6rem;border-radius:.8rem;background:#0b1f3a;color:#fff;font-weight:800;font-size:.8rem;border:none;cursor:pointer;">فهمت — إغلاق</button>
+        </div>
+      </div>`;
+    const close = () => overlay.remove();
+    overlay.addEventListener('click', (ev) => {
+      if (ev.target === overlay || ev.target.closest('[data-pro-modal-close]')) close();
+    });
+    document.addEventListener('keydown', function onEsc(ev) {
+      if (ev.key === 'Escape') { close(); document.removeEventListener('keydown', onEsc); }
+    });
+    document.body.appendChild(overlay);
+    overlay.querySelector('[data-pro-modal-close]')?.focus();
+    return overlay;
+  }
+
   function applyNavbarBranding(settingsInput) {
     if (typeof document === 'undefined') return;
     const s = getCenterSettings(settingsInput);
@@ -4030,6 +4088,9 @@
     openApprovedRecipientModal,
     openOfficialRecipientModal,
     openImageLightbox,
+    isFeatureLicensed,
+    openProFeatureModal,
+    LICENSED_FEATURE_META,
     lookupCaseById,
     getPatientHistory,
     checkDuplicatePatient,
