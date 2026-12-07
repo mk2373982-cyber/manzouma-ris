@@ -51,7 +51,12 @@ jobs:
       - name: Compile Manzouma-Word-Setup.exe (Word helper installer)
         shell: pwsh
         run: |
+          $env:PKG_TARGET = "node22-win-x64"
           npm run build:word-helper
+          if (-not (Test-Path "desktop-listener\dist\Manzouma-Word-Helper.exe")) {
+            Write-Host "Building Manzouma-Word-Helper.exe directly via pkg..."
+            npx --prefix desktop-listener pkg desktop-listener --targets node22-win-x64 --output "desktop-listener\dist\Manzouma-Word-Helper.exe"
+          }
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "desktop-listener\installer\setup.iss"
 
       - name: Verify installer artifacts exist and are non-trivial
@@ -70,8 +75,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          gh release create "$env:GITHUB_REF_NAME" `
-            --title "MedCore $env:GITHUB_REF_NAME" `
-            --generate-notes `
-            "dist/installer/MedCore-Setup.exe#MedCore-Setup.exe (MedCore Server Installer)" `
-            "desktop-listener/dist/Manzouma-Word-Setup.exe#Manzouma-Word-Setup.exe (Word Helper Installer)"
+          $exists = gh release view "$env:GITHUB_REF_NAME" 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload "$env:GITHUB_REF_NAME" --clobber `
+              "dist/installer/MedCore-Setup.exe#MedCore-Setup.exe (MedCore Server Installer)" `
+              "desktop-listener/dist/Manzouma-Word-Setup.exe#Manzouma-Word-Setup.exe (Word Helper Installer)"
+          } else {
+            gh release create "$env:GITHUB_REF_NAME" `
+              --title "MedCore $env:GITHUB_REF_NAME" `
+              --generate-notes `
+              "dist/installer/MedCore-Setup.exe#MedCore-Setup.exe (MedCore Server Installer)" `
+              "desktop-listener/dist/Manzouma-Word-Setup.exe#Manzouma-Word-Setup.exe (Word Helper Installer)"
+          }
