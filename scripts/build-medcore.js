@@ -25,7 +25,7 @@ const RELEASE_DIR = path.join(DIST_ROOT, 'medcore-release');
 const INNO_SCRIPT_PATH = path.join(ROOT_DIR, 'installer', 'medcore-setup.iss');
 const SERVICE_CS_PATH = path.join(ROOT_DIR, 'installer', 'MedCoreServiceHost.cs');
 const LAUNCHER_VBS_PATH = path.join(ROOT_DIR, 'installer', 'Open-MedCore.vbs');
-const PKG_TARGET = 'node20.11.1-win-x64';
+const PKG_TARGET = 'node22-win-x64';
 const CLIENT_ENTRY_FILES = Object.freeze([
   'server.js',
   'database.js',
