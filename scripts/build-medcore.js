@@ -221,7 +221,8 @@ async function buildMedCoreRelease(options = {}) {
   if (!options.skipCssBuild) {
     execFileSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['run', 'build:css'], {
       cwd: ROOT_DIR,
-      stdio: 'inherit'
+      stdio: 'inherit',
+      shell: process.platform === 'win32'
     });
   }
 
