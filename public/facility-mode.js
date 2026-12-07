@@ -740,12 +740,54 @@
     });
   }
 
+  function renderAdminRenewalReminderBanner(doc, settings) {
+    if (!doc || !doc.body) return;
+    let banner = doc.getElementById('adminRenewalNoticeBanner');
+    const isGrace = Boolean(settings && settings.license_in_grace_period);
+    const isWarning = Boolean(settings && settings.license_renewal_warning);
+    const isActive = settings && settings.license_active !== false;
+
+    if (!isActive || (!isGrace && !isWarning)) {
+      if (banner) banner.classList.add('hidden');
+      return;
+    }
+
+    if (!banner) {
+      banner = doc.createElement('div');
+      banner.id = 'adminRenewalNoticeBanner';
+      const header = doc.querySelector('header');
+      if (header && header.parentNode) {
+        header.parentNode.insertBefore(banner, header.nextSibling);
+      } else {
+        doc.body.insertBefore(banner, doc.body.firstChild);
+      }
+    }
+
+    if (isGrace) {
+      const graceLeft = Number(settings.license_grace_days_remaining) || 1;
+      banner.className = 'no-print bg-amber-50 border-b border-amber-300 text-amber-950 px-4 py-2.5 text-xs font-semibold flex flex-wrap items-center justify-between gap-2';
+      banner.innerHTML = `
+        <span>تنبيه للإدارة فقط (فترة سماح للتجديد): انتهى اشتراك الترخيص ويعمل النظام الآن ضمن فترة السماح لمدة ${graceLeft} يوم متبقٍ. سيبقى أرشيف المرضى القدامى والتقارير متاحاً دائماً للقراءة حتى بعد انتهاء المهلة.</span>
+        <a href="#licenseSystemCard" class="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold transition-colors shrink-0">إدخال مفتاح التجديد</a>
+      `;
+    } else {
+      const daysLeft = Number(settings.license_days_remaining) || 0;
+      const expLabel = escapeHtml(String(settings.license_expires_at || '').slice(0, 10));
+      banner.className = 'no-print bg-sky-50 border-b border-sky-200 text-sky-900 px-4 py-2 text-xs font-medium flex flex-wrap items-center justify-between gap-2';
+      banner.innerHTML = `
+        <span>تذكير هادئ للإدارة: يتبقى ${daysLeft} يوم على موعد تجديد اشتراك MedCore${expLabel ? ` (${expLabel})` : ''}.</span>
+        <a href="#licenseSystemCard" class="px-2.5 py-1 rounded-lg bg-sky-700 hover:bg-sky-800 text-white font-bold transition-colors shrink-0">مراجعة الترخيص</a>
+      `;
+    }
+  }
+
   function applyAdminModeUI(doc, settingsInput) {
     if (!doc) return;
     const settings = settingsInput || (window.RIS && window.RIS.getCenterSettings ? window.RIS.getCenterSettings() : {});
     const cfg = getModeConfig(settings);
     const profile = MODE_OPERATIONAL_PROFILES[cfg.mode] || MODE_OPERATIONAL_PROFILES.radiology;
     renderLicenseAlertBanner(doc, settings);
+    renderAdminRenewalReminderBanner(doc, settings);
 
     // Show/hide Orthanc PACS & DICOM Worklist card based on license capabilities
     const pacsSection = doc.getElementById('pacsAdminIntegrationSection');

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>بوابة الطبيب — نظام إدارة المركز</title>
+  <title>بوابة الطبيب — MedCore</title>
   <meta name="description" content="محطة عمل أطباء الأشعة للمركز — محرر تقارير Word A4 الرسمي مع معرض صور الفحص وتصدير PDF موحد">
   <link rel="stylesheet" href="/fonts.css">
   <link rel="stylesheet" href="/tailwind.css">
@@ -1913,18 +1913,28 @@
         }
       }
 
-      function renderDocStudyImages(images, documents) {
+      function renderDocStudyImages(images, documents, imagesPurgedFlag = undefined) {
         state.selectedStudyImages = images || [];
+        if (imagesPurgedFlag !== undefined) {
+          state.selectedStudyImagesPurged = Boolean(imagesPurgedFlag);
+        }
         if (documents !== undefined) renderDocStudyDocuments(documents);
         els.docImagesCountLabel.textContent = `${state.selectedStudyImages.length} صورة${state.selectedStudyDocuments.length ? ` · ${state.selectedStudyDocuments.length} PDF` : ''}`;
         updateSidePanelBadge();
 
         if (!state.selectedStudyImages.length) {
-          els.docImagesGrid.innerHTML = `
-            <div class="col-span-full py-8 px-3 text-center border border-dashed border-slate-200 rounded-xl">
-              <div class="doc-text-muted text-xs text-slate-400">لا توجد صور مرفوعة بعد لهذه الحالة.</div>
-            </div>
-          `;
+          const isPurged = Boolean(state.selectedStudyImagesPurged || (state.selectedStudy && state.selectedStudy.images_purged));
+          els.docImagesGrid.innerHTML = isPurged
+            ? `
+              <div class="col-span-full py-6 px-4 text-center border border-teal-200 bg-teal-50/70 rounded-xl">
+                <div class="text-xs font-bold text-teal-900 leading-relaxed">ملف المريض والتقرير الطبي مكتملان، وتمت أرشفة الصور الخام تلقائياً لتوفير المساحة</div>
+              </div>
+            `
+            : `
+              <div class="col-span-full py-8 px-3 text-center border border-dashed border-slate-200 rounded-xl">
+                <div class="doc-text-muted text-xs text-slate-400">لا توجد صور مرفوعة بعد لهذه الحالة.</div>
+              </div>
+            `;
           return;
         }
 
@@ -2059,7 +2069,7 @@
           const data = await RIS.apiFetch(`/api/studies/${studyId}/images`);
           if (String(state.selectedStudyId) !== String(studyId)) return;
           els.docFolderPathLabel.textContent = data.folder || els.docFolderPathLabel.textContent;
-          renderDocStudyImages(data.images || [], data.documents || []);
+          renderDocStudyImages(data.images || [], data.documents || [], Boolean(data.images_purged));
         } catch (err) {
           if (err && err.isNavigationAbort) return;
           if (!silent) RIS.showToast(err.message, 'error');

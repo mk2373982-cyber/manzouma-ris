@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>لوحة الإدارة والحسابات — نظام إدارة المركز</title>
+  <title>لوحة الإدارة والحسابات — MedCore</title>
   <meta name="description" content="لوحة الإدارة والحسابات: الإيرادات، المصروفات، صافي الربح، قوالب التقارير، والنسخ الاحتياطي والاستعادة">
   <link rel="stylesheet" href="/fonts.css">
   <link rel="stylesheet" href="/tailwind.css">
@@ -428,6 +428,49 @@
               تصدير HL7 ORM
             </a>
           </div>
+        </div>
+      </div>
+
+      <!-- Smart Image-Only Pruning Card (Non-Destructive Storage Recovery) -->
+      <div id="smartImagePruningSection" class="mt-6 pt-6 border-t border-slate-200/80 space-y-4">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h3 class="font-display text-sm sm:text-base font-bold text-[#0B1F3A]">4. الأرشفة الذكية للصور الخام وتوفير المساحة (Smart Image-Only Pruning)</h3>
+            <p class="text-xs text-slate-600 mt-0.5 leading-relaxed">
+              تنظيف ملفات الصور الخام فقط للحالات المعتمدة القديمة عند انخفاض مساحة الهارد، مع <strong>الحفاظ التام</strong> على التقارير الطبية وملفات PDF/Word وبيانات المرضى والحسابات المالية للأبد.
+            </p>
+          </div>
+          <div id="pruneStorageStatusBadge" class="px-3 py-1.5 rounded-xl bg-slate-100 border border-slate-200 text-[11px] font-bold text-slate-700 tabular-nums">
+            جاري فحص المساحة الحرة...
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
+          <label class="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 bg-slate-50/70 cursor-pointer">
+            <input type="checkbox" id="pruneAutoEnableInput" class="mt-0.5 w-4 h-4 accent-teal-700 rounded">
+            <span class="text-xs font-semibold text-slate-800 leading-relaxed">
+              تفعيل الأرشفة التلقائية للصور الخام في الخلفية عند انخفاض المساحة الحرة
+            </span>
+          </label>
+
+          <div>
+            <label for="pruneMinFreeGbInput" class="block text-xs font-bold text-slate-700 mb-1">الحد الأدنى للمساحة الحرة (GB)</label>
+            <input type="number" id="pruneMinFreeGbInput" min="1" max="2000" step="0.5" value="15" dir="ltr" class="atelier-input font-mono text-left text-xs bg-white">
+          </div>
+
+          <div>
+            <label for="pruneMinAgeDaysInput" class="block text-xs font-bold text-slate-700 mb-1">الحد الأدنى لعمر الحالة بالأيام قبل مسح صورها</label>
+            <input type="number" id="pruneMinAgeDaysInput" min="1" max="3650" step="1" value="180" dir="ltr" class="atelier-input font-mono text-left text-xs bg-white">
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2.5">
+          <button type="button" id="savePruneSettingsBtn" class="btn-atelier-primary px-4 py-2 text-xs font-bold">
+            حفظ إعدادات المساحة
+          </button>
+          <button type="button" id="runSmartPruneNowBtn" class="btn-atelier-sapphire px-4 py-2 text-xs font-bold">
+            تنظيف الصور القديمة الآن
+          </button>
         </div>
       </div>
     </section>
@@ -1020,7 +1063,27 @@
               <select id="set_report_paper_size" class="atelier-input"><option>A4</option><option>A5</option></select></label>
             <label class="block text-sm">نوع الورق
               <select id="set_print_mode" class="atelier-input"><option value="digital_letterhead">طباعة الفورمة الرقمية</option><option value="preprinted_paper">ورق المطبعة الجاهز — النص ورمز التواصل المفعّل بالهوامش</option></select></label>
-            <p class="text-xs text-slate-500">هوامش الورق الجاهز تستخدم القيم العلوية والسفلية أدناه. اختر نفس المقاس في تعريف الطابعة وأوقف ترويسات المتصفح واضبط المقياس على 100%. لا يستطيع المتصفح اختيار طابعة النظام تلقائياً.</p>
+
+            <!-- Explicit Pre-printed Letterhead Controls -->
+            <div class="rounded-xl border border-teal-200/80 bg-teal-50/40 p-4 space-y-3">
+              <label class="flex items-start gap-2.5 cursor-pointer">
+                <input type="checkbox" id="set_preprinted_toggle" class="mt-0.5 w-4 h-4 accent-teal-700 rounded">
+                <span class="text-xs font-bold text-[#0B1F3A] leading-relaxed">
+                  إخفاء الترويسة والفوتر للطباعة على ورق المركز المطبوع مسبقاً (Pre-printed Letterhead)
+                </span>
+              </label>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label for="set_preprinted_top_margin_mm" class="block text-[11px] font-semibold text-slate-700 mb-1">الهامش العلوي بالمليمتر (mm)</label>
+                  <input type="number" id="set_preprinted_top_margin_mm" min="0" max="120" step="1" value="42" dir="ltr" class="atelier-input font-mono text-left text-xs bg-white">
+                </div>
+                <div>
+                  <label for="set_preprinted_bottom_margin_mm" class="block text-[11px] font-semibold text-slate-700 mb-1">الهامش السفلي بالمليمتر (mm)</label>
+                  <input type="number" id="set_preprinted_bottom_margin_mm" min="0" max="120" step="1" value="28" dir="ltr" class="atelier-input font-mono text-left text-xs bg-white">
+                </div>
+              </div>
+              <p class="text-[11px] text-slate-600 leading-relaxed">هوامش الورق الجاهز تترك مساحة دقيقة لترويسة وفوتر المطبعة دون رسم الترويسة الرقمية في الـ PDF أو الطباعة. اضبط مقياس الطباعة على 100%.</p>
+            </div>
             <div class="flex gap-3"><button id="testReportPrint" type="button" class="btn-atelier-primary px-4 py-2">طباعة ورقة اختبار</button><button id="testReceiptPrint" type="button" class="btn-atelier-sapphire px-4 py-2">اختبار الإيصال</button></div>
           </div>
           <!-- Manager PIN (Zero-Trust gate) -->
@@ -2071,6 +2134,10 @@
         const isActive = src.is_active !== undefined ? Boolean(src.is_active) : src.license_active !== false;
         const expiresAt = src.expires_at !== undefined ? src.expires_at : src.license_expires_at;
         const isLifetime = Boolean(src.is_lifetime || src.license_is_lifetime || expiresAt === 'lifetime');
+        const renewalWarning = Boolean(src.renewal_warning || src.license_renewal_warning);
+        const inGracePeriod = Boolean(src.in_grace_period || src.license_in_grace_period || status === 'grace_period');
+        const graceDaysRemaining = Number(src.grace_days_remaining || src.license_grace_days_remaining) || 0;
+        const clockRollback = Boolean(src.clock_rollback || src.license_clock_rollback || status === 'clock_rollback');
         const licensedName = src.licensed_facility_name || '';
         const trial = src.trial || src.license_trial || null;
 
@@ -2078,9 +2145,19 @@
         if (brandingEls.licenseActiveMode) brandingEls.licenseActiveMode.textContent = modeCfg.labelAr;
 
         if (brandingEls.licenseExpiryBadge) {
-          if (status === 'licensed' && isActive) {
-            brandingEls.licenseExpiryBadge.textContent = isLifetime ? 'مرخص مدى الحياة ✓' : 'ترخيص رسمي مفعل ✓';
-            brandingEls.licenseExpiryBadge.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-900 border border-emerald-300';
+          if (clockRollback) {
+            brandingEls.licenseExpiryBadge.textContent = 'تلاعب في ساعة الويندوز !';
+            brandingEls.licenseExpiryBadge.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-900 border border-rose-300';
+          } else if (inGracePeriod && isActive) {
+            brandingEls.licenseExpiryBadge.textContent = `فترة سماح للتجديد (${graceDaysRemaining} يوم)`;
+            brandingEls.licenseExpiryBadge.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-900 border border-amber-300';
+          } else if (status === 'licensed' && isActive) {
+            brandingEls.licenseExpiryBadge.textContent = isLifetime
+              ? 'مرخص مدى الحياة ✓'
+              : (renewalWarning ? 'مفعل — يقترب موعد التجديد' : 'ترخيص رسمي مفعل ✓');
+            brandingEls.licenseExpiryBadge.className = renewalWarning
+              ? 'px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-sky-100 text-sky-900 border border-sky-300'
+              : 'px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-900 border border-emerald-300';
           } else if (status === 'trial' && isActive) {
             brandingEls.licenseExpiryBadge.textContent = 'فترة سماح تجريبية';
             brandingEls.licenseExpiryBadge.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-900 border border-amber-300';
@@ -2091,7 +2168,7 @@
         }
 
         if (brandingEls.licenseValidityDate) {
-          if (status === 'licensed') {
+          if (status === 'licensed' || status === 'grace_period') {
             brandingEls.licenseValidityDate.textContent = isLifetime ? 'Lifetime' : `صالح حتى: ${expiresAt || '—'}`;
           } else if (status === 'trial' && trial) {
             brandingEls.licenseValidityDate.textContent = `متبقي: ${trial.days_remaining} يوم / ${trial.studies_remaining} حالة`;
@@ -2114,6 +2191,12 @@
             facility_type: mode,
             hardware_id: hwId,
             license_active: isActive,
+            license_expires_at: expiresAt,
+            license_days_remaining: src.days_remaining !== undefined ? src.days_remaining : src.license_days_remaining,
+            license_renewal_warning: renewalWarning,
+            license_in_grace_period: inGracePeriod,
+            license_grace_days_remaining: graceDaysRemaining,
+            license_clock_rollback: clockRollback,
             license_message: src.message || src.license_message || ''
           });
         }
@@ -2223,6 +2306,12 @@
         brandingEls.bottomMargin.value = String(Math.round(Number(s.bottom_margin_mm) || 0));
         brandingEls.topMarginValue.textContent = `${brandingEls.topMargin.value} mm`;
         brandingEls.bottomMarginValue.textContent = `${brandingEls.bottomMargin.value} mm`;
+        const preprintedToggleEl = document.getElementById('set_preprinted_toggle');
+        const preprintedTopEl = document.getElementById('set_preprinted_top_margin_mm');
+        const preprintedBottomEl = document.getElementById('set_preprinted_bottom_margin_mm');
+        if (preprintedToggleEl) preprintedToggleEl.checked = (s.print_mode === 'preprinted_paper');
+        if (preprintedTopEl) preprintedTopEl.value = brandingEls.topMargin.value;
+        if (preprintedBottomEl) preprintedBottomEl.value = brandingEls.bottomMargin.value;
 
         // Manager PIN: never echo the stored value; only indicate whether it is set.
         brandingEls.managerPinInput.value = '';
@@ -2526,6 +2615,114 @@
       window.addEventListener('ris:license-updated', (ev) => {
         if (ev && ev.detail) renderLicensePanel(ev.detail);
       });
+
+      // Sync Pre-printed Letterhead controls & Smart Image-Only Pruning UI
+      const preprintedToggleEl = document.getElementById('set_preprinted_toggle');
+      const printModeSelectEl = document.getElementById('set_print_mode');
+      const preprintedTopEl = document.getElementById('set_preprinted_top_margin_mm');
+      const preprintedBottomEl = document.getElementById('set_preprinted_bottom_margin_mm');
+
+      if (preprintedToggleEl && printModeSelectEl) {
+        preprintedToggleEl.addEventListener('change', () => {
+          printModeSelectEl.value = preprintedToggleEl.checked ? 'preprinted_paper' : 'digital_letterhead';
+          renderBrandingPreview();
+        });
+        printModeSelectEl.addEventListener('change', () => {
+          preprintedToggleEl.checked = printModeSelectEl.value === 'preprinted_paper';
+          renderBrandingPreview();
+        });
+      }
+      if (preprintedTopEl && brandingEls.topMargin) {
+        preprintedTopEl.addEventListener('input', () => {
+          const v = Math.max(0, Math.min(120, Math.round(Number(preprintedTopEl.value) || 0)));
+          brandingEls.topMargin.max = '120';
+          brandingEls.topMargin.value = String(v);
+          renderBrandingPreview();
+        });
+        brandingEls.topMargin.addEventListener('input', () => {
+          preprintedTopEl.value = brandingEls.topMargin.value;
+        });
+      }
+      if (preprintedBottomEl && brandingEls.bottomMargin) {
+        preprintedBottomEl.addEventListener('input', () => {
+          const v = Math.max(0, Math.min(120, Math.round(Number(preprintedBottomEl.value) || 0)));
+          brandingEls.bottomMargin.max = '120';
+          brandingEls.bottomMargin.value = String(v);
+          renderBrandingPreview();
+        });
+        brandingEls.bottomMargin.addEventListener('input', () => {
+          preprintedBottomEl.value = brandingEls.bottomMargin.value;
+        });
+      }
+
+      const pruneAutoEl = document.getElementById('pruneAutoEnableInput');
+      const pruneMinFreeGbEl = document.getElementById('pruneMinFreeGbInput');
+      const pruneMinAgeDaysEl = document.getElementById('pruneMinAgeDaysInput');
+      const pruneBadgeEl = document.getElementById('pruneStorageStatusBadge');
+      const savePruneBtn = document.getElementById('savePruneSettingsBtn');
+      const runPruneNowBtn = document.getElementById('runSmartPruneNowBtn');
+
+      async function loadSmartPruningStatus() {
+        if (!pruneBadgeEl) return;
+        try {
+          const st = await RIS.apiFetch('/api/admin/storage-pruning/status');
+          if (pruneAutoEl) pruneAutoEl.checked = Boolean(st.auto_prune_images);
+          if (pruneMinFreeGbEl) pruneMinFreeGbEl.value = String(st.min_free_disk_gb || 15);
+          if (pruneMinAgeDaysEl) pruneMinAgeDaysEl.value = String(st.prune_min_age_days || 180);
+          const freeGb = st.storage ? st.storage.free_gb : 0;
+          pruneBadgeEl.textContent = `المساحة الحرة: ${freeGb} GB · حالات قديمة مؤهلة: ${st.eligible_completed_studies || 0} · مؤرشف سابقاً: ${st.already_purged_studies || 0}`;
+        } catch (_) {
+          pruneBadgeEl.textContent = 'جاهز لإدارة مساحة التخزين';
+        }
+      }
+
+      if (savePruneBtn) {
+        savePruneBtn.addEventListener('click', async () => {
+          savePruneBtn.disabled = true;
+          try {
+            const resp = await RIS.apiFetch('/api/admin/storage-pruning/settings', {
+              method: 'PUT',
+              body: JSON.stringify({
+                auto_prune_images: Boolean(pruneAutoEl && pruneAutoEl.checked),
+                min_free_disk_gb: Number(pruneMinFreeGbEl ? pruneMinFreeGbEl.value : 15) || 15,
+                prune_min_age_days: Number(pruneMinAgeDaysEl ? pruneMinAgeDaysEl.value : 180) || 180
+              })
+            });
+            RIS.showToast(resp.message || 'تم حفظ إعدادات الأرشفة الذكية بنجاح', 'success');
+            await loadSmartPruningStatus();
+          } catch (err) {
+            RIS.showToast(err.message || 'تعذر حفظ إعدادات المساحة', 'error');
+          } finally {
+            savePruneBtn.disabled = false;
+          }
+        });
+      }
+
+      if (runPruneNowBtn) {
+        runPruneNowBtn.addEventListener('click', async () => {
+          runPruneNowBtn.disabled = true;
+          const prevLabel = runPruneNowBtn.textContent;
+          runPruneNowBtn.textContent = 'جاري تنظيف الصور الخام فقط...';
+          try {
+            const resp = await RIS.apiFetch('/api/admin/storage-pruning/run', {
+              method: 'POST',
+              body: JSON.stringify({
+                manual: true,
+                prune_min_age_days: Number(pruneMinAgeDaysEl ? pruneMinAgeDaysEl.value : 180) || 180
+              })
+            });
+            RIS.showToast(resp.message || 'تمت مراجعة وتنظيف الصور القديمة بنجاح', 'success', 4800);
+            await loadSmartPruningStatus();
+          } catch (err) {
+            RIS.showToast(err.message || 'تعذر تشغيل تنظيف الصور القديمة', 'error');
+          } finally {
+            runPruneNowBtn.disabled = false;
+            runPruneNowBtn.textContent = prevLabel;
+          }
+        });
+      }
+
+      loadSmartPruningStatus();
       window.addEventListener('resize', updateBrandingPreviewScale);
       if (typeof ResizeObserver !== 'undefined') {
         const previewRo = new ResizeObserver(updateBrandingPreviewScale);

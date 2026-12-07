@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>شاشة الريسبشن — نظام إدارة المركز</title>
+  <title>شاشة الريسبشن — MedCore</title>
   <meta name="description" content="نظام إدارة المركز على الشبكة المحلية — شاشة الاستقبال والملف الموحد وتصدير PDF">
   <link rel="stylesheet" href="/fonts.css">
   <link rel="stylesheet" href="/tailwind.css">
@@ -3032,19 +3032,30 @@
         `).join('');
       }
 
-      function renderFolderImages(images, documents) {
+      function renderFolderImages(images, documents, imagesPurgedFlag = undefined) {
         if (documents !== undefined) renderFolderDocuments(documents);
+        if (imagesPurgedFlag !== undefined) {
+          state.activeFolderImagesPurged = Boolean(imagesPurgedFlag);
+        }
         state.activeFolderImages = images || [];
         els.folderImageCountText.textContent = `${state.activeFolderImages.length} صورة مرفوعة`;
         els.folderGallerySubCount.textContent = `${state.activeFolderImages.length} صورة`;
 
         if (!state.activeFolderImages.length) {
-          els.folderImagesGrid.innerHTML = `
-            <div class="col-span-full py-10 text-center border border-dashed border-slate-200 rounded-xl bg-slate-50/70">
-              <div class="text-xs font-semibold text-slate-500">لا توجد صور مرفوعة داخل هذا المجلد حتى الآن</div>
-              <div class="text-[11px] text-slate-400 mt-1">اسحب صور السونار أو الأشعة في منطقة الرفع أعلاه لإضافتها فوراً</div>
-            </div>
-          `;
+          const activeStudy = state.studiesMap.get(String(state.activeFolderStudyId));
+          const isPurged = Boolean(state.activeFolderImagesPurged || (activeStudy && activeStudy.images_purged));
+          els.folderImagesGrid.innerHTML = isPurged
+            ? `
+              <div class="col-span-full py-8 px-4 text-center border border-teal-200 rounded-xl bg-teal-50/70">
+                <div class="text-xs font-bold text-teal-900 leading-relaxed">ملف المريض والتقرير الطبي مكتملان، وتمت أرشفة الصور الخام تلقائياً لتوفير المساحة</div>
+              </div>
+            `
+            : `
+              <div class="col-span-full py-10 text-center border border-dashed border-slate-200 rounded-xl bg-slate-50/70">
+                <div class="text-xs font-semibold text-slate-500">لا توجد صور مرفوعة داخل هذا المجلد حتى الآن</div>
+                <div class="text-[11px] text-slate-400 mt-1">اسحب صور السونار أو الأشعة في منطقة الرفع أعلاه لإضافتها فوراً</div>
+              </div>
+            `;
           return;
         }
 
@@ -3071,7 +3082,7 @@
           const data = await RIS.apiFetch(`/api/studies/${studyId}/images`);
           if (String(state.activeFolderStudyId) !== String(studyId)) return;
           els.folderDiskPath.textContent = data.folder || els.folderDiskPath.textContent;
-          renderFolderImages(data.images || [], data.documents || []);
+          renderFolderImages(data.images || [], data.documents || [], Boolean(data.images_purged));
           const existing = state.studiesMap.get(String(studyId));
           if (existing) {
             existing.image_count = (data.images || []).length;
