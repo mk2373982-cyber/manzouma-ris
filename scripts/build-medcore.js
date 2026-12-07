@@ -40,7 +40,10 @@ const FORBIDDEN_PATTERNS = Object.freeze([
   /(?:^|[\\/])tests(?:[\\/]|$)/i,
   /(?:^|[\\/])\.env(?:\..+)?$/i,
   /private.*\.pem$/i,
-  /ed25519-private/i
+  /ed25519-private/i,
+  // Client-specific branding assets must never ship in the default
+  // distribution bundle (each client uploads its own logo at runtime).
+  /(?:^|[\\/])(?:client|alamal)[-_.][^\\/]*\.(?:png|jpe?g|webp|svg|gif)$/i
 ]);
 
 function copyRecursiveFiltered(srcDir, destDir, filterFn) {
@@ -132,7 +135,8 @@ function stageCleanClientBundle(options = {}) {
     (srcPath) => !/private.*\.pem$/i.test(srcPath)
   );
 
-  // Copy public/ UI assets while excluding any local dev/customer uploaded branding files
+  // Copy public/ UI assets while excluding local dev/customer uploaded branding
+  // files and any client-specific logo assets (alamal-*/client-* images)
   copyRecursiveFiltered(
     path.join(ROOT_DIR, 'public'),
     path.join(stageDir, 'public'),
@@ -140,6 +144,7 @@ function stageCleanClientBundle(options = {}) {
       const rel = path.relative(path.join(ROOT_DIR, 'public'), srcPath);
       if (rel.startsWith(`uploads${path.sep}`) || rel === 'uploads') return false;
       if (rel.startsWith(`__inline__${path.sep}`) || rel === '__inline__') return false;
+      if (FORBIDDEN_PATTERNS.some((pattern) => pattern.test(rel))) return false;
       return true;
     }
   );
@@ -193,7 +198,7 @@ function stageCleanClientBundle(options = {}) {
     target: PKG_TARGET,
     executable_name: 'MedCore-Server.exe',
     writable_data_root: '%PROGRAMDATA%\\MedCore',
-    excluded_paths: ['vendor-portal/**', 'tests/**', '*.pem (private keys)', 'customers.json'],
+    excluded_paths: ['vendor-portal/**', 'tests/**', '*.pem (private keys)', 'customers.json', 'client branding logos (client-*/alamal-* images)'],
     audited_files: audit.auditedFiles,
     inno_setup_script: 'installer/medcore-setup.iss',
     built_at: new Date().toISOString()
