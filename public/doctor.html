@@ -845,6 +845,39 @@
               </div>
             </div>
           </div>
+
+          <!-- Tab 3: Patient Prior Studies Archive — uploaded documents (Pro Add-on) -->
+          <div id="docPriorAttachmentsWrap" class="hidden space-y-2.5 border-t border-slate-200 pt-3">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[11px] font-extrabold text-slate-700">أرشيف الفحوصات السابقة (ملفات المريض)</span>
+              <span id="docPriorAttachmentsBadge" class="hidden px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-indigo-50 text-indigo-800 border border-indigo-200 tabular-nums">0</span>
+            </div>
+            <button type="button" id="docPriorProLockedBtn" class="hidden w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-[11px] font-bold bg-slate-100 text-slate-500 border border-dashed border-slate-300 hover:bg-slate-200 transition-colors">
+              <span aria-hidden="true">🔒</span> أرشيف الفحوصات السابقة <span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-extrabold">Pro Add-on</span>
+            </button>
+            <div id="docPriorAttachmentsList" class="space-y-2"></div>
+          </div>
+        </div>
+
+        <!-- Prior Attachment Viewer Modal (zoom / rotate / PDF) -->
+        <div id="docPriorViewerModal" class="hidden fixed inset-0 z-[70] bg-black/85 items-center justify-center p-4" role="dialog" aria-modal="true" aria-label="عارض أرشيف الفحوصات السابقة">
+          <div class="max-w-5xl w-full flex flex-col gap-2.5 max-h-full">
+            <div class="flex items-center justify-between gap-2 bg-slate-900/90 border border-slate-700 rounded-xl px-3 py-2">
+              <span id="docPriorViewerTitle" class="text-xs font-bold text-white truncate"></span>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <button type="button" id="docPriorViewerZoomOut" class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold" aria-label="تصغير">−</button>
+                <span id="docPriorViewerZoomLabel" class="text-[10px] font-mono text-teal-300 tabular-nums w-10 text-center">100%</span>
+                <button type="button" id="docPriorViewerZoomIn" class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold" aria-label="تكبير">+</button>
+                <button type="button" id="docPriorViewerRotate" class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold" aria-label="تدوير">↻</button>
+                <a id="docPriorViewerDownload" href="#" download class="px-2 py-1 rounded-lg bg-teal-700 hover:bg-teal-600 text-white text-xs font-bold">تنزيل</a>
+                <button type="button" id="docPriorViewerClose" class="px-2 py-1 rounded-lg bg-rose-700 hover:bg-rose-600 text-white text-xs font-bold" aria-label="إغلاق">✕</button>
+              </div>
+            </div>
+            <div class="flex-1 min-h-0 overflow-auto bg-slate-950 rounded-xl border border-slate-700 flex items-center justify-center p-2">
+              <img id="docPriorViewerImg" alt="" class="hidden max-w-none origin-center transition-transform duration-150">
+              <iframe id="docPriorViewerPdf" title="معاينة PDF" class="hidden w-full h-full min-h-[70vh] bg-white rounded-lg"></iframe>
+            </div>
+          </div>
         </div>
 
         </aside>
@@ -968,6 +1001,8 @@
         editorBaseline: '',
         selectedStudyImages: [],
         patientPriorStudies: [],
+        priorAttachments: [],
+        priorViewerState: { zoom: 1, rotation: 0 },
         activeSideTab: 'images',
         soundEnabled: localStorage.getItem('ris_doctor_sound') !== '0',
         alertStudyId: null,
@@ -1123,6 +1158,20 @@
 
         docTabImagesCount: document.getElementById('docTabImagesCount'),
         docTabHistoryCount: document.getElementById('docTabHistoryCount'),
+        docPriorAttachmentsWrap: document.getElementById('docPriorAttachmentsWrap'),
+        docPriorAttachmentsBadge: document.getElementById('docPriorAttachmentsBadge'),
+        docPriorProLockedBtn: document.getElementById('docPriorProLockedBtn'),
+        docPriorAttachmentsList: document.getElementById('docPriorAttachmentsList'),
+        docPriorViewerModal: document.getElementById('docPriorViewerModal'),
+        docPriorViewerTitle: document.getElementById('docPriorViewerTitle'),
+        docPriorViewerImg: document.getElementById('docPriorViewerImg'),
+        docPriorViewerPdf: document.getElementById('docPriorViewerPdf'),
+        docPriorViewerDownload: document.getElementById('docPriorViewerDownload'),
+        docPriorViewerZoomIn: document.getElementById('docPriorViewerZoomIn'),
+        docPriorViewerZoomOut: document.getElementById('docPriorViewerZoomOut'),
+        docPriorViewerZoomLabel: document.getElementById('docPriorViewerZoomLabel'),
+        docPriorViewerRotate: document.getElementById('docPriorViewerRotate'),
+        docPriorViewerClose: document.getElementById('docPriorViewerClose'),
         docImagesHeaderMeta: document.getElementById('docImagesHeaderMeta'),
         docImagesCountLabel: document.getElementById('docImagesCountLabel'),
         docImagesActionsBar: document.getElementById('docImagesActionsBar'),
@@ -2076,6 +2125,105 @@
         }
       }
 
+      // ── Patient Prior Studies Archive (Pro Add-on) — doctor side viewer ──
+      function isPriorArchiveLicensed() {
+        return RIS.isFeatureLicensed ? RIS.isFeatureLicensed('prior_studies_archive') : false;
+      }
+
+      function syncPriorAttachmentsGate() {
+        const licensed = isPriorArchiveLicensed();
+        els.docPriorProLockedBtn.classList.toggle('hidden', licensed);
+        if (!licensed) {
+          els.docPriorAttachmentsList.innerHTML = '';
+          els.docPriorAttachmentsBadge.classList.add('hidden');
+          els.docPriorAttachmentsBadge.textContent = '0';
+        }
+        return licensed;
+      }
+
+      function formatPriorBytes(bytes) {
+        const value = Number(bytes) || 0;
+        if (value >= 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+        if (value >= 1024) return `${Math.round(value / 1024)} KB`;
+        return `${value} B`;
+      }
+
+      function renderPriorAttachmentsBadge() {
+        const items = Array.isArray(state.priorAttachments) ? state.priorAttachments : [];
+        els.docPriorAttachmentsBadge.textContent = String(items.length);
+        els.docPriorAttachmentsBadge.classList.toggle('hidden', !items.length);
+      }
+
+      function renderPriorAttachments() {
+        const items = Array.isArray(state.priorAttachments) ? state.priorAttachments : [];
+        renderPriorAttachmentsBadge();
+        if (!items.length) {
+          els.docPriorAttachmentsList.innerHTML = `<div class="py-3 px-3 text-center border border-dashed border-slate-200 rounded-xl text-[11px] text-slate-400">لا توجد تحاليل أو أوراق سابقة مرفوعة لملف هذا المريض.</div>`;
+          return;
+        }
+        els.docPriorAttachmentsList.innerHTML = items.map((item) => `
+          <button type="button" data-prior-att-open="${item.id}" class="w-full text-right flex items-center justify-between gap-2 rounded-xl border ${item.is_image ? 'border-indigo-200 bg-indigo-50/50' : 'border-rose-200 bg-rose-50/50'} hover:border-indigo-400 px-3 py-2 transition-colors">
+            <span class="min-w-0">
+              <span class="block text-[11px] font-bold text-[#0f3b68] truncate">${RIS.escapeHtml(item.title)}</span>
+              <span class="block text-[10px] text-slate-500 font-mono tabular-nums mt-0.5">${RIS.escapeHtml(item.category)} · ${formatPriorBytes(item.file_size)}</span>
+            </span>
+            <span class="text-[10px] font-bold shrink-0 ${item.is_image ? 'text-indigo-700' : 'text-rose-700'}">${item.is_image ? 'عرض' : 'PDF'}</span>
+          </button>
+        `).join('');
+      }
+
+      async function loadPriorAttachments(patientId, silent = true) {
+        if (!patientId || !syncPriorAttachmentsGate()) return;
+        try {
+          const data = await RIS.apiFetch(`/api/patients/${encodeURIComponent(patientId)}/attachments`);
+          const selected = state.studiesMap.get(String(state.selectedStudyId));
+          if (!selected || String(selected.patient_id) !== String(patientId)) return;
+          state.priorAttachments = Array.isArray(data.attachments) ? data.attachments : [];
+          renderPriorAttachments();
+        } catch (err) {
+          if (err && err.isNavigationAbort) return;
+          if (!silent) RIS.showToast(err.message, 'warning');
+        }
+      }
+
+      function closePriorViewer() {
+        els.docPriorViewerModal.classList.add('hidden');
+        els.docPriorViewerModal.classList.remove('flex');
+        els.docPriorViewerImg.classList.add('hidden');
+        els.docPriorViewerPdf.classList.add('hidden');
+        els.docPriorViewerPdf.src = 'about:blank';
+        state.priorViewerState = { zoom: 1, rotation: 0 };
+      }
+
+      function applyPriorViewerTransform() {
+        const { zoom, rotation } = state.priorViewerState;
+        els.docPriorViewerZoomLabel.textContent = `${Math.round(zoom * 100)}%`;
+        els.docPriorViewerImg.style.transform = `scale(${zoom}) rotate(${rotation}deg)`;
+      }
+
+      function openPriorAttachmentViewer(id) {
+        const item = state.priorAttachments.find((att) => String(att.id) === String(id));
+        if (!item) return;
+        els.docPriorViewerTitle.textContent = `${item.title} · ${formatPriorBytes(item.file_size)}`;
+        els.docPriorViewerDownload.href = item.download_url;
+        state.priorViewerState = { zoom: 1, rotation: 0 };
+        if (item.is_image) {
+          els.docPriorViewerImg.src = item.url;
+          els.docPriorViewerImg.alt = item.title;
+          els.docPriorViewerImg.classList.remove('hidden');
+          els.docPriorViewerPdf.classList.add('hidden');
+          els.docPriorViewerPdf.src = 'about:blank';
+          applyPriorViewerTransform();
+        } else {
+          els.docPriorViewerImg.classList.add('hidden');
+          els.docPriorViewerImg.removeAttribute('src');
+          els.docPriorViewerPdf.src = item.url;
+          els.docPriorViewerPdf.classList.remove('hidden');
+        }
+        els.docPriorViewerModal.classList.remove('hidden');
+        els.docPriorViewerModal.classList.add('flex');
+      }
+
       function hydrateEditorFromSavedHtml(rawHtml) {
         els.reportEditor.removeAttribute('style');
         els.reportEditor.removeAttribute('dir');
@@ -2139,6 +2287,9 @@
         renderWorklist();
         loadSelectedStudyImages(study.id, true);
         loadPatientPriorHistory(study.patient_id, study.id);
+        state.priorAttachments = [];
+        renderPriorAttachments();
+        void loadPriorAttachments(study.patient_id, true);
         if (String(state.alertStudyId) === String(study.id)) {
           els.reviewAlertBanner.classList.add('hidden');
         }
@@ -3641,6 +3792,34 @@
           return send(pin);
         }
       }
+
+      // ── Prior Studies Archive (Pro Add-on) listeners — doctor side ──
+      els.docPriorProLockedBtn?.addEventListener('click', () => {
+        RIS.openProFeatureModal('prior_studies_archive');
+      });
+      els.docPriorAttachmentsList?.addEventListener('click', (e) => {
+        const openBtn = e.target.closest('[data-prior-att-open]');
+        if (openBtn) openPriorAttachmentViewer(openBtn.getAttribute('data-prior-att-open'));
+      });
+      els.docPriorViewerClose?.addEventListener('click', closePriorViewer);
+      els.docPriorViewerModal?.addEventListener('click', (e) => {
+        if (e.target === els.docPriorViewerModal) closePriorViewer();
+      });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && !els.docPriorViewerModal.classList.contains('hidden')) closePriorViewer();
+      });
+      els.docPriorViewerZoomIn?.addEventListener('click', () => {
+        state.priorViewerState.zoom = Math.min(5, state.priorViewerState.zoom + 0.25);
+        applyPriorViewerTransform();
+      });
+      els.docPriorViewerZoomOut?.addEventListener('click', () => {
+        state.priorViewerState.zoom = Math.max(0.25, state.priorViewerState.zoom - 0.25);
+        applyPriorViewerTransform();
+      });
+      els.docPriorViewerRotate?.addEventListener('click', () => {
+        state.priorViewerState.rotation = (state.priorViewerState.rotation + 90) % 360;
+        applyPriorViewerTransform();
+      });
 
       els.docImagesGrid?.addEventListener('click', async (e) => {
         const openBtn = e.target.closest('button[data-doc-img-open]');

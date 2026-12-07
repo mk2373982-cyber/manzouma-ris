@@ -414,6 +414,24 @@ async function createExtensionTablesIfNeeded() {
       updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )
   `);
+  // License-gated patient prior-studies archive (Pro Add-on). file_path is
+  // stored relative to the managed uploads root so backups/restores and
+  // %PROGRAMDATA%\MedCore deployments stay portable.
+  await run(`
+    CREATE TABLE IF NOT EXISTS patient_attachments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      patient_id INTEGER NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+      study_id INTEGER DEFAULT NULL REFERENCES studies(id) ON DELETE SET NULL,
+      title TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'prior_studies',
+      file_path TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      file_size INTEGER NOT NULL DEFAULT 0,
+      uploaded_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  await run('CREATE INDEX IF NOT EXISTS idx_patient_attachments_patient ON patient_attachments(patient_id, created_at)');
   await run(`
     CREATE TABLE IF NOT EXISTS referring_doctor_contacts (
       id INTEGER PRIMARY KEY AUTOINCREMENT,

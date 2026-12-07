@@ -25,6 +25,7 @@ const { studyInstanceUidFor, isValidDicomUid } = require('./lib/worklist-format'
 const { createOrthancPacsService } = require('./lib/orthanc-pacs');
 const whatsappCloud = require('./lib/whatsapp-cloud');
 const { resolveRuntimePaths, ensureRuntimeDirectories } = require('./lib/runtime-paths');
+const licensing = require('./lib/licensing');
 const { createRotatingErrorLogger } = require('./lib/error-logger');
 const { spawn: spawnChildProcess } = require('child_process');
 
@@ -56,6 +57,7 @@ app.disable('x-powered-by');
 app.use(securityHeaders({ frameAncestors: process.env.RIS_FRAME_ANCESTORS }));
 
 const UPLOADS_DIR = runtimePaths.uploadsDir;
+const PATIENT_HISTORY_DIR = runtimePaths.patientHistoryDir;
 const PUBLIC_DIR = runtimePaths.publicDir;
 const BRANDING_DIR = runtimePaths.brandingDir;
 const LOGS_DIR = runtimePaths.logsDir;
@@ -539,6 +541,36 @@ function requireRoles(...allowedRoles) {
     } catch (err) {
       console.error('requireRoles error:', err);
       return res.status(500).json({ error: 'تعذر التحقق من صلاحيات المستخدم.' });
+    }
+  };
+}
+
+// Paid add-on gate: the feature key must be baked into the currently-active
+// signed license payload (licensing.features). Basic / trial / legacy licenses
+// resolve to false by default, so every gated endpoint answers
+// 403 FEATURE_NOT_LICENSED until the vendor issues an upgraded key.
+const LICENSE_FEATURE_MESSAGES_AR = Object.freeze({
+  prior_studies_archive: 'ميزة «أرشيف الفحوصات السابقة والتصوير بالموبايل» غير مفعّلة في ترخيص المنشأة الحالي. هذه إضافة مدفوعة (Pro Add-on) — يرجى التواصل مع المزود لإصدار مفتاح تفعيل يشمل الميزة.'
+});
+
+function requireLicensedFeature(featureKey) {
+  const deniedMessage = LICENSE_FEATURE_MESSAGES_AR[featureKey]
+    || `الميزة المطلوبة (${featureKey}) غير مفعّلة في ترخيص المنشأة الحالي.`;
+  return async (_req, res, next) => {
+    try {
+      const state = await db.getSystemLicenseState();
+      if (state.is_active && licensing.hasLicensedFeature(state.features, featureKey)) {
+        return next();
+      }
+      return res.status(403).json({
+        error: deniedMessage,
+        code: 'FEATURE_NOT_LICENSED',
+        feature: featureKey,
+        license_status: state.status
+      });
+    } catch (err) {
+      console.error('requireLicensedFeature error:', err);
+      return res.status(500).json({ error: 'تعذر التحقق من ميزات الترخيص.' });
     }
   };
 }
@@ -2045,10 +2077,18 @@ app.get('/api/settings', async (_req, res) => {
     const settings = await db.getCenterSettings();
     const mode = settings.facility_mode || settings.facility_type || 'radiology';
     const resolved = resolveEffectiveFeatureToggles(mode, settings.feature_toggles_json);
+    // Paid add-on features baked into the active signed license payload, so
+    // every logged-in page can gate its UI without a license-status round trip.
+    let licensedFeatures = [];
+    try {
+      const license = await db.getSystemLicenseState();
+      licensedFeatures = license.is_active && Array.isArray(license.features) ? license.features : [];
+    } catch (_) { licensedFeatures = []; }
     res.json({
       ...settings,
       feature_toggles: resolved.toggles,
-      available_feature_toggles: resolved.available
+      available_feature_toggles: resolved.available,
+      licensed_features: licensedFeatures
     });
   } catch (err) {
     console.error('GET /api/settings error:', err);
@@ -3074,6 +3114,476 @@ app.get('/api/patients/:id/history', requireAuth, async (req, res) => {
     res.status(500).json({ error: 'تعذر تحميل سجل الفحوصات السابقة للمريض.' });
   }
 });
+
+// ─── Patient Prior Studies Archive & Mobile Scan Intake (Pro Add-on) ────────
+// License-gated (`prior_studies_archive` baked into the signed license payload).
+// Files live under uploads/patient-history/<patient_id>/ — fully excluded from
+// smart image-only pruning and captured by full backup/restore.
+
+const PATIENT_ATTACHMENT_EXTS = new Set(['.pdf', '.jpg', '.jpeg', '.png', '.webp']);
+const PATIENT_ATTACHMENT_MIMES = new Set(['application/pdf', 'image/jpeg', 'image/png', 'image/webp']);
+const PATIENT_ATTACHMENT_MIME_BY_EXT = Object.freeze({
+  '.pdf': 'application/pdf', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp'
+});
+const PATIENT_ATTACHMENT_CATEGORIES = Object.freeze(['prior_studies', 'lab_report', 'radiology_report', 'prescription', 'other']);
+const PATIENT_ATTACHMENT_MAX_BYTES = 15 * 1024 * 1024;
+const PATIENT_ATTACHMENT_MAX_FILES = 10;
+const MOBILE_SCAN_TOKEN_TTL_MS = 30 * 60 * 1000;
+const MOBILE_SCAN_TOKEN_MAX_FILES = 200;
+
+const uploadPatientAttachments = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: PATIENT_ATTACHMENT_MAX_BYTES, files: PATIENT_ATTACHMENT_MAX_FILES },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    const mime = (file.mimetype || '').toLowerCase();
+    if (PATIENT_ATTACHMENT_EXTS.has(ext) && PATIENT_ATTACHMENT_MIMES.has(mime)) return cb(null, true);
+    return cb(new Error('يُسمح فقط بملفات PDF أو صور JPG / PNG / WebP لأرشيف الفحوصات السابقة.'));
+  }
+});
+
+// Multer middleware errors (size/count limits, rejected file types) must surface
+// as 400 with a clear Arabic message instead of falling through to the 500
+// global error handler (the middleware runs BEFORE the route's try/catch).
+function withPatientAttachmentUploadErrors(multerMiddleware) {
+  return (req, res, next) => {
+    multerMiddleware(req, res, (err) => {
+      if (!err) return next();
+      if (err instanceof multer.MulterError) {
+        const isSize = err.code === 'LIMIT_FILE_SIZE';
+        return res.status(400).json({
+          error: isSize ? 'حجم الملف يتجاوز الحد الأقصى (15 ميجابايت للملف).' : (err.message || 'تعذر رفع الملفات.'),
+          code: isSize ? 'FILE_TOO_LARGE' : 'UPLOAD_INVALID'
+        });
+      }
+      return res.status(400).json({ error: err.message || 'تعذر رفع الملفات.', code: 'UPLOAD_INVALID' });
+    });
+  };
+}
+
+// True content sniffing: the extension and declared mimetype are never trusted
+// on their own; the magic bytes must match one of the allowed formats.
+function detectPatientAttachmentMime(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 12) return null;
+  if (buffer.subarray(0, 5).toString('latin1') === '%PDF-') return 'application/pdf';
+  if (buffer[0] === 0xFF && buffer[1] === 0xD8 && buffer[2] === 0xFF) return 'image/jpeg';
+  if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4E && buffer[3] === 0x47) return 'image/png';
+  if (buffer.subarray(0, 4).toString('latin1') === 'RIFF' && buffer.subarray(8, 12).toString('latin1') === 'WEBP') return 'image/webp';
+  return null;
+}
+
+function getPatientHistoryDir(patientId) {
+  const resolvedRoot = path.resolve(PATIENT_HISTORY_DIR);
+  const dir = path.resolve(resolvedRoot, String(patientId));
+  if (!dir.startsWith(resolvedRoot + path.sep)) {
+    throw financeError(400, 'مسار ملف المريض غير آمن.');
+  }
+  return dir;
+}
+
+function savePatientAttachmentFile(file, patientDir) {
+  const realMime = detectPatientAttachmentMime(file.buffer);
+  if (!realMime) {
+    throw financeError(400, `محتوى الملف «${path.basename(file.originalname || 'ملف')}» لا يطابق صيغة PDF أو صورة JPG / PNG / WebP صالحة.`);
+  }
+  const ext = Object.entries(PATIENT_ATTACHMENT_MIME_BY_EXT).find(([, mime]) => mime === realMime)?.[0] || '.bin';
+  const stem = path.basename(file.originalname || 'attachment', path.extname(file.originalname || ''))
+    .replace(/[^\p{L}\p{N}_-]+/gu, '_')
+    .replace(/_+/g, '_')
+    .slice(0, 60) || 'attachment';
+  const filename = `att-${Date.now()}-${crypto.randomBytes(5).toString('hex')}-${stem}${ext}`;
+  const destPath = path.resolve(patientDir, filename);
+  if (!destPath.startsWith(path.resolve(patientDir) + path.sep)) {
+    throw financeError(400, 'مسار حفظ الملف غير آمن.');
+  }
+  fs.mkdirSync(patientDir, { recursive: true });
+  fs.writeFileSync(destPath, file.buffer, { flag: 'wx' });
+  return {
+    filename,
+    relative_path: `patient-history/${path.basename(patientDir)}/${filename}`,
+    mime_type: realMime,
+    file_size: file.buffer.length
+  };
+}
+
+function sanitizePatientAttachmentRow(row) {
+  const filename = path.basename(String(row.file_path || ''));
+  const isImage = String(row.mime_type || '').startsWith('image/');
+  return {
+    id: row.id,
+    patient_id: row.patient_id,
+    study_id: row.study_id || null,
+    title: row.title,
+    category: row.category,
+    file: filename,
+    mime_type: row.mime_type,
+    file_ext: path.extname(filename).toLowerCase(),
+    is_image: isImage,
+    file_size: Number(row.file_size) || 0,
+    uploaded_by: row.uploaded_by || null,
+    uploaded_by_name: row.uploaded_by_name || '',
+    created_at: row.created_at,
+    url: `/api/patient-attachments/${row.id}/file`,
+    download_url: `/api/patient-attachments/${row.id}/file?download=1`
+  };
+}
+
+async function assertPatientVisibleToDoctor(patientId, user) {
+  if (!user || user.role !== 'doctor') return;
+  const toggles = await getEffectiveFeatureToggles();
+  if (!toggles.strict_provider_privacy) return;
+  const row = await db.get(
+    `SELECT id FROM studies
+     WHERE patient_id = ?
+       AND COALESCE(performing_provider_id, assigned_doctor_id) = ?
+     LIMIT 1`,
+    [patientId, user.id]
+  );
+  if (!row) {
+    throw financeError(403, 'لا توجد حالات مسندة لك لهذا المريض؛ عرض أرشيفه متاح للطبيب المسند فقط (خصوصية القوائم).');
+  }
+}
+
+// Short-lived Mobile Scan Token: reception prints/shows a QR code, the phone
+// opens the LAN URL and uploads patient documents without any login session.
+// Tokens are kept hashed in memory only (sha256) and expire automatically.
+const mobileScanTokens = new Map();
+
+function mintMobileScanToken(patientId, user) {
+  // Opportunistic cleanup of expired tokens.
+  const now = Date.now();
+  for (const [hash, entry] of mobileScanTokens) {
+    if (entry.expiresAtMs <= now) mobileScanTokens.delete(hash);
+  }
+  if (mobileScanTokens.size >= 50) {
+    throw financeError(429, 'هناك عدد كبير من رموز التصوير بالموبايل النشطة حالياً؛ أعد المحاولة بعد قليل.');
+  }
+  const rawToken = crypto.randomBytes(24).toString('base64url');
+  const tokenHash = crypto.createHash('sha256').update(rawToken, 'utf8').digest('hex');
+  mobileScanTokens.set(tokenHash, {
+    patientId,
+    createdById: user.id,
+    createdByName: user.full_name || user.username,
+    expiresAtMs: now + MOBILE_SCAN_TOKEN_TTL_MS,
+    uploadedFiles: 0
+  });
+  return { rawToken, expiresAtMs: now + MOBILE_SCAN_TOKEN_TTL_MS };
+}
+
+function resolveMobileScanToken(rawToken) {
+  const tokenHash = crypto.createHash('sha256').update(String(rawToken || ''), 'utf8').digest('hex');
+  const entry = mobileScanTokens.get(tokenHash);
+  if (!entry) return null;
+  if (entry.expiresAtMs <= Date.now()) {
+    mobileScanTokens.delete(tokenHash);
+    return null;
+  }
+  return { tokenHash, entry };
+}
+
+function resolveMobileScanUploadOrigin(req) {
+  try {
+    const forwardedHost = String(req.get('x-forwarded-host') || '').trim();
+    if (forwardedHost && proxySetting !== 'false' && proxySetting !== '') {
+      const host = forwardedHost.split(',')[0].trim();
+      return `http://${host}`;
+    }
+    return `${req.protocol}://${req.get('host')}`;
+  } catch (_) {
+    return publicOrigin || 'http://localhost:3000';
+  }
+}
+
+app.post('/api/patients/:patientId/attachments',
+  requireRoles('reception', 'admin'),
+  requireLicensedFeature('prior_studies_archive'),
+  withPatientAttachmentUploadErrors(uploadPatientAttachments.array('files', PATIENT_ATTACHMENT_MAX_FILES)),
+  async (req, res) => {
+    try {
+      const patientId = parsePositiveId(req.params.patientId);
+      if (!patientId) throw financeError(400, 'معرّف المريض غير صالح.');
+      const patient = await db.get('SELECT id, patient_code, full_name FROM patients WHERE id = ?', [patientId]);
+      if (!patient) throw financeError(404, 'المريض غير موجود.');
+
+      const category = PATIENT_ATTACHMENT_CATEGORIES.includes(req.body?.category) ? req.body.category : 'prior_studies';
+      const files = Array.isArray(req.files) ? req.files : [];
+      if (!files.length) throw financeError(400, 'لم يتم إرفاق أي ملفات للرفع.');
+
+      let studyId = null;
+      const rawStudyId = req.body?.study_id;
+      if (rawStudyId !== undefined && rawStudyId !== null && rawStudyId !== '') {
+        studyId = parsePositiveId(rawStudyId);
+        if (!studyId) throw financeError(400, 'معرّف الحالة المرتبط غير صالح.');
+        const study = await db.get('SELECT id, patient_id FROM studies WHERE id = ?', [studyId]);
+        if (!study || Number(study.patient_id) !== Number(patientId)) {
+          throw financeError(400, 'الحالة المحددة لا تنتمي لهذا المريض.');
+        }
+      }
+
+      const patientDir = getPatientHistoryDir(patientId);
+      const created = [];
+      for (const file of files) {
+        const saved = savePatientAttachmentFile(file, patientDir);
+        const title = cleanText(req.body?.title, 150)
+          || path.basename(file.originalname || 'مرفق', path.extname(file.originalname || '')).slice(0, 150)
+          || 'مرفق ملف المريض';
+        const insert = await db.run(
+          `INSERT INTO patient_attachments (patient_id, study_id, title, category, file_path, mime_type, file_size, uploaded_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [patientId, studyId, title, category, saved.relative_path, saved.mime_type, saved.file_size, req.user.id]
+        );
+        created.push({
+          id: Number(insert.lastID),
+          title,
+          category,
+          file: saved.filename,
+          mime_type: saved.mime_type,
+          file_size: saved.file_size,
+          url: `/api/patient-attachments/${Number(insert.lastID)}/file`
+        });
+      }
+
+      await db.createAuditLog({
+        study_id: studyId,
+        action_type: 'edit',
+        old_values: '{}',
+        new_values: JSON.stringify({ event: 'patient_attachments_uploaded', patient_id: patientId, count: created.length, category }),
+        reason: 'patient_attachment_uploaded',
+        changed_by: req.user.id,
+        approved_by: null
+      });
+      broadcastEvent('patient:attachments_updated', { patient_id: patientId });
+
+      const totalRow = await db.get('SELECT COUNT(*) AS count, COALESCE(SUM(file_size),0) AS total FROM patient_attachments WHERE patient_id = ?', [patientId]);
+      res.status(201).json({
+        ok: true,
+        patient: { id: patient.id, patient_code: patient.patient_code, full_name: patient.full_name },
+        created,
+        count: Number(totalRow.count) || 0,
+        total_size: Number(totalRow.total) || 0,
+        message: `تم إضافة ${created.length} ملف إلى أرشيف الفحوصات السابقة للمريض بنجاح.`
+      });
+    } catch (err) {
+      if (err && err.code === 'LIMIT_FILE_SIZE') {
+        return res.status(400).json({ error: `حجم الملف يتجاوز الحد الأقصى (15 ميجابايت للملف).`, code: 'FILE_TOO_LARGE' });
+      }
+      if (err instanceof multer.MulterError) {
+        return res.status(400).json({ error: err.message || 'تعذر رفع الملفات.', code: 'UPLOAD_INVALID' });
+      }
+      financeFail(res, err, 'تعذر رفع ملفات أرشيف الفحوصات السابقة.');
+    }
+  });
+
+app.get('/api/patients/:patientId/attachments', requireAuth, requireLicensedFeature('prior_studies_archive'), async (req, res) => {
+  try {
+    const patientId = parsePositiveId(req.params.patientId);
+    if (!patientId) return res.status(400).json({ error: 'معرّف المريض غير صالح.' });
+    const patient = await db.get('SELECT id, patient_code, full_name FROM patients WHERE id = ?', [patientId]);
+    if (!patient) return res.status(404).json({ error: 'المريض غير موجود.' });
+
+    await assertPatientVisibleToDoctor(patientId, req.user);
+
+    const rows = await db.all(
+      `SELECT pa.*, u.full_name AS uploaded_by_name
+       FROM patient_attachments pa
+       LEFT JOIN users u ON u.id = pa.uploaded_by
+       WHERE pa.patient_id = ?
+       ORDER BY pa.created_at DESC, pa.id DESC`,
+      [patientId]
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      patient: { id: patient.id, patient_code: patient.patient_code, full_name: patient.full_name },
+      count: rows.length,
+      total_size: rows.reduce((sum, row) => sum + (Number(row.file_size) || 0), 0),
+      attachments: rows.map(sanitizePatientAttachmentRow)
+    });
+  } catch (err) {
+    financeFail(res, err, 'تعذر تحميل أرشيف الفحوصات السابقة للمريض.');
+  }
+});
+
+app.get('/api/patient-attachments/:id/file', requireAuth, requireLicensedFeature('prior_studies_archive'), async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف المرفق غير صالح.' });
+    const row = await db.get('SELECT * FROM patient_attachments WHERE id = ?', [id]);
+    if (!row) return res.status(404).json({ error: 'المرفق غير موجود.' });
+
+    await assertPatientVisibleToDoctor(Number(row.patient_id), req.user);
+
+    // file_path is stored relative to the managed uploads root
+    // (patient-history/<patient_id>/<file>) so backups/restores stay portable.
+    const resolvedRoot = path.resolve(UPLOADS_DIR);
+    const historyRoot = path.resolve(PATIENT_HISTORY_DIR);
+    const filePath = path.resolve(resolvedRoot, String(row.file_path || ''));
+    if (!filePath.startsWith(historyRoot + path.sep) || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+      return res.status(404).json({ error: 'ملف المرفق غير موجود على القرص.' });
+    }
+    const download = req.query.download === '1' || req.query.download === 'true';
+    const safeName = String(row.title || 'attachment').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').slice(0, 120) || 'attachment';
+    res.setHeader('Cache-Control', 'private, max-age=60');
+    res.setHeader('Content-Type', String(row.mime_type || 'application/octet-stream'));
+    res.setHeader('Content-Disposition', `${download ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(safeName)}`);
+    return res.sendFile(filePath);
+  } catch (err) {
+    financeFail(res, err, 'تعذر عرض ملف المرفق.');
+  }
+});
+
+app.delete('/api/patient-attachments/:id',
+  requireRoles('reception', 'admin'),
+  requireLicensedFeature('prior_studies_archive'),
+  async (req, res) => {
+    try {
+      const id = parsePositiveId(req.params.id);
+      if (!id) throw financeError(400, 'معرّف المرفق غير صالح.');
+      const row = await db.get('SELECT * FROM patient_attachments WHERE id = ?', [id]);
+      if (!row) throw financeError(404, 'المرفق غير موجود.');
+
+      const resolvedRoot = path.resolve(UPLOADS_DIR);
+      const historyRoot = path.resolve(PATIENT_HISTORY_DIR);
+      const filePath = path.resolve(resolvedRoot, String(row.file_path || ''));
+      if (filePath.startsWith(historyRoot + path.sep) && fs.existsSync(filePath)) {
+        fs.rmSync(filePath, { force: true });
+      }
+      await db.run('DELETE FROM patient_attachments WHERE id = ?', [id]);
+      await db.createAuditLog({
+        study_id: null,
+        action_type: 'delete',
+        old_values: JSON.stringify({ patient_id: row.patient_id, title: row.title, category: row.category, file_path: row.file_path }),
+        new_values: '{}',
+        reason: 'patient_attachment_deleted',
+        changed_by: req.user.id,
+        approved_by: req.user.id
+      });
+      broadcastEvent('patient:attachments_updated', { patient_id: row.patient_id });
+      res.json({ ok: true, message: 'تم حذف المرفق من أرشيف الفحوصات السابقة بنجاح.' });
+    } catch (err) {
+      financeFail(res, err, 'تعذر حذف المرفق.');
+    }
+  });
+
+app.post('/api/patients/:patientId/mobile-scan-token',
+  requireRoles('reception', 'admin'),
+  requireLicensedFeature('prior_studies_archive'),
+  async (req, res) => {
+    try {
+      const patientId = parsePositiveId(req.params.patientId);
+      if (!patientId) throw financeError(400, 'معرّف المريض غير صالح.');
+      const patient = await db.get('SELECT id, patient_code, full_name FROM patients WHERE id = ?', [patientId]);
+      if (!patient) throw financeError(404, 'المريض غير موجود.');
+
+      const { rawToken, expiresAtMs } = mintMobileScanToken(patientId, req.user);
+      const uploadUrl = `${resolveMobileScanUploadOrigin(req)}/mobile-upload.html?token=${encodeURIComponent(rawToken)}`;
+      const qrDataUrl = await QRCode.toDataURL(uploadUrl, { width: 320, margin: 1, errorCorrectionLevel: 'M' });
+      res.status(201).json({
+        ok: true,
+        token: rawToken,
+        upload_url: uploadUrl,
+        qr_data_url: qrDataUrl,
+        expires_at: new Date(expiresAtMs).toISOString(),
+        expires_in_seconds: Math.round((expiresAtMs - Date.now()) / 1000),
+        patient: { id: patient.id, patient_code: patient.patient_code, full_name: patient.full_name },
+        message: 'امسح رمز QR بكاميرا الموبايل لفتح صفحة التصوير ورفع أوراق المريض مباشرة.'
+      });
+    } catch (err) {
+      financeFail(res, err, 'تعذر إنشاء رمز التصوير بالموبايل.');
+    }
+  });
+
+app.get('/api/mobile-scan/:token/info', async (req, res) => {
+  try {
+    const resolved = resolveMobileScanToken(req.params.token);
+    if (!resolved) return res.status(404).json({ error: 'رمز التصوير غير صالح أو منتهي الصلاحية؛ اطلب رمزاً جديداً من موظف الاستقبال.' });
+    const license = await db.getSystemLicenseState();
+    if (!license.is_active || !licensing.hasLicensedFeature(license.features, 'prior_studies_archive')) {
+      return res.status(403).json({ error: 'ميزة التصوير بالموبايل غير مفعّلة في ترخيص المنشأة.', code: 'FEATURE_NOT_LICENSED' });
+    }
+    const patient = await db.get('SELECT id, patient_code, full_name FROM patients WHERE id = ?', [resolved.entry.patientId]);
+    if (!patient) return res.status(404).json({ error: 'المريض غير موجود.' });
+    const countRow = await db.get('SELECT COUNT(*) AS count FROM patient_attachments WHERE patient_id = ?', [patient.id]);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      patient: { id: patient.id, patient_code: patient.patient_code, full_name: patient.full_name },
+      created_by: resolved.entry.createdByName,
+      existing_count: Number(countRow.count) || 0,
+      expires_at: new Date(resolved.entry.expiresAtMs).toISOString(),
+      max_files: Math.max(0, MOBILE_SCAN_TOKEN_MAX_FILES - resolved.entry.uploadedFiles)
+    });
+  } catch (err) {
+    console.error('GET /api/mobile-scan/:token/info error:', err);
+    res.status(500).json({ error: 'تعذر التحقق من رمز التصوير.' });
+  }
+});
+
+app.post('/api/mobile-scan/:token/attachments',
+  withPatientAttachmentUploadErrors(uploadPatientAttachments.array('files', PATIENT_ATTACHMENT_MAX_FILES)),
+  async (req, res) => {
+    try {
+      const resolved = resolveMobileScanToken(req.params.token);
+      if (!resolved) return res.status(404).json({ error: 'رمز التصوير غير صالح أو منتهي الصلاحية؛ اطلب رمزاً جديداً من موظف الاستقبال.' });
+      const license = await db.getSystemLicenseState();
+      if (!license.is_active || !licensing.hasLicensedFeature(license.features, 'prior_studies_archive')) {
+        return res.status(403).json({ error: 'ميزة التصوير بالموبايل غير مفعّلة في ترخيص المنشأة.', code: 'FEATURE_NOT_LICENSED' });
+      }
+      const { tokenHash, entry } = resolved;
+      const files = Array.isArray(req.files) ? req.files : [];
+      if (!files.length) return res.status(400).json({ error: 'لم يتم إرفاق أي صور للرفع.' });
+      if (entry.uploadedFiles + files.length > MOBILE_SCAN_TOKEN_MAX_FILES) {
+        return res.status(400).json({ error: 'تم استهلاك الحد الأقصى للملفات لهذا الرمز.' });
+      }
+      const patient = await db.get('SELECT id, patient_code, full_name FROM patients WHERE id = ?', [entry.patientId]);
+      if (!patient) return res.status(404).json({ error: 'المريض غير موجود.' });
+
+      const patientDir = getPatientHistoryDir(entry.patientId);
+      const created = [];
+      for (const file of files) {
+        const saved = savePatientAttachmentFile(file, patientDir);
+        const title = cleanText(req.body?.title, 150)
+          || path.basename(file.originalname || 'تصوير موبايل', path.extname(file.originalname || '')).slice(0, 150)
+          || 'تصوير موبايل';
+        const insert = await db.run(
+          `INSERT INTO patient_attachments (patient_id, study_id, title, category, file_path, mime_type, file_size, uploaded_by)
+           VALUES (?, NULL, ?, 'prior_studies', ?, ?, ?, ?)`,
+          [entry.patientId, title, saved.relative_path, saved.mime_type, saved.file_size, entry.createdById]
+        );
+        created.push({ id: Number(insert.lastID), title, file: saved.filename, mime_type: saved.mime_type, file_size: saved.file_size });
+      }
+      entry.uploadedFiles += files.length;
+      if (entry.uploadedFiles >= MOBILE_SCAN_TOKEN_MAX_FILES) mobileScanTokens.delete(tokenHash);
+
+      await db.createAuditLog({
+        study_id: null,
+        action_type: 'edit',
+        old_values: '{}',
+        new_values: JSON.stringify({ event: 'mobile_scan_upload', patient_id: entry.patientId, count: created.length }),
+        reason: 'mobile_scan_upload',
+        changed_by: entry.createdById,
+        approved_by: null
+      });
+      broadcastEvent('patient:attachments_updated', { patient_id: entry.patientId });
+      res.status(201).json({
+        ok: true,
+        created,
+        remaining_files: Math.max(0, MOBILE_SCAN_TOKEN_MAX_FILES - entry.uploadedFiles),
+        message: `تم رفع ${created.length} ملف إلى ملف المريض بنجاح.`
+      });
+    } catch (err) {
+      if (err && err.code === 'LIMIT_FILE_SIZE') {
+        return res.status(400).json({ error: `حجم الملف يتجاوز الحد الأقصى (15 ميجابايت للملف).`, code: 'FILE_TOO_LARGE' });
+      }
+      if (err instanceof multer.MulterError) {
+        return res.status(400).json({ error: err.message || 'تعذر رفع الملفات.', code: 'UPLOAD_INVALID' });
+      }
+      console.error('POST /api/mobile-scan/:token/attachments error:', err);
+      res.status(500).json({ error: 'تعذر رفع صور التصوير بالموبايل.' });
+    }
+  });
+
+// ─── Quick Registration Exam Presets (Admin-Configurable Ready Forms) ───────
 
 // ─── Quick Registration Exam Presets (Admin-Configurable Ready Forms) ───────
 
@@ -9489,6 +9999,21 @@ async function purgeSingleStudyRawImages(study, actorUserId = null) {
   const dirInfo = getStudyUploadDir(study.patient_id, study.id);
   let freedBytes = 0;
   let removedFilesCount = 0;
+
+  // HARD GUARD: the license-gated patient prior-studies archive
+  // (uploads/patient-history/<patient_id>/) is protected medical documentation
+  // and must NEVER be touched by smart image-only pruning under any setting.
+  const patientHistoryRoot = path.resolve(PATIENT_HISTORY_DIR);
+  if (dirInfo && path.resolve(dirInfo.fullPath).startsWith(patientHistoryRoot + path.sep)) {
+    return {
+      study_id: study.id,
+      freed_bytes: 0,
+      removed_images: 0,
+      orthanc_purged: false,
+      images_purged_at: null,
+      skipped_patient_history: true
+    };
+  }
 
   if (dirInfo && fs.existsSync(dirInfo.fullPath)) {
     const imagesSubdir = path.join(dirInfo.fullPath, 'images');

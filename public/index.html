@@ -1283,6 +1283,64 @@
           </div>
         </div>
 
+        <!-- 5. Patient Prior Studies Archive & Mobile Scan (Pro Add-on, license-gated) -->
+        <div id="priorAttachmentsCard" class="bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-5 space-y-4 shadow-sm">
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <div>
+              <h4 class="font-display text-sm font-bold text-[#0B1F3A]">دمج فحوصات / تحاليل سابقة</h4>
+              <p class="text-[11px] text-slate-500 mt-0.5">اربط تحاليل وأشعة وأوراق المريض السابقة (PDF / صور) بملفه لتظهر للطبيب مع التقرير</p>
+            </div>
+            <div class="flex items-center gap-2">
+              <span id="priorAttachmentsCount" class="hidden px-2.5 py-1 rounded-full text-[11px] font-mono font-bold bg-indigo-50 text-indigo-800 border border-indigo-200 tabular-nums">0 ملف</span>
+              <button type="button" id="priorProLockedBtn" class="hidden flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-[11px] font-bold bg-slate-100 text-slate-500 border border-slate-200 hover:bg-slate-200 transition-colors whitespace-nowrap">
+                <span aria-hidden="true">🔒</span> دمج الفحوصات السابقة <span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-extrabold">Pro Add-on</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="priorAttachmentsActive" class="hidden space-y-3">
+            <div class="flex flex-wrap items-center gap-2">
+              <button type="button" id="priorPickFilesBtn" class="btn-atelier-sapphire px-4 py-2.5 text-xs font-bold whitespace-nowrap">+ رفع ملفات (PDF / صور)</button>
+              <button type="button" id="priorMobileQrBtn" class="px-4 py-2.5 text-xs font-bold rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white transition-colors whitespace-nowrap flex items-center gap-1.5">
+                <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0016.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z"/><path stroke-linecap="round" stroke-linejoin="round" d="M15 13a3 3 0 11-6 0 3 3 0 016 0z"/></svg>
+                تصوير بالموبايل (QR)
+              </button>
+              <span class="text-[11px] text-slate-400">PDF / JPG / PNG / WebP — حتى 15MB للملف</span>
+            </div>
+            <div id="priorDropzone" class="dropzone-atelier p-4 text-center cursor-pointer select-none">
+              <div class="text-xs font-bold text-[#0B1F3A]">اسحب ملفات الفحوصات والتحاليل السابقة هنا</div>
+              <div class="text-[11px] text-slate-500 mt-0.5">أو اضغط للاختيار من الجهاز — تُحفظ في ملف المريض المحمي</div>
+            </div>
+            <input type="file" id="priorFileInput" class="hidden" multiple accept="application/pdf,image/jpeg,image/png,image/webp">
+            <div id="priorUploadProgressWrap" class="hidden space-y-1">
+              <div class="flex items-center justify-between text-[11px] font-semibold text-indigo-700">
+                <span id="priorUploadProgressLabel">جاري رفع الملفات إلى أرشيف المريض...</span>
+                <span id="priorUploadProgressPct" class="font-mono tabular-nums">0%</span>
+              </div>
+              <div class="w-full h-2 bg-slate-200 rounded-full overflow-hidden">
+                <div id="priorUploadProgressBar" class="h-full bg-gradient-to-l from-indigo-500 to-[#0B1F3A] transition-all duration-150" style="width: 0%"></div>
+              </div>
+            </div>
+            <div id="priorAttachmentsList" class="grid grid-cols-1 md:grid-cols-2 gap-2.5"></div>
+          </div>
+        </div>
+
+      </div>
+    </div>
+  </div>
+
+  <!-- Mobile Scan QR Modal -->
+  <div id="priorMobileQrModal" class="hidden fixed inset-0 z-[60] bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="priorMobileQrTitle">
+    <div class="bg-white rounded-2xl border border-slate-200 max-w-sm w-full shadow-2xl overflow-hidden">
+      <div class="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-slate-200 bg-gradient-to-l from-indigo-50 to-white">
+        <h3 id="priorMobileQrTitle" class="font-display text-sm font-extrabold text-[#0B1F3A]">تصوير أوراق المريض بالموبايل</h3>
+        <button type="button" id="priorMobileQrCloseBtn" class="text-slate-400 hover:text-slate-700 text-xl leading-none" aria-label="إغلاق">×</button>
+      </div>
+      <div class="p-5 space-y-3 text-center">
+        <img id="priorMobileQrImg" alt="رمز QR للتصوير بالموبايل" class="mx-auto rounded-xl border border-slate-200 bg-white">
+        <p class="text-[11px] text-slate-500 leading-relaxed">امسح الرمز بكاميرا هاتفك (على نفس شبكة الواي فاي) لفتح صفحة التصوير — لا تحتاج تسجيل دخول، وينتهي الرمز تلقائياً بعد <span id="priorMobileQrTtl" class="font-bold text-indigo-700">30</span> دقيقة.</p>
+        <code id="priorMobileQrUrl" dir="ltr" class="block text-[10px] font-mono text-slate-500 bg-slate-50 border border-slate-200 rounded-lg px-2 py-1.5 break-all"></code>
+        <div id="priorMobileQrPatient" class="text-xs font-bold text-teal-800"></div>
       </div>
     </div>
   </div>
@@ -1414,6 +1472,7 @@
         activeFolderPatient: null,
         activeFolderHistory: [],
         activeFolderImages: [],
+        priorAttachments: [],
         activeDoctors: [],
         preferredBaseOrigin: window.location.origin
       };
@@ -1581,7 +1640,26 @@
         folderUploadProgressPct: document.getElementById('folderUploadProgressPct'),
         folderUploadProgressBar: document.getElementById('folderUploadProgressBar'),
         folderGallerySubCount: document.getElementById('folderGallerySubCount'),
-        folderImagesGrid: document.getElementById('folderImagesGrid')
+        folderImagesGrid: document.getElementById('folderImagesGrid'),
+        priorAttachmentsCard: document.getElementById('priorAttachmentsCard'),
+        priorAttachmentsCount: document.getElementById('priorAttachmentsCount'),
+        priorProLockedBtn: document.getElementById('priorProLockedBtn'),
+        priorAttachmentsActive: document.getElementById('priorAttachmentsActive'),
+        priorPickFilesBtn: document.getElementById('priorPickFilesBtn'),
+        priorMobileQrBtn: document.getElementById('priorMobileQrBtn'),
+        priorDropzone: document.getElementById('priorDropzone'),
+        priorFileInput: document.getElementById('priorFileInput'),
+        priorUploadProgressWrap: document.getElementById('priorUploadProgressWrap'),
+        priorUploadProgressLabel: document.getElementById('priorUploadProgressLabel'),
+        priorUploadProgressPct: document.getElementById('priorUploadProgressPct'),
+        priorUploadProgressBar: document.getElementById('priorUploadProgressBar'),
+        priorAttachmentsList: document.getElementById('priorAttachmentsList'),
+        priorMobileQrModal: document.getElementById('priorMobileQrModal'),
+        priorMobileQrCloseBtn: document.getElementById('priorMobileQrCloseBtn'),
+        priorMobileQrImg: document.getElementById('priorMobileQrImg'),
+        priorMobileQrUrl: document.getElementById('priorMobileQrUrl'),
+        priorMobileQrTtl: document.getElementById('priorMobileQrTtl'),
+        priorMobileQrPatient: document.getElementById('priorMobileQrPatient')
       };
 
       // Display live Arabic date in Hero
@@ -3184,6 +3262,9 @@
           referring_doctor: study.referring_doctor
         };
         state.activeFolderImages = [];
+        state.priorAttachments = [];
+        renderPriorAttachments();
+        syncPriorAttachmentsGate();
         renderFolderDocuments([]);
         syncFolderReferringDoctor(study);
         els.folderUploadProgressWrap.classList.add('hidden');
@@ -3207,6 +3288,165 @@
           }
         } catch (_) {}
         await loadFolderImages(study.id);
+        void refreshPriorAttachments(study.patient_id);
+      }
+
+      // ── Patient Prior Studies Archive (Pro Add-on) — reception intake ──
+      function isPriorArchiveLicensed() {
+        return RIS.isFeatureLicensed ? RIS.isFeatureLicensed('prior_studies_archive') : false;
+      }
+
+      function syncPriorAttachmentsGate() {
+        const licensed = isPriorArchiveLicensed();
+        els.priorAttachmentsActive.classList.toggle('hidden', !licensed);
+        els.priorProLockedBtn.classList.toggle('hidden', licensed);
+      }
+
+      function formatPriorBytes(bytes) {
+        const value = Number(bytes) || 0;
+        if (value >= 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+        if (value >= 1024) return `${Math.round(value / 1024)} KB`;
+        return `${value} B`;
+      }
+
+      function renderPriorAttachments() {
+        const items = Array.isArray(state.priorAttachments) ? state.priorAttachments : [];
+        els.priorAttachmentsCount.textContent = `${items.length} ملف`;
+        els.priorAttachmentsCount.classList.toggle('hidden', !items.length);
+        if (!items.length) {
+          els.priorAttachmentsList.innerHTML = `<div class="md:col-span-2 py-3 text-center text-[11px] text-slate-400 border border-dashed border-slate-200 rounded-xl">لا توجد فحوصات أو تحاليل سابقة مضافة لهذا المريض بعد.</div>`;
+          return;
+        }
+        els.priorAttachmentsList.innerHTML = items.map((item) => `
+          <div class="flex items-center justify-between gap-2 rounded-xl border ${item.is_image ? 'border-indigo-200 bg-indigo-50/40' : 'border-rose-200 bg-rose-50/40'} px-3 py-2.5">
+            <button type="button" data-prior-att-open="${item.id}" class="text-right min-w-0 flex-1">
+              <div class="text-xs font-bold text-[#0B1F3A] truncate">${RIS.escapeHtml(item.title)}</div>
+              <div class="text-[10px] text-slate-500 font-mono mt-0.5 tabular-nums">${RIS.escapeHtml(item.category)} · ${formatPriorBytes(item.file_size)} · ${RIS.escapeHtml(RIS.formatDateTime(item.created_at))}</div>
+            </button>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <a href="${RIS.escapeHtml(item.download_url)}" download class="px-2 py-1 text-[11px] font-bold text-teal-800 bg-white border border-slate-200 hover:border-teal-500 rounded-lg">تنزيل</a>
+              <button type="button" data-prior-att-delete="${item.id}" class="px-2 py-1 text-[11px] font-bold text-rose-600 hover:bg-rose-100 rounded-lg">حذف</button>
+            </div>
+          </div>
+        `).join('');
+      }
+
+      async function refreshPriorAttachments(patientId, silent = false) {
+        if (!patientId || !isPriorArchiveLicensed()) return;
+        try {
+          const data = await RIS.apiFetch(`/api/patients/${encodeURIComponent(patientId)}/attachments`);
+          if (String(state.activeFolderPatient?.id) !== String(patientId)) return;
+          state.priorAttachments = Array.isArray(data.attachments) ? data.attachments : [];
+          renderPriorAttachments();
+        } catch (err) {
+          if (!silent) RIS.showToast(err.message, 'warning');
+        }
+      }
+
+      async function uploadPriorAttachments(files) {
+        const patientId = state.activeFolderPatient?.id;
+        if (!patientId) return;
+        const picked = Array.from(files || []).filter(Boolean);
+        if (!picked.length) return;
+        const formData = new FormData();
+        picked.forEach((file) => formData.append('files', file, file.name));
+        formData.append('category', 'prior_studies');
+        els.priorUploadProgressWrap.classList.remove('hidden');
+        els.priorUploadProgressLabel.textContent = 'جاري رفع الملفات إلى أرشيف المريض...';
+        els.priorUploadProgressBar.style.width = '0%';
+        els.priorUploadProgressPct.textContent = '0%';
+        try {
+          const data = await new Promise((resolve, reject) => {
+            const meRequest = fetch('/api/me', { credentials: 'same-origin', cache: 'no-store' })
+              .then((response) => response.ok ? response.json() : null)
+              .then((me) => {
+                const xhr = new XMLHttpRequest();
+                xhr.open('POST', `/api/patients/${encodeURIComponent(patientId)}/attachments`, true);
+                xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+                if (me && me.csrf_token) xhr.setRequestHeader('X-CSRF-Token', me.csrf_token);
+                xhr.upload.onprogress = (ev) => {
+                  if (ev.lengthComputable) {
+                    const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+                    els.priorUploadProgressBar.style.width = `${pct}%`;
+                    els.priorUploadProgressPct.textContent = `${pct}%`;
+                  }
+                };
+                xhr.onload = () => {
+                  let payload = {};
+                  try { payload = JSON.parse(xhr.responseText || '{}'); } catch (_) {}
+                  if (xhr.status >= 200 && xhr.status < 300) {
+                    els.priorUploadProgressBar.style.width = '100%';
+                    els.priorUploadProgressPct.textContent = '100%';
+                    resolve(payload);
+                  } else {
+                    reject(new Error(payload.error || `فشل رفع الملفات (${xhr.status})`));
+                  }
+                };
+                xhr.onerror = () => reject(new Error('تعذر رفع الملفات. تأكد من الاتصال بالخادم المحلي.'));
+                xhr.send(formData);
+              })
+              .catch(reject);
+            return meRequest;
+          });
+          RIS.showToast(data.message || 'تم رفع الملفات بنجاح.', 'success');
+          await refreshPriorAttachments(patientId, true);
+        } catch (err) {
+          RIS.showToast(err.message, 'error');
+        } finally {
+          els.priorUploadProgressWrap.classList.add('hidden');
+          els.priorFileInput.value = '';
+        }
+      }
+
+      async function deletePriorAttachment(id) {
+        const patientId = state.activeFolderPatient?.id;
+        if (!patientId || !window.confirm('هل تريد حذف هذا المرفق من ملف المريض نهائياً؟')) return;
+        try {
+          await RIS.apiFetch(`/api/patient-attachments/${encodeURIComponent(id)}`, { method: 'DELETE' });
+          RIS.showToast('تم حذف المرفق بنجاح.', 'success');
+          await refreshPriorAttachments(patientId, true);
+        } catch (err) {
+          RIS.showToast(err.message, 'error');
+        }
+      }
+
+      function openPriorAttachment(id) {
+        const item = state.priorAttachments.find((att) => String(att.id) === String(id));
+        if (!item) return;
+        if (item.is_image) {
+          RIS.openImageLightbox(state.priorAttachments.filter((att) => att.is_image).map((att) => ({ url: att.url, filename: att.title })), 0);
+          return;
+        }
+        window.open(item.url, '_blank', 'noopener');
+      }
+
+      let priorMobileQrTimer = null;
+      function closePriorMobileQrModal() {
+        els.priorMobileQrModal.classList.add('hidden');
+        if (priorMobileQrTimer) { clearInterval(priorMobileQrTimer); priorMobileQrTimer = null; }
+      }
+
+      async function openPriorMobileQrModal() {
+        const patientId = state.activeFolderPatient?.id;
+        if (!patientId) return;
+        try {
+          const data = await RIS.apiFetch(`/api/patients/${encodeURIComponent(patientId)}/mobile-scan-token`, { method: 'POST', body: {} });
+          els.priorMobileQrImg.src = data.qr_data_url;
+          els.priorMobileQrUrl.textContent = data.upload_url;
+          els.priorMobileQrPatient.textContent = `${data.patient.full_name} — ملف ${data.patient.patient_code}`;
+          const expiryMs = Date.parse(data.expires_at);
+          const tick = () => {
+            const minutesLeft = Math.max(0, Math.ceil((expiryMs - Date.now()) / 60000));
+            els.priorMobileQrTtl.textContent = String(minutesLeft);
+            if (minutesLeft <= 0) closePriorMobileQrModal();
+          };
+          els.priorMobileQrModal.classList.remove('hidden');
+          tick();
+          if (priorMobileQrTimer) clearInterval(priorMobileQrTimer);
+          priorMobileQrTimer = setInterval(tick, 20000);
+        } catch (err) {
+          RIS.showToast(err.message, 'error');
+        }
       }
 
       function closeStudyFolderModal() {
@@ -3585,6 +3825,47 @@
       }
       els.folderImagesGrid?.addEventListener('click', handleFolderGalleryClick);
       els.folderDocumentsList?.addEventListener('click', handleFolderGalleryClick);
+
+      // ── Prior Studies Archive (Pro Add-on) listeners ──
+      els.priorPickFilesBtn?.addEventListener('click', () => els.priorFileInput.click());
+      els.priorDropzone?.addEventListener('click', () => els.priorFileInput.click());
+      els.priorFileInput?.addEventListener('change', (e) => {
+        void uploadPriorAttachments(e.target.files);
+      });
+      ['dragenter', 'dragover'].forEach((evName) => {
+        els.priorDropzone?.addEventListener(evName, (e) => {
+          e.preventDefault();
+          els.priorDropzone.classList.add('border-teal-500', 'bg-teal-50');
+        });
+      });
+      ['dragleave', 'drop'].forEach((evName) => {
+        els.priorDropzone?.addEventListener(evName, (e) => {
+          e.preventDefault();
+          els.priorDropzone.classList.remove('border-teal-500', 'bg-teal-50');
+        });
+      });
+      els.priorDropzone?.addEventListener('drop', (e) => {
+        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+          void uploadPriorAttachments(e.dataTransfer.files);
+        }
+      });
+      els.priorAttachmentsList?.addEventListener('click', (e) => {
+        const deleteBtn = e.target.closest('[data-prior-att-delete]');
+        if (deleteBtn) {
+          void deletePriorAttachment(deleteBtn.getAttribute('data-prior-att-delete'));
+          return;
+        }
+        const openBtn = e.target.closest('[data-prior-att-open]');
+        if (openBtn) openPriorAttachment(openBtn.getAttribute('data-prior-att-open'));
+      });
+      els.priorMobileQrBtn?.addEventListener('click', () => void openPriorMobileQrModal());
+      els.priorMobileQrCloseBtn?.addEventListener('click', closePriorMobileQrModal);
+      els.priorMobileQrModal?.addEventListener('click', (e) => {
+        if (e.target === els.priorMobileQrModal) closePriorMobileQrModal();
+      });
+      els.priorProLockedBtn?.addEventListener('click', () => {
+        RIS.openProFeatureModal('prior_studies_archive');
+      });
 
       // ─── Referring Doctor Auto-Complete (fills phone from saved contacts) ───
       let referringDoctorList = [];

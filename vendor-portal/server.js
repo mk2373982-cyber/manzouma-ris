@@ -348,6 +348,7 @@ function createVendorPortalApp(options = {}) {
       const todayIso = new Date(nowMs).toISOString().slice(0, 10);
       const planInfo = resolvePlanExpiry(body.plan_type || '365d', body.expires_at, nowMs);
       const signing = getSigningMaterial();
+      const features = licensing.normalizeLicenseFeatures(body.features);
 
       const licenseKey = licensing.signLicensePayload(
         {
@@ -356,7 +357,8 @@ function createVendorPortalApp(options = {}) {
           facility_name,
           issued_at: todayIso,
           expires_at: planInfo.expires_at,
-          plan_type: planInfo.license_type
+          plan_type: planInfo.license_type,
+          features
         },
         signing.privateKeyPem
       );
@@ -375,6 +377,7 @@ function createVendorPortalApp(options = {}) {
         duration_days: planInfo.duration_days,
         issued_at: todayIso,
         expires_at: planInfo.expires_at,
+        features: [...features],
         last_license_key: licenseKey,
         notes: String(body.notes || '').trim(),
         created_at: nowStamp,
@@ -385,6 +388,7 @@ function createVendorPortalApp(options = {}) {
             facility_mode,
             license_type: planInfo.license_type,
             expires_at: planInfo.expires_at,
+            features: [...features],
             issued_at: nowStamp,
             license_key: licenseKey
           }
@@ -466,6 +470,11 @@ function createVendorPortalApp(options = {}) {
       const planInfo = resolvePlanExpiry(body.plan_type || current.license_type || '365d', body.expires_at, baseRenewalMs);
       const signing = getSigningMaterial();
       const todayIso = new Date(nowMs).toISOString().slice(0, 10);
+      // Renewals keep the customer's existing paid add-ons unless the body
+      // explicitly passes a new features list (add/remove at renewal time).
+      const nextFeatures = body.features !== undefined
+        ? licensing.normalizeLicenseFeatures(body.features)
+        : licensing.normalizeLicenseFeatures(Array.isArray(current.features) ? current.features : []);
 
       const licenseKey = licensing.signLicensePayload(
         {
@@ -474,7 +483,8 @@ function createVendorPortalApp(options = {}) {
           facility_name: current.facility_name,
           issued_at: todayIso,
           expires_at: planInfo.expires_at,
-          plan_type: planInfo.license_type
+          plan_type: planInfo.license_type,
+          features: nextFeatures
         },
         signing.privateKeyPem
       );
@@ -488,6 +498,7 @@ function createVendorPortalApp(options = {}) {
         duration_days: planInfo.duration_days,
         issued_at: todayIso,
         expires_at: planInfo.expires_at,
+        features: [...nextFeatures],
         last_license_key: licenseKey,
         updated_at: nowStamp,
         history: [
@@ -497,6 +508,7 @@ function createVendorPortalApp(options = {}) {
             facility_mode: nextMode,
             license_type: planInfo.license_type,
             expires_at: planInfo.expires_at,
+            features: [...nextFeatures],
             issued_at: nowStamp,
             license_key: licenseKey
           }

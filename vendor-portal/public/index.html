@@ -141,6 +141,18 @@
             <input type="text" id="custNotes" placeholder="فرع المهندسين — شامل باقة PACS" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs focus:border-teal-600 focus:outline-none">
           </div>
 
+          <!-- Paid Add-on Features (baked into the signed license payload) -->
+          <div class="rounded-xl border border-indigo-200 bg-indigo-50/60 p-3 space-y-2">
+            <div class="text-xs font-extrabold text-indigo-900">الإضافات المدفوعة (Pro Add-ons) — تُدمج في التوقيع المشفّر</div>
+            <label for="custPriorStudiesArchive" class="flex items-start gap-2.5 cursor-pointer">
+              <input type="checkbox" id="custPriorStudiesArchive" value="prior_studies_archive" class="mt-0.5 accent-indigo-700 w-4 h-4">
+              <span class="text-[11px] leading-relaxed text-slate-700">
+                <span class="font-bold text-indigo-900">أرشيف الفحوصات السابقة والتصوير بالموبايل</span>
+                — ربط تحاليل وأشعة المريض السابقة (PDF / صور) بملفه وتصوير أوراقه بكاميرا الموبايل عبر QR على الشبكة المحلية.
+              </span>
+            </label>
+          </div>
+
           <button type="submit" id="submitCreateCustomerBtn" class="w-full py-2.5 px-4 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs sm:text-sm font-extrabold transition-colors">
             حفظ العميل وتوليد مفتاح التفعيل فوراً
           </button>
