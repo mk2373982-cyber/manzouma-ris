@@ -395,6 +395,11 @@ test('receipt printing records only after explicit confirmation; cancelled attem
     thermalBtn.click();
     await waitFor(() => posts().length >= 3, 'thermal print recorded');
     assert.match(posts()[2].body, /"scope":"study"/, 'thermal single-study receipt locks only the study it printed');
+
+    // ── Reprint from the SAME thermal preview works too (guard resets).
+    thermalBtn.click();
+    await waitFor(() => posts().length >= 4, 'thermal reprint from the same preview recorded');
+    assert.match(posts()[3].body, /"scope":"study"/, 'thermal reprint still records study scope');
   } finally {
     dom.window.close();
   }
