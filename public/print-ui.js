@@ -556,9 +556,13 @@
     if (options.printed_visit_total !== undefined && options.printed_visit_total !== null && options.printed_visit_total !== '') {
       payload.printed_visit_total = options.printed_visit_total;
     }
+    // Pass the payload as an OBJECT: apiFetch then sets
+    // `Content-Type: application/json` (a pre-stringified body would go out
+    // as text/plain, express.json() would skip it, and the server would fall
+    // back to scope 'visit' — locking sibling studies on a thermal receipt).
     return RIS.apiFetch(`/api/studies/${encodeURIComponent(study.id)}/receipt-printed`, {
       method: 'POST',
-      body: JSON.stringify(payload)
+      body: payload
     })
       .then((resp) => {
         if (resp && resp.study) {
@@ -581,11 +585,12 @@
     try {
       const cfg = override ? settings(override) : settings(await RIS.loadCenterSettings(true));
       const paperWidthMm = { a4_split: 210, a5_half: 210, thermal_80mm: 80, thermal_58mm: 58 }[cfg.receipt_paper_size] || 210;
-      // Recording scope = the issued document: thermal prints the single study
-      // shown, the A4/A5 Job Order prints the whole visit.
-      const grouped = Array.isArray(study.visit_items) && study.visit_items.length > 1;
+      // Recording scope follows the issued PAPER: thermal always prints one
+      // study (its legacy single-study layout — including right after
+      // multi-item registration, where the response carries `items`, not
+      // `visit_items`), while the A4/A5 Job Order prints the whole visit.
       const thermal = String(cfg.receipt_paper_size || '').startsWith('thermal');
-      const scope = grouped && thermal ? 'study' : 'visit';
+      const scope = thermal ? 'study' : 'visit';
       const printedVisitTotal = scope === 'visit'
         ? (study.visit_totals && study.visit_totals.price !== undefined ? study.visit_totals.price : study.price)
         : study.price;

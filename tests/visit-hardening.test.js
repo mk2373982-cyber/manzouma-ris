@@ -341,7 +341,8 @@ test('receipt printing records only after explicit confirmation; cancelled attem
     w.addEventListener('ris:receipt-printed', () => { eventCount += 1; });
 
     // ── Confirmed print records exactly once, even if Print is double-clicked.
-    w.confirm = () => true;
+    let confirmedPrompts = 0;
+    w.confirm = () => { confirmedPrompts += 1; return true; };
     await w.RIS.previewThermalReceipt(study, 3, receiptCfg);
     const printBtn = w.document.querySelector('#configuredPrintPreview [data-print]');
     assert.ok(printBtn, 'receipt preview opens with a print button');
@@ -350,20 +351,34 @@ test('receipt printing records only after explicit confirmation; cancelled attem
     await waitFor(() => posts().length >= 1, 'confirmed print recorded');
     await new Promise((r) => setTimeout(r, 150));
     assert.equal(posts().length, 1, 'one print attempt records exactly once (no duplicate from repeated confirmation)');
+    assert.equal(confirmedPrompts, 1, 'double-click still asks for confirmation exactly once');
     assert.match(posts()[0].body, /"scope":"visit"/, 'Job Order recording covers the visit');
     assert.match(posts()[0].body, /"printed_visit_total":300/, 'recorded version = the total printed on the paper');
     assert.equal(study.receipt_printed_count, 1, 'study row reflects the recorded print');
     assert.equal(study.receipt_locked, true);
     assert.equal(eventCount, 1, 'ris:receipt-printed notifies the table to refresh');
 
-    // ── Declined confirmation (cancelled dialog) records NOTHING and locks nothing.
-    w.confirm = () => false;
+    // ── Declined confirmation (cancelled dialog) records NOTHING and locks
+    //    nothing — and the attempt must actually REACH the prompt.
+    let declinedPrompts = 0;
+    w.confirm = () => { declinedPrompts += 1; return false; };
     printBtn.click();
     await new Promise((r) => setTimeout(r, 350));
+    assert.equal(declinedPrompts, 1, 'the declined print reaches the confirmation prompt');
     assert.equal(posts().length, 1, 'a cancelled/unconfirmed print must not create a receipt record');
     assert.equal(study.receipt_printed_count, 1, 'unconfirmed attempt leaves the count untouched');
     assert.equal(study.receipt_locked, true, 'unconfirmed attempt never locks previously unlocked finances');
     assert.equal(eventCount, 1, 'unconfirmed attempt fires no receipt event');
+
+    // ── Reprint from the SAME preview: the button is re-enabled and the
+    //    in-flight guard reset, so a new confirmed attempt records again.
+    let reprintPrompts = 0;
+    w.confirm = () => { reprintPrompts += 1; return true; };
+    printBtn.click();
+    await waitFor(() => posts().length >= 2, 'reprint from the same preview recorded');
+    assert.equal(reprintPrompts, 1, 'reprint asks for confirmation once');
+    assert.equal(posts().length, 2, 'an authorized reprint from the same preview records again');
+    assert.equal(eventCount, 2, 'reprint fires the receipt event again');
 
     // ── The legacy thermal receipt prints ONE study → recording scope is 'study'.
     const thermalCfg = { ...receiptCfg, receipt_paper_size: 'thermal_80mm' };
@@ -378,8 +393,8 @@ test('receipt printing records only after explicit confirmation; cancelled attem
     const thermalBtn = w.document.querySelector('#configuredPrintPreview [data-print]');
     w.confirm = () => true;
     thermalBtn.click();
-    await waitFor(() => posts().length >= 2, 'thermal print recorded');
-    assert.match(posts()[1].body, /"scope":"study"/, 'thermal single-study receipt locks only the study it printed');
+    await waitFor(() => posts().length >= 3, 'thermal print recorded');
+    assert.match(posts()[2].body, /"scope":"study"/, 'thermal single-study receipt locks only the study it printed');
   } finally {
     dom.window.close();
   }
@@ -724,5 +739,71 @@ test('a cancelled selected item never shows a sibling banner, and refreshes keep
   const remaining = [...w.document.querySelectorAll('#visitStudyTabs [data-visit-tab]')];
   assert.deepEqual(remaining.map((b) => Number(b.dataset.visitTab)).sort((x, y) => x - y), [itemB.id, itemC.id].sort((x, y) => x - y));
   assert.ok(remaining.every((b) => b.getAttribute('aria-selected') === 'false'), 'no tab pretends to be the absent selection');
+  assert.equal(pageErrors.length, 0, `no page errors: ${pageErrors.join('; ')}`);
+});
+
+// ── 8. Thermal receipt straight after multi-item registration ───────────────
+test('thermal receipt immediately after multi-item registration locks only the printed study', { timeout: 90000 }, async (t) => {
+  const env = await startTestServer(t);
+  const admin = await env.login('admin', 'testadmin');
+
+  // The registration response carries `items` (NOT `visit_items`) — reception
+  // passes it straight to the thermal preview after submit.
+  const created = (await env.call('/api/studies', {
+    cookie: admin, method: 'POST', expected: 201,
+    body: {
+      full_name: 'مرض حراري فوري', age: 33, gender: 'ذكر',
+      items: [
+        { modality: 'CT', study_name: 'CT Thermal First', original_price: 450, discount_amount: 0, price: 450, paid_amount: 450 },
+        { modality: 'X-Ray', study_name: 'X-Ray Thermal Second', original_price: 120, discount_amount: 0, price: 120, paid_amount: 120 }
+      ]
+    }
+  })).data;
+  assert.equal(created.items.length, 2);
+  assert.equal(Array.isArray(created.visit_items), false, 'registration response has no visit_items (scope must not depend on it)');
+
+  // Boot the real reception page against the real server.
+  const idxHtml = read('public', 'index.html');
+  const dom = new JSDOM(idxHtml, { url: `${env.base}/`, runScripts: 'outside-only', pretendToBeVisual: true });
+  const w = dom.window;
+  t.after(() => dom.window.close());
+  const pageErrors = [];
+  w.addEventListener('error', (ev) => pageErrors.push(String(ev.error || ev.message)));
+  w.fetch = (url, opts = {}) => testFetch(new URL(String(url), env.base), {
+    ...opts, headers: { ...(opts.headers || {}), cookie: admin, origin: env.base }
+  });
+  w.html2canvas = async () => ({ toBlob: (cb) => cb({ arrayBuffer: async () => new Uint8Array([0xff, 0xd8]).buffer }) });
+  w.PDFLib = { PDFDocument: { create: async () => ({ embedJpg: async () => ({}), addPage: () => ({}), save: async () => new Uint8Array([37, 80, 68, 70]) }), load: async () => ({ getPageIndices: () => [0] }) } };
+  w.print = () => {};
+  w.confirm = () => true;
+  runPageScripts(w, idxHtml, { only: (script) => Boolean(script.src) });
+
+  const thermalCfg = { ...receiptCfg, receipt_paper_size: 'thermal_80mm' };
+  await w.RIS.previewThermalReceipt(created, created.queue_number, thermalCfg);
+  const printBtn = w.document.querySelector('#configuredPrintPreview [data-print]');
+  assert.ok(printBtn, 'thermal preview opens right after registration');
+  printBtn.click();
+
+  // The recording POST goes through the real server → real DB state.
+  let rows = null;
+  for (let i = 0; i < 200; i += 1) {
+    rows = await env.all('SELECT id, receipt_printed_count FROM studies WHERE COALESCE(visit_id, id) = ? ORDER BY id', [created.visit_id]);
+    if (rows.length === 2 && rows.some((r) => Number(r.receipt_printed_count) > 0)) break;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal(rows.length, 2, `visit rows present; page errors: ${pageErrors.join('; ')}`);
+  for (const row of rows) {
+    const expected = row.id === created.id ? 1 : 0;
+    assert.equal(
+      Number(row.receipt_printed_count), expected,
+      `thermal receipt locks only the printed study (study ${row.id} expected ${expected})`
+    );
+  }
+  // Server-side proof: the recording audit logged the study scope (a
+  // text/plain body would have silently recorded scope 'visit' and locked
+  // the sibling too).
+  const audit = await env.all("SELECT new_values FROM study_audit_logs WHERE reason = 'receipt_printed' ORDER BY id DESC LIMIT 1");
+  assert.equal(audit.length, 1, 'exactly one recording audit row');
+  assert.match(audit[0].new_values, /"scope":"study"/, 'server recorded scope study');
   assert.equal(pageErrors.length, 0, `no page errors: ${pageErrors.join('; ')}`);
 });
