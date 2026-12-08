@@ -7,7 +7,7 @@ const path = require('path');
 const os = require('os');
 const http = require('http');
 const crypto = require('crypto');
-const { spawn, execFileSync } = require('child_process');
+const { spawn, exec, execFileSync } = require('child_process');
 const {
   DEFAULT_BRIDGE_PORT,
   DEFAULT_SIDEBAR_WIDTH,
@@ -258,27 +258,6 @@ async function uploadStudyDocx({
   return payload;
 }
 
-function findWindowsWordBinary() {
-  const roots = [
-    process.env.ProgramFiles,
-    process.env['ProgramFiles(x86)'],
-    process.env.ProgramW6432
-  ].filter(Boolean);
-  const relativePaths = [
-    ['Microsoft Office', 'root', 'Office16', 'WINWORD.EXE'],
-    ['Microsoft Office', 'Office16', 'WINWORD.EXE'],
-    ['Microsoft Office', 'Office15', 'WINWORD.EXE'],
-    ['Microsoft Office', 'Office14', 'WINWORD.EXE']
-  ];
-  for (const root of roots) {
-    for (const rel of relativePaths) {
-      const candidate = path.join(root, ...rel);
-      if (fs.existsSync(candidate)) return candidate;
-    }
-  }
-  return null;
-}
-
 function defaultLaunchEditor(docxPath) {
   if (process.env.MANZOUMA_EDITOR_CMD) {
     const child = spawn(process.env.MANZOUMA_EDITOR_CMD, [docxPath], { stdio: 'ignore' });
@@ -291,14 +270,16 @@ function defaultLaunchEditor(docxPath) {
   }
 
   if (process.platform === 'win32') {
-    const winWord = findWindowsWordBinary();
-    const child = winWord
-      ? spawn(winWord, ['/w', docxPath], { stdio: 'ignore', windowsHide: false })
-      : spawn('cmd.exe', ['/d', '/s', '/c', `start "" /WAIT "${docxPath.replace(/"/g, '')}"`], {
-        stdio: 'ignore',
-        windowsHide: true,
-        windowsVerbatimArguments: true
-      });
+    // Open through the shell's registered file association:
+    //   start "" /WAIT "C:\...\Report_Case_1.docx"
+    // `start` is a cmd.exe built-in available on every Windows version from
+    // Windows 7 onward — no hardcoded Office install paths, no PowerShell or
+    // COM automation, no admin rights and no Windows 10+ only APIs. /WAIT
+    // keeps the session alive until the document window is closed, and
+    // windowsHide guarantees zero black CMD console flash (silent mode).
+    const child = exec(`start "" /WAIT "${String(docxPath).replace(/"/g, '')}"`, {
+      windowsHide: true
+    });
     return {
       waitForExit: () => new Promise((resolve) => {
         child.once('exit', () => resolve());

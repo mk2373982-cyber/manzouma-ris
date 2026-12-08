@@ -40,6 +40,9 @@ namespace MedCoreServiceWrapper
             psi.EnvironmentVariables["MEDCORE_DATA_DIR"] = medCoreDataDir;
             psi.EnvironmentVariables["MEDCORE_SERVICE_MODE"] = "1";
             psi.EnvironmentVariables["RIS_NO_AUTO_BROWSER"] = "1";
+            // Windows 7 / 8.1: skip Node's unsupported-OS refusal inside the
+            // background service; harmless on Windows 10/11.
+            psi.EnvironmentVariables["NODE_SKIP_PLATFORM_CHECK"] = "1";
             if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("PORT")))
             {
                 psi.EnvironmentVariables["PORT"] = "3000";

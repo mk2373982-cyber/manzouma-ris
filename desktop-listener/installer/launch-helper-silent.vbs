@@ -19,6 +19,12 @@ If Not fso.FileExists(helperExe) Then
   WScript.Quit 1
 End If
 
+' Windows 7 / 8.1: skip Node's unsupported-OS refusal (NODE_SKIP_PLATFORM_CHECK)
+' before running the packaged Node executable. Harmless on Windows 10/11.
+On Error Resume Next
+shell.Environment("PROCESS")("NODE_SKIP_PLATFORM_CHECK") = "1"
+On Error GoTo 0
+
 If WScript.Arguments.Count = 0 Then
   cmd = """" & helperExe & """ --daemon"
   shell.CurrentDirectory = appDir

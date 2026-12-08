@@ -29,6 +29,9 @@ DefaultGroupName={#MyAppName}
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
+; Explicit Windows 7 SP1 x64 (6.1sp1) baseline: the product targets Windows 7
+; through Windows 11, and this guards the floor against future Inno defaults.
+MinVersion=6.1sp1
 OutputDir=..\dist\installer
 OutputBaseFilename=MedCore-Setup
 Compression=lzma2/ultra64
