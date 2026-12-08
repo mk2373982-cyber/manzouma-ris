@@ -2702,7 +2702,13 @@
           // If that load fails we never print a partial receipt — show the
           // error and let reception retry the button.
           let receiptStudy = study;
-          if (Number(study.visit_study_count) > 1) {
+          // Authoritative visit details are needed for every grouped visit
+          // AND for a surviving non-anchor item (visit_id ≠ id): after the
+          // anchor is cancelled/deleted its own row alone would print the
+          // wrong Visit/Order accession and miss the surviving siblings.
+          const needsVisitDetails = Number(study.visit_study_count) > 1
+            || (study.visit_id && Number(study.visit_id) !== Number(study.id));
+          if (needsVisitDetails) {
             try {
               receiptStudy = await RIS.apiFetch(`/api/studies/${encodeURIComponent(study.id)}`);
             } catch (err) {

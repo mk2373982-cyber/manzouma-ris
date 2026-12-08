@@ -311,37 +311,75 @@ test('Job Order reprint of a sibling resolves the original Visit/Order accession
   }
 });
 
-test('printing a Job Order records the receipt on the server (whole-visit lock)', async () => {
+test('receipt printing records only after explicit confirmation; cancelled attempts never record', async () => {
   const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/', runScripts: 'outside-only', pretendToBeVisual: true });
   const w = dom.window;
   const calls = [];
   const jsonResponse = (data) => new Response(JSON.stringify(data), { status: 200, headers: { 'content-type': 'application/json' } });
   w.fetch = (url, opts = {}) => {
     const u = String(url);
-    calls.push(`${opts.method || 'GET'} ${u}`);
+    calls.push({ method: opts.method || 'GET', url: u, body: typeof opts.body === 'string' ? opts.body : '' });
     if (u.includes('/api/me')) return Promise.resolve(jsonResponse({ csrf_token: '' }));
     if (u.includes('/receipt-printed')) return Promise.resolve(jsonResponse({ study: { receipt_printed_count: 1, receipt_locked: true } }));
     return Promise.resolve(jsonResponse({}));
   };
   w.html2canvas = async () => ({ toBlob: (cb) => cb({ arrayBuffer: async () => new Uint8Array([0xff, 0xd8]).buffer }) });
   w.PDFLib = { PDFDocument: { create: async () => ({ embedJpg: async () => ({}), addPage: () => ({}), save: async () => new Uint8Array([37, 80, 68, 70]) }), load: async () => ({ getPageIndices: () => [0] }) } };
-  w.print = () => {};
+  w.print = () => {}; // window.print() only closes the dialog — never a success signal
   runPageScripts(w, read('public', 'index.html'), { only: (script) => Boolean(script.src) });
+  const posts = () => calls.filter((c) => c.method === 'POST' && c.url.includes('/receipt-printed'));
+  const waitFor = async (predicate, label) => {
+    for (let i = 0; i < 160; i += 1) {
+      if (predicate()) return;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error(`Timed out waiting for ${label}; calls: ${JSON.stringify(calls)}`);
+  };
   try {
-    const study = { id: 77, accession_number: 'ACC-77', full_name: 'مريض إيصال', age: 40, created_at: '2026-12-08 10:00:00', receptionist_name: 'نورهان' };
-    let eventFired = false;
-    w.addEventListener('ris:receipt-printed', () => { eventFired = true; });
+    const study = { id: 77, accession_number: 'ACC-77', full_name: 'مريض إيصال', age: 40, price: 300, created_at: '2026-12-08 10:00:00', receptionist_name: 'نورهان' };
+    let eventCount = 0;
+    w.addEventListener('ris:receipt-printed', () => { eventCount += 1; });
+
+    // ── Confirmed print records exactly once, even if Print is double-clicked.
+    w.confirm = () => true;
     await w.RIS.previewThermalReceipt(study, 3, receiptCfg);
     const printBtn = w.document.querySelector('#configuredPrintPreview [data-print]');
     assert.ok(printBtn, 'receipt preview opens with a print button');
     printBtn.click();
-    for (let i = 0; i < 120 && !calls.some((c) => c.includes('POST') && c.includes('/receipt-printed')); i += 1) {
-      await new Promise((r) => setTimeout(r, 25));
-    }
-    assert.ok(calls.some((c) => c.includes('POST') && c.includes('/api/studies/77/receipt-printed')), `receipt must be recorded after print; calls: ${calls.join(', ')}`);
+    printBtn.click(); // second click in the same tick must not start a second attempt
+    await waitFor(() => posts().length >= 1, 'confirmed print recorded');
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(posts().length, 1, 'one print attempt records exactly once (no duplicate from repeated confirmation)');
+    assert.match(posts()[0].body, /"scope":"visit"/, 'Job Order recording covers the visit');
+    assert.match(posts()[0].body, /"printed_visit_total":300/, 'recorded version = the total printed on the paper');
     assert.equal(study.receipt_printed_count, 1, 'study row reflects the recorded print');
     assert.equal(study.receipt_locked, true);
-    assert.equal(eventFired, true, 'ris:receipt-printed notifies the table to refresh');
+    assert.equal(eventCount, 1, 'ris:receipt-printed notifies the table to refresh');
+
+    // ── Declined confirmation (cancelled dialog) records NOTHING and locks nothing.
+    w.confirm = () => false;
+    printBtn.click();
+    await new Promise((r) => setTimeout(r, 350));
+    assert.equal(posts().length, 1, 'a cancelled/unconfirmed print must not create a receipt record');
+    assert.equal(study.receipt_printed_count, 1, 'unconfirmed attempt leaves the count untouched');
+    assert.equal(study.receipt_locked, true, 'unconfirmed attempt never locks previously unlocked finances');
+    assert.equal(eventCount, 1, 'unconfirmed attempt fires no receipt event');
+
+    // ── The legacy thermal receipt prints ONE study → recording scope is 'study'.
+    const thermalCfg = { ...receiptCfg, receipt_paper_size: 'thermal_80mm' };
+    const grouped = {
+      id: 88, accession_number: 'ACC-88', full_name: 'مريض حراري', age: 30, price: 500,
+      visit_items: [
+        { id: 88, accession_number: 'ACC-88', study_name: 'CT One', price: 500, paid_amount: 500, remaining_amount: 0, modality: 'CT', status: 'waiting' },
+        { id: 89, accession_number: 'ACC-89', study_name: 'X-Ray Two', price: 150, paid_amount: 150, remaining_amount: 0, modality: 'X-Ray', status: 'waiting' }
+      ]
+    };
+    await w.RIS.previewThermalReceipt(grouped, 4, thermalCfg);
+    const thermalBtn = w.document.querySelector('#configuredPrintPreview [data-print]');
+    w.confirm = () => true;
+    thermalBtn.click();
+    await waitFor(() => posts().length >= 2, 'thermal print recorded');
+    assert.match(posts()[1].body, /"scope":"study"/, 'thermal single-study receipt locks only the study it printed');
   } finally {
     dom.window.close();
   }
@@ -356,6 +394,9 @@ test('reception refuses to print an incomplete Job Order when visit details fail
   assert.match(block, /تعذر تحميل عناصر الزيارة/, 'load failure shows a clear Arabic error');
   assert.match(block, /بيانات الزيارة غير مكتملة/, 'incomplete visit payload is rejected');
   assert.ok((block.match(/return;/g) || []).length >= 2, 'both failure paths abort before any print');
+  // A surviving non-anchor item (visit_id ≠ id, count may be 1 after the
+  // anchor was cancelled) must still fetch the authoritative visit details.
+  assert.match(block, /Number\(study\.visit_id\) !== Number\(study\.id\)/, 'non-anchor survivors load visit details too');
   // Extra items: explicit price required in the UI as well as the API.
   assert.match(src, /data-item-original[^>]*required/);
   assert.ok((src.match(/assertExtraVisitItemsValid\(\)/g) || []).length >= 2, 'submit validates every extra item price');
@@ -492,4 +533,196 @@ test('a delayed sibling fetch never steals a newer selection; hydration merge pr
   assert.equal(merged.visit_items[0].status, 'in_progress', 'own item status prefers the newer cached row');
   assert.equal(merged.visit_totals.count, 2);
   assert.equal(merged.visit_study_names, 'A · B');
+});
+
+// ── 6. Recording scope, printed-version validation, visit-anchor integrity ─
+test('recording scope matches the issued document, stale printed versions are flagged, and the visit anchor cannot be deleted under survivors', { timeout: 90000 }, async (t) => {
+  const env = await startTestServer(t);
+  const admin = await env.login('admin', 'testadmin');
+
+  const visit = (await env.call('/api/studies', {
+    cookie: admin, method: 'POST', expected: 201,
+    body: {
+      full_name: 'مرض نطاق الإيصال', age: 40, gender: 'ذكر',
+      items: [
+        // paid_amount 0 keeps the rows free of payment-history rows so the
+        // delete-sequence assertions exercise the visit-anchor guard itself.
+        { modality: 'CT', study_name: 'CT Range A', original_price: 500, discount_amount: 0, price: 500, paid_amount: 0 },
+        { modality: 'X-Ray', study_name: 'X-Ray Range B', original_price: 150, discount_amount: 0, price: 150, paid_amount: 0 }
+      ]
+    }
+  })).data;
+  assert.equal(visit.items.length, 2);
+  const [rangeA, rangeB] = visit.items;
+  const anchorId = Number(visit.visit_id || rangeA.id);
+  assert.equal((await env.all('SELECT COUNT(*) AS n FROM studies WHERE COALESCE(visit_id, id) = ?', [anchorId]))[0].n, 2);
+
+  // 'study' scope (legacy thermal single-study receipt): only the printed
+  // row locks — siblings that were never on that paper stay editable.
+  const studyScope = (await env.call(`/api/studies/${rangeA.id}/receipt-printed`, {
+    cookie: admin, method: 'POST', body: { scope: 'study', printed_visit_total: 500 }
+  })).data;
+  assert.equal(studyScope.stale_print, false, 'matching printed version is not stale');
+  let after = await env.all('SELECT id, receipt_printed_count FROM studies WHERE COALESCE(visit_id, id) = ? ORDER BY id', [anchorId]);
+  assert.equal(Number(after.find((r) => r.id === rangeA.id).receipt_printed_count), 1, 'printed study recorded');
+  assert.equal(Number(after.find((r) => r.id === rangeB.id).receipt_printed_count), 0, 'unshown sibling stays unlocked');
+
+  // 'visit' scope (Job Order): whole visit locks; a stale printed version
+  // still locks (paper exists) but answers stale_print for a reprint.
+  const stale = (await env.call(`/api/studies/${rangeB.id}/receipt-printed`, {
+    cookie: admin, method: 'POST', body: { scope: 'visit', printed_visit_total: 99999 }
+  })).data;
+  assert.equal(stale.stale_print, true, 'price changed after preview → printed copy flagged stale');
+  after = await env.all('SELECT id, receipt_printed_count FROM studies WHERE COALESCE(visit_id, id) = ?', [anchorId]);
+  assert.ok(after.every((r) => Number(r.receipt_printed_count) >= 1), 'visit-scope recording locks every sibling');
+
+  // Version validation excludes cancelled items — same set the totals use.
+  await env.run('UPDATE studies SET status = ? WHERE id = ?', ['cancelled', rangeB.id]);
+  const excluded = (await env.call(`/api/studies/${rangeA.id}/receipt-printed`, {
+    cookie: admin, method: 'POST', body: { scope: 'visit', printed_visit_total: 500 }
+  })).data;
+  assert.equal(excluded.stale_print, false, 'cancelled siblings are excluded from the printed totals');
+
+  // The anchor carries the original Visit/Order accession for every reprint:
+  // deleting it under survivors is refused; survivors go first.
+  const blocked = await env.call(`/api/studies/${anchorId}`, { cookie: admin, method: 'DELETE', expected: 409 });
+  assert.equal(blocked.data.code, 'VISIT_ANCHOR_LOCKED');
+  await env.call(`/api/studies/${rangeB.id}`, { cookie: admin, method: 'DELETE', expected: 200 });
+  await env.call(`/api/studies/${anchorId}`, { cookie: admin, method: 'DELETE', expected: 200 });
+  assert.equal((await env.all('SELECT COUNT(*) AS n FROM studies WHERE id IN (?, ?)', [anchorId, rangeB.id]))[0].n, 0, 'anchor deletable once survivors are gone');
+
+  // Single-study receipts keep the default whole-visit (= self) behavior.
+  const single = (await env.call('/api/studies', {
+    cookie: admin, method: 'POST', expected: 201,
+    body: { full_name: 'فحص مفرد', age: 30, gender: 'ذكر', modality: 'US', study_name: 'US Solo', price: 70, paid_amount: 70 }
+  })).data;
+  const singleRec = (await env.call(`/api/studies/${single.id}/receipt-printed`, {
+    cookie: admin, method: 'POST', body: { scope: 'visit' }
+  })).data;
+  assert.equal(singleRec.stale_print, false, 'single-study recording stays non-stale without a printed version');
+  assert.equal(singleRec.receipt_locked, true);
+
+  // The receipt lock is re-checked INSIDE both covered write transactions
+  // (middleware check + in-transaction re-check), closing the race where a
+  // recording commits after the middleware passed an edit/delete.
+  const serverSrc = read('server.js');
+  assert.match(serverSrc, /async function assertReceiptLockUnlockedInTx/);
+  assert.ok((serverSrc.match(/await assertReceiptLockUnlockedInTx\(/g) || []).length >= 2, 'lock re-checked inside delete and edit-details transactions');
+});
+
+// ── 7. Doctor view: cancelled selected item + focus/status refresh ──────────
+test('a cancelled selected item never shows a sibling banner, and refreshes keep tab focus', { timeout: 90000 }, async (t) => {
+  const env = await startTestServer(t);
+  const admin = await env.login('admin', 'testadmin');
+  await env.call('/api/users', {
+    cookie: admin, method: 'POST', expected: 201,
+    body: { username: 'doc_visit9', full_name: 'د. زيارة', role: 'doctor', password: 'VisitPass#12345' }
+  });
+  const docCookie = await env.login('doc_visit9', 'VisitPass#12345');
+
+  const visit = (await env.call('/api/studies', {
+    cookie: admin, method: 'POST', expected: 201,
+    body: {
+      full_name: 'مرض الزيارة الملغاة', age: 44, gender: 'ذكر',
+      items: [
+        { modality: 'CT', study_name: 'CT Item Alpha', original_price: 400, discount_amount: 0, price: 400, paid_amount: 400 },
+        { modality: 'X-Ray', study_name: 'X-Ray Item Beta', original_price: 120, discount_amount: 0, price: 120, paid_amount: 120 },
+        { modality: 'US', study_name: 'US Item Gamma', original_price: 90, discount_amount: 0, price: 90, paid_amount: 90 }
+      ]
+    }
+  })).data;
+  const [itemA, itemB, itemC] = visit.items;
+
+  const docHtml = read('public', 'doctor.html');
+  const dom = new JSDOM(docHtml, { url: `${env.base}/doctor.html`, runScripts: 'outside-only', pretendToBeVisual: true });
+  const w = dom.window;
+  t.after(() => dom.window.close());
+  const pageErrors = [];
+  w.addEventListener('error', (ev) => pageErrors.push(String(ev.error || ev.message)));
+  w.fetch = async (url, opts = {}) => testFetch(new URL(String(url), env.base), {
+    ...opts, headers: { ...(opts.headers || {}), cookie: docCookie, origin: env.base }
+  });
+  const sseListeners = new Map();
+  w.EventSource = class {
+    constructor() {}
+    addEventListener(type, fn) {
+      if (!sseListeners.has(type)) sseListeners.set(type, []);
+      sseListeners.get(type).push(fn);
+    }
+    close() {}
+  };
+  const fireRealtime = (type, data) => (sseListeners.get(type) || []).forEach((fn) => fn({ data: JSON.stringify(data) }));
+  w.confirm = () => true;
+  w.print = () => {};
+
+  async function waitFor(predicate, label) {
+    for (let i = 0; i < 240; i += 1) {
+      const value = predicate();
+      if (value) return value;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error(`Timed out waiting for ${label}; page errors: ${pageErrors.join('; ')}`);
+  }
+
+  runPageScripts(w, docHtml);
+
+  // The worklist re-renders on every selection — re-query before each click.
+  async function clickRow(id, label) {
+    const row = await waitFor(() => [...w.document.querySelectorAll('#worklistContainer button[data-study-id]')]
+      .find((b) => Number(b.dataset.studyId) === id) || null, label);
+    row.click();
+  }
+
+  await clickRow(itemA.id, 'item A row');
+  const tabs = await waitFor(() => {
+    const found = [...w.document.querySelectorAll('#visitStudyTabs [data-visit-tab]')];
+    return found.length === 3 ? found : null;
+  }, 'three visit tabs');
+  const panel = w.document.getElementById('liveAlamalA4Sheet');
+  const banner = w.document.getElementById('visitActiveItemBanner');
+  assert.equal(banner.classList.contains('hidden'), false, 'baseline: active-item banner visible');
+  assert.equal(panel.getAttribute('aria-labelledby'), `visit-tab-${itemA.id}`);
+  assert.equal(w.document.getElementById('hdrAccession').textContent, itemA.accession_number);
+
+  // ── Focus on a visit tab survives an automatic (poll/realtime) refresh ────
+  const tabC = tabs.find((b) => Number(b.dataset.visitTab) === itemC.id);
+  tabC.focus();
+  fireRealtime('study:updated', { study_id: itemA.id });
+  await waitFor(() => {
+    const current = w.document.querySelector(`[data-visit-tab="${itemC.id}"]`);
+    return current && current !== tabC && w.document.activeElement === current;
+  }, 'tab focus preserved across refresh');
+
+  // ── Refresh never steals focus from the report editor ─────────────────────
+  const editor = w.document.getElementById('reportEditor');
+  editor.focus();
+  const tabCNode = w.document.querySelector(`[data-visit-tab="${itemC.id}"]`);
+  fireRealtime('study:updated', { study_id: itemA.id });
+  await waitFor(() => {
+    const current = w.document.querySelector(`[data-visit-tab="${itemC.id}"]`);
+    return current && current !== tabCNode;
+  }, 'tabs re-rendered while editor focused');
+  assert.equal(w.document.activeElement, editor, 'refresh never steals focus from the report editor');
+
+  // ── Visit tab statuses refresh after a study update (approval path) ───────
+  await env.run('UPDATE studies SET status = ? WHERE id = ?', ['completed', itemB.id]);
+  const tabBNode = w.document.querySelector(`[data-visit-tab="${itemB.id}"]`);
+  fireRealtime('study:updated', { study_id: itemB.id });
+  await waitFor(() => {
+    const current = w.document.querySelector(`[data-visit-tab="${itemB.id}"]`);
+    return current && current !== tabBNode && current.classList.contains('is-done');
+  }, 'visit tab reflects the completed status after refresh');
+
+  // ── Cancelling the selected item: no sibling banner, no wrong ARIA ────────
+  await env.run('UPDATE studies SET status = ? WHERE id = ?', ['cancelled', itemA.id]);
+  fireRealtime('study:updated', { study_id: itemA.id });
+  await waitFor(() => w.document.querySelectorAll('#visitStudyTabs [data-visit-tab]').length === 2, 'tabs drop the cancelled item');
+  assert.equal(banner.classList.contains('hidden'), true, 'banner hidden when the selected item is absent from visit_items');
+  assert.equal(panel.getAttribute('aria-labelledby'), null, 'panel label association removed with no active item');
+  assert.equal(w.document.getElementById('hdrAccession').textContent, itemA.accession_number, 'selected study identity preserved above its own report');
+  assert.ok(!banner.textContent.includes('X-Ray Item Beta'), 'never displays a sibling identity above the selected report');
+  const remaining = [...w.document.querySelectorAll('#visitStudyTabs [data-visit-tab]')];
+  assert.deepEqual(remaining.map((b) => Number(b.dataset.visitTab)).sort((x, y) => x - y), [itemB.id, itemC.id].sort((x, y) => x - y));
+  assert.ok(remaining.every((b) => b.getAttribute('aria-selected') === 'false'), 'no tab pretends to be the absent selection');
+  assert.equal(pageErrors.length, 0, `no page errors: ${pageErrors.join('; ')}`);
 });

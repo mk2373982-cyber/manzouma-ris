@@ -441,7 +441,8 @@ test('reception + doctor UI expose multi-item registration and per-visit tabs', 
   assert.match(reception, /collectExtraVisitItems\(\)/, 'submit collects the extra items');
   assert.match(reception, /payload\.items = \[visitItem1, \.\.\.extraVisitItems\]/, 'payload carries ALL visit items');
   assert.match(reception, /visit_accession_number/, 'toast shows the unified Visit/Order id');
-  assert.match(reception, /if \(Number\(study\.visit_study_count\) > 1\)/, 'reprint loads the whole visit for the Job Order');
+    assert.match(reception, /needsVisitDetails = Number\(study\.visit_study_count\) > 1/, 'reprint loads the whole visit for the Job Order');
+    assert.match(reception, /Number\(study\.visit_id\) !== Number\(study\.id\)/, 'non-anchor survivors also load visit details');
 
   // ── Doctor: case-list chips + tabs + prominent active-item banner ───────
   const doctor = read('public', 'doctor.html');

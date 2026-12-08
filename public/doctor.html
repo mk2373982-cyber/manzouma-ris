@@ -2312,7 +2312,13 @@
           if (panel) panel.removeAttribute('aria-labelledby');
           return;
         }
-        const activeIdx = Math.max(0, items.findIndex((it) => String(it.id) === String(state.selectedStudyId)));
+        // Polling/realtime refreshes rebuild these buttons: keep the keyboard
+        // where it was, but only when focus is INSIDE the tablist — never
+        // steal it from the report editor or any other control.
+        const focusedTabId = tabsEl.contains(document.activeElement)
+          ? document.activeElement.getAttribute('data-visit-tab')
+          : null;
+        const activeIdx = items.findIndex((it) => String(it.id) === String(state.selectedStudyId));
         tabsEl.innerHTML = items.map((it, idx) => {
           const active = String(it.id) === String(state.selectedStudyId);
           const done = it.status === 'completed';
@@ -2335,6 +2341,19 @@
             </button>`;
         }).join('');
         tabsEl.classList.remove('hidden');
+        if (focusedTabId) {
+          const focusedAgain = tabsEl.querySelector(`[data-visit-tab="${focusedTabId}"]`);
+          if (focusedAgain) focusedAgain.focus();
+        }
+        if (activeIdx < 0) {
+          // The selected study is absent from the authoritative visit set
+          // (e.g. it was cancelled while siblings stay live): its own report
+          // is on screen, so never label the panel with — or show a banner
+          // for — a sibling's identity.
+          banner.classList.add('hidden');
+          if (panel) panel.removeAttribute('aria-labelledby');
+          return;
+        }
         const active = items[activeIdx];
         // The report sheet is the tab panel: label it with the active tab.
         if (panel) panel.setAttribute('aria-labelledby', `visit-tab-${active.id}`);

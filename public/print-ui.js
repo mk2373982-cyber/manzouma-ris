@@ -490,12 +490,36 @@
     closeCurrentPreview = close;
     overlay.querySelector('[data-close]').onclick=close;
     overlay.onclick=event=>{if(event.target===overlay) close();};
-    // Recording runs AFTER the browser print dialog closes (window.print
-    // blocks), so the server-side whole-visit receipt lock is guaranteed for
-    // every receipt printed through this preview — Job Order and thermal.
-    overlay.querySelector('[data-print]').onclick=()=>execute(html,mode)
-      .then(()=>{ if (typeof onPrint === 'function') return onPrint(); })
-      .catch(error=>RIS.showToast(error.message,'error'));
+    // window.print() (and any afterprint event) only tells us the dialog
+    // CLOSED — never that paper actually came out. Recording — and with it the
+    // server-side receipt lock — therefore requires an explicit confirmation
+    // after the dialog closes. A cancelled/unconfirmed attempt records
+    // nothing and locks nothing; the in-flight guard + disabled button make
+    // one print attempt record at most once (reprints stay authorized and
+    // record again on their own confirmation).
+    let printAttemptInFlight = false;
+    overlay.querySelector('[data-print]').onclick=async ()=>{
+      if (printAttemptInFlight) return;
+      printAttemptInFlight = true;
+      const printButton = overlay.querySelector('[data-print]');
+      if (printButton) printButton.disabled = true;
+      try {
+        await execute(html,mode);
+        if (typeof onPrint !== 'function') return;
+        let printed = false;
+        try { printed = window.confirm('هل تمت طباعة الإيصال بنجاح؟'); } catch (_) { printed = false; }
+        if (!printed) {
+          RIS.showToast('لم يتم تأكيد نجاح الطباعة؛ لن يتم تسجيل الطباعة أو قفل بيانات الزيارة. أعد الطباعة وضغط «نعم» عند التأكيد.', 'info', 5000);
+          return;
+        }
+        await onPrint();
+      } catch (error) {
+        RIS.showToast(error.message,'error');
+      } finally {
+        printAttemptInFlight = false;
+        if (printButton) printButton.disabled = false;
+      }
+    };
     // Smart WhatsApp share for the receipt: real PDF File → native share on
     // mobile / auto-download + wa.me chat on desktop (unified in common.js).
     const waShareBtn = overlay.querySelector('[data-share-wa]');
@@ -520,13 +544,21 @@
     const cfg = override ? settings(override) : settings(await RIS.loadCenterSettings(true));
     const pages = await paginate(study,doctor,cfg); await execute(documentHtml(pages),'report');
   }
-  // Record a printed receipt on the server (whole-visit lock) and refresh the
-  // reception table through the shared ris:receipt-printed event.
-  function recordReceiptPrinted(study) {
+  // Record a printed receipt on the server and refresh the reception table
+  // through the shared ris:receipt-printed event. `scope` matches the
+  // document that was issued: the visit-wide Job Order locks the whole visit,
+  // while the legacy single-study thermal receipt ('study') locks only the
+  // study it actually printed — siblings were never shown on that paper.
+  function recordReceiptPrinted(study, options = {}) {
     if (!study || !study.id) return Promise.resolve();
+    const scope = options.scope === 'study' ? 'study' : 'visit';
+    const payload = { scope };
+    if (options.printed_visit_total !== undefined && options.printed_visit_total !== null && options.printed_visit_total !== '') {
+      payload.printed_visit_total = options.printed_visit_total;
+    }
     return RIS.apiFetch(`/api/studies/${encodeURIComponent(study.id)}/receipt-printed`, {
       method: 'POST',
-      body: JSON.stringify({})
+      body: JSON.stringify(payload)
     })
       .then((resp) => {
         if (resp && resp.study) {
@@ -535,6 +567,9 @@
         } else {
           study.receipt_printed_count = (Number(study.receipt_printed_count) || 0) + 1;
           study.receipt_locked = true;
+        }
+        if (resp && resp.stale_print) {
+          RIS.showToast('تنبيه: تغيرت الأسعار بعد معاينة الإيصال؛ الأوراق المطبوعة تحتوي بيانات قديمة. أعد الطباعة لتطابق الحالة.', 'warning', 6000);
         }
         window.dispatchEvent(new CustomEvent('ris:receipt-printed', { detail: { study_id: study.id, study } }));
       })
@@ -546,12 +581,20 @@
     try {
       const cfg = override ? settings(override) : settings(await RIS.loadCenterSettings(true));
       const paperWidthMm = { a4_split: 210, a5_half: 210, thermal_80mm: 80, thermal_58mm: 58 }[cfg.receipt_paper_size] || 210;
+      // Recording scope = the issued document: thermal prints the single study
+      // shown, the A4/A5 Job Order prints the whole visit.
+      const grouped = Array.isArray(study.visit_items) && study.visit_items.length > 1;
+      const thermal = String(cfg.receipt_paper_size || '').startsWith('thermal');
+      const scope = grouped && thermal ? 'study' : 'visit';
+      const printedVisitTotal = scope === 'visit'
+        ? (study.visit_totals && study.visit_totals.price !== undefined ? study.visit_totals.price : study.price)
+        : study.price;
       await preview(
         receipt(study,queue,cfg),
         `معاينة الإيصال — ${cfg.receipt_paper_size}`,
         'receipt',
         { study, queue, paperWidthMm, html: () => receipt(study, queue, cfg) },
-        () => recordReceiptPrinted(study)
+        () => recordReceiptPrinted(study, { scope, printed_visit_total: printedVisitTotal })
       );
     } catch(error) {RIS.showToast(error.message,'error');}
   }

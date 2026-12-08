@@ -5358,6 +5358,27 @@ app.get('/api/studies/:id/draft-pdf', requireRoles('doctor', 'admin'), resolveSt
   } catch (error) { financeFail(res, error, 'تعذر فتح المسودة.'); }
 });
 
+// Re-check the receipt lock INSIDE the write transaction. The middleware
+// check runs before the handler, so a concurrent recording can commit between
+// that check and this transaction — SQLite serializes the writes, not the
+// earlier check. Mirrors the middleware rules exactly: only covered money
+// changes (price / original / discount) and deletes are blocked, admin
+// bypasses, toggle respected; throws RECEIPT_LOCKED so no covered mutation
+// can commit after the lock.
+async function assertReceiptLockUnlockedInTx(tx, id, user, moneyChanged) {
+  if (!moneyChanged) return;
+  if (!user || user.role === 'admin') return;
+  const toggles = await getEffectiveFeatureToggles();
+  if (!toggles.lock_after_receipt_print) return;
+  const row = await tx.get('SELECT receipt_printed_count FROM studies WHERE id = ?', [id]);
+  if (row && Number(row.receipt_printed_count) > 0) {
+    throw Object.assign(
+      financeError(403, 'تم قفل هذه الحالة بعد طباعة الإيصال؛ التعديل متاح لحساب المدير (Admin) فقط.'),
+      { code: 'RECEIPT_LOCKED' }
+    );
+  }
+}
+
 function enforceReceiptLockForNonAdmin(mode) {
   return async (req, res, next) => {
     try {
@@ -5423,36 +5444,72 @@ function enforceReceiptLockForNonAdmin(mode) {
 // Recording a printed Job Order locks the visit's finances, so only the
 // printing roles (reception / admin) may call it — the same gate the rest of
 // the reception receipt workflow uses.
+//
+// `scope` matches the document that was issued: 'visit' (default, the
+// two-copy Job Order covers every item) marks the whole visit; 'study' marks
+// only the single study the legacy thermal receipt printed. `printed_visit_total`
+// is the version the paper was generated from — a mismatch still locks (paper
+// exists) but answers stale_print:true so reception can reprint.
 app.post('/api/studies/:id/receipt-printed', requireRoles('reception', 'admin'), async (req, res) => {
   try {
     const id = parsePositiveId(req.params.id);
     if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
+    const scope = req.body && req.body.scope === 'study' ? 'study' : 'visit';
+    const printedTotalRaw = req.body ? req.body.printed_visit_total : undefined;
+    const printedTotal = printedTotalRaw !== undefined && printedTotalRaw !== null && printedTotalRaw !== ''
+      ? Number(printedTotalRaw)
+      : null;
 
     const out = await db.withTransaction(async (tx) => {
-      const existing = await tx.get(`SELECT id, visit_id, receipt_printed_count, receipt_printed_at FROM studies WHERE id = ?`, [id]);
+      const existing = await tx.get(`SELECT id, visit_id, price, receipt_printed_count, receipt_printed_at FROM studies WHERE id = ?`, [id]);
       if (!existing) throw financeError(404, 'الفحص غير موجود.');
       const nextCount = (Number(existing.receipt_printed_count) || 0) + 1;
+      const visitAnchorId = existing.visit_id || existing.id;
       // The Job Order receipt covers the WHOLE visit: printing it locks every
       // item of the visit (price/discount edits) exactly like a single one.
-      const visitAnchorId = existing.visit_id || existing.id;
-      await tx.run(
-        `UPDATE studies
-         SET receipt_printed_count = receipt_printed_count + 1,
-             receipt_printed_at = COALESCE(receipt_printed_at, CURRENT_TIMESTAMP),
-             receipt_printed_by = COALESCE(receipt_printed_by, ?)
-         WHERE COALESCE(visit_id, id) = ?`,
-        [req.user.id, visitAnchorId]
-      );
+      // A thermal single-study receipt only locks the study it printed.
+      if (scope === 'study') {
+        await tx.run(
+          `UPDATE studies
+           SET receipt_printed_count = receipt_printed_count + 1,
+               receipt_printed_at = COALESCE(receipt_printed_at, CURRENT_TIMESTAMP),
+               receipt_printed_by = COALESCE(receipt_printed_by, ?)
+           WHERE id = ?`,
+          [req.user.id, id]
+        );
+      } else {
+        await tx.run(
+          `UPDATE studies
+           SET receipt_printed_count = receipt_printed_count + 1,
+               receipt_printed_at = COALESCE(receipt_printed_at, CURRENT_TIMESTAMP),
+               receipt_printed_by = COALESCE(receipt_printed_by, ?)
+           WHERE COALESCE(visit_id, id) = ?`,
+          [req.user.id, visitAnchorId]
+        );
+      }
+      // Validate the version the paper was generated from: any authorized
+      // edit that landed between preview and recording makes the printed
+      // copy stale (the lock still applies — paper exists).
+      let stalePrint = false;
+      if (printedTotal !== null && Number.isFinite(printedTotal)) {
+        const currentTotal = scope === 'study'
+          ? Number(existing.price) || 0
+          : Number((await tx.get(
+              `SELECT COALESCE(SUM(price), 0) AS total FROM studies WHERE COALESCE(visit_id, id) = ? AND status <> 'cancelled'`,
+              [visitAnchorId]
+            )).total) || 0;
+        stalePrint = Math.round(printedTotal * 100) !== Math.round(currentTotal * 100);
+      }
       await db.createAuditLog({
         study_id: id,
         action_type: 'edit',
         old_values: JSON.stringify({ receipt_printed_count: existing.receipt_printed_count || 0 }),
-        new_values: JSON.stringify({ receipt_printed_count: nextCount, printed_by: req.user.id }),
+        new_values: JSON.stringify({ receipt_printed_count: nextCount, printed_by: req.user.id, scope, ...(stalePrint ? { stale_print: true } : {}) }),
         reason: 'receipt_printed',
         changed_by: req.user.id,
         approved_by: null
       }, tx);
-      return tx.get(
+      const row = await tx.get(
         `SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor,
                 doc.full_name AS assigned_doctor_name, doc.username AS assigned_doctor_username,
                 doc.full_name AS performing_provider_name,
@@ -5464,10 +5521,11 @@ app.post('/api/studies/:id/receipt-printed', requireRoles('reception', 'admin'),
          WHERE s.id = ?`,
         [id]
       );
+      return { row, stalePrint };
     });
-    const enriched = attachStudyFolderMeta(out);
+    const enriched = attachStudyFolderMeta(out.row);
     broadcastEvent('study:updated', { study_id: id, receipt_locked: true, receipt_printed_count: enriched.receipt_printed_count });
-    res.json({ study: enriched, receipt_printed_count: enriched.receipt_printed_count, receipt_locked: true });
+    res.json({ study: enriched, receipt_printed_count: enriched.receipt_printed_count, receipt_locked: true, stale_print: out.stalePrint });
   } catch (err) {
     financeFail(res, err, 'تعذر تسجيل طباعة الإيصال.');
   }
@@ -5478,10 +5536,25 @@ app.delete('/api/studies/:id', requireAuth, enforceReceiptLockForNonAdmin('delet
     const id = parsePositiveId(req.params.id);
     if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
 
-    const existing = await db.get(`SELECT id, patient_id, status, price, paid_amount, remaining_amount, payment_method FROM studies WHERE id = ?`, [id]);
+    const existing = await db.get(`SELECT id, patient_id, visit_id, status, price, paid_amount, remaining_amount, payment_method FROM studies WHERE id = ?`, [id]);
     if (!existing) return res.status(404).json({ error: 'الفحص غير موجود.' });
 
+    // The visit anchor carries the original Visit/Order accession that every
+    // sibling reprint prints. Deleting it while siblings survive would give
+    // the same visit two different printed order numbers — delete the
+    // siblings first (each survivor stays deletable), then the anchor.
+    if (!existing.visit_id || Number(existing.visit_id) === id) {
+      const survivors = await db.get('SELECT COUNT(*) AS n FROM studies WHERE visit_id = ? AND id <> ?', [id, id]);
+      if (Number(survivors && survivors.n) > 0) {
+        return res.status(409).json({
+          error: 'لا يمكن حذف درج الزيارة الأساسي قبل حذف بقية عناصر الزيارة؛ احذف العناصر الأخرى أولاً للحفاظ على رقم الزيارة الأصلي.',
+          code: 'VISIT_ANCHOR_LOCKED'
+        });
+      }
+    }
+
     await db.withTransaction(async (tx) => {
+      await assertReceiptLockUnlockedInTx(tx, id, req.user, true);
       await tx.run(`DELETE FROM studies WHERE id = ?`, [id]);
       await db.createAuditLog({
         study_id: null, action_type: 'delete',
@@ -5670,6 +5743,13 @@ app.put('/api/studies/:id/edit-details', requireAuth, enforceReceiptLockForNonAd
       const is_admin = req.user && req.user.role === 'admin';
       requireExpectedBalance(req.body);
       const fields = computeStudyFields(existing, req.body || {}, is_admin);
+      // Same covered set as the middleware: price / original / discount. The
+      // in-transaction re-check closes the gap where a concurrent recording
+      // commits after the middleware passed this request.
+      const moneyChanged = Math.round((Number(fields.price) || 0) * 100) !== Math.round((Number(existing.price) || 0) * 100)
+        || Math.round((Number(fields.original_price) || 0) * 100) !== Math.round((Number(existing.original_price) || 0) * 100)
+        || Math.round((Number(fields.discount_amount) || 0) * 100) !== Math.round((Number(existing.discount_amount) || 0) * 100);
+      await assertReceiptLockUnlockedInTx(tx, id, req.user, moneyChanged);
       const body = req.body || {};
       let nextProviderId = existing.performing_provider_id || existing.assigned_doctor_id || null;
       if (body.performing_provider_id !== undefined || body.assigned_doctor_id !== undefined) {
