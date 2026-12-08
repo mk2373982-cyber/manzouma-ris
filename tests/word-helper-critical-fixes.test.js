@@ -374,10 +374,17 @@ test('daemon IPC: auth file is user-scoped (0600), /open requires the shared sec
 
   const executed = [];
   let failOnce = false;
+  let gate = null;   // when set, the sessionRunner parks its next invocation here
   const sessionRunner = async (parsed) => {
     executed.push({ caseId: parsed.caseId, launchId: parsed.launchId || '', at: Date.now() });
     if (failOnce) { failOnce = false; throw new Error('simulated oversized/failed download — queue must be released'); }
+    if (gate) { const active = gate; gate = null; await active.promise; }
     return { ok: true };
+  };
+  const armGate = () => {
+    let resolve;
+    gate = { promise: new Promise((r) => { resolve = r; }) };
+    return () => resolve();
   };
   const daemon = await startBackgroundHelperDaemon({ appDataDir, port: 0, enableTray: false, sessionRunner });
   t.after(async () => { await daemon.close(); });
@@ -428,9 +435,12 @@ test('daemon IPC: auth file is user-scoped (0600), /open requires the shared sec
   });
   assert.equal(badHs.status, 400);
 
-  // Authenticated /open: first call EXECUTES the session runner (202), retry
-  // with the same cmdId is acknowledged as a duplicate WITHOUT re-executing.
+  // Authenticated /open: first call EXECUTES the session runner (202); while
+  // that session is still pending, a retry with the same cmdId is acknowledged
+  // as a duplicate WITHOUT re-executing. Once the session settles (success
+  // here), the launch is consumed — an intentional new open executes again.
   const openPayload = { url: manzoumaUrl(), cmdId: 'ab'.repeat(12) };
+  const releaseFirst = armGate();
   const first = await fetch(`http://127.0.0.1:${port}/open`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${auth.token}` },
@@ -448,9 +458,21 @@ test('daemon IPC: auth file is user-scoped (0600), /open requires the shared sec
   });
   assert.equal(second.status, 202);
   const secondBody = await second.json();
-  assert.equal(secondBody.duplicate, true, 'same cmdId must be deduped, never re-executed');
+  assert.equal(secondBody.duplicate, true, 'pending cmdId must be deduped, never re-executed');
   await new Promise((r) => setTimeout(r, 250));
-  assert.equal(executed.length, 1, 'duplicate command must not re-execute the session runner');
+  assert.equal(executed.length, 1, 'a duplicate pending command must not re-execute the session runner');
+
+  releaseFirst();
+  await new Promise((r) => setTimeout(r, 300));   // allow the session to settle and release its dedupe entry
+  const thirdAfterSettle = await fetch(`http://127.0.0.1:${port}/open`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${auth.token}` },
+    body: JSON.stringify(openPayload)
+  });
+  assert.equal(thirdAfterSettle.status, 202);
+  assert.equal((await thirdAfterSettle.json()).duplicate !== true, true,
+    'after the session completes the intent is consumed — an intentional new open must execute');
+  await waitForCondition(() => executed.length === 2, 5000);
 
   // Unauthorized /open must NEVER reach the session runner.
   await fetch(`http://127.0.0.1:${port}/open`, {
@@ -461,10 +483,12 @@ test('daemon IPC: auth file is user-scoped (0600), /open requires the shared sec
   await new Promise((r) => setTimeout(r, 250));
   assert.equal(executed.some((e) => e.caseId === 777777), false, 'unauthorized /open must not execute the session runner');
 
-  // Launch identity: a NEW token with the SAME client launchId is still a
-  // duplicate (the doctor screen re-mints tokens on every retry click).
+  // Launch identity: a NEW token with the SAME client launchId is a duplicate
+  // while the launch is pending (the doctor screen re-mints tokens on every
+  // retry click) — pending or uncertain launches never double-execute.
   const launchId = 'l'.repeat(24);
   const freshTokenUrl = (caseId) => `manzouma://open?caseId=${caseId}&server=${encodeURIComponent('http://127.0.0.1:9')}&token=${'wlt_' + 'b'.repeat(64)}&launchId=${launchId}`;
+  const releaseA = armGate();
   const a = await fetch(`http://127.0.0.1:${port}/open`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${auth.token}` },
@@ -473,16 +497,29 @@ test('daemon IPC: auth file is user-scoped (0600), /open requires the shared sec
   assert.equal(a.status, 202);
   // Parsed launchId made it through the protocol parser into the runner.
   await waitForCondition(() => executed.some((e) => e.caseId === 888888), 5000);
-  // Same intent, DIFFERENT token + DIFFERENT cmdId → still deduped.
+  // Same intent, DIFFERENT token + DIFFERENT cmdId → still deduped (pending).
   const b = await fetch(`http://127.0.0.1:${port}/open`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${auth.token}` },
     body: JSON.stringify({ url: freshTokenUrl(888888), cmdId: '22'.repeat(12) })
   });
   assert.equal(b.status, 202);
-  assert.equal((await b.json()).duplicate, true, 'same launchId with a re-minted token must dedupe');
+  assert.equal((await b.json()).duplicate, true, 'same launchId with a re-minted token must dedupe while pending');
   await new Promise((r) => setTimeout(r, 250));
-  assert.equal(executed.filter((e) => e.caseId === 888888).length, 1, 'launchId retry must never re-execute');
+  assert.equal(executed.filter((e) => e.caseId === 888888).length, 1, 'launchId retry while pending must never re-execute');
+
+  // Session A completes — the intent is consumed; the same launchId executes
+  // again as an intentional new open.
+  releaseA();
+  await new Promise((r) => setTimeout(r, 300));
+  const b2 = await fetch(`http://127.0.0.1:${port}/open`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${auth.token}` },
+    body: JSON.stringify({ url: freshTokenUrl(888888), cmdId: '22'.repeat(12) })
+  });
+  assert.equal(b2.status, 202);
+  assert.equal((await b2.json()).duplicate !== true, true, 'after completion the same launchId is an intentional new open');
+  await waitForCondition(() => executed.filter((e) => e.caseId === 888888).length === 2, 5000);
   // A DIFFERENT launchId (intentional new open) MUST execute again.
   const c = await fetch(`http://127.0.0.1:${port}/open`, {
     method: 'POST',
@@ -490,7 +527,7 @@ test('daemon IPC: auth file is user-scoped (0600), /open requires the shared sec
     body: JSON.stringify({ url: freshTokenUrl(888888).replace(launchId, 'l'.repeat(23) + 'x'), cmdId: '33'.repeat(12) })
   });
   assert.equal(c.status, 202);
-  await waitForCondition(() => executed.filter((e) => e.caseId === 888888).length === 2, 5000);
+  await waitForCondition(() => executed.filter((e) => e.caseId === 888888).length === 3, 5000);
 
   // Queue survives a thrown session — failure releases the single-Word queue.
   failOnce = true;

@@ -114,6 +114,31 @@
 
   // ─── Local COM Bridge Client (http://127.0.0.1:<bridgePort>) ──────────────
 
+  function timeoutSignal(ms) {
+    // Win7-compatible: AbortSignal.timeout may not exist in older WebViews.
+    const controller = new AbortController();
+    const timer = setTimeout(() => { try { controller.abort(); } catch (_) { /* ignore */ } }, ms);
+    return { signal: controller.signal, cancel: () => clearTimeout(timer) };
+  }
+
+  // The abort signal makes a real browser cancel the network op; the race
+  // guarantees the await settles even if a fetch implementation ignores the
+  // signal (old WebViews, test stubs). Never limits editing time — every
+  // call is a discrete HTTP request, not the editing session.
+  function withDeadline(promise, ms) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const err = new Error('انتهت مهلة الاتصال — تحقق من الشبكة ثم حاول مرة أخرى.');
+        err.name = 'TimeoutError';
+        reject(err);
+      }, ms);
+      Promise.resolve(promise).then(
+        (value) => { clearTimeout(timer); resolve(value); },
+        (err) => { clearTimeout(timer); reject(err); }
+      );
+    });
+  }
+
   async function bridgeFetch(endpoint, options) {
     const opts = options || {};
     if (!state.bridgeUrl) {
@@ -123,11 +148,27 @@
     if (opts.jsonBody !== undefined) {
       headers['Content-Type'] = 'application/json';
     }
-    const response = await fetch(`${state.bridgeUrl}${endpoint}`, {
-      method: opts.method || 'GET',
-      headers,
-      body: opts.jsonBody !== undefined ? JSON.stringify(opts.jsonBody) : undefined
-    });
+    // ABSOLUTE deadline on the loopback bridge call — a wedged Word COM
+    // session must surface as an error, never as a permanently disabled
+    // taskpane. Save/print calls pass a larger explicit timeout.
+    const timeoutMs = Math.max(1000, Number(opts.timeoutMs) || 20000);
+    const { signal, cancel } = timeoutSignal(timeoutMs);
+    let response;
+    try {
+      response = await withDeadline(fetch(`${state.bridgeUrl}${endpoint}`, {
+        method: opts.method || 'GET',
+        headers,
+        body: opts.jsonBody !== undefined ? JSON.stringify(opts.jsonBody) : undefined,
+        signal
+      }), timeoutMs);
+    } catch (err) {
+      cancel();
+      if (err && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
+        throw new Error('انتهت مهلة الاتصال بجسر Word المحلي — تأكد أن مستند Word ما زال مفتوحاً ثم حاول مرة أخرى.');
+      }
+      throw err;
+    }
+    cancel();
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
       throw new Error(data.error || `تعذر التواصل مع مستند Word المفتوح (${response.status}).`);
@@ -370,14 +411,30 @@
     if (opts.jsonBody !== undefined) {
       headers['Content-Type'] = 'application/json';
     }
-    const response = await fetch(url, {
-      method: opts.method || 'GET',
-      headers,
-      credentials: state.launchToken ? 'omit' : 'same-origin',
-      body: opts.rawBody !== undefined
-        ? opts.rawBody
-        : (opts.jsonBody !== undefined ? JSON.stringify(opts.jsonBody) : undefined)
-    });
+    // ABSOLUTE deadline on the RIS server call — a stalled response must
+    // surface as a toast, never as a silently dead button. Uploads of large
+    // documents pass a larger explicit timeoutMs.
+    const timeoutMs = Math.max(1000, Number(opts.timeoutMs) || 30000);
+    const { signal, cancel } = timeoutSignal(timeoutMs);
+    let response;
+    try {
+      response = await withDeadline(fetch(url, {
+        method: opts.method || 'GET',
+        headers,
+        credentials: state.launchToken ? 'omit' : 'same-origin',
+        signal,
+        body: opts.rawBody !== undefined
+          ? opts.rawBody
+          : (opts.jsonBody !== undefined ? JSON.stringify(opts.jsonBody) : undefined)
+      }), timeoutMs);
+    } catch (err) {
+      cancel();
+      if (err && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
+        throw new Error('انتهت مهلة الاتصال بالسيرفر — تحقق من الشبكة ثم حاول مرة أخرى.');
+      }
+      throw err;
+    }
+    cancel();
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
       throw new Error(data.error || `خطأ في الاتصال بالسيرفر (${response.status})`);
@@ -795,6 +852,7 @@
         }
         const bridgeRes = await bridgeFetch('/save-and-close', {
           method: 'POST',
+          timeoutMs: 90000,
           jsonBody: {
             status: stage,
             close: shouldCloseWord,
@@ -823,6 +881,7 @@
           if (signatureName) qs.set('signature_name', signatureName);
           result = await addinFetch(`/api/studies/${state.studyId}/word-sync?${qs.toString()}`, {
             method: 'POST',
+            timeoutMs: 60000,
             headers: {
               'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
             },
@@ -882,6 +941,7 @@
       try {
         const bridgeRes = await bridgeFetch('/print-document', {
           method: 'POST',
+          timeoutMs: 90000,
           jsonBody: { signature_name: signatureName }
         });
         if (bridgeRes && bridgeRes.syncResult && bridgeRes.syncResult.study) {

@@ -22,8 +22,15 @@ const APP_FOLDER_NAME = 'ManzoumaWordHelper';
 const DEFAULT_DAEMON_PORT = 54320;
 const MAX_LOG_BYTES = 2 * 1024 * 1024;
 const DAEMON_AUTH_FILE_NAME = 'daemon-auth.json';
+const HELPER_LOCK_FILE_NAME = 'word-helper.lock';
+// How long a freshly written (or unparsable) lock is treated as "startup in
+// flight" instead of stale. Beyond this the lock can be reclaimed safely.
+const HELPER_LOCK_STARTUP_GRACE_MS = 15000;
 // Absolute ceiling for the DOCX download ONLY (never applies to the editing session).
 const DOCX_DOWNLOAD_DEADLINE_MS = 45000;
+// Absolute ceiling for any DOCX upload (autosave / final save). The clinician's
+// editing session itself stays unbounded — this limits one HTTP request only.
+const UPLOAD_DEADLINE_MS = 45000;
 // Hard cap on downloaded DOCX bytes — protects the single-Word session queue.
 const DOCX_MAX_BYTES = 25 * 1024 * 1024;
 // Dedupe window for handed-off commands (survives a CLI retry double-click).
@@ -83,6 +90,95 @@ function resolveAppPaths(customBaseDir = '', env = process.env, platform = proce
 const DERIVED_PORT_BASE = 54000;
 const DERIVED_PORT_SPAN = 1000;           // 54000..54999
 const PORT_BIND_ATTEMPTS = 10;            // tolerate a small hash-collision or squatter band
+// ─── Exclusive per-user helper ownership lock ──────────────────────────────
+// One Windows account must never run two helper sessions (or two daemons)
+// against the same Word instance. The lock file lives inside the per-user
+// LOCALAPPDATA folder and is created with exclusive 'wx' semantics. A lock
+// whose pid is dead is reclaimed; a fresh-but-unreadable lock is honoured
+// (startup in flight) until HELPER_LOCK_STARTUP_GRACE_MS passes.
+function helperLockPath(appDataDir) {
+  return path.join(appDataDir, HELPER_LOCK_FILE_NAME);
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // EPERM means the process exists but belongs to another user — treat as alive.
+    return Boolean(err && err.code === 'EPERM');
+  }
+}
+
+function readHelperLock(lockPath) {
+  try {
+    const raw = fs.readFileSync(lockPath, 'utf8');
+    const data = JSON.parse(raw);
+    const pid = Number(data && data.pid);
+    const lockId = String((data && data.lockId) || '');
+    if (!Number.isInteger(pid) || pid <= 0 || !/^[0-9a-f]{16,64}$/i.test(lockId)) return null;
+    return { pid, lockId, mode: String(data.mode || 'helper'), startedAt: String(data.startedAt || '') };
+  } catch {
+    return null;
+  }
+}
+
+function acquireHelperLock(appDataDir, { mode = 'helper' } = {}) {
+  const lockPath = helperLockPath(appDataDir);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const lockId = crypto.randomBytes(16).toString('hex');
+    const payload = JSON.stringify({ pid: process.pid, lockId, mode, startedAt: new Date().toISOString() });
+    try {
+      const fd = fs.openSync(lockPath, 'wx', 0o600);
+      try { fs.writeSync(fd, payload, null, 'utf8'); } finally { fs.closeSync(fd); }
+      if (process.platform !== 'win32') {
+        try { fs.chmodSync(lockPath, 0o600); } catch { /* best effort */ }
+      }
+      let released = false;
+      return {
+        acquired: true,
+        lockPath,
+        lockId,
+        release() {
+          if (released) return;
+          released = true;
+          // Only remove the lock if WE still own it — after a reclaim by a
+          // newer instance, blindly deleting would orphan the new owner.
+          const current = readHelperLock(lockPath);
+          if (current && current.lockId === lockId) {
+            try { fs.rmSync(lockPath, { force: true }); } catch { /* best effort */ }
+          }
+        }
+      };
+    } catch (err) {
+      if (!err || err.code !== 'EEXIST') {
+        return { acquired: false, reason: (err && err.code) || 'lock-error' };
+      }
+      // Lock exists. Decide whether the recorded owner is alive.
+      const existing = readHelperLock(lockPath);
+      if (existing && isPidAlive(existing.pid)) {
+        return { acquired: false, reason: 'held', ownerPid: existing.pid, ownerMode: existing.mode };
+      }
+      if (!existing) {
+        // Unreadable lock: honour it while young (startup writing the payload);
+        // reclaim once it is clearly abandoned.
+        try {
+          const stat = fs.statSync(lockPath);
+          if (Date.now() - stat.mtimeMs < HELPER_LOCK_STARTUP_GRACE_MS) {
+            return { acquired: false, reason: 'starting' };
+          }
+        } catch { return { acquired: false, reason: 'lock-error' }; }
+      }
+      try { fs.rmSync(lockPath, { force: true }); } catch {
+        return { acquired: false, reason: 'reclaim-failed' };
+      }
+      // One reclaim attempt only.
+    }
+  }
+  return { acquired: false, reason: 'reclaim-failed' };
+}
+
 function deriveDaemonPort(appDataDir) {
   const digest = crypto.createHash('sha256').update(String(appDataDir || '').toLowerCase()).digest();
   return DERIVED_PORT_BASE + (digest.readUInt16BE(0) % DERIVED_PORT_SPAN);
@@ -423,25 +519,57 @@ async function uploadStudyDocx({
   status = 'draft',
   signature = '',
   autoWhatsapp = false,
-  fetchImpl = fetch
+  fetchImpl = fetch,
+  deadlineMs = UPLOAD_DEADLINE_MS
 }) {
   const params = new URLSearchParams({ status });
   if (signature) params.set('signature_name', signature);
   if (autoWhatsapp && status === 'final') params.set('auto_queue_whatsapp', '1');
 
-  const response = await fetchImpl(`${serverOrigin}/api/studies/${caseId}/word-sync?${params.toString()}`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-    },
-    body: docxBytes
-  });
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(payload.error || `Failed to sync Word report (HTTP ${response.status}).`);
+  // ABSOLUTE deadline on this one HTTP request (never on the editing
+  // session): a stalled server or slow-drip body cannot pin the single-Word
+  // upload queue. The clinician's time is never limited.
+  const controller = new AbortController();
+  let rejectDeadline = () => {};
+  const deadlinePromise = new Promise((_, reject) => { rejectDeadline = reject; });
+  const deadline = setTimeout(() => {
+    rejectDeadline(new Error('Word report sync timed out.'));
+    try { controller.abort(new Error('Word report sync timed out.')); } catch { controller.abort(); }
+  }, Math.max(20, Number(deadlineMs) || UPLOAD_DEADLINE_MS));
+  const withDeadline = (promise) => Promise.race([promise, deadlinePromise]);
+  try {
+    const response = await withDeadline(fetchImpl(`${serverOrigin}/api/studies/${caseId}/word-sync?${params.toString()}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      },
+      body: docxBytes,
+      signal: controller.signal
+    }));
+    // The sync response is tiny JSON — still read with a hard byte ceiling.
+    const errBytes = await withDeadline(
+      readResponseBufferWithLimit(response, ERROR_BODY_MAX_BYTES).catch(() => null)
+    );
+    let payload = {};
+    if (errBytes) {
+      try { payload = JSON.parse(errBytes.toString('utf8')); } catch { payload = {}; }
+    }
+    if (!response.ok) {
+      const serverMsg = payload && typeof payload.error === 'string' && payload.error.trim()
+        ? String(payload.error).trim().slice(0, 300)
+        : '';
+      throw new Error(serverMsg || `Failed to sync Word report (HTTP ${response.status}).`);
+    }
+    return payload;
+  } catch (err) {
+    if (err && (err.name === 'AbortError' || /aborted|timed out/i.test(String(err.message || '')))) {
+      throw new Error('Word report sync timed out — check the connection to the RIS server and try saving again.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(deadline);
   }
-  return payload;
 }
 
 function defaultLaunchEditor(docxPath) {
@@ -496,15 +624,21 @@ function defaultLaunchEditor(docxPath) {
 function defaultPromptFinalize(caseId) {
   if (process.platform !== 'win32') return false;
   try {
+    // FIXED script — the case number travels strictly as data via the
+    // MANZOUMA_CASE_ID environment variable and is concatenated as a string;
+    // it is never parsed as code.
     const psScript = [
       'Add-Type -AssemblyName System.Windows.Forms;',
-      `$res = [System.Windows.Forms.MessageBox]::Show('هل تريد اعتماد التقرير نهائياً (Final) وتوقيعه إلكترونياً وتوليد ملف PDF النهائي الآن للحالة رقم #${Number(caseId)}؟\n\n[نعم / Yes] = اعتماد نهائي وتوليد PDF\n[لا / No] = حفظ كمسودة فقط (Draft)', 'منظومة الأشعة - Manzouma RIS', 'YesNo', 'Question');`,
+      '$id = if ([string]::IsNullOrEmpty($env:MANZOUMA_CASE_ID)) { "?" } else { $env:MANZOUMA_CASE_ID };',
+      '$message = "هل تريد اعتماد التقرير نهائياً (Final) وتوقيعه إلكترونياً وتوليد ملف PDF النهائي الآن للحالة رقم #$id؟`n`n[نعم / Yes] = اعتماد نهائي وتوليد PDF`n[لا / No] = حفظ كمسودة فقط (Draft)";',
+      '$res = [System.Windows.Forms.MessageBox]::Show($message, "منظومة الأشعة - Manzouma RIS", "YesNo", "Question");',
       'Write-Output $res'
     ].join(' ');
     const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
       encoding: 'utf8',
       windowsHide: true,
-      timeout: 120000
+      timeout: 120000,
+      env: { ...process.env, MANZOUMA_CASE_ID: String(Math.floor(Number(caseId) || 0)) }
     });
     return String(out || '').trim().toLowerCase() === 'yes';
   } catch {
@@ -564,7 +698,46 @@ async function runWordListenerSession(rawUrl, options = {}) {
   let beforePrintMonitor = null;
   let companionHandle = null;
   let cleanedUp = false;
+  let preservedRecoveryPath = null;
   const syncHistory = [];
+
+  // Preserve unsynchronized work instead of deleting it: move the session
+  // directory (the DOCX with the clinician's edits) into a per-user recovery
+  // folder and tell the user exactly where it is. Never throws. If the DOCX
+  // is locked by Word and cannot be moved/copied, the untouched original
+  // directory path is reported instead.
+  const preserveSessionForRecovery = async (reason) => {
+    if (preservedRecoveryPath) return preservedRecoveryPath;
+    const recoveryRoot = path.join(appPaths.appDataDir, 'recovery');
+    const target = path.join(recoveryRoot, `case_${config.caseId}_${Date.now()}`);
+    const reasonText = reason && reason.message ? reason.message : String(reason || '');
+    try {
+      await fsp.mkdir(recoveryRoot, { recursive: true });
+      try {
+        await fsp.rename(sessionDir, target);
+        preservedRecoveryPath = target;
+      } catch {
+        try {
+          await fsp.mkdir(target, { recursive: true });
+          await fsp.copyFile(docxPath, path.join(target, path.basename(docxPath)));
+          try { await fsp.rm(sessionDir, { recursive: true, force: true }); } catch { /* locked original may remain */ }
+          preservedRecoveryPath = target;
+        } catch {
+          // Word still holds the file — the original directory stays untouched.
+          preservedRecoveryPath = sessionDir;
+        }
+      }
+    } catch (err) {
+      preservedRecoveryPath = sessionDir;
+      logger.error(`[Manzouma Word Helper] Recovery preservation degraded:`, err && err.message ? err.message : err);
+    }
+    logger.error(`[Manzouma Word Helper] Unsynchronized work for case #${config.caseId} preserved at ${preservedRecoveryPath}${reasonText ? ` (reason: ${reasonText.slice(0, 160)})` : ''}.`);
+    showWindowsMessageBox(
+      WORD_NOTIFY_TITLE,
+      `تعذر حفظ التقرير على الخادم، لكن نسخة من مستندك محفوظة على هذا الجهاز في المسار:\n${preservedRecoveryPath}\n\nانسخ الملف إلى مكان آمن أو تواصل مع مسؤول النظام قبل إغلاقه.`
+    );
+    return preservedRecoveryPath;
+  };
 
   try {
     const initialBytes = await downloadStudyDocx({
@@ -650,7 +823,13 @@ async function runWordListenerSession(rawUrl, options = {}) {
           const normalizedStatus = ['draft', 'partial', 'final'].includes(String(status || '').toLowerCase())
             ? String(status).toLowerCase()
             : (close ? 'final' : 'draft');
-          const syncResponse = await enqueueSync(normalizedStatus, signatureName, true);
+          let syncResponse;
+          try {
+            syncResponse = await enqueueSync(normalizedStatus, signatureName, true);
+          } catch (syncErr) {
+            await preserveSessionForRecovery(syncErr);
+            throw syncErr;
+          }
           if (close) {
             closedViaBridge = true;
             const closeTimer = setTimeout(() => {
@@ -665,7 +844,13 @@ async function runWordListenerSession(rawUrl, options = {}) {
         },
         onPrintDocument: async ({ source, signatureName }) => {
           const alreadyFinalized = finalizedViaBridge;
-          const syncResponse = await enqueueSync('final', signatureName, true, { autoWhatsapp: true });
+          let syncResponse;
+          try {
+            syncResponse = await enqueueSync('final', signatureName, true, { autoWhatsapp: true });
+          } catch (syncErr) {
+            await preserveSessionForRecovery(syncErr);
+            throw syncErr;
+          }
           return {
             syncResult: syncResponse,
             alreadyFinalized,
@@ -700,12 +885,15 @@ async function runWordListenerSession(rawUrl, options = {}) {
       }, debounceMs);
     });
 
-    const editorHandle = launchEditor(docxPath, {
+    // Await the editor handle uniformly — a synchronously throwing or
+    // rejecting launcher must flow into the same failure/recovery path as
+    // any other post-download failure (never an unhandled rejection).
+    const editorHandle = await Promise.resolve().then(() => launchEditor(docxPath, {
       sessionDir,
       config,
       companionUrl,
       bridgePort: bridge ? bridge.port : null
-    });
+    }));
 
     if (bridge) {
       beforePrintMonitor = startBeforePrintMonitor({
@@ -776,10 +964,28 @@ async function runWordListenerSession(rawUrl, options = {}) {
 
       let alreadyCompletedInAddin = false;
       try {
-        const ctxRes = await fetchImpl(`${config.serverOrigin}/api/word-addin/studies/${config.caseId}/context`, {
-          method: 'GET',
-          headers: { Authorization: `Bearer ${config.token}` }
-        });
+        // ABSOLUTE deadline — a stalled context endpoint must not pin the
+        // finalize step (the decision to finalize proceeds normally on
+        // failure, exactly as when the server is unreachable).
+        const contextDeadlineMs = Math.max(50, Number(options.contextDeadlineMs) || 8000);
+        let rejectDeadline = () => {};
+        const ctxDeadline = new Promise((_, reject) => { rejectDeadline = reject; });
+        const ctxTimer = setTimeout(() => rejectDeadline(new Error('Context check timed out.')), contextDeadlineMs);
+        const ctxController = new AbortController();
+        let ctxRes;
+        try {
+          ctxRes = await Promise.race([
+            fetchImpl(`${config.serverOrigin}/api/word-addin/studies/${config.caseId}/context`, {
+              method: 'GET',
+              headers: { Authorization: `Bearer ${config.token}` },
+              signal: ctxController.signal
+            }),
+            ctxDeadline
+          ]);
+        } finally {
+          clearTimeout(ctxTimer);
+          try { ctxController.abort(); } catch { /* ignore */ }
+        }
         if (ctxRes && ctxRes.ok) {
           const ctxJson = await ctxRes.json().catch(() => ({}));
           if (ctxJson && ctxJson.study && ctxJson.study.status === 'completed') {
@@ -798,11 +1004,13 @@ async function runWordListenerSession(rawUrl, options = {}) {
           shouldFinalize = Boolean(await promptFinalize(config.caseId));
         }
 
+        let finalSyncError = null;
         if (shouldFinalize) {
-          await enqueueSync('final');
+          try { await enqueueSync('final', '', true); } catch (err) { finalSyncError = err; }
         } else if (finalHash !== lastSyncedHash) {
-          await enqueueSync('draft');
+          try { await enqueueSync('draft', '', true); } catch (err) { finalSyncError = err; }
         }
+        if (finalSyncError) await preserveSessionForRecovery(finalSyncError);
       }
     }
 
@@ -811,7 +1019,9 @@ async function runWordListenerSession(rawUrl, options = {}) {
       const activePort = bridge.port;
       await bridge.close();
       bridge = null;
-      await fsp.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+      if (!preservedRecoveryPath) {
+        await fsp.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+      }
       cleanedUp = true;
       return {
         caseId: config.caseId,
@@ -820,11 +1030,14 @@ async function runWordListenerSession(rawUrl, options = {}) {
         bridgePort: activePort,
         companionUrl,
         syncCount: syncHistory.length,
-        syncHistory
+        syncHistory,
+        ...(preservedRecoveryPath ? { recoveryPath: preservedRecoveryPath } : {})
       };
     }
 
-    await fsp.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+    if (!preservedRecoveryPath) {
+      await fsp.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+    }
     cleanedUp = true;
 
     return {
@@ -834,7 +1047,8 @@ async function runWordListenerSession(rawUrl, options = {}) {
       bridgePort: null,
       companionUrl: '',
       syncCount: syncHistory.length,
-      syncHistory
+      syncHistory,
+      ...(preservedRecoveryPath ? { recoveryPath: preservedRecoveryPath } : {})
     };
   } finally {
     if (debounceTimer) clearTimeout(debounceTimer);
@@ -848,8 +1062,10 @@ async function runWordListenerSession(rawUrl, options = {}) {
     if (bridge) {
       await bridge.close().catch(() => {});
     }
-    if (!cleanedUp && options.keepTempOnError !== true) {
-      await fsp.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+    if (!cleanedUp && options.keepTempOnError !== true && !preservedRecoveryPath) {
+      // Error path: the clinician's possibly-unsynchronized edits must
+      // survive. Preserve for recovery instead of deleting the session.
+      await preserveSessionForRecovery(new Error('The session ended before the report could be synchronized.'));
     }
   }
 }
@@ -944,27 +1160,42 @@ $timer.Start()
   };
 }
 
-function psSingleQuotedLiteral(text) {
-  // PowerShell single-quoted string: literal, ' escaped by doubling.
-  return `'${String(text).replace(/'/g, "''")}'`;
-}
-
 /**
  * Windows 7-compatible user-visible failure dialog. Uses PowerShell
  * System.Windows.Forms.MessageBox (available in every supported desktop
  * Windows since XP) — no WebView, no extra installers. Word launch happens
  * in a silent helper (no console), so logging alone is invisible to the
  * clinician; a failure they never see leaves the click feeling dead.
+ *
+ * SECURITY — zero command injection surface: the script passed to
+ * -EncodedCommand is a FIXED, server-data-free constant. The title and
+ * message are passed strictly as data through the MANZOUMA_NOTIFY_TITLE and
+ * MANZOUMA_NOTIFY_MESSAGE environment variables (read inside the script via
+ * $env:), so server-provided error text is never parsed as code.
  * Never throws: notification failure must not cascade.
  */
+const FIXED_NOTIFY_PS_SCRIPT = [
+  'Add-Type -AssemblyName System.Windows.Forms;',
+  '$title = if ([string]::IsNullOrEmpty($env:MANZOUMA_NOTIFY_TITLE)) { "MedCore" } else { $env:MANZOUMA_NOTIFY_TITLE };',
+  '$message = if ([string]::IsNullOrEmpty($env:MANZOUMA_NOTIFY_MESSAGE)) { "تعذر فتح التقرير في Microsoft Word." } else { $env:MANZOUMA_NOTIFY_MESSAGE };',
+  '[System.Windows.Forms.MessageBox]::Show($message, $title, 0, 16) | Out-Null'
+].join(' ');
+
 function showWindowsMessageBox(title, message) {
   if (process.platform !== 'win32') return false;
   try {
-    const script = 'Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.MessageBox]::Show('
-      + `${psSingleQuotedLiteral(message)}, ${psSingleQuotedLiteral(title)}, 0, 16) | Out-Null`;
-    const encoded = Buffer.from(script, 'utf16le').toString('base64');
+    const encoded = Buffer.from(FIXED_NOTIFY_PS_SCRIPT, 'utf16le').toString('base64');
     const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
-      { stdio: 'ignore', windowsHide: true, detached: true });
+      {
+        stdio: 'ignore',
+        windowsHide: true,
+        detached: true,
+        env: {
+          ...process.env,
+          MANZOUMA_NOTIFY_TITLE: String(title == null ? '' : title).slice(0, 200),
+          MANZOUMA_NOTIFY_MESSAGE: String(message == null ? '' : message).slice(0, 1800)
+        }
+      });
     child.on('error', () => {});
     if (typeof child.unref === 'function') child.unref();
     return true;
@@ -991,24 +1222,42 @@ function wordFailureNotice(err) {
  */
 function httpGetReachable(port, { timeoutMs = 800 } = {}) {
   return new Promise((resolve) => {
-    const req = http.get({ host: '127.0.0.1', port, path: '/health', timeout: timeoutMs }, (res) => {
+    let settled = false;
+    const finish = (verdict) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(absolute);
+      resolve(verdict);
+    };
+    const req = http.get({ host: '127.0.0.1', port, path: '/health' }, (res) => {
       res.resume();
-      res.on('end', () => resolve('alive'));
-      res.on('error', () => resolve('alive'));
+      res.on('end', () => finish('alive'));
+      res.on('error', () => finish('alive'));
     });
+    // Absolute deadline — socket idle timers reset on activity, so a
+    // slow-drip peer would otherwise hold the Word launch queue forever.
+    const absolute = setTimeout(() => {
+      try { req.destroy(new Error('timeout')); } catch { /* ignore */ }
+      finish('unknown');
+    }, Math.max(20, Number(timeoutMs) || 800) + 50);
     req.on('error', (err) => {
       const code = err && err.code;
-      resolve(code === 'ECONNREFUSED' ? 'refused' : 'unknown');
+      finish(code === 'ECONNREFUSED' ? 'refused' : 'unknown');
     });
-    req.on('timeout', () => { req.destroy(); resolve('unknown'); });
   });
 }
 
 /**
  * Minimal JSON POST over loopback with an explicit outcome:
  *   { outcome: 'response', statusCode, body } — full HTTP response received
- *   { outcome: 'unavailable' }                — connection refused/reset (nothing accepted the command)
+ *   { outcome: 'unavailable' }                — ECONNREFUSED only (nothing was listening; non-delivery proven)
+ *   { outcome: 'ambiguous', reason }          — response interrupted / reset / unexpected error AFTER send:
+ *                                              the daemon MAY have accepted and executed the command
  *   { outcome: 'timeout' }                    — no verdict within the window (the daemon MAY have accepted it)
+ *
+ * SECURITY: only ECONNREFUSED proves non-delivery. Any other outcome after
+ * the request left this process is treated as ambiguous — the caller must
+ * NOT re-execute the command inline.
  */
 function httpPostJson(port, pathName, payloadObj, { headers = {}, timeoutMs = 1200 } = {}) {
   return new Promise((resolve) => {
@@ -1018,25 +1267,47 @@ function httpPostJson(port, pathName, payloadObj, { headers = {}, timeoutMs = 12
     } catch {
       return resolve({ outcome: 'unavailable' });
     }
+    let settled = false;
+    let sawResponse = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(absolute);
+      resolve(result);
+    };
     const req = http.request({
       host: '127.0.0.1',
       port,
       path: pathName,
       method: 'POST',
-      timeout: timeoutMs,
       headers: {
         'Content-Type': 'application/json',
         'Content-Length': Buffer.byteLength(payload),
         ...headers
       }
     }, (res) => {
+      sawResponse = true;
       let body = '';
       res.setEncoding('utf8');
       res.on('data', (chunk) => { if (body.length < 16384) body += chunk; });
-      res.on('end', () => resolve({ outcome: 'response', statusCode: res.statusCode, body }));
+      res.on('end', () => finish({ outcome: 'response', statusCode: res.statusCode, body }));
+      // A response that starts but never completes is emphatically NOT
+      // proof of non-delivery — the command may already have been accepted.
+      res.on('error', () => finish({ outcome: 'ambiguous', reason: 'response-interrupted' }));
+      res.on('aborted', () => finish({ outcome: 'ambiguous', reason: 'response-aborted' }));
     });
-    req.on('error', (err) => resolve({ outcome: 'unavailable', code: err && err.code ? err.code : 'error' }));
-    req.on('timeout', () => { req.destroy(); resolve({ outcome: 'timeout' }); });
+    // Absolute deadline — never reset by socket activity, unlike the old
+    // socket-idle timeout; fires even against a slow-drip responder.
+    const absolute = setTimeout(() => {
+      try { req.destroy(new Error('timeout')); } catch { /* ignore */ }
+      finish({ outcome: 'timeout' });
+    }, Math.max(20, Number(timeoutMs) || 1200) + 50);
+    req.on('error', (err) => {
+      const code = err && err.code ? err.code : 'error';
+      if (code === 'ECONNREFUSED') finish({ outcome: 'unavailable', code });
+      else if (sawResponse) finish({ outcome: 'ambiguous', reason: code });
+      else finish({ outcome: 'ambiguous', reason: code });
+    });
     req.end(payload);
   });
 }
@@ -1085,6 +1356,7 @@ async function postDaemonOpen(port, rawUrl, auth, cmdId) {
     timeoutMs: 1200
   });
   if (res.outcome === 'unavailable') return { outcome: 'unavailable' };
+  if (res.outcome === 'ambiguous') return { outcome: 'ambiguous', reason: res.reason || 'interrupted' };
   if (res.outcome === 'timeout') return { outcome: 'ambiguous', reason: 'timeout' };
   if (res.statusCode === 202) {
     let duplicate = false;
@@ -1119,11 +1391,40 @@ async function startBackgroundHelperDaemon(options = {}) {
     for (let p = derivedBase; p < derivedBase + PORT_BIND_ATTEMPTS; p += 1) list.push(p);
     return [...new Set(list)];
   })();
-  for (const candidate of probeCandidates) {
-    if (candidate > 0 && await probeExistingDaemon(candidate, appPaths.daemonAuthFile)) {
-      logger.log(`[Manzouma Word Helper] Background daemon already running on 127.0.0.1:${candidate}.`);
-      return { alreadyRunning: true, port: candidate, appPaths, close: async () => {} };
+  const probeForRunningDaemon = async () => {
+    for (const candidate of probeCandidates) {
+      if (candidate > 0 && await probeExistingDaemon(candidate, appPaths.daemonAuthFile)) {
+        return candidate;
+      }
     }
+    return 0;
+  };
+
+  // Exclusive per-user ownership. Exactly one instance per LOCALAPPDATA root
+  // may bind/publish at a time; the lock also covers startup races — the
+  // loser of the race waits briefly for the winner to publish its auth file
+  // (then reports alreadyRunning) instead of spawning a second daemon.
+  const lock = acquireHelperLock(appPaths.appDataDir, { mode: 'daemon' });
+  if (!lock.acquired) {
+    logger.log(`[Manzouma Word Helper] Per-user lock held (${lock.reason || 'unknown'}); checking for a live daemon.`);
+    const deadline = Date.now() + 4000;
+    for (;;) {
+      const running = await probeForRunningDaemon();
+      if (running) {
+        logger.log(`[Manzouma Word Helper] Background daemon already running on 127.0.0.1:${running}.`);
+        return { alreadyRunning: true, port: running, appPaths, close: async () => {} };
+      }
+      if (Date.now() >= deadline) {
+        throw new Error('هناك جلسة أو نسخة مساعدة أخرى قيد التشغيل أو قيد البدء على هذا المستخدم. أغلقها ثم أعد المحاولة.');
+      }
+      await sleep(200);
+    }
+  }
+  const running = await probeForRunningDaemon();
+  if (running) {
+    lock.release();
+    logger.log(`[Manzouma Word Helper] Background daemon already running on 127.0.0.1:${running}.`);
+    return { alreadyRunning: true, port: running, appPaths, close: async () => {} };
   }
 
   // Fresh secret per daemon start; the user-scoped auth file is the ONLY
@@ -1241,13 +1542,19 @@ async function startBackgroundHelperDaemon(options = {}) {
           const now = Date.now();
           pruneRecentCommands(now);
           if (dedupeKey && recentCommands.has(dedupeKey)) {
-            // Already accepted — acknowledge without re-executing.
+            // Already accepted and still pending/uncertain — acknowledge
+            // without re-executing. After the session settles (success or
+            // pre-open failure) the entry is released, so an intentional
+            // re-open or a retry after a confirmed failure executes again.
             logger.log(`[Manzouma Word Helper] Duplicate launch ${dedupeKey.slice(0, 15).replace('launch:', '')}… suppressed (case #${parsed.caseId}).`);
             return writeJson(res, 202, { ok: true, duplicate: true, caseId: parsed.caseId });
           }
           if (dedupeKey) recentCommands.set(dedupeKey, now + RECENT_COMMAND_TTL_MS);
           // Serialize sessions inside the single daemon: one Word instance,
           // no interleaved COM commands, no duplicate concurrent documents.
+          // The dedupe entry is released when the session SETTLES — never
+          // before: while queued or running, retries are deduped; afterwards
+          // the launch is consumed and a new one is a new intent.
           sessionQueue = sessionQueue.then(() =>
             Promise.resolve()
               .then(() => sessionRunner(parsed, { appDataDir: appPaths.appDataDir, silentConsole: true }))
@@ -1257,6 +1564,7 @@ async function startBackgroundHelperDaemon(options = {}) {
                 // click died. Never includes tokens or patient data.
                 showWindowsMessageBox(WORD_NOTIFY_TITLE, wordFailureNotice(err));
               })
+              .finally(() => { if (dedupeKey) recentCommands.delete(dedupeKey); })
           );
           writeJson(res, 202, { ok: true, caseId: parsed.caseId });
         } catch (err) {
@@ -1299,6 +1607,7 @@ async function startBackgroundHelperDaemon(options = {}) {
     }
   }
   if (activePort === undefined) {
+    lock.release();
     const portHint = explicitPort > 0 ? explicitPort : `${derivedBase}–${derivedBase + bindAttempts - 1}`;
     throw new Error(`Port ${portHint} is held by another process that did not authenticate as this user's helper. Restart the helper (or the PC) and try again.${lastBindError && lastBindError.code ? ` (${lastBindError.code})` : ''}`);
   }
@@ -1307,6 +1616,7 @@ async function startBackgroundHelperDaemon(options = {}) {
     // Without the auth file no CLI can ever hand commands to us — fail fast
     // instead of running a daemon that silently rejects every handoff.
     await new Promise((resolve) => server.close(() => resolve()));
+    lock.release();
     throw new Error(`Unable to write the daemon auth file at ${appPaths.daemonAuthFile}. Check folder permissions.`);
   }
 
@@ -1339,6 +1649,7 @@ async function startBackgroundHelperDaemon(options = {}) {
     try { fs.rmSync(appPaths.daemonStateFile, { force: true }); } catch {}
     removeDaemonAuthFile(appPaths.daemonAuthFile);
     await new Promise((resolve) => server.close(() => resolve()));
+    lock.release();
     logger.log('[Manzouma Word Helper] Background daemon stopped cleanly.');
   };
 
@@ -1432,13 +1743,24 @@ async function runCli(argv = process.argv.slice(2)) {
         logger.error(`[Manzouma Word Helper] ${msg} (reachability: ${reachability})`);
         showWindowsMessageBox(WORD_NOTIFY_TITLE, wordFailureNotice(new Error(msg)));
         throw new Error(msg);
-      } else {
-        // 'refused' — TCP connect itself was refused: nothing executed this
-        // command (non-delivery proven on this port). Inline fallback is safe.
-        logger.log('[Manzouma Word Helper] No daemon listening — running inline.');
       }
+      // 'refused' — TCP connect itself was refused: nothing executed this
+      // command (non-delivery proven on this port). Inline fallback is safe.
     }
   }
+  // No daemon — the command would run as an INLINE session. Exclusive
+  // per-user ownership applies here too: overlapping inline sessions (or an
+  // inline session on top of a starting daemon) must never happen. If the
+  // lock is held, refuse exactly like the unverifiable-daemon case instead
+  // of spawning a second concurrent helper session.
+  const inlineLock = acquireHelperLock(appPaths.appDataDir, { mode: 'inline' });
+  if (!inlineLock.acquired) {
+    const msg = 'جلسة مساعد Word أخرى قيد التشغيل أو قيد البدء على هذا المستخدم. انتظر إغلاقها ثم أعد المحاولة.';
+    logger.error(`[Manzouma Word Helper] ${msg} (lock: ${inlineLock.reason || 'held'})`);
+    showWindowsMessageBox(WORD_NOTIFY_TITLE, wordFailureNotice(new Error(msg)));
+    throw new Error(msg);
+  }
+  logger.log('[Manzouma Word Helper] No daemon listening — running inline.');
   try {
     const result = await runWordListenerSession(firstArg);
     return { mode: 'session', result };
@@ -1447,6 +1769,8 @@ async function runCli(argv = process.argv.slice(2)) {
     // Silent helper: surface the failure to the user (no tokens, no stack).
     showWindowsMessageBox(WORD_NOTIFY_TITLE, wordFailureNotice(err));
     throw err;
+  } finally {
+    inlineLock.release();
   }
 }
 
@@ -1474,5 +1798,7 @@ module.exports = {
   startBackgroundHelperDaemon,
   runCli,
   DOCX_DOWNLOAD_DEADLINE_MS,
-  DOCX_MAX_BYTES
+  UPLOAD_DEADLINE_MS,
+  DOCX_MAX_BYTES,
+  deriveDaemonPort
 };

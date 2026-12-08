@@ -3002,19 +3002,26 @@
       // Launch intent survives token re-minting: each retry click gets a FRESH
       // wlt_ token, but the daemon dedupes on this client-stable id so an
       // ambiguous acknowledgement can never spawn a second Word session.
-      // Intentional re-opens after the TTL (or for another study) mint a new id.
+      // The intent is bound to (studyId, template, force-template): changing
+      // the template or the force flag mints a brand-new id, and the daemon
+      // releases the dedupe entry once the previous session settles (success
+      // or confirmed pre-open failure) — so intentional re-opens after
+      // completion work, while pending or uncertain launches are deduplicated.
       const WORD_LAUNCH_INTENT_TTL_MS = 3 * 60 * 1000;
       function wordLaunchIntentKey(studyId) {
         return `ris_word_launch_intent:${studyId}`;
       }
-      function stableWordLaunchId(studyId) {
+      function stableWordLaunchId(studyId, templateId, forceTemplate) {
+        const templateKey = String(Number(templateId) || 0);
+        const forceKey = forceTemplate ? '1' : '0';
         try {
           const key = wordLaunchIntentKey(studyId);
           const raw = sessionStorage.getItem(key);
           if (raw) {
             const parsed = JSON.parse(raw);
             if (parsed && typeof parsed.launchId === 'string' && /^[A-Za-z0-9_-]{12,64}$/.test(parsed.launchId)
-                && typeof parsed.createdAt === 'number' && (Date.now() - parsed.createdAt) < WORD_LAUNCH_INTENT_TTL_MS) {
+                && typeof parsed.createdAt === 'number' && (Date.now() - parsed.createdAt) < WORD_LAUNCH_INTENT_TTL_MS
+                && String(parsed.templateKey) === templateKey && String(parsed.forceKey) === forceKey) {
               return parsed.launchId;
             }
             sessionStorage.removeItem(key);
@@ -3026,7 +3033,7 @@
             for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
           }
           const launchId = Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
-          sessionStorage.setItem(key, JSON.stringify({ launchId, createdAt: Date.now() }));
+          sessionStorage.setItem(key, JSON.stringify({ launchId, templateKey, forceKey, createdAt: Date.now() }));
           return launchId;
         } catch (_) {
           // sessionStorage unavailable — fall back to a per-call id (daemon
@@ -3069,7 +3076,7 @@
             caseId: String(studyId),
             server: window.location.origin,
             token: launchData.token,
-            launchId: stableWordLaunchId(studyId)
+            launchId: stableWordLaunchId(studyId, selectedTemplateId, options.forceTemplate)
           });
           if (selectedTemplateId) params.set('templateId', String(selectedTemplateId));
           if (options.forceTemplate) params.set('forceTemplate', '1');
