@@ -468,6 +468,11 @@ test('Auto-Docking & Lifecycle Management (listener.js) + Hybrid Mode UI (taskpa
         pretendToBeVisual: true
       });
       // Route fetch calls from JSDOM to both RIS test server and 127.0.0.1:<bridgePort>
+      // Node's fetch (newer undici) brand-checks signals strictly; give the
+      // JSDOM window Node's own classes so the taskpane's AbortController
+      // produces signals Node accepts (same pattern as word-drop.test.js).
+      domB.window.AbortController = AbortController;
+      domB.window.AbortSignal = AbortSignal;
       domB.window.fetch = (reqUrl, opts) => globalThis.fetch(reqUrl, opts);
       domB.window.close = () => { windowCloseCalledInUi = true; };
 
@@ -761,6 +766,8 @@ test('Doctor UI Cleanup + Direct Word COM Printing (/print-document & DocumentBe
             runScripts: 'outside-only',
             pretendToBeVisual: true
           });
+          companionDom1.window.AbortController = AbortController;
+          companionDom1.window.AbortSignal = AbortSignal;
           companionDom1.window.fetch = (reqUrl, opts) => globalThis.fetch(reqUrl, opts);
           companionDom1.window.open = () => { browserWindowOpened = true; };
           companionDom1.window.print = () => { browserWindowPrinted = true; };
@@ -909,6 +916,8 @@ test('Doctor UI Cleanup + Direct Word COM Printing (/print-document & DocumentBe
             runScripts: 'outside-only',
             pretendToBeVisual: true
           });
+          companionDom2.window.AbortController = AbortController;
+          companionDom2.window.AbortSignal = AbortSignal;
           companionDom2.window.fetch = (reqUrl, opts) => globalThis.fetch(reqUrl, opts);
           companionDom2.window.EventSource = NodeStreamEventSource;
           companionDom2.window.eval(guardScript);

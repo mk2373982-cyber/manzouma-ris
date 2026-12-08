@@ -154,13 +154,25 @@
     const timeoutMs = Math.max(1000, Number(opts.timeoutMs) || 20000);
     const { signal, cancel } = timeoutSignal(timeoutMs);
     let response;
+    let data;
     try {
-      response = await withDeadline(fetch(`${state.bridgeUrl}${endpoint}`, {
-        method: opts.method || 'GET',
-        headers,
-        body: opts.jsonBody !== undefined ? JSON.stringify(opts.jsonBody) : undefined,
-        signal
-      }), timeoutMs);
+      // The deadline covers the ENTIRE exchange — connect, response headers
+      // AND the body read (not just the headers). A wedged Word COM session
+      // that sends headers but never finishes the body now surfaces as an
+      // error; Save/Print catch it and reset busy state via their finally
+      // blocks, so the taskpane stays usable without a page reload.
+      const result = await withDeadline((async () => {
+        const res = await fetch(`${state.bridgeUrl}${endpoint}`, {
+          method: opts.method || 'GET',
+          headers,
+          body: opts.jsonBody !== undefined ? JSON.stringify(opts.jsonBody) : undefined,
+          signal
+        });
+        const payload = await res.json().catch(() => ({}));
+        return { res, payload };
+      })(), timeoutMs);
+      response = result.res;
+      data = result.payload;
     } catch (err) {
       cancel();
       if (err && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
@@ -169,9 +181,8 @@
       throw err;
     }
     cancel();
-    const data = await response.json().catch(() => ({}));
     if (!response.ok) {
-      throw new Error(data.error || `تعذر التواصل مع مستند Word المفتوح (${response.status}).`);
+      throw new Error((data && data.error) || `تعذر التواصل مع مستند Word المفتوح (${response.status}).`);
     }
     return data;
   }
@@ -417,16 +428,29 @@
     const timeoutMs = Math.max(1000, Number(opts.timeoutMs) || 30000);
     const { signal, cancel } = timeoutSignal(timeoutMs);
     let response;
+    let data;
     try {
-      response = await withDeadline(fetch(url, {
-        method: opts.method || 'GET',
-        headers,
-        credentials: state.launchToken ? 'omit' : 'same-origin',
-        signal,
-        body: opts.rawBody !== undefined
-          ? opts.rawBody
-          : (opts.jsonBody !== undefined ? JSON.stringify(opts.jsonBody) : undefined)
-      }), timeoutMs);
+      // The deadline covers the ENTIRE exchange — connect, response headers
+      // AND the body read (not just the headers). A server that sends
+      // headers but never finishes the body now surfaces as an error instead
+      // of pinning the busy state forever; callers stay usable without a
+      // page reload. Uploads of large documents pass a larger explicit
+      // timeoutMs (unchanged).
+      const result = await withDeadline((async () => {
+        const res = await fetch(url, {
+          method: opts.method || 'GET',
+          headers,
+          credentials: state.launchToken ? 'omit' : 'same-origin',
+          signal,
+          body: opts.rawBody !== undefined
+            ? opts.rawBody
+            : (opts.jsonBody !== undefined ? JSON.stringify(opts.jsonBody) : undefined)
+        });
+        const payload = await res.json().catch(() => ({}));
+        return { res, payload };
+      })(), timeoutMs);
+      response = result.res;
+      data = result.payload;
     } catch (err) {
       cancel();
       if (err && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
@@ -435,9 +459,8 @@
       throw err;
     }
     cancel();
-    const data = await response.json().catch(() => ({}));
     if (!response.ok) {
-      throw new Error(data.error || `خطأ في الاتصال بالسيرفر (${response.status})`);
+      throw new Error((data && data.error) || `خطأ في الاتصال بالسيرفر (${response.status})`);
     }
     return data;
   }

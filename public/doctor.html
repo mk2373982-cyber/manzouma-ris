@@ -4035,6 +4035,23 @@
       const PASTE_IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif']);
       const PASTE_DOC_MIMES = new Set(['application/pdf', 'application/x-pdf', 'application/octet-stream']);
       const PASTE_DOC_EXTS = new Set(['.pdf']);
+      // Clipboard images often arrive without a usable filename extension
+      // (empty name, or a bare "blob") — the server's file filter requires a
+      // valid extension, so give the File one inferred from its MIME type.
+      // Types we cannot map are returned untouched and get skipped below.
+      function withClipboardFileExtension(file, index) {
+        const name = String((file && file.name) || '');
+        if (/\.[A-Za-z0-9]{1,8}$/.test(name)) return file;
+        const mime = String((file && file.type) || '').toLowerCase();
+        const ext = PASTE_IMAGE_MIMES[mime] || (PASTE_DOC_MIMES.has(mime) ? '.pdf' : '');
+        if (!ext) return file;
+        try {
+          const base = name && !/^blob$/i.test(name) ? name.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40) : 'pasted';
+          return new File([file], `${base}-${Date.now()}-${index}${ext}`, { type: file.type, lastModified: file.lastModified || Date.now() });
+        } catch {
+          return file;
+        }
+      }
       function isPasteUploadable(file) {
         const name = String(file && file.name || '');
         const mime = String(file && file.type || '').toLowerCase();
@@ -4049,7 +4066,7 @@
       }
       document.addEventListener('paste', (event) => {
         if (!state.selectedStudyId || !els.docDropzone) return;
-        const files = Array.from(event.clipboardData?.files || []);
+        const files = Array.from(event.clipboardData?.files || []).map(withClipboardFileExtension);
         if (!files.length) return;
         const uploadable = files.filter(isPasteUploadable);
         const skipped = files.length - uploadable.length;

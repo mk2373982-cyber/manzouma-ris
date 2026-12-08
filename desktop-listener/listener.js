@@ -87,6 +87,7 @@ function resolveAppPaths(customBaseDir = '', env = process.env, platform = proce
  * Explicit port override (env/option) always wins; the daemon writes the
  * port it actually bound into daemon-auth.json as the CLI's source of truth.
  */
+const MAX_CONTEXT_BODY_BYTES = 256 * 1024;   // the study context payload is small; anything larger is bogus
 const DERIVED_PORT_BASE = 54000;
 const DERIVED_PORT_SPAN = 1000;           // 54000..54999
 const PORT_BIND_ATTEMPTS = 10;            // tolerate a small hash-collision or squatter band
@@ -121,6 +122,48 @@ function readHelperLock(lockPath) {
     return { pid, lockId, mode: String(data.mode || 'helper'), startedAt: String(data.startedAt || '') };
   } catch {
     return null;
+  }
+}
+
+// Reclaim a lock whose owner died WITHOUT ever deleting a newly acquired
+// live lock. The lock is first renamed to a unique quarantine name (atomic),
+// and the reclamation decision is made on the quarantined inode, never on
+// lockPath — a lock created at lockPath in the meantime is a different inode
+// and stays untouched. Returns 'reclaimed' | 'contended' | 'error'.
+function reclaimStaleHelperLock(lockPath) {
+  const quarantine = `${lockPath}.stale-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+  try {
+    fs.renameSync(lockPath, quarantine);
+  } catch {
+    // Someone else already reclaimed it or replaced it — treat as contention.
+    return 'contended';
+  }
+  const quarantined = readHelperLock(quarantine);
+  if (quarantined && isPidAlive(quarantined.pid)) {
+    // The lock was NOT actually stale (pid recycled, or the payload changed
+    // between the caller's check and the rename). Put it back WITHOUT
+    // clobbering a lock created while we had it aside: linkSync fails EEXIST
+    // when lockPath is taken, in which case the new owner's lock stays put
+    // and the live record is kept as the quarantine file (never deleted).
+    try {
+      fs.linkSync(quarantine, lockPath);
+      try { fs.rmSync(quarantine, { force: true }); } catch { /* best effort */ }
+    } catch (err) {
+      if (!(err && err.code === 'EEXIST')) {
+        // No hard-link support (EPERM/EXDEV...). Leave the quarantine file in
+        // place instead of risking the new owner's lock — never destructive.
+        try { fs.chmodSync(quarantine, 0o600); } catch { /* best effort */ }
+      }
+    }
+    return 'contended';
+  }
+  // Verified dead (or an abandoned unreadable lock) — only the private
+  // quarantine inode is removed; lockPath is never touched.
+  try {
+    fs.rmSync(quarantine, { force: true });
+    return 'reclaimed';
+  } catch {
+    return 'error';
   }
 }
 
@@ -170,10 +213,11 @@ function acquireHelperLock(appDataDir, { mode = 'helper' } = {}) {
           }
         } catch { return { acquired: false, reason: 'lock-error' }; }
       }
-      try { fs.rmSync(lockPath, { force: true }); } catch {
+      const outcome = reclaimStaleHelperLock(lockPath);
+      if (outcome !== 'reclaimed') {
         return { acquired: false, reason: 'reclaim-failed' };
       }
-      // One reclaim attempt only.
+      // One reclaim attempt only, then a single wx retry in the loop.
     }
   }
   return { acquired: false, reason: 'reclaim-failed' };
@@ -701,40 +745,20 @@ async function runWordListenerSession(rawUrl, options = {}) {
   let preservedRecoveryPath = null;
   const syncHistory = [];
 
-  // Preserve unsynchronized work instead of deleting it: move the session
-  // directory (the DOCX with the clinician's edits) into a per-user recovery
-  // folder and tell the user exactly where it is. Never throws. If the DOCX
-  // is locked by Word and cannot be moved/copied, the untouched original
-  // directory path is reported instead.
+  // Preserve unsynchronized work instead of deleting it: the session
+  // directory holds the AUTHORITATIVE DOCX — Word is still editing it, so
+  // moving it now would orphan the clinician's handle and leave any "recovery"
+  // copy permanently stale. Keep the live document exactly where it is, never
+  // delete it, and point the clinician at that exact path. Never throws; no
+  // outdated copy is ever presented as the work to save.
   const preserveSessionForRecovery = async (reason) => {
     if (preservedRecoveryPath) return preservedRecoveryPath;
-    const recoveryRoot = path.join(appPaths.appDataDir, 'recovery');
-    const target = path.join(recoveryRoot, `case_${config.caseId}_${Date.now()}`);
     const reasonText = reason && reason.message ? reason.message : String(reason || '');
-    try {
-      await fsp.mkdir(recoveryRoot, { recursive: true });
-      try {
-        await fsp.rename(sessionDir, target);
-        preservedRecoveryPath = target;
-      } catch {
-        try {
-          await fsp.mkdir(target, { recursive: true });
-          await fsp.copyFile(docxPath, path.join(target, path.basename(docxPath)));
-          try { await fsp.rm(sessionDir, { recursive: true, force: true }); } catch { /* locked original may remain */ }
-          preservedRecoveryPath = target;
-        } catch {
-          // Word still holds the file — the original directory stays untouched.
-          preservedRecoveryPath = sessionDir;
-        }
-      }
-    } catch (err) {
-      preservedRecoveryPath = sessionDir;
-      logger.error(`[Manzouma Word Helper] Recovery preservation degraded:`, err && err.message ? err.message : err);
-    }
-    logger.error(`[Manzouma Word Helper] Unsynchronized work for case #${config.caseId} preserved at ${preservedRecoveryPath}${reasonText ? ` (reason: ${reasonText.slice(0, 160)})` : ''}.`);
+    preservedRecoveryPath = sessionDir;
+    logger.error(`[Manzouma Word Helper] Unsynchronized work for case #${config.caseId} preserved in place at ${docxPath}${reasonText ? ` (reason: ${reasonText.slice(0, 160)})` : ''}.`);
     showWindowsMessageBox(
       WORD_NOTIFY_TITLE,
-      `تعذر حفظ التقرير على الخادم، لكن نسخة من مستندك محفوظة على هذا الجهاز في المسار:\n${preservedRecoveryPath}\n\nانسخ الملف إلى مكان آمن أو تواصل مع مسؤول النظام قبل إغلاقه.`
+      `تعذر حفظ التقرير على الخادم، لكن مستندك المحدّث محفوظ على هذا الجهاز في المسار:\n${docxPath}\n\nانسخ الملف إلى مكان آمن أو تواصل مع مسؤول النظام قبل إغلاقه. لا تعتمد على أي نسخة قديمة.`
     );
     return preservedRecoveryPath;
   };
@@ -964,34 +988,42 @@ async function runWordListenerSession(rawUrl, options = {}) {
 
       let alreadyCompletedInAddin = false;
       try {
-        // ABSOLUTE deadline — a stalled context endpoint must not pin the
-        // finalize step (the decision to finalize proceeds normally on
-        // failure, exactly as when the server is unreachable).
+        // ABSOLUTE deadline covering the ENTIRE response — connect, headers
+        // AND the bounded body read. The body is consumed before the deadline
+        // is cleared and the abort signal fires (a stalled body stream can no
+        // longer defeat the check), and the race still wins even if a fetch
+        // implementation ignores the signal (test stubs, ancient WebViews).
+        // An already-completed report is therefore detected and never
+        // re-uploaded; a timeout or unreadable body proceeds normally, exactly
+        // as when the server is unreachable.
         const contextDeadlineMs = Math.max(50, Number(options.contextDeadlineMs) || 8000);
+        const ctxController = new AbortController();
         let rejectDeadline = () => {};
         const ctxDeadline = new Promise((_, reject) => { rejectDeadline = reject; });
-        const ctxTimer = setTimeout(() => rejectDeadline(new Error('Context check timed out.')), contextDeadlineMs);
-        const ctxController = new AbortController();
-        let ctxRes;
+        const ctxTimer = setTimeout(() => {
+          try { ctxController.abort(); } catch { /* ignore */ }
+          rejectDeadline(new Error('Context check timed out.'));
+        }, contextDeadlineMs);
+        let ctxWork = (async () => {
+          const res = await fetchImpl(`${config.serverOrigin}/api/word-addin/studies/${config.caseId}/context`, {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${config.token}` },
+            signal: ctxController.signal
+          });
+          if (!res || !res.ok) return null;
+          const raw = await readResponseBufferWithLimit(res, MAX_CONTEXT_BODY_BYTES);
+          try { return JSON.parse(raw.toString('utf8') || '{}'); } catch { return {}; }
+        })();
+        ctxWork.catch(() => { /* never an unhandled rejection after a lost race */ });
+        let ctxJson = null;
         try {
-          ctxRes = await Promise.race([
-            fetchImpl(`${config.serverOrigin}/api/word-addin/studies/${config.caseId}/context`, {
-              method: 'GET',
-              headers: { Authorization: `Bearer ${config.token}` },
-              signal: ctxController.signal
-            }),
-            ctxDeadline
-          ]);
+          ctxJson = await Promise.race([ctxWork, ctxDeadline]);
         } finally {
           clearTimeout(ctxTimer);
-          try { ctxController.abort(); } catch { /* ignore */ }
         }
-        if (ctxRes && ctxRes.ok) {
-          const ctxJson = await ctxRes.json().catch(() => ({}));
-          if (ctxJson && ctxJson.study && ctxJson.study.status === 'completed') {
-            alreadyCompletedInAddin = true;
-            shouldFinalize = true;
-          }
+        if (ctxJson && ctxJson.study && ctxJson.study.status === 'completed') {
+          alreadyCompletedInAddin = true;
+          shouldFinalize = true;
         }
       } catch {
         // Proceed normally if server context check is unavailable
@@ -1790,6 +1822,9 @@ module.exports = {
   resolveAppDataDir,
   resolveAppPaths,
   createHelperLogger,
+  acquireHelperLock,
+  reclaimStaleHelperLock,
+  helperLockPath,
   parseProtocolUrl,
   buildCompanionWindowUrl,
   downloadStudyDocx,

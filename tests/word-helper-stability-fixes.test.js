@@ -8,7 +8,7 @@
 //      pending/uncertain launches stay deduplicated)
 //   4. Exclusive per-user daemon/session ownership lock (startup races, stale
 //      locks, inline-vs-daemon exclusion)
-//   5. Unsynchronized documents are preserved in a recovery folder, never deleted
+//   5. Unsynchronized documents are preserved in place (never deleted, never replaced by a stale copy)
 //   6. Helper health reporting resolves the dynamically assigned port
 //   7. PowerShell notification path passes messages strictly as data (no interpolation)
 const { test } = require('node:test');
@@ -318,7 +318,7 @@ function sessionFetchImpl(behavior) {
   };
 }
 
-test('final draft sync failure preserves the edited DOCX in a recovery folder and reports the path', { timeout: 60000 }, async (t) => {
+test('final sync failure preserves the authoritative edited DOCX in place (never a stale recovery copy)', { timeout: 60000 }, async (t) => {
   const appDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'manzouma-recover-'));
   t.after(() => fs.rmSync(appDataDir, { recursive: true, force: true }));
 
@@ -346,17 +346,18 @@ test('final draft sync failure preserves the edited DOCX in a recovery folder an
   );
   assert.equal(result.finalized, false);
   assert.ok(result.recoveryPath, 'a recovery path must be reported when the final sync fails');
-  assert.ok(result.recoveryPath.startsWith(path.join(appDataDir, 'recovery')), 'recovery path must live under the per-user recovery folder');
-  const recovered = path.join(result.recoveryPath, 'Report_Case_88.docx');
-  assert.ok(fs.existsSync(recovered), 'the edited DOCX must be preserved');
-  assert.deepEqual(fs.readFileSync(recovered), edited, 'the preserved DOCX must contain the clinician\'s edits');
-  assert.equal(fs.existsSync(capturedDocx), false, 'the session directory must have been moved, not copied blindly');
+  // The AUTHORITATIVE document — the one Word has been editing — must still be
+  // exactly where it was; no stale copy may be moved or deleted underneath it.
+  assert.equal(result.recoveryPath, path.dirname(capturedDocx), 'recovery path must be the live session directory, not a stale copy');
+  assert.ok(fs.existsSync(capturedDocx), 'the live DOCX must remain in place while/after Word fails to sync');
+  assert.deepEqual(fs.readFileSync(capturedDocx), edited, 'the live DOCX must contain the clinician\'s edits');
 });
 
-test('an unexpected session exception preserves the working DOCX for recovery', { timeout: 60000 }, async (t) => {
+test('an unexpected session exception preserves the working DOCX in place', { timeout: 60000 }, async (t) => {
   const appDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'manzouma-recover-exc-'));
   t.after(() => fs.rmSync(appDataDir, { recursive: true, force: true }));
 
+  let capturedDocx = '';
   await assert.rejects(
     runWordListenerSession(
       { caseId: 89, token: 'wlt_' + 'b'.repeat(64), serverOrigin: 'http://127.0.0.1:9', mode: 'ask' },
@@ -367,18 +368,17 @@ test('an unexpected session exception preserves the working DOCX for recovery', 
         debounceMs: 25,
         lockPollMs: 20,
         fetchImpl: sessionFetchImpl({ syncStatus: 200 }),
-        launchEditor: async () => { throw new Error('word failed to open'); },
+        launchEditor: async (docxPath) => { capturedDocx = docxPath; throw new Error('word failed to open'); },
         startBeforePrintMonitor: async () => ({ stop: async () => {} }),
         promptFinalize: async () => false
       }
     ),
     /word failed to open/
   );
-  const recoveryRoot = path.join(appDataDir, 'recovery');
-  assert.ok(fs.existsSync(recoveryRoot), 'the recovery folder must exist after an unexpected failure');
-  const preserved = fs.readdirSync(recoveryRoot).filter((name) => name.startsWith('case_89_'));
-  assert.equal(preserved.length, 1, 'the working DOCX must be preserved exactly once');
-  assert.ok(fs.existsSync(path.join(recoveryRoot, preserved[0], 'Report_Case_89.docx')));
+  assert.ok(capturedDocx, 'the editor must have received the DOCX path');
+  assert.ok(fs.existsSync(capturedDocx), 'the working DOCX must not be deleted on the exception path');
+  assert.ok(fs.existsSync(path.dirname(capturedDocx)), 'the live session directory must remain on disk');
+  assert.deepEqual(fs.readFileSync(capturedDocx), FAKE_DOCX, 'the working DOCX must keep its bytes');
 });
 
 test('post-close server context check is absolutely bounded (never pins finalize)', { timeout: 60000 }, async (t) => {
