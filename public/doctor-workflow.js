@@ -42,10 +42,6 @@
     }
     function choose(study) {
       if (!study || ['completed', 'cancelled'].includes(study.status)) return;
-      const modUpper = String(study.modality || '').toUpperCase();
-      if (modUpper === 'LAB' || modUpper === 'CLINIC' || modUpper === 'PHYSIO') {
-        return;
-      }
       const settings = window.RIS && window.RIS.getCenterSettings ? window.RIS.getCenterSettings() : null;
       if (window.RISFacilityMode && typeof window.RISFacilityMode.isWordHelperAllowed === 'function') {
         if (!window.RISFacilityMode.isWordHelperAllowed(settings, study)) {

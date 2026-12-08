@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const express = require('express');
+const licensing = require('../lib/licensing');
 
 const ALLOWED_MODALITIES = ['X-Ray', 'CT', 'MRI', 'US'];
 
@@ -71,6 +72,7 @@ function createWordAddinRouter({
   resolveRequestServerOrigin,
   financeError,
   financeFail,
+  getEffectiveFeatureToggles,
   whatsAppOutboxGetter
 }) {
   const router = express.Router();
@@ -128,6 +130,32 @@ function createWordAddinRouter({
       print_view_url: `${origin}/api/word-addin/studies/${studyId}/print-view${tokenQs}`
     };
   }
+
+  // Verified facility configuration for the license-aware Smart Helper: the
+  // helper must never trust a client-selected facility mode — it reads the
+  // license-set mode, signed add-on entitlements and effective feature
+  // toggles straight from the server (renewals apply on next fetch, no
+  // helper reinstall required).
+  router.get('/config', authenticateWordAddinRead, async (_req, res) => {
+    try {
+      const settings = await db.getCenterSettings();
+      const licenseState = await db.getSystemLicenseState();
+      const facilityMode = settings.facility_mode || settings.facility_type || 'radiology';
+      res.json({
+        facility_mode: facilityMode,
+        license: {
+          status: licenseState.status || 'unknown',
+          is_active: Boolean(licenseState.is_active)
+        },
+        licensed_features: {
+          prior_studies_archive: licensing.hasLicensedFeature(licenseState.features, 'prior_studies_archive')
+        },
+        feature_toggles: await getEffectiveFeatureToggles()
+      });
+    } catch (err) {
+      financeFail(res, err, 'تعذر تحميل إعدادات المنشأة للمساعد الذكي.');
+    }
+  });
 
   // Full case context + Personal/Center templates + Prior Reports for the Word Sidebar
   router.get('/studies/:id/context', authenticateWordAddinRead, async (req, res) => {

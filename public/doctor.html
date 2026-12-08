@@ -3979,6 +3979,21 @@
         }
       }));
 
+      // Ctrl+V clipboard images enter the SAME upload path as the dropzone and
+      // file picker, so pasted screenshots land in the active study folder
+      // (multi-file pastes upload together; text pastes are untouched).
+      document.addEventListener('paste', (event) => {
+        if (!state.selectedStudyId || !els.docDropzone) return;
+        const files = Array.from(event.clipboardData?.files || []);
+        if (!files.length) return;
+        const uploadable = files.filter((file) =>
+          /^image\//.test(file.type) || /\.(pdf|png|jpe?g|webp|gif|bmp)$/i.test(file.name)
+        );
+        if (!uploadable.length) return;
+        event.preventDefault();
+        void handleDocImageUpload(uploadable);
+      });
+
       async function deleteDoctorAttachment(studyId, filename) {
         const send = pin => RIS.apiFetch(`/api/studies/${studyId}/images/${encodeURIComponent(filename)}`, {
           method:'DELETE', body: pin ? {manager_pin:pin} : {}

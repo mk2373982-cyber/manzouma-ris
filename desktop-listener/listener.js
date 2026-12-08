@@ -778,6 +778,31 @@ async function probeExistingDaemon(port) {
   });
 }
 
+/**
+ * Hands a manzouma:// command to an already-running background daemon via
+ * POST /open. Returns true only on the daemon's 202 acknowledgement so the
+ * caller can skip booting a second helper process for the same command.
+ */
+async function postDaemonOpen(port, rawUrl) {
+  return new Promise((resolve) => {
+    const payload = JSON.stringify({ url: rawUrl });
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      path: '/open',
+      method: 'POST',
+      timeout: 900,
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }
+    }, (res) => {
+      res.resume();
+      resolve(res.statusCode === 202);
+    });
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => { req.destroy(); resolve(false); });
+    req.end(payload);
+  });
+}
+
 async function startBackgroundHelperDaemon(options = {}) {
   const appPaths = resolveAppPaths(options.appDataDir || '');
   const logger = createHelperLogger({
@@ -795,6 +820,10 @@ async function startBackgroundHelperDaemon(options = {}) {
   }
 
   ensureWindowsProtocolRegistered({ logger });
+
+  // Sessions handed to the daemon run strictly one after another (single
+  // Word instance; a slow save never interleaves with the next command).
+  let sessionQueue = Promise.resolve();
 
   const server = http.createServer((req, res) => {
     const origin = String(req.headers.origin || '');
@@ -835,8 +864,12 @@ async function startBackgroundHelperDaemon(options = {}) {
         try {
           const body = JSON.parse(raw || '{}');
           const parsed = parseProtocolUrl(body.url || '');
-          void runWordListenerSession(parsed, { appDataDir: appPaths.appDataDir, silentConsole: true })
-            .catch((err) => logger.error('[Manzouma Word Helper] Session error:', err.message));
+          // Serialize sessions inside the single daemon: one Word instance,
+          // no interleaved COM commands, no duplicate concurrent documents.
+          sessionQueue = sessionQueue.then(() =>
+            runWordListenerSession(parsed, { appDataDir: appPaths.appDataDir, silentConsole: true })
+              .catch((err) => logger.error('[Manzouma Word Helper] Session error:', err.message))
+          );
           res.writeHead(202, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ ok: true, caseId: parsed.caseId }));
         } catch (err) {
@@ -932,6 +965,19 @@ async function runCli(argv = process.argv.slice(2)) {
   }
 
   const logger = createHelperLogger({ silentConsole: Boolean(process.pkg) });
+  // Single-instance fast path: when the background daemon is already alive,
+  // hand the command to it (POST /open, HTTP 202 ack) instead of booting a
+  // second helper — the daemon keeps Word warm and reuses one process.
+  if (typeof firstArg === 'string' && /^manzouma:/i.test(firstArg.trim())) {
+    const daemonPort = Number(process.env.MANZOUMA_DAEMON_PORT) || DEFAULT_DAEMON_PORT;
+    if (daemonPort > 0 && await probeExistingDaemon(daemonPort)) {
+      const handedOff = await postDaemonOpen(daemonPort, firstArg.trim());
+      if (handedOff) {
+        logger.log('[Manzouma Word Helper] Command handed to the running background daemon.');
+        return { mode: 'daemon-handoff', port: daemonPort };
+      }
+    }
+  }
   try {
     const result = await runWordListenerSession(firstArg);
     return { mode: 'session', result };

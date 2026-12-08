@@ -29,7 +29,10 @@
         <span class="meta-chip" id="patientAgeGenderChip">—</span>
         <span class="meta-chip exam-chip" id="studyModalityNameChip">—</span>
         <span class="meta-chip" id="accessionChip" dir="ltr">—</span>
+        <span class="meta-chip" id="facilityModeChip" hidden title=""></span>
       </div>
+
+      <div class="quick-actions" id="helperQuickActions" hidden aria-label="إجراءات المساعد حسب تخصص المنشأة" style="display:flex; flex-wrap:wrap; gap:6px; margin-top:8px;"></div>
 
       <div class="sig-row">
         <label for="doctorSignatureInput">التوقيع:</label>
@@ -166,6 +169,7 @@
 
   <div id="addinToast" class="toast-banner toast-info" hidden role="status"></div>
 
+  <script src="/facility-mode.js"></script>
   <script src="clinical-guard.js"></script>
   <script src="snippets.js"></script>
   <script src="taskpane.js"></script>

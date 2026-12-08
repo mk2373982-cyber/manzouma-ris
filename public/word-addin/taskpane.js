@@ -17,6 +17,7 @@
     modalityFilter: '',
     printPdfUrl: '',
     printViewUrl: '',
+    facility: null,
     sseSource: null,
     bridgeSseSource: null,
     recognition: null,
@@ -553,6 +554,140 @@
     byId('panelTemplates').hidden = tabName !== 'templates';
     byId('panelSnippets').hidden = tabName !== 'snippets';
     byId('panelPriors').hidden = tabName !== 'priors';
+  }
+
+  // ─── License-aware Smart Helper (facility-specific commands) ───────────────
+  // ONE shared helper; the command list adapts to the SERVER-VERIFIED facility
+  // mode (never a client-selected mode). Implemented actions call real
+  // taskpane functions; unimplemented document types stay disabled and are
+  // marked "قريباً" — never offered for purchase or activation.
+  const MODE_HELPER_ACTIONS = {
+    radiology: [
+      { key: 'templates', icon: '📂', label: 'قوالب التقارير', run: () => switchActiveTab('templates') },
+      { key: 'snippets', icon: '⚡', label: 'المقتطفات السريعة', run: () => switchActiveTab('snippets'), toggle: 'enable_smart_macros' },
+      { key: 'priors', icon: '🗂', label: 'التقارير السابقة', run: () => switchActiveTab('priors') },
+      { key: 'pacs', icon: '🩻', label: 'صور الفحص', run: () => byId('openPacsBtn')?.click(), capability: 'pacs' },
+      { key: 'guard', icon: '🛡', label: 'فحص الجودة', run: () => byId('runClinicalGuardBtn')?.click() }
+    ],
+    lab: [
+      { key: 'templates', icon: '📂', label: 'قوالب التقارير المعملية', run: () => switchActiveTab('templates') },
+      { key: 'snippets', icon: '⚡', label: 'المقتطفات السريعة', run: () => switchActiveTab('snippets'), toggle: 'enable_smart_macros' },
+      { key: 'priors', icon: '🗂', label: 'التقارير السابقة', run: () => switchActiveTab('priors') },
+      { key: 'lab_results', icon: '🧪', label: 'إدراج نتائج التحاليل', soon: true },
+      { key: 'guard', icon: '🛡', label: 'فحص الجودة', run: () => byId('runClinicalGuardBtn')?.click() }
+    ],
+    clinic: [
+      { key: 'templates', icon: '💊', label: 'الروشتات والتقارير', run: () => switchActiveTab('templates') },
+      { key: 'snippets', icon: '⚡', label: 'المقتطفات السريعة', run: () => switchActiveTab('snippets'), toggle: 'enable_smart_macros' },
+      { key: 'priors', icon: '🗂', label: 'المستندات السابقة', run: () => switchActiveTab('priors') },
+      { key: 'certificate', icon: '📜', label: 'شهادة طبية', soon: true },
+      { key: 'guard', icon: '🛡', label: 'فحص الجودة', run: () => byId('runClinicalGuardBtn')?.click() }
+    ],
+    physio: [
+      { key: 'templates', icon: '📋', label: 'التقييمات وخطط العلاج', run: () => switchActiveTab('templates') },
+      { key: 'snippets', icon: '⚡', label: 'المقتطفات السريعة', run: () => switchActiveTab('snippets'), toggle: 'enable_smart_macros' },
+      { key: 'priors', icon: '🗂', label: 'مستندات المتابعة السابقة', run: () => switchActiveTab('priors') },
+      { key: 'session_report', icon: '🗓', label: 'تقرير جلسة', soon: true },
+      { key: 'guard', icon: '🛡', label: 'فحص الجودة', run: () => byId('runClinicalGuardBtn')?.click() }
+    ],
+    polyclinic: [
+      { key: 'templates', icon: '📂', label: 'قوالب أقسام المجمع', run: () => switchActiveTab('templates') },
+      { key: 'snippets', icon: '⚡', label: 'المقتطفات السريعة', run: () => switchActiveTab('snippets'), toggle: 'enable_smart_macros' },
+      { key: 'priors', icon: '🗂', label: 'التقارير السابقة', run: () => switchActiveTab('priors') },
+      { key: 'pacs', icon: '🩻', label: 'صور الفحص', run: () => byId('openPacsBtn')?.click(), capability: 'pacs' },
+      { key: 'lab_results', icon: '🧪', label: 'إدراج نتائج التحاليل', soon: true },
+      { key: 'certificate', icon: '📜', label: 'شهادة طبية', soon: true },
+      { key: 'guard', icon: '🛡', label: 'فحص الجودة', run: () => byId('runClinicalGuardBtn')?.click() }
+    ]
+  };
+
+  const MODE_TAB_LABELS = {
+    radiology: 'التقارير',
+    lab: 'التقارير المعملية',
+    clinic: 'الروشتات',
+    physio: 'التقييمات والخطط',
+    polyclinic: 'المستندات الطبية'
+  };
+
+  function renderFacilityQuickActions(cfg) {
+    const wrap = byId('helperQuickActions');
+    if (!wrap) return;
+    const actions = MODE_HELPER_ACTIONS[cfg.facility_mode] || MODE_HELPER_ACTIONS.radiology;
+    const fm = window.RISFacilityMode;
+    const modeCfg = fm && typeof fm.getModeConfig === 'function' ? fm.getModeConfig(cfg.facility_mode) : null;
+    const chips = [];
+    for (const action of actions) {
+      if (action.capability && modeCfg && !(modeCfg.capabilities || {})[action.capability]) continue;
+      if (action.toggle && cfg.feature_toggles && cfg.feature_toggles[action.toggle] === false) continue;
+      if (action.soon) {
+        chips.push(`<button type="button" class="btn btn-ghost" disabled style="opacity:.6; cursor:not-allowed;" title="ميزة قادمة — غير مفعّلة حالياً">${action.icon} ${escapeHtml(action.label)} · قريباً</button>`);
+      } else {
+        chips.push(`<button type="button" class="btn btn-ghost" data-helper-action="${escapeHtml(action.key)}">${action.icon} ${escapeHtml(action.label)}</button>`);
+      }
+    }
+    wrap.innerHTML = chips.join('');
+    wrap.hidden = chips.length === 0;
+    wrap.querySelectorAll('[data-helper-action]').forEach((btn) => {
+      const action = actions.find((a) => a.key === btn.getAttribute('data-helper-action'));
+      if (action && typeof action.run === 'function') {
+        btn.addEventListener('click', () => {
+          try { action.run(); } catch { /* panel unavailable in this context */ }
+        });
+      }
+    });
+  }
+
+  function applyFacilityConfig(cfg) {
+    state.facility = cfg;
+    const fm = window.RISFacilityMode;
+    const modeCfg = fm && typeof fm.getModeConfig === 'function' ? fm.getModeConfig(cfg.facility_mode) : null;
+    const chip = byId('facilityModeChip');
+    if (chip) {
+      chip.textContent = modeCfg ? (modeCfg.badgeAr || modeCfg.labelAr) : String(cfg.facility_mode || '');
+      chip.hidden = false;
+      chip.title = modeCfg ? (modeCfg.labelEn || modeCfg.labelAr || '') : '';
+    }
+    if (modeCfg && modeCfg.labelAr) document.title = `MedCore Smart Helper — ${modeCfg.labelAr}`;
+
+    // Template modality pills follow the licensed facility mode only.
+    const pillsHost = byId('templateModalityPills');
+    if (pillsHost && modeCfg && Array.isArray(modeCfg.modalities) && modeCfg.modalities.length) {
+      pillsHost.innerHTML = ['<button type="button" class="mod-pill" data-mod="">الكل</button>']
+        .concat(modeCfg.modalities.map((mod) =>
+          `<button type="button" class="mod-pill" data-mod="${escapeHtml(mod)}">${escapeHtml(mod)}</button>`))
+        .join('');
+      pillsHost.querySelectorAll('.mod-pill').forEach((pill) => {
+        pill.classList.toggle('is-active', (pill.getAttribute('data-mod') || '') === state.modalityFilter);
+      });
+    }
+
+    // PACS actions exist only for imaging facilities (server-verified mode).
+    const pacsBtn = byId('openPacsBtn');
+    if (pacsBtn && modeCfg) pacsBtn.hidden = !modeCfg.capabilities.pacs;
+
+    const tplTab = byId('tabBtnTemplates');
+    if (tplTab) {
+      const label = MODE_TAB_LABELS[cfg.facility_mode] || MODE_TAB_LABELS.radiology;
+      tplTab.innerHTML = `${escapeHtml(label)} (<span id="templatesTotalCount">0</span>)`;
+      const countEl = byId('templatesTotalCount');
+      if (countEl) {
+        countEl.textContent = String(
+          (Array.isArray(state.templates.personal) ? state.templates.personal.length : 0)
+          + (Array.isArray(state.templates.center) ? state.templates.center.length : 0)
+        );
+      }
+    }
+
+    renderFacilityQuickActions(cfg);
+  }
+
+  async function loadFacilityConfig() {
+    try {
+      const cfg = await addinFetch('/api/word-addin/config');
+      if (cfg && cfg.facility_mode) applyFacilityConfig(cfg);
+    } catch {
+      /* Progressive enhancement: generic labels stay if the fetch fails. */
+    }
   }
 
   // ─── Smart Clinical Guard Execution ───────────────────────────────────────
@@ -1225,6 +1360,9 @@
       state.serverUrl = window.location.origin;
     }
 
+    // License-aware helper: fetch the verified facility configuration in
+    // parallel so the first paint is never delayed by it.
+    void loadFacilityConfig();
     await loadCaseContext(false);
     subscribeStudyRealtime();
 

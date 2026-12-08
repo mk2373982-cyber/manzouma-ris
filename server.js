@@ -143,9 +143,9 @@ const FEATURE_TOGGLE_CATALOG = Object.freeze([
   {
     key: 'enable_word_helper',
     label_ar: 'تفعيل مساعد الكتابة المباشرة في Microsoft Word (Word Helper)',
-    desc_ar: 'إظهار زر الفتح في الوورد ومربع اختيار المسار للأطباء؛ عند إيقافه يُستخدم محرر المتصفح المدمج فقط دون أي نوافذ اختيار.',
-    modes: ['radiology', 'polyclinic'],
-    defaultFor: (m) => m === 'radiology' || m === 'polyclinic'
+    desc_ar: 'إظهار زر الفتح في الوورد ومربع اختيار المسار للأطباء؛ عند إيقافه يُستخدم محرر المتصفح المدمج فقط دون أي نوافذ اختيار. متاح لجميع أنواع المنشآت — يتكيّف المساعد مع تخصص المنشأة تلقائياً.',
+    modes: ['radiology', 'lab', 'clinic', 'physio', 'polyclinic'],
+    defaultFor: () => true
   },
   {
     key: 'enable_smart_macros',
@@ -9627,6 +9627,7 @@ app.use(
     resolveRequestServerOrigin,
     financeError,
     financeFail,
+    getEffectiveFeatureToggles,
     whatsAppOutboxGetter: () => whatsAppOutbox
   })
 );
