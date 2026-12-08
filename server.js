@@ -2784,6 +2784,32 @@ async function logStudyEdit(tx, { studyId, oldValues, newValues, reason, actorId
 
 // ─── Studies CRUD ───────────────────────────────────────────────────────────
 
+// ── Shared provider-privacy policy for study reads ──────────────────────────
+// ONE rule everywhere (worklist, study detail, sibling visit items, visit
+// totals, worklist visit aggregates): a doctor only reads studies assigned to
+// them — plus unassigned studies unless strict_provider_privacy is on.
+// Reception and admin are never scoped. Reused by GET /api/studies, its
+// visit_* aggregates, and the GET /api/studies/:id visit projection so a
+// doctor can never see a sibling assigned to another provider.
+async function studyProviderScope(user) {
+  if (!user || user.role !== 'doctor') return null;
+  const toggles = await getEffectiveFeatureToggles();
+  return { userId: Number(user.id), strict: Boolean(toggles.strict_provider_privacy) };
+}
+function providerScopeSql(scope, alias) {
+  if (!scope) return { sql: '', params: [] };
+  const prov = `COALESCE(${alias}.performing_provider_id, ${alias}.assigned_doctor_id)`;
+  return scope.strict
+    ? { sql: `${prov} = ?`, params: [scope.userId] }
+    : { sql: `(${prov} IS NULL OR ${prov} = ?)`, params: [scope.userId] };
+}
+function providerScopeAllows(scope, row) {
+  if (!scope) return true;
+  const prov = Number(row && (row.performing_provider_id || row.assigned_doctor_id)) || null;
+  if (!prov) return !scope.strict;
+  return prov === scope.userId;
+}
+
 app.get('/api/studies', requireAuth, async (req, res) => {
   try {
     const conditions = [];
@@ -2832,14 +2858,15 @@ app.get('/api/studies', requireAuth, async (req, res) => {
     // and enforces provider queue privacy (never exposing another doctor's assigned cases).
     if (req.user && req.user.role === 'doctor') {
       conditions.push(`s.status NOT IN ('cancelled', 'rescheduled')`);
-      const toggles = await getEffectiveFeatureToggles();
-      if (toggles.strict_provider_privacy || req.query.assigned_only === '1') {
-        conditions.push(`COALESCE(s.performing_provider_id, s.assigned_doctor_id) = ?`);
-        params.push(req.user.id);
-      } else {
-        conditions.push(`(COALESCE(s.performing_provider_id, s.assigned_doctor_id) IS NULL OR COALESCE(s.performing_provider_id, s.assigned_doctor_id) = ?)`);
-        params.push(req.user.id);
-      }
+    }
+    const readScope = await studyProviderScope(req.user);
+    const effectiveScope = readScope && (readScope.strict || req.query.assigned_only === '1')
+      ? { ...readScope, strict: true }
+      : readScope;
+    if (effectiveScope) {
+      const scoped = providerScopeSql(effectiveScope, 's');
+      conditions.push(scoped.sql);
+      params.push(...scoped.params);
     } else if (req.query.performing_provider_id) {
       const provId = parsePositiveId(req.query.performing_provider_id);
       if (provId) {
@@ -2848,6 +2875,12 @@ app.get('/api/studies', requireAuth, async (req, res) => {
       }
     }
 
+    // Visit aggregates follow the same provider policy as the outer row filter
+    // (doctor callers only see sibling names/ids of visits they may read).
+    // Their bind parameters precede the WHERE parameters in the SQL text.
+    const visitAggScope = providerScopeSql(effectiveScope, 'sv');
+    const visitAggSql = visitAggScope.sql ? ` AND ${visitAggScope.sql}` : '';
+    const visitAggParams = [...visitAggScope.params, ...visitAggScope.params, ...visitAggScope.params];
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     const rows = await db.all(
       `SELECT s.*,
@@ -2871,7 +2904,10 @@ app.get('/api/studies', requireAuth, async (req, res) => {
               pp.remaining_sessions AS package_remaining_sessions,
               pp.remaining_amount AS package_remaining_amount,
               (SELECT COUNT(*) FROM studies s2 WHERE s2.patient_id = s.patient_id) AS patient_study_count,
-              (SELECT COUNT(*) FROM approval_requests ar WHERE ar.study_id = s.id AND ar.status = 'pending') AS pending_approvals_count
+              (SELECT COUNT(*) FROM approval_requests ar WHERE ar.study_id = s.id AND ar.status = 'pending') AS pending_approvals_count,
+              (SELECT COUNT(*) FROM studies sv WHERE COALESCE(sv.visit_id, sv.id) = COALESCE(s.visit_id, s.id) AND sv.status <> 'cancelled'${visitAggSql}) AS visit_study_count,
+              (SELECT group_concat(sv.study_name, ' · ') FROM studies sv WHERE COALESCE(sv.visit_id, sv.id) = COALESCE(s.visit_id, s.id) AND sv.status <> 'cancelled'${visitAggSql}) AS visit_study_names,
+              (SELECT group_concat(sv.id, ',') FROM studies sv WHERE COALESCE(sv.visit_id, sv.id) = COALESCE(s.visit_id, s.id) AND sv.status <> 'cancelled'${visitAggSql}) AS visit_study_ids
        FROM studies s
        INNER JOIN patients p ON p.id = s.patient_id
        LEFT JOIN users doc ON doc.id = COALESCE(s.performing_provider_id, s.assigned_doctor_id)
@@ -2880,7 +2916,7 @@ app.get('/api/studies', requireAuth, async (req, res) => {
        ${whereClause}
        ORDER BY s.id DESC
        LIMIT 500`,
-      params
+      [...visitAggParams, ...params]
     );
     res.json(rows.map(attachStudyFolderMeta));
   } catch (err) {
@@ -2925,11 +2961,55 @@ app.get('/api/studies/:id', requireAuth, async (req, res) => {
       [id]
     );
     if (!row) return res.status(404).json({ error: 'الفحص غير موجود.' });
-    const assignedProv = row.performing_provider_id || row.assigned_doctor_id;
-    if (req.user && req.user.role === 'doctor' && assignedProv && Number(assignedProv) !== Number(req.user.id)) {
+    // Same provider-privacy rule as the worklist: a doctor may only open their
+    // own cases (plus unassigned ones unless strict privacy is on).
+    const readScope = await studyProviderScope(req.user);
+    if (!providerScopeAllows(readScope, row)) {
       return res.status(403).json({ error: 'هذه الحالة مسندة لطبيب/أخصائي آخر.', code: 'PROVIDER_PRIVACY_LOCKED' });
     }
-    res.json(attachStudyFolderMeta(row));
+    // Every item of the same visit (Visit / Order) for tabs + Job Order receipt.
+    // Scope rule: non-cancelled siblings only — the same set the worklist
+    // aggregates report — and for doctors only siblings within their provider
+    // scope (amounts included), so visit_totals never leaks another provider.
+    const visitAnchorId = row.visit_id || row.id;
+    const siblingScope = providerScopeSql(readScope, 's');
+    const siblingScopeSql = siblingScope.sql ? ` AND ${siblingScope.sql}` : '';
+    const visitItems = await db.all(
+      `SELECT s.id, s.accession_number, s.modality, s.study_name, s.price, s.original_price, s.discount_amount,
+              s.paid_amount, s.remaining_amount, s.payment_method, s.status, s.visit_id, s.created_at,
+              s.receptionist_name, s.receipt_printed_count
+       FROM studies s
+       WHERE COALESCE(s.visit_id, s.id) = ?
+         AND s.status <> 'cancelled'${siblingScopeSql}
+       ORDER BY s.id ASC`,
+      [visitAnchorId, ...siblingScope.params]
+    );
+    const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+    const visitTotals = {
+      count: visitItems.length,
+      original_price: round2(visitItems.reduce((acc, it) => acc + (Number(it.original_price) > 0 ? Number(it.original_price) : Number(it.price) || 0), 0)),
+      discount_amount: round2(visitItems.reduce((acc, it) => acc + (Number(it.discount_amount) || 0), 0)),
+      price: round2(visitItems.reduce((acc, it) => acc + (Number(it.price) || 0), 0)),
+      paid_amount: round2(visitItems.reduce((acc, it) => acc + (Number(it.paid_amount) || 0), 0)),
+      remaining_amount: round2(visitItems.reduce((acc, it) => acc + (Number(it.remaining_amount) || 0), 0))
+    };
+    // Every reprint of any sibling must show the SAME original Visit/Order
+    // accession: resolve the visit anchor itself (never the reprinting row).
+    let visitAccessionNumber = row.accession_number;
+    if (visitAnchorId !== row.id) {
+      const anchor = await db.get(
+        `SELECT accession_number, performing_provider_id, assigned_doctor_id FROM studies WHERE id = ?`,
+        [visitAnchorId]
+      );
+      if (anchor && providerScopeAllows(readScope, anchor)) visitAccessionNumber = anchor.accession_number;
+      else if (visitItems.length) visitAccessionNumber = visitItems[0].accession_number;
+    }
+    res.json({
+      ...attachStudyFolderMeta(row),
+      visit_items: visitItems,
+      visit_totals: visitTotals,
+      visit_accession_number: visitAccessionNumber
+    });
   } catch (err) {
     console.error('GET /api/studies/:id error:', err);
     res.status(500).json({ error: 'تعذر جلب تفاصيل الفحص.' });
@@ -2948,7 +3028,10 @@ async function buildPatientCaseDossier(patientRow, matchedStudyId = null) {
             p.phone,
             p.referring_doctor,
             doc.full_name AS assigned_doctor_name,
-            doc.username AS assigned_doctor_username
+            doc.username AS assigned_doctor_username,
+            (SELECT COUNT(*) FROM studies sv WHERE COALESCE(sv.visit_id, sv.id) = COALESCE(s.visit_id, s.id) AND sv.status <> 'cancelled') AS visit_study_count,
+            (SELECT group_concat(sv.study_name, ' · ') FROM studies sv WHERE COALESCE(sv.visit_id, sv.id) = COALESCE(s.visit_id, s.id) AND sv.status <> 'cancelled') AS visit_study_names,
+            (SELECT group_concat(sv.id, ',') FROM studies sv WHERE COALESCE(sv.visit_id, sv.id) = COALESCE(s.visit_id, s.id) AND sv.status <> 'cancelled') AS visit_study_ids
      FROM studies s
      INNER JOIN patients p ON p.id = s.patient_id
      LEFT JOIN users doc ON doc.id = s.assigned_doctor_id
@@ -3760,6 +3843,97 @@ app.delete('/api/presets/:id', requireRoles('admin'), async (req, res) => {
   }
 });
 
+// Validates ONE registration item (study/service) of a visit. Legacy single
+// item bodies pass their own top-level body here, so every field name and
+// error message stays exactly as before.
+function validateVisitItem(itemBody, licenseState, { requireExplicitOriginalPrice = false } = {}) {
+  const modality = itemBody.modality;
+  if (!ALLOWED_MODALITIES.includes(modality)) {
+    throw financeError(400, 'نوع القسم / الجهاز غير صالح.');
+  }
+  if (!licenseState.allowed_modalities.includes(modality)) {
+    throw Object.assign(
+      financeError(403, `القسم (${modality}) غير متاح ضمن ترخيص المنشأة الحالي (${licenseState.facility_mode_label_ar}).`),
+      { code: 'MODALITY_NOT_LICENSED' }
+    );
+  }
+  const clinical_data_json = sanitizeClinicalDataJson(itemBody.clinical_data, '{}');
+  const study_name = cleanText(itemBody.study_name, 200);
+  if (!study_name) {
+    throw financeError(400, 'اسم الفحص مطلوب.');
+  }
+  const rawPriceInput = itemBody.price !== undefined && itemBody.price !== ''
+    ? itemBody.price
+    : itemBody.total_amount;
+  const priceRaw = parseNonNegativeNumber(rawPriceInput, null);
+  if (priceRaw === null) {
+    throw financeError(400, 'التكلفة يجب أن تكون رقماً صحيحاً غير سالب.');
+  }
+  // Extra visit items (index > 0) must carry an EXPLICIT original price so a
+  // blank field can never be silently stored as a free service; an explicit
+  // zero stays valid for genuinely free services.
+  if (requireExplicitOriginalPrice
+    && (itemBody.original_price === undefined || itemBody.original_price === null || itemBody.original_price === '')) {
+    throw financeError(400, 'السعر الأصلي مطلوب لكل عنصر إضافي في الزيارة (اكتب 0 للخدمة المجانية).');
+  }
+  const original_price = itemBody.original_price !== undefined && itemBody.original_price !== ''
+    ? parseNonNegativeNumber(itemBody.original_price, null)
+    : priceRaw;
+  if (original_price === null) {
+    throw financeError(400, 'السعر الأصلي يجب أن يكون رقماً صحيحاً غير سالب.');
+  }
+  financeMoney(original_price, 'السعر الأصلي');
+  const discount_amount = parseNonNegativeNumber(
+    itemBody.discount_amount !== undefined && itemBody.discount_amount !== '' ? itemBody.discount_amount : 0,
+    0
+  );
+  if (discount_amount === null) {
+    throw financeError(400, 'مبلغ الخصم غير صالح.');
+  }
+  financeMoney(discount_amount, 'الخصم');
+  if (discount_amount > original_price) {
+    throw financeError(400, 'الخصم لا يمكن أن يزيد عن السعر الأصلي.');
+  }
+  // price / total_amount = التكلفة الصافية المطلوبة بعد الخصم
+  const price = Math.max(0, Math.round((original_price - discount_amount) * 100) / 100);
+  const total_amount = price;
+  const paid_amount = parseNonNegativeNumber(
+    itemBody.paid_amount !== undefined && itemBody.paid_amount !== '' ? itemBody.paid_amount : price,
+    null
+  );
+  if (paid_amount === null) {
+    throw financeError(400, 'المبلغ المدفوع غير صالح.');
+  }
+  financeMoney(price, 'التكلفة');
+  financeMoney(paid_amount, 'المدفوع');
+  if (paid_amount > price) throw financeError(400, 'المدفوع لا يمكن أن يزيد عن التكلفة.');
+  const remaining_amount = Math.max(0, Math.round((price - paid_amount) * 100) / 100);
+  const payment_method = ALLOWED_PAYMENT_METHODS.includes(itemBody.payment_method)
+    ? itemBody.payment_method
+    : 'Cash';
+  const technician_notes = cleanText(itemBody.technician_notes, 500);
+  const preset_id = itemBody.preset_id !== undefined && itemBody.preset_id !== '' && itemBody.preset_id !== null
+    ? parsePositiveId(itemBody.preset_id)
+    : null;
+  if (itemBody.preset_id && !preset_id) {
+    throw financeError(400, 'معرّف الفورم السريع غير صالح.');
+  }
+  return {
+    modality,
+    study_name,
+    clinical_data_json,
+    original_price,
+    discount_amount,
+    price,
+    total_amount,
+    paid_amount,
+    remaining_amount,
+    payment_method,
+    technician_notes,
+    preset_id
+  };
+}
+
 app.post('/api/studies', requireRoles('reception', 'admin'), async (req, res) => {
   try {
     const licenseState = await db.getSystemLicenseState();
@@ -3771,64 +3945,26 @@ app.post('/api/studies', requireRoles('reception', 'admin'), async (req, res) =>
         license_status: licenseState.status
       });
     }
-    const modality = req.body.modality;
-    if (!ALLOWED_MODALITIES.includes(modality)) {
-      return res.status(400).json({ error: 'نوع القسم / الجهاز غير صالح.' });
+    // ── Multi-item visit registration (Visit / Order) ─────────────────────
+    // A single save can register several studies/services for one patient in
+    // one visit. Legacy single-item bodies (no `items` array) are wrapped into
+    // a one-element list and behave exactly as before.
+    const rawItems = Array.isArray(req.body.items) && req.body.items.length
+      ? req.body.items
+      : [req.body];
+    if (rawItems.length > 20) {
+      return res.status(400).json({ error: 'عدد عناصر الزيارة يتجاوز الحد المسموح (20 عنصر كحد أقصى).' });
     }
-    if (!licenseState.allowed_modalities.includes(modality)) {
-      return res.status(403).json({
-        error: `القسم (${modality}) غير متاح ضمن ترخيص المنشأة الحالي (${licenseState.facility_mode_label_ar}).`,
-        code: 'MODALITY_NOT_LICENSED'
-      });
+    const validatedItems = [];
+    for (let itemIndex = 0; itemIndex < rawItems.length; itemIndex += 1) {
+      const itemBody = rawItems[itemIndex];
+      if (!itemBody || typeof itemBody !== 'object' || Array.isArray(itemBody)) {
+        return res.status(400).json({ error: 'بيانات عنصر الزيارة غير صالحة.' });
+      }
+      validatedItems.push(validateVisitItem(itemBody, licenseState, {
+        requireExplicitOriginalPrice: Array.isArray(req.body.items) && req.body.items.length > 0 && itemIndex > 0
+      }));
     }
-    const study_clinical_data_json = sanitizeClinicalDataJson(req.body.clinical_data, '{}');
-    const study_name = cleanText(req.body.study_name, 200);
-    if (!study_name) {
-      return res.status(400).json({ error: 'اسم الفحص مطلوب.' });
-    }
-    const rawPriceInput = req.body.price !== undefined && req.body.price !== ''
-      ? req.body.price
-      : req.body.total_amount;
-    const priceRaw = parseNonNegativeNumber(rawPriceInput, null);
-    if (priceRaw === null) {
-      return res.status(400).json({ error: 'التكلفة يجب أن تكون رقماً صحيحاً غير سالب.' });
-    }
-    const original_price = req.body.original_price !== undefined && req.body.original_price !== ''
-      ? parseNonNegativeNumber(req.body.original_price, null)
-      : priceRaw;
-    if (original_price === null) {
-      return res.status(400).json({ error: 'السعر الأصلي يجب أن يكون رقماً صحيحاً غير سالب.' });
-    }
-    financeMoney(original_price, 'السعر الأصلي');
-    const discount_amount = parseNonNegativeNumber(
-      req.body.discount_amount !== undefined && req.body.discount_amount !== '' ? req.body.discount_amount : 0,
-      0
-    );
-    if (discount_amount === null) {
-      return res.status(400).json({ error: 'مبلغ الخصم غير صالح.' });
-    }
-    financeMoney(discount_amount, 'الخصم');
-    if (discount_amount > original_price) {
-      return res.status(400).json({ error: 'الخصم لا يمكن أن يزيد عن السعر الأصلي.' });
-    }
-    // price / total_amount = التكلفة الصافية المطلوبة بعد الخصم
-    const price = Math.max(0, Math.round((original_price - discount_amount) * 100) / 100);
-    const total_amount = price;
-    const paid_amount = parseNonNegativeNumber(
-      req.body.paid_amount !== undefined && req.body.paid_amount !== '' ? req.body.paid_amount : price,
-      null
-    );
-    if (paid_amount === null) {
-      return res.status(400).json({ error: 'المبلغ المدفوع غير صالح.' });
-    }
-    financeMoney(price, 'التكلفة');
-    financeMoney(paid_amount, 'المدفوع');
-    if (paid_amount > price) throw financeError(400, 'المدفوع لا يمكن أن يزيد عن التكلفة.');
-    const remaining_amount = Math.max(0, Math.round((price - paid_amount) * 100) / 100);
-    const payment_method = ALLOWED_PAYMENT_METHODS.includes(req.body.payment_method)
-      ? req.body.payment_method
-      : 'Cash';
-    const technician_notes = cleanText(req.body.technician_notes, 500);
     const rawEntityId = req.body.contracted_entity_id !== undefined && req.body.contracted_entity_id !== '' && req.body.contracted_entity_id !== null
       ? parsePositiveId(req.body.contracted_entity_id)
       : null;
@@ -3855,11 +3991,9 @@ app.post('/api/studies', requireRoles('reception', 'admin'), async (req, res) =>
       return res.status(400).json({ error: 'يجب تحديد القائم بالخدمة (الطبيب / الأخصائي) قبل حفظ الزيارة.', code: 'PERFORMING_PROVIDER_REQUIRED' });
     }
 
-    const rawPresetId = req.body.preset_id !== undefined && req.body.preset_id !== '' && req.body.preset_id !== null
-      ? parsePositiveId(req.body.preset_id)
-      : null;
+    const receptionistName = cleanText(req.user.full_name || req.user.username || '', 120);
 
-    const { createdStudy, todayCountRow } = await db.withTransaction(async tx => {
+    const { visitRows, todayCountRow } = await db.withTransaction(async tx => {
       if (rawEntityId) {
         const entityExists = await tx.get(`SELECT id FROM contracted_entities WHERE id = ?`, [rawEntityId]);
         if (!entityExists) throw financeError(404, 'الجهة المتعاقدة غير موجودة.');
@@ -3867,17 +4001,6 @@ app.post('/api/studies', requireRoles('reception', 'admin'), async (req, res) =>
       if (performingProviderId) {
         const provRow = await tx.get(`SELECT id FROM users WHERE id = ? AND role = 'doctor' AND is_active = 1`, [performingProviderId]);
         if (!provRow) throw financeError(400, 'القائم بالخدمة المختار غير موجود أو حسابه معطّل.');
-      }
-      let resolvedPresetId = null;
-      if (rawPresetId) {
-        const pRow = await tx.get(`SELECT id FROM exam_presets WHERE id = ?`, [rawPresetId]);
-        if (pRow) resolvedPresetId = pRow.id;
-      } else {
-        const matchedPreset = await tx.get(
-          `SELECT id FROM exam_presets WHERE modality = ? AND study_name = ? COLLATE NOCASE ORDER BY id ASC LIMIT 1`,
-          [modality, study_name]
-        );
-        if (matchedPreset) resolvedPresetId = matchedPreset.id;
       }
       let patientId = req.body.patient_id ? parsePositiveId(req.body.patient_id) : null;
       if (req.body.patient_id && !patientId) {
@@ -3928,48 +4051,71 @@ app.post('/api/studies', requireRoles('reception', 'admin'), async (req, res) =>
         patientId = patResult.lastID;
       }
 
-      const accession_number = await db.generateAccessionNumber(tx);
-      const studyResult = await tx.run(
-        `INSERT INTO studies (
-          accession_number, patient_id, modality, study_name, price, total_amount, original_price, discount_amount, paid_amount,
-          remaining_amount, debtor_type, contracted_entity_id, payment_method, status, report_text, clinical_data_json, technician_notes,
-          collected_by, assigned_doctor_id, performing_provider_id, preset_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', '', ?, ?, ?, ?, ?, ?)`,
-        [
-          accession_number,
-          patientId,
-          modality,
-          study_name,
-          price,
-          total_amount,
-          original_price,
-          discount_amount,
-          paid_amount,
-          remaining_amount,
-          debtor_type,
-          rawEntityId,
-          payment_method,
-          study_clinical_data_json,
-          technician_notes,
-          paid_amount > 0 ? req.user.id : null,
-          performingProviderId,
-          performingProviderId,
-          resolvedPresetId
-        ]
-      );
+      // Insert every item of the visit; the first row is the visit anchor and
+      // its id becomes visit_id for ALL rows of this visit (including itself).
+      let anchorId = null;
+      for (const item of validatedItems) {
+        let resolvedPresetId = null;
+        if (item.preset_id) {
+          const pRow = await tx.get(`SELECT id FROM exam_presets WHERE id = ?`, [item.preset_id]);
+          if (pRow) resolvedPresetId = pRow.id;
+        } else {
+          const matchedPreset = await tx.get(
+            `SELECT id FROM exam_presets WHERE modality = ? AND study_name = ? COLLATE NOCASE ORDER BY id ASC LIMIT 1`,
+            [item.modality, item.study_name]
+          );
+          if (matchedPreset) resolvedPresetId = matchedPreset.id;
+        }
 
-      await logStudyTransition(tx, { id: studyResult.lastID, status: null }, req.user, 'waiting', 'register');
+        const accession_number = await db.generateAccessionNumber(tx);
+        const studyResult = await tx.run(
+          `INSERT INTO studies (
+            accession_number, patient_id, modality, study_name, price, total_amount, original_price, discount_amount, paid_amount,
+            remaining_amount, debtor_type, contracted_entity_id, payment_method, status, report_text, clinical_data_json, technician_notes,
+            collected_by, assigned_doctor_id, performing_provider_id, preset_id, visit_id, receptionist_name, created_by
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', '', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            accession_number,
+            patientId,
+            item.modality,
+            item.study_name,
+            item.price,
+            item.total_amount,
+            item.original_price,
+            item.discount_amount,
+            item.paid_amount,
+            item.remaining_amount,
+            debtor_type,
+            rawEntityId,
+            item.payment_method,
+            item.clinical_data_json,
+            item.technician_notes,
+            item.paid_amount > 0 ? req.user.id : null,
+            performingProviderId,
+            performingProviderId,
+            resolvedPresetId,
+            anchorId,
+            receptionistName,
+            req.user.id
+          ]
+        );
+        if (anchorId === null) {
+          anchorId = studyResult.lastID;
+          await tx.run(`UPDATE studies SET visit_id = id WHERE id = ?`, [anchorId]);
+        }
+        await logStudyTransition(tx, { id: studyResult.lastID, status: null }, req.user, 'waiting', 'register');
 
-      const generatedStudyUid = studyInstanceUidFor({
-        id: studyResult.lastID,
-        accession_number
-      });
-      await tx.run(
-        `UPDATE studies SET study_instance_uid = ? WHERE id = ?`,
-        [generatedStudyUid, studyResult.lastID]
-      );
+        const generatedStudyUid = studyInstanceUidFor({
+          id: studyResult.lastID,
+          accession_number
+        });
+        await tx.run(
+          `UPDATE studies SET study_instance_uid = ? WHERE id = ?`,
+          [generatedStudyUid, studyResult.lastID]
+        );
+      }
 
-      const createdStudy = await tx.get(
+      const visitRows = await tx.all(
         `SELECT s.*,
                 p.patient_code,
                 p.full_name,
@@ -3986,16 +4132,18 @@ app.post('/api/studies', requireRoles('reception', 'admin'), async (req, res) =>
          INNER JOIN patients p ON p.id = s.patient_id
          LEFT JOIN users doc ON doc.id = COALESCE(s.performing_provider_id, s.assigned_doctor_id)
          LEFT JOIN contracted_entities ce ON ce.id = s.contracted_entity_id
-         WHERE s.id = ?`,
-        [studyResult.lastID]
+         WHERE COALESCE(s.visit_id, s.id) = ?
+         ORDER BY s.id ASC`,
+        [anchorId]
       );
+      const createdStudy = visitRows[0];
 
       const todayCountRow = await tx.get(
         `SELECT COUNT(*) AS queue_number FROM studies WHERE date(created_at, 'localtime') = date('now', 'localtime') AND id <= ?`,
-        [studyResult.lastID]
+        [anchorId]
       );
 
-      return { createdStudy, todayCountRow };
+      return { createdStudy, visitRows, todayCountRow };
     });
 
     // Auto-save the referring (treating) doctor into the contacts table so the
@@ -4012,50 +4160,72 @@ app.post('/api/studies', requireRoles('reception', 'admin'), async (req, res) =>
       } catch (err) { console.warn('Referring doctor autocomplete update failed:', err.message); }
     }
 
-    try {
-      ensureStudyUploadDir(createdStudy.patient_id, createdStudy.id);
-    } catch (err) {
-      console.warn('Study folder creation will be retried when accessed:', err.message);
+    for (const row of visitRows) {
+      try {
+        ensureStudyUploadDir(row.patient_id, row.id);
+      } catch (err) {
+        console.warn('Study folder creation will be retried when accessed:', err.message);
+      }
     }
     void db.recordSystemClockActivity();
 
     // Automatic DICOM Modality Worklist (MWL) push to Orthanc PACS for CT, MRI, X-Ray, US
     const pacsCfg = pacsService.getConfig();
-    if (
-      licenseState.capabilities.pacs &&
-      RADIOLOGY_MODALITIES.includes(createdStudy.modality) &&
-      (pacsCfg.orthancUrl || pacsCfg.mwlDir)
-    ) {
-      try {
-        const settings = await db.getCenterSettings();
-        const mwlResult = await pacsService.pushModalityWorklist(createdStudy, settings);
-        if (mwlResult.pushed) {
-          await db.run(
-            `UPDATE studies SET pacs_status = 'mwl_pushed', mwl_pushed_at = CURRENT_TIMESTAMP WHERE id = ?`,
-            [createdStudy.id]
-          );
-          createdStudy.pacs_status = 'mwl_pushed';
+    for (const row of visitRows) {
+      if (
+        licenseState.capabilities.pacs &&
+        RADIOLOGY_MODALITIES.includes(row.modality) &&
+        (pacsCfg.orthancUrl || pacsCfg.mwlDir)
+      ) {
+        try {
+          const settings = await db.getCenterSettings();
+          const mwlResult = await pacsService.pushModalityWorklist(row, settings);
+          if (mwlResult.pushed) {
+            await db.run(
+              `UPDATE studies SET pacs_status = 'mwl_pushed', mwl_pushed_at = CURRENT_TIMESTAMP WHERE id = ?`,
+              [row.id]
+            );
+            row.pacs_status = 'mwl_pushed';
+          }
+        } catch (mwlErr) {
+          console.warn(`Automatic MWL push warning for study #${row.id}:`, mwlErr.message);
+          await db.run(`UPDATE studies SET pacs_status = 'mwl_failed' WHERE id = ?`, [row.id]).catch(() => {});
+          row.pacs_status = 'mwl_failed';
         }
-      } catch (mwlErr) {
-        console.warn(`Automatic MWL push warning for study #${createdStudy.id}:`, mwlErr.message);
-        await db.run(`UPDATE studies SET pacs_status = 'mwl_failed' WHERE id = ?`, [createdStudy.id]).catch(() => {});
-        createdStudy.pacs_status = 'mwl_failed';
       }
     }
 
-    const enriched = attachStudyFolderMeta(createdStudy);
+    const enrichedVisitItems = visitRows.map((row) => attachStudyFolderMeta(row));
+    const enriched = enrichedVisitItems[0];
+
+    const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+    const visitTotals = {
+      count: enrichedVisitItems.length,
+      original_price: round2(validatedItems.reduce((acc, it) => acc + it.original_price, 0)),
+      discount_amount: round2(validatedItems.reduce((acc, it) => acc + it.discount_amount, 0)),
+      price: round2(validatedItems.reduce((acc, it) => acc + it.price, 0)),
+      paid_amount: round2(validatedItems.reduce((acc, it) => acc + it.paid_amount, 0)),
+      remaining_amount: round2(validatedItems.reduce((acc, it) => acc + it.remaining_amount, 0))
+    };
 
     broadcastEvent('study:created', {
       study_id: enriched.id,
       accession_number: enriched.accession_number,
       full_name: enriched.full_name,
       modality: enriched.modality,
-      study_name: enriched.study_name
+      study_name: enriched.study_name,
+      visit_id: enriched.visit_id,
+      visit_item_count: enrichedVisitItems.length
     });
 
     res.status(201).json({
       ...enriched,
       queue_number: todayCountRow ? todayCountRow.queue_number : 1,
+      // Visit / Order level payload: unified id + every item of the visit.
+      visit_id: enriched.visit_id || enriched.id,
+      visit_accession_number: enriched.accession_number,
+      items: enrichedVisitItems,
+      visit_totals: visitTotals,
       message: 'تم تسجيل الحالة وإنشاء مجلد المريض الموحد بنجاح.'
     });
   } catch (err) {
@@ -5188,6 +5358,27 @@ app.get('/api/studies/:id/draft-pdf', requireRoles('doctor', 'admin'), resolveSt
   } catch (error) { financeFail(res, error, 'تعذر فتح المسودة.'); }
 });
 
+// Re-check the receipt lock INSIDE the write transaction. The middleware
+// check runs before the handler, so a concurrent recording can commit between
+// that check and this transaction — SQLite serializes the writes, not the
+// earlier check. Mirrors the middleware rules exactly: only covered money
+// changes (price / original / discount) and deletes are blocked, admin
+// bypasses, toggle respected; throws RECEIPT_LOCKED so no covered mutation
+// can commit after the lock.
+async function assertReceiptLockUnlockedInTx(tx, id, user, moneyChanged) {
+  if (!moneyChanged) return;
+  if (!user || user.role === 'admin') return;
+  const toggles = await getEffectiveFeatureToggles();
+  if (!toggles.lock_after_receipt_print) return;
+  const row = await tx.get('SELECT receipt_printed_count FROM studies WHERE id = ?', [id]);
+  if (row && Number(row.receipt_printed_count) > 0) {
+    throw Object.assign(
+      financeError(403, 'تم قفل هذه الحالة بعد طباعة الإيصال؛ التعديل متاح لحساب المدير (Admin) فقط.'),
+      { code: 'RECEIPT_LOCKED' }
+    );
+  }
+}
+
 function enforceReceiptLockForNonAdmin(mode) {
   return async (req, res, next) => {
     try {
@@ -5250,33 +5441,75 @@ function enforceReceiptLockForNonAdmin(mode) {
   };
 }
 
-app.post('/api/studies/:id/receipt-printed', requireAuth, async (req, res) => {
+// Recording a printed Job Order locks the visit's finances, so only the
+// printing roles (reception / admin) may call it — the same gate the rest of
+// the reception receipt workflow uses.
+//
+// `scope` matches the document that was issued: 'visit' (default, the
+// two-copy Job Order covers every item) marks the whole visit; 'study' marks
+// only the single study the legacy thermal receipt printed. `printed_visit_total`
+// is the version the paper was generated from — a mismatch still locks (paper
+// exists) but answers stale_print:true so reception can reprint.
+app.post('/api/studies/:id/receipt-printed', requireRoles('reception', 'admin'), async (req, res) => {
   try {
     const id = parsePositiveId(req.params.id);
     if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
+    const scope = req.body && req.body.scope === 'study' ? 'study' : 'visit';
+    const printedTotalRaw = req.body ? req.body.printed_visit_total : undefined;
+    const printedTotal = printedTotalRaw !== undefined && printedTotalRaw !== null && printedTotalRaw !== ''
+      ? Number(printedTotalRaw)
+      : null;
 
     const out = await db.withTransaction(async (tx) => {
-      const existing = await tx.get(`SELECT id, receipt_printed_count, receipt_printed_at FROM studies WHERE id = ?`, [id]);
+      const existing = await tx.get(`SELECT id, visit_id, price, receipt_printed_count, receipt_printed_at FROM studies WHERE id = ?`, [id]);
       if (!existing) throw financeError(404, 'الفحص غير موجود.');
       const nextCount = (Number(existing.receipt_printed_count) || 0) + 1;
-      await tx.run(
-        `UPDATE studies
-         SET receipt_printed_count = ?,
-             receipt_printed_at = COALESCE(receipt_printed_at, CURRENT_TIMESTAMP),
-             receipt_printed_by = COALESCE(receipt_printed_by, ?)
-         WHERE id = ?`,
-        [nextCount, req.user.id, id]
-      );
+      const visitAnchorId = existing.visit_id || existing.id;
+      // The Job Order receipt covers the WHOLE visit: printing it locks every
+      // item of the visit (price/discount edits) exactly like a single one.
+      // A thermal single-study receipt only locks the study it printed.
+      if (scope === 'study') {
+        await tx.run(
+          `UPDATE studies
+           SET receipt_printed_count = receipt_printed_count + 1,
+               receipt_printed_at = COALESCE(receipt_printed_at, CURRENT_TIMESTAMP),
+               receipt_printed_by = COALESCE(receipt_printed_by, ?)
+           WHERE id = ?`,
+          [req.user.id, id]
+        );
+      } else {
+        await tx.run(
+          `UPDATE studies
+           SET receipt_printed_count = receipt_printed_count + 1,
+               receipt_printed_at = COALESCE(receipt_printed_at, CURRENT_TIMESTAMP),
+               receipt_printed_by = COALESCE(receipt_printed_by, ?)
+           WHERE COALESCE(visit_id, id) = ?`,
+          [req.user.id, visitAnchorId]
+        );
+      }
+      // Validate the version the paper was generated from: any authorized
+      // edit that landed between preview and recording makes the printed
+      // copy stale (the lock still applies — paper exists).
+      let stalePrint = false;
+      if (printedTotal !== null && Number.isFinite(printedTotal)) {
+        const currentTotal = scope === 'study'
+          ? Number(existing.price) || 0
+          : Number((await tx.get(
+              `SELECT COALESCE(SUM(price), 0) AS total FROM studies WHERE COALESCE(visit_id, id) = ? AND status <> 'cancelled'`,
+              [visitAnchorId]
+            )).total) || 0;
+        stalePrint = Math.round(printedTotal * 100) !== Math.round(currentTotal * 100);
+      }
       await db.createAuditLog({
         study_id: id,
         action_type: 'edit',
         old_values: JSON.stringify({ receipt_printed_count: existing.receipt_printed_count || 0 }),
-        new_values: JSON.stringify({ receipt_printed_count: nextCount, printed_by: req.user.id }),
+        new_values: JSON.stringify({ receipt_printed_count: nextCount, printed_by: req.user.id, scope, ...(stalePrint ? { stale_print: true } : {}) }),
         reason: 'receipt_printed',
         changed_by: req.user.id,
         approved_by: null
       }, tx);
-      return tx.get(
+      const row = await tx.get(
         `SELECT s.*, p.patient_code, p.full_name, p.age, p.gender, p.phone, p.referring_doctor,
                 doc.full_name AS assigned_doctor_name, doc.username AS assigned_doctor_username,
                 doc.full_name AS performing_provider_name,
@@ -5288,10 +5521,11 @@ app.post('/api/studies/:id/receipt-printed', requireAuth, async (req, res) => {
          WHERE s.id = ?`,
         [id]
       );
+      return { row, stalePrint };
     });
-    const enriched = attachStudyFolderMeta(out);
+    const enriched = attachStudyFolderMeta(out.row);
     broadcastEvent('study:updated', { study_id: id, receipt_locked: true, receipt_printed_count: enriched.receipt_printed_count });
-    res.json({ study: enriched, receipt_printed_count: enriched.receipt_printed_count, receipt_locked: true });
+    res.json({ study: enriched, receipt_printed_count: enriched.receipt_printed_count, receipt_locked: true, stale_print: out.stalePrint });
   } catch (err) {
     financeFail(res, err, 'تعذر تسجيل طباعة الإيصال.');
   }
@@ -5302,10 +5536,25 @@ app.delete('/api/studies/:id', requireAuth, enforceReceiptLockForNonAdmin('delet
     const id = parsePositiveId(req.params.id);
     if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
 
-    const existing = await db.get(`SELECT id, patient_id, status, price, paid_amount, remaining_amount, payment_method FROM studies WHERE id = ?`, [id]);
+    const existing = await db.get(`SELECT id, patient_id, visit_id, status, price, paid_amount, remaining_amount, payment_method FROM studies WHERE id = ?`, [id]);
     if (!existing) return res.status(404).json({ error: 'الفحص غير موجود.' });
 
+    // The visit anchor carries the original Visit/Order accession that every
+    // sibling reprint prints. Deleting it while siblings survive would give
+    // the same visit two different printed order numbers — delete the
+    // siblings first (each survivor stays deletable), then the anchor.
+    if (!existing.visit_id || Number(existing.visit_id) === id) {
+      const survivors = await db.get('SELECT COUNT(*) AS n FROM studies WHERE visit_id = ? AND id <> ?', [id, id]);
+      if (Number(survivors && survivors.n) > 0) {
+        return res.status(409).json({
+          error: 'لا يمكن حذف درج الزيارة الأساسي قبل حذف بقية عناصر الزيارة؛ احذف العناصر الأخرى أولاً للحفاظ على رقم الزيارة الأصلي.',
+          code: 'VISIT_ANCHOR_LOCKED'
+        });
+      }
+    }
+
     await db.withTransaction(async (tx) => {
+      await assertReceiptLockUnlockedInTx(tx, id, req.user, true);
       await tx.run(`DELETE FROM studies WHERE id = ?`, [id]);
       await db.createAuditLog({
         study_id: null, action_type: 'delete',
@@ -5494,6 +5743,13 @@ app.put('/api/studies/:id/edit-details', requireAuth, enforceReceiptLockForNonAd
       const is_admin = req.user && req.user.role === 'admin';
       requireExpectedBalance(req.body);
       const fields = computeStudyFields(existing, req.body || {}, is_admin);
+      // Same covered set as the middleware: price / original / discount. The
+      // in-transaction re-check closes the gap where a concurrent recording
+      // commits after the middleware passed this request.
+      const moneyChanged = Math.round((Number(fields.price) || 0) * 100) !== Math.round((Number(existing.price) || 0) * 100)
+        || Math.round((Number(fields.original_price) || 0) * 100) !== Math.round((Number(existing.original_price) || 0) * 100)
+        || Math.round((Number(fields.discount_amount) || 0) * 100) !== Math.round((Number(existing.discount_amount) || 0) * 100);
+      await assertReceiptLockUnlockedInTx(tx, id, req.user, moneyChanged);
       const body = req.body || {};
       let nextProviderId = existing.performing_provider_id || existing.assigned_doctor_id || null;
       if (body.performing_provider_id !== undefined || body.assigned_doctor_id !== undefined) {

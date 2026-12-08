@@ -52,13 +52,51 @@
     .configured-sheet.is-preprinted .alamal-dual-footer {display:none!important;}
     .configured-page-number {position:absolute;bottom:var(--number-bottom,20mm);left:12mm;right:12mm;text-align:right;font:9px Arial;color:#475569;z-index:4;}
     .configured-receipt {direction:rtl;background:white;color:#111;font-family:'IBM Plex Sans Arabic',Tahoma,Arial,sans-serif;box-sizing:border-box;}
-    .configured-wide {width:210mm;height:297mm;padding:7mm 10mm;display:grid;grid-template-rows:1fr 10mm 1fr;}
-    .configured-wide.is-single {width:210mm;height:148mm;display:block;}
-    .configured-copy {height:100%;min-height:0;border:1px solid #334155;border-radius:6px;padding:5mm;box-sizing:border-box;overflow-wrap:anywhere;display:flex;flex-direction:column;justify-content:space-between;gap:3mm;}
-    .configured-copy header {display:flex;justify-content:space-between;align-items:center;gap:4mm;}
-    .configured-copy table {width:100%;border-collapse:collapse;font-size:12px;table-layout:fixed;}
-    .configured-copy td {border:1px solid #cbd5e1;padding:2mm;overflow-wrap:anywhere;}
-    .configured-copy footer {text-align:center;font-size:10px;}
+    /* min-height (never a fixed height): typical visits keep the exact
+       two-half-sheets split, while a long items table grows its own copy and
+       flows the cut line + second copy further down instead of letting rows
+       cross the cut line or get clipped. */
+    .configured-wide {width:210mm;min-height:297mm;padding:7mm 10mm;display:block;box-sizing:border-box;}
+    .configured-wide.is-single {width:210mm;min-height:148mm;display:block;}
+    .configured-cut {height:10mm;}
+    /* Job Order copy: RTL, black-on-white, high contrast for fax/carbon copies. */
+    .configured-copy {min-height:136.5mm;height:auto;min-width:0;border:2px solid #000;color:#000;padding:4mm 5mm;box-sizing:border-box;overflow-wrap:anywhere;display:flex;flex-direction:column;justify-content:space-between;gap:2.5mm;background:#fff;border-radius:0;}
+    .configured-wide.is-single .configured-copy {min-height:134mm;}
+    /* Item-density scaling: more items → tighter rows so typical multi-item
+       visits still fit on one sheet before the growth policy kicks in. */
+    .configured-wide.is-compact .jo-table {font-size:10px;}
+    .configured-wide.is-compact .jo-table th,.configured-wide.is-compact .jo-table td {padding:1.1mm 0.7mm;}
+    .configured-wide.is-compact .jo-table th {font-size:9.5px;}
+    .configured-wide.is-compact .jo-patient {font-size:12px;line-height:1.6;}
+    .configured-wide.is-ultra .jo-table {font-size:9px;}
+    .configured-wide.is-ultra .jo-table th,.configured-wide.is-ultra .jo-table td {padding:0.7mm 0.5mm;}
+    .configured-wide.is-ultra .jo-table th {font-size:8.5px;}
+    .configured-wide.is-ultra .jo-patient {font-size:11.5px;line-height:1.5;}
+    .configured-wide.is-ultra .jo-title-box {font-size:15px;padding:1.1mm 7mm;}
+    .configured-wide.is-ultra .job-order-header .jo-brand {font-size:12.5px;}
+    .jo-table tr {break-inside:avoid;page-break-inside:avoid;}
+    .job-order-header {display:flex;justify-content:space-between;align-items:center;gap:4mm;border-bottom:2px solid #000;padding-bottom:2mm;}
+    .job-order-header .jo-brand {text-align:right;font-size:14px;line-height:1.3;font-weight:900;}
+    .job-order-header .jo-brand-en {font-size:10px;font-weight:600;}
+    .job-order-header .jo-datetime {text-align:center;font-size:11.5px;font-weight:800;letter-spacing:0.2px;white-space:nowrap;}
+    .job-order-header .jo-visit {text-align:left;display:flex;flex-direction:column;align-items:flex-start;gap:1.2mm;}
+    .job-order-header .jo-visit-id {font-size:11px;font-weight:700;white-space:nowrap;}
+    .job-order-header .jo-badge {border:1.5px solid #000;padding:0.6mm 2.4mm;font-size:10px;font-weight:900;background:#fff;white-space:nowrap;}
+    .jo-title-row {display:flex;justify-content:center;align-items:center;gap:3mm;}
+    .jo-title-box {border:2.5px solid #000;padding:1.4mm 9mm;font-size:18px;font-weight:900;letter-spacing:1.5px;line-height:1.2;background:#fff;}
+    .jo-title-id {font-family:'Courier New',monospace;font-weight:900;font-size:13px;border:1.5px solid #000;padding:1.4mm 3mm;background:#fff;white-space:nowrap;}
+    .jo-patient {font-size:13px;line-height:1.8;font-weight:600;}
+    .jo-patient b {font-weight:900;}
+    .jo-sep {padding:0 3mm;font-weight:900;}
+    .jo-table {width:100%;border-collapse:collapse;font-size:11.5px;table-layout:fixed;}
+    .jo-table th,.jo-table td {border:1.5px solid #000;padding:1.7mm 1mm;text-align:center;overflow-wrap:anywhere;color:#000;background:#fff;}
+    .jo-table th {font-weight:900;font-size:11px;letter-spacing:0.2px;}
+    .jo-table td {font-weight:600;}
+    .jo-table .jo-num {font-weight:800;white-space:nowrap;}
+    .jo-table .jo-totals td {background:#ececec;font-weight:900;}
+    .jo-table .jo-total-label {text-align:center;letter-spacing:0.5px;}
+    .job-order-footer {border-top:2px solid #000;padding-top:1.8mm;text-align:right;font-size:12.5px;font-weight:700;}
+    .job-order-footer .jo-doctor b {font-weight:900;}
     .configured-cut {display:flex;align-items:center;justify-content:center;position:relative;font-size:10px;}
     .configured-cut:before {content:'';position:absolute;left:0;right:0;border-top:1px dashed #475569;}
     .configured-cut span {background:white;z-index:1;padding:0 4mm;}
@@ -98,18 +136,153 @@
     }
   `;
   document.head.appendChild(style);
+  // ── Job Order receipt ─────────────────────────────────────────────────────
+  // A4 portrait printed as two IDENTICAL copies split by a horizontal dashed
+  // line (patient copy on top, center copy below). Labels adapt to the ACTIVE
+  // specialty/facility mode (radiology / lab / clinic / physio / polyclinic).
+  // Thermal receipts (80mm/58mm) keep their legacy template untouched.
+  function jobOrderLabels() {
+    try {
+      if (window.RISFacilityMode && typeof window.RISFacilityMode.getReceiptLabels === 'function') {
+        return window.RISFacilityMode.getReceiptLabels();
+      }
+    } catch (_) { /* specialty engine not loaded on this page */ }
+    return { typeColumnLabel: 'النوع', itemColumnLabel: 'الفحص / الخدمة', treatingDoctorLabel: 'الطبيب المعالج' };
+  }
+  function jobOrderMode() {
+    try {
+      if (window.RISFacilityMode && typeof window.RISFacilityMode.getModeConfig === 'function') {
+        return window.RISFacilityMode.getModeConfig() || {};
+      }
+    } catch (_) { /* ignore */ }
+    return {};
+  }
+  function jobOrderDateTime(iso) {
+    const normalized = typeof iso === 'string' && iso && !iso.includes('T') ? iso.replace(' ', 'T') + 'Z' : iso;
+    const dt = new Date(normalized || Date.now());
+    if (Number.isNaN(dt.getTime())) return '—';
+    const p = (n) => String(n).padStart(2, '0');
+    const date = `${dt.getFullYear()}/${p(dt.getMonth() + 1)}/${p(dt.getDate())}`;
+    const hours24 = dt.getHours();
+    const ampm = hours24 < 12 ? 'ص' : 'م';
+    const hours = hours24 % 12 || 12;
+    return `${date} | ${p(hours)}:${p(dt.getMinutes())}:${p(dt.getSeconds())} ${ampm}`;
+  }
+  function jobOrderItems(study) {
+    if (Array.isArray(study.visit_items) && study.visit_items.length) return study.visit_items;
+    if (Array.isArray(study.items) && study.items.length) return study.items;
+    return [study];
+  }
+  function jobOrderTotals(study, items) {
+    if (study.visit_totals && Number(study.visit_totals.count) > 0) return study.visit_totals;
+    const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+    const sum = (fn) => r2(items.reduce((acc, item) => acc + fn(item), 0));
+    return {
+      count: items.length,
+      original_price: sum((it) => (Number(it.original_price) > 0 ? Number(it.original_price) : Number(it.price) || 0)),
+      discount_amount: sum((it) => Number(it.discount_amount) || 0),
+      price: sum((it) => Number(it.price) || 0),
+      paid_amount: sum((it) => Number(it.paid_amount) || 0),
+      remaining_amount: sum((it) => Number(it.remaining_amount) || 0)
+    };
+  }
+  function jobOrderTypeLabel(modality) {
+    try {
+      const meta = window.RISFacilityMode && window.RISFacilityMode.MODALITY_META
+        ? window.RISFacilityMode.MODALITY_META[modality]
+        : null;
+      if (meta && meta.labelAr) return meta.labelAr;
+    } catch (_) { /* ignore */ }
+    return modality || '—';
+  }
   function receipt(study, queue, override) {
     const cfg = settings(override), size = cfg.receipt_paper_size;
     if (size.startsWith('thermal')) return `<div class="configured-receipt configured-thermal ${size==='thermal_58mm'?'is-narrow':''}" data-receipt-size="${size}">${legacyReceipt(study,queue,cfg)}</div>`;
-    const cell = value => `<td>${escape(value ?? '—')}</td>`;
-    const copy = title => `<article class="configured-copy"><header><div><strong style="font-size:18px">${escape(cfg.center_name_ar)}</strong><div>${escape(cfg.center_name_en)}</div></div><div>${escape(title)}<br><strong>دور #${escape(queue || study.queue_number || study.id || '—')}</strong></div>${cfg.logo_path?`<img src="${escape(cfg.logo_path)}" style="width:17mm;height:17mm;object-fit:contain" alt="">`:''}</header>
-      <table><tbody><tr>${cell('اسم المريض')}${cell(study.full_name)}${cell('رقم الملف')}${cell(study.patient_code || study.patient_id)}</tr>
-      <tr>${cell('الفحص / الخدمة')}${cell(study.study_name)}${cell('الرقم المرجعي')}${cell(study.accession_number)}</tr>
-      <tr>${cell('التاريخ')}${cell(RIS.formatDateTime(study.created_at))}${cell('وسيلة السداد')}${cell(RIS.paymentMethodLabel(study.payment_method))}</tr>
-      <tr>${cell('إجمالي التكلفة')}${cell(RIS.formatCurrency(study.price))}${cell('المدفوع')}${cell(RIS.formatCurrency(study.paid_amount))}</tr>
-      <tr>${cell('المتبقي')}${cell(RIS.formatCurrency(study.remaining_amount ?? Math.max(0,Number(study.price)-Number(study.paid_amount))))}${cell('الهاتف')}${cell(study.phone || '—')}</tr></tbody></table>
-      <footer><div>${escape(cfg.receipt_footer_note)}</div><div>${escape(cfg.address)} · ${escape(cfg.phones)}</div></footer></article>`;
-    return `<div class="configured-receipt configured-wide ${size==='a5_half'?'is-single':''}" data-receipt-size="${size}">${copy('نسخة المريض')}${size==='a4_split'?'<div class="configured-cut"><span>✂ خط القص — نسخة المركز بالأسفل</span></div>'+copy('نسخة المركز'):''}</div>`;
+    const labels = jobOrderLabels();
+    const mode = jobOrderMode();
+    // Visit/Order id = the anchor item's accession. A sibling reprint (detail
+    // response) carries visit_items but may lack visit_accession_number, so
+    // resolve the anchor from the ordered item list before the row fallback.
+    const visitId = study.visit_accession_number
+      || (Array.isArray(study.visit_items) && study.visit_items.length ? study.visit_items[0].accession_number : null)
+      || study.accession_number || '—';
+    const items = jobOrderItems(study);
+    // Density: tighten row padding/font as the items table grows so typical
+    // 2–5 item visits keep the classic layout and larger visits fit before
+    // the copy-height growth policy takes over (rows are never dropped).
+    const densityClass = items.length >= 11 ? ' is-ultra' : items.length >= 6 ? ' is-compact' : '';
+    const totals = jobOrderTotals(study, items);
+    const money = (v) => RIS.formatCurrency(Number(v) || 0);
+    const originalOf = (it) => (Number(it.original_price) > 0 ? Number(it.original_price) : (Number(it.price) || 0));
+    const str = (v) => escape(String(v ?? '—'));
+    // Radiology/lab pull the referring (تحويل) doctor; clinics show the treating one.
+    const doctorName = mode.mode === 'clinic'
+      ? (study.performing_provider_name || study.referring_doctor || '')
+      : (study.referring_doctor || '');
+    const copy = title => `
+      <article class="configured-copy job-order-copy">
+        <header class="job-order-header">
+          <div class="jo-brand">
+            <strong>${escape(cfg.center_name_ar || '')}</strong>
+            ${cfg.center_name_en ? `<div class="jo-brand-en">${escape(cfg.center_name_en)}</div>` : ''}
+          </div>
+          <div class="jo-datetime">${escape(jobOrderDateTime(study.created_at))}</div>
+          <div class="jo-visit">
+            <span class="jo-visit-id">رقم الزيارة: <b>${str(visitId)}</b></span>
+            <span class="jo-badge">${escape(title)}</span>
+          </div>
+        </header>
+        <div class="jo-title-row">
+          <span class="jo-title-box">Job Order</span>
+          <span class="jo-title-id">${str(visitId)}</span>
+        </div>
+        <div class="jo-patient">
+          <div>الاسم: <b>${str(study.full_name)}</b></div>
+          <div>السن: <b>${str(study.age)}</b> <span class="jo-sep">|</span> التليفون: <b>${str(study.phone)}</b></div>
+        </div>
+        <table class="jo-table">
+          <colgroup>
+            <col style="width:12%"><col style="width:11%"><col style="width:26%"><col style="width:11%">
+            <col style="width:10%"><col style="width:10%"><col style="width:10%"><col style="width:10%">
+          </colgroup>
+          <thead>
+            <tr>
+              <th>المستخدم</th>
+              <th>${escape(labels.typeColumnLabel)}</th>
+              <th>${escape(labels.itemColumnLabel)}</th>
+              <th>الدفع</th>
+              <th>السعر</th>
+              <th>الخصم</th>
+              <th>مدفوع</th>
+              <th>متبقي</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${items.map(it => `
+              <tr>
+                <td>${str(it.receptionist_name || study.receptionist_name)}</td>
+                <td>${escape(jobOrderTypeLabel(it.modality))}</td>
+                <td>${str(it.study_name)}</td>
+                <td>${escape(RIS.paymentMethodLabel(it.payment_method))}</td>
+                <td class="jo-num">${escape(money(originalOf(it)))}</td>
+                <td class="jo-num">${escape(money(it.discount_amount))}</td>
+                <td class="jo-num">${escape(money(it.paid_amount))}</td>
+                <td class="jo-num">${escape(money(it.remaining_amount))}</td>
+              </tr>`).join('')}
+            <tr class="jo-totals">
+              <td colspan="4" class="jo-total-label">المجموع</td>
+              <td class="jo-num">${escape(money(totals.original_price))}</td>
+              <td class="jo-num">${escape(money(totals.discount_amount))}</td>
+              <td class="jo-num">${escape(money(totals.paid_amount))}</td>
+              <td class="jo-num">${escape(money(totals.remaining_amount))}</td>
+            </tr>
+          </tbody>
+        </table>
+        <footer class="job-order-footer">
+          <span class="jo-doctor">${escape(labels.treatingDoctorLabel)}: <b>${str(doctorName)}</b></span>
+        </footer>
+      </article>`;
+    return `<div class="configured-receipt configured-wide ${size==='a5_half'?'is-single':''}${densityClass}" data-receipt-size="${size}">${copy('نسخة المريض')}${size==='a4_split'?'<div class="configured-cut"><span>✂ خط القص — نسخة المركز بالأسفل</span></div>'+copy('نسخة المركز'):''}</div>`;
   }
   function reportShell(study, doctor, override) {
     const cfg = settings(override), a5 = cfg.report_paper_size === 'A5';
@@ -298,7 +471,7 @@
     host.innerHTML = '';
   }
   let previewRevision = 0, closeCurrentPreview = null;
-  async function preview(html, title, mode, share = null) {
+  async function preview(html, title, mode, share = null, onPrint = null) {
     if (closeCurrentPreview) closeCurrentPreview();
     const overlay = document.createElement('div'); overlay.className='configured-preview';overlay.id='configuredPrintPreview';
     overlay.setAttribute('role','dialog'); overlay.setAttribute('aria-modal','true');overlay.setAttribute('aria-label', title);
@@ -317,7 +490,36 @@
     closeCurrentPreview = close;
     overlay.querySelector('[data-close]').onclick=close;
     overlay.onclick=event=>{if(event.target===overlay) close();};
-    overlay.querySelector('[data-print]').onclick=()=>execute(html,mode).catch(error=>RIS.showToast(error.message,'error'));
+    // window.print() (and any afterprint event) only tells us the dialog
+    // CLOSED — never that paper actually came out. Recording — and with it the
+    // server-side receipt lock — therefore requires an explicit confirmation
+    // after the dialog closes. A cancelled/unconfirmed attempt records
+    // nothing and locks nothing; the in-flight guard + disabled button make
+    // one print attempt record at most once (reprints stay authorized and
+    // record again on their own confirmation).
+    let printAttemptInFlight = false;
+    overlay.querySelector('[data-print]').onclick=async ()=>{
+      if (printAttemptInFlight) return;
+      printAttemptInFlight = true;
+      const printButton = overlay.querySelector('[data-print]');
+      if (printButton) printButton.disabled = true;
+      try {
+        await execute(html,mode);
+        if (typeof onPrint !== 'function') return;
+        let printed = false;
+        try { printed = window.confirm('هل تمت طباعة الإيصال بنجاح؟'); } catch (_) { printed = false; }
+        if (!printed) {
+          RIS.showToast('لم يتم تأكيد نجاح الطباعة؛ لن يتم تسجيل الطباعة أو قفل بيانات الزيارة. أعد الطباعة وضغط «نعم» عند التأكيد.', 'info', 5000);
+          return;
+        }
+        await onPrint();
+      } catch (error) {
+        RIS.showToast(error.message,'error');
+      } finally {
+        printAttemptInFlight = false;
+        if (printButton) printButton.disabled = false;
+      }
+    };
     // Smart WhatsApp share for the receipt: real PDF File → native share on
     // mobile / auto-download + wa.me chat on desktop (unified in common.js).
     const waShareBtn = overlay.querySelector('[data-share-wa]');
@@ -342,15 +544,62 @@
     const cfg = override ? settings(override) : settings(await RIS.loadCenterSettings(true));
     const pages = await paginate(study,doctor,cfg); await execute(documentHtml(pages),'report');
   }
+  // Record a printed receipt on the server and refresh the reception table
+  // through the shared ris:receipt-printed event. `scope` matches the
+  // document that was issued: the visit-wide Job Order locks the whole visit,
+  // while the legacy single-study thermal receipt ('study') locks only the
+  // study it actually printed — siblings were never shown on that paper.
+  function recordReceiptPrinted(study, options = {}) {
+    if (!study || !study.id) return Promise.resolve();
+    const scope = options.scope === 'study' ? 'study' : 'visit';
+    const payload = { scope };
+    if (options.printed_visit_total !== undefined && options.printed_visit_total !== null && options.printed_visit_total !== '') {
+      payload.printed_visit_total = options.printed_visit_total;
+    }
+    // Pass the payload as an OBJECT: apiFetch then sets
+    // `Content-Type: application/json` (a pre-stringified body would go out
+    // as text/plain, express.json() would skip it, and the server would fall
+    // back to scope 'visit' — locking sibling studies on a thermal receipt).
+    return RIS.apiFetch(`/api/studies/${encodeURIComponent(study.id)}/receipt-printed`, {
+      method: 'POST',
+      body: payload
+    })
+      .then((resp) => {
+        if (resp && resp.study) {
+          study.receipt_printed_count = resp.study.receipt_printed_count;
+          study.receipt_locked = resp.study.receipt_locked;
+        } else {
+          study.receipt_printed_count = (Number(study.receipt_printed_count) || 0) + 1;
+          study.receipt_locked = true;
+        }
+        if (resp && resp.stale_print) {
+          RIS.showToast('تنبيه: تغيرت الأسعار بعد معاينة الإيصال؛ الأوراق المطبوعة تحتوي بيانات قديمة. أعد الطباعة لتطابق الحالة.', 'warning', 6000);
+        }
+        window.dispatchEvent(new CustomEvent('ris:receipt-printed', { detail: { study_id: study.id, study } }));
+      })
+      .catch(() => {
+        RIS.showToast('تمت الطباعة، لكن تعذر تسجيلها على الخادم؛ سجّل الطباعة من جديد لقفل بيانات الزيارة.', 'warning', 4500);
+      });
+  }
   async function previewReceipt(study,queue,override) {
     try {
       const cfg = override ? settings(override) : settings(await RIS.loadCenterSettings(true));
       const paperWidthMm = { a4_split: 210, a5_half: 210, thermal_80mm: 80, thermal_58mm: 58 }[cfg.receipt_paper_size] || 210;
+      // Recording scope follows the issued PAPER: thermal always prints one
+      // study (its legacy single-study layout — including right after
+      // multi-item registration, where the response carries `items`, not
+      // `visit_items`), while the A4/A5 Job Order prints the whole visit.
+      const thermal = String(cfg.receipt_paper_size || '').startsWith('thermal');
+      const scope = thermal ? 'study' : 'visit';
+      const printedVisitTotal = scope === 'visit'
+        ? (study.visit_totals && study.visit_totals.price !== undefined ? study.visit_totals.price : study.price)
+        : study.price;
       await preview(
         receipt(study,queue,cfg),
         `معاينة الإيصال — ${cfg.receipt_paper_size}`,
         'receipt',
-        { study, queue, paperWidthMm, html: () => receipt(study, queue, cfg) }
+        { study, queue, paperWidthMm, html: () => receipt(study, queue, cfg) },
+        () => recordReceiptPrinted(study, { scope, printed_visit_total: printedVisitTotal })
       );
     } catch(error) {RIS.showToast(error.message,'error');}
   }

@@ -27,6 +27,8 @@
         clinicPrescription: false,
         physioRehab: false
       },
+      // Job Order receipt column labels (specialty-aware printing).
+      receipt: { typeColumnLabel: 'النوع', itemColumnLabel: 'الفحص', treatingDoctorLabel: 'الطبيب المعالج' },
       reception: {
         modalityPickerLabel: 'اختر جهاز الأشعة (Modality) *',
         studyNameLabel: 'اسم الفحص المطلوب *',
@@ -51,6 +53,8 @@
         clinicPrescription: false,
         physioRehab: false
       },
+      // Job Order receipt column labels (specialty-aware printing).
+      receipt: { typeColumnLabel: 'القسم', itemColumnLabel: 'التحليل', treatingDoctorLabel: 'الطبيب المعالج' },
       reception: {
         modalityPickerLabel: 'القسم المعملي وعينات التحاليل *',
         studyNameLabel: 'اسم التحليل / الباقة المطلوبة *',
@@ -75,6 +79,8 @@
         clinicPrescription: true,
         physioRehab: false
       },
+      // Job Order receipt column labels (specialty-aware printing).
+      receipt: { typeColumnLabel: 'العيادة', itemColumnLabel: 'الكشف / الإجراء', treatingDoctorLabel: 'الطبيب المعالج' },
       reception: {
         modalityPickerLabel: 'قسم الكشف والاستشارة الطبية *',
         studyNameLabel: 'نوع الكشف / التخصص المطلوب *',
@@ -99,6 +105,8 @@
         clinicPrescription: false,
         physioRehab: true
       },
+      // Job Order receipt column labels (specialty-aware printing).
+      receipt: { typeColumnLabel: 'القسم', itemColumnLabel: 'الجلسة', treatingDoctorLabel: 'الطبيب المعالج' },
       reception: {
         modalityPickerLabel: 'قسم العلاج الطبيعي والتأهيل الحركي *',
         studyNameLabel: 'اسم الجلسة / التقييم التأهيلي المطلوب *',
@@ -123,6 +131,8 @@
         clinicPrescription: true,
         physioRehab: true
       },
+      // Job Order receipt column labels (specialty-aware printing).
+      receipt: { typeColumnLabel: 'النوع', itemColumnLabel: 'الفحص / الخدمة', treatingDoctorLabel: 'الطبيب المعالج' },
       reception: {
         modalityPickerLabel: 'اختر القسم / الجهاز (أشعة · معمل · عيادة · علاج طبيعي) *',
         studyNameLabel: 'اسم الفحص أو التحليل أو الكشف أو الجلسة المطلوبة *',
@@ -349,6 +359,12 @@
     }
     const s = settingsOrMode || (window.RIS && window.RIS.getCenterSettings ? window.RIS.getCenterSettings() : {});
     return MODE_DEFINITIONS[normalizeMode(s.facility_mode || s.facility_type)];
+  }
+
+  // Job Order receipt labels for the ACTIVE specialty (defaults to radiology).
+  function getReceiptLabels(settingsOrMode) {
+    const cfg = getModeConfig(settingsOrMode);
+    return (cfg && cfg.receipt) || MODE_DEFINITIONS.radiology.receipt;
   }
 
   function resolveStudyDepartment(study, settingsOrMode) {
@@ -823,6 +839,7 @@
     MODE_OPERATIONAL_PROFILES,
     normalizeMode,
     getModeConfig,
+    getReceiptLabels,
     getPerformingProviderLabel,
     getEffectiveFeatureToggles,
     isWordHelperAllowed,

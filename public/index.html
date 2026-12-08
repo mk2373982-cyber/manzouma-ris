@@ -446,6 +446,30 @@
             </div>
           </div>
 
+          <!-- Multi-Item Visit: extra studies/services of the SAME visit -->
+          <div class="rounded-xl border border-teal-200/90 bg-teal-50/30 p-3 space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div id="visitItemsHeading" class="text-xs font-extrabold text-[#0B1F3A]">عناصر الزيارة (الفحوصات / الخدمات)</div>
+                <div class="text-[10.5px] text-slate-500 mt-0.5">كل عناصر الزيارة تُحفظ برقم زيارة/إيصال واحد ورقم ملف مستقل لكل عنصر</div>
+              </div>
+              <button type="button" id="addVisitItemBtn" class="px-3.5 py-2 rounded-lg bg-white hover:bg-teal-100 border border-teal-500 text-teal-800 text-xs font-extrabold transition-colors whitespace-nowrap">
+                + إضافة فحص / خدمة أخرى
+              </button>
+            </div>
+            <datalist id="visitServiceCatalog"></datalist>
+            <div id="visitItemsContainer" class="space-y-3"></div>
+            <div id="visitTotalsBar" class="rounded-lg border border-slate-300 bg-white/90 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span class="font-extrabold text-[#0B1F3A]">إجمالي الزيارة: <span id="visitItemsCount" class="font-mono">1</span> عنصر</span>
+              <div class="flex flex-wrap gap-x-4 gap-y-1 font-bold tabular-nums">
+                <span class="text-slate-700">السعر: <b id="visitTotalsPrice">0 ج.م</b></span>
+                <span class="text-amber-700">الخصم: <b id="visitTotalsDiscount">0 ج.م</b></span>
+                <span class="text-emerald-700">مدفوع: <b id="visitTotalsPaid">0 ج.م</b></span>
+                <span class="text-amber-800">متبقي: <b id="visitTotalsRemaining">0 ج.م</b></span>
+              </div>
+            </div>
+          </div>
+
           <div class="pt-2 flex flex-col sm:flex-row gap-2.5">
             <button type="submit" id="submitStudyBtn" class="btn-atelier-primary flex-1 font-bold py-3 px-4 text-sm">
               حفظ الحالة وطباعة الإيصال
@@ -1525,6 +1549,14 @@
         resetFormBtn: document.getElementById('resetFormBtn'),
         submitStudyBtn: document.getElementById('submitStudyBtn'),
         printLastReceiptBtn: document.getElementById('printLastReceiptBtn'),
+        addVisitItemBtn: document.getElementById('addVisitItemBtn'),
+        visitItemsContainer: document.getElementById('visitItemsContainer'),
+        visitServiceCatalog: document.getElementById('visitServiceCatalog'),
+        visitItemsCount: document.getElementById('visitItemsCount'),
+        visitTotalsPrice: document.getElementById('visitTotalsPrice'),
+        visitTotalsDiscount: document.getElementById('visitTotalsDiscount'),
+        visitTotalsPaid: document.getElementById('visitTotalsPaid'),
+        visitTotalsRemaining: document.getElementById('visitTotalsRemaining'),
 
         studiesTableBody: document.getElementById('studiesTableBody'),
         statusFilterSelect: document.getElementById('statusFilterSelect'),
@@ -1728,6 +1760,7 @@
         els.remainingDisplay.className = rem > 0
           ? 'atelier-input font-mono font-bold text-amber-800 tabular-nums bg-amber-50 border-amber-200'
           : 'atelier-input font-mono font-bold text-emerald-700 tabular-nums bg-emerald-50/50 border-emerald-200/80';
+        updateVisitTotals();
       }
 
       els.originalPrice?.addEventListener('input', () => {
@@ -1753,6 +1786,224 @@
         els.paidAmount.value = netPrice() || '0';
         els.paidAmount.dataset.manual = '0';
         updateFinancialDisplay();
+      });
+
+      // ─── Multi-Item Visit: add/remove extra studies-services of the SAME visit ──
+      let extraItemSeq = 0;
+
+      function facilityModeConfigSafe() {
+        try {
+          return (window.RIS.facilityMode && window.RIS.facilityMode.getModeConfig && window.RIS.facilityMode.getModeConfig()) || null;
+        } catch (_) { return null; }
+      }
+
+      function extraItemTemplate(no) {
+        const cfg = facilityModeConfigSafe();
+        const modalities = (cfg && cfg.modalities) || ['X-Ray', 'CT', 'MRI', 'US', 'LAB', 'CLINIC', 'PHYSIO'];
+        const metaApi = (window.RIS.facilityMode && window.RIS.facilityMode.MODALITY_META) || {};
+        const modalityOptions = modalities.map((m) => {
+          const meta = metaApi[m];
+          return `<option value="${RIS.escapeHtml(m)}">${RIS.escapeHtml(m)}${meta && meta.labelAr ? ` — ${RIS.escapeHtml(meta.labelAr)}` : ''}</option>`;
+        }).join('');
+        const paymentOptions = ['Cash', 'InstaPay', 'Card', 'Wallet', 'Vodafone Cash', 'Insurance']
+          .map((pm) => `<option value="${RIS.escapeHtml(pm)}">${RIS.escapeHtml(RIS.paymentMethodLabel(pm))}</option>`).join('');
+        const nameList = state.presets.length ? 'visitServiceCatalog' : 'studySuggestions';
+        const itemLabel = cfg && cfg.reception && cfg.reception.studyNameLabel
+          ? String(cfg.reception.studyNameLabel).replace(' *', '')
+          : 'الفحص / الخدمة';
+        return `
+          <div class="extra-visit-item rounded-lg border border-teal-300/90 bg-white p-3 space-y-2.5" data-extra-item data-item-seq="${no}">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[11px] font-extrabold text-teal-800 bg-teal-100 border border-teal-300 px-2 py-0.5 rounded-md">عنصر الزيارة <span data-item-no>${no}</span></span>
+              <button type="button" data-remove-item class="text-[11px] font-bold text-red-600 hover:text-red-800 hover:underline">✕ حذف هذا العنصر</button>
+            </div>
+            <div class="grid grid-cols-2 gap-2.5">
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-700 mb-1">النوع / القسم *</label>
+                <select data-item-modality class="atelier-input bg-white text-xs py-2 font-bold">${modalityOptions}</select>
+              </div>
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-700 mb-1">طريقة السداد</label>
+                <select data-item-payment class="atelier-input bg-white text-xs py-2 font-bold">${paymentOptions}</select>
+              </div>
+            </div>
+            <div>
+              <label class="block text-[11px] font-semibold text-slate-700 mb-1">${RIS.escapeHtml(itemLabel)} *</label>
+              <input type="text" data-item-name list="${nameList}" required placeholder="اكتب الاسم أو اختر من كتالوج التخصص..." class="atelier-input text-xs">
+            </div>
+            <div class="grid grid-cols-3 gap-2.5">
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-700 mb-1">السعر الأصلي (ج.م) *</label>
+                <input type="number" data-item-original min="0" step="0.01" placeholder="0" required class="atelier-input font-mono tabular-nums text-xs font-semibold">
+              </div>
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-700 mb-1">الخصم (ج.م)</label>
+                <input type="number" data-item-discount min="0" step="0.01" placeholder="0" class="atelier-input font-mono tabular-nums text-xs font-semibold text-amber-700">
+              </div>
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-700 mb-1">المدفوع (ج.م)</label>
+                <input type="number" data-item-paid min="0" step="0.01" placeholder="0" class="atelier-input font-mono tabular-nums text-xs font-semibold">
+              </div>
+            </div>
+            <div class="grid grid-cols-2 gap-2.5">
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-700 mb-1">التكلفة بعد الخصم</label>
+                <input type="text" data-item-price readonly value="0 ج.م" class="atelier-input font-mono text-xs font-bold text-emerald-700 tabular-nums bg-emerald-50/50 border-emerald-200/80">
+              </div>
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-700 mb-1">المتبقي</label>
+                <input type="text" data-item-remaining readonly value="0 ج.م" class="atelier-input font-mono text-xs font-bold text-amber-800 tabular-nums bg-amber-50 border-amber-200">
+              </div>
+            </div>
+          </div>`;
+      }
+
+      function recalcExtraItem(card) {
+        const original = Math.max(0, Number(card.querySelector('[data-item-original]').value) || 0);
+        const discount = Math.max(0, Number(card.querySelector('[data-item-discount]').value) || 0);
+        const price = Math.max(0, Math.round((original - discount) * 100) / 100);
+        const paidInput = card.querySelector('[data-item-paid]');
+        if (paidInput.dataset.manual !== '1') paidInput.value = String(price);
+        const paid = Math.max(0, Number(paidInput.value) || 0);
+        const remaining = Math.max(0, Math.round((price - paid) * 100) / 100);
+        card.querySelector('[data-item-price]').value = RIS.formatCurrency(price);
+        card.querySelector('[data-item-remaining]').value = RIS.formatCurrency(remaining);
+      }
+
+      function matchPresetFor(modality, name) {
+        const key = String(name || '').trim().toLowerCase();
+        if (!key) return null;
+        return state.presets.find((p) => p.modality === modality && String(p.study_name || '').trim().toLowerCase() === key) || null;
+      }
+
+      function updateVisitServiceCatalog() {
+        if (!els.visitServiceCatalog) return;
+        const cfg = facilityModeConfigSafe();
+        const allowed = new Set((cfg && cfg.modalities) || []);
+        const rows = state.presets.filter((p) => !allowed.size || allowed.has(p.modality));
+        els.visitServiceCatalog.innerHTML = rows
+          .map((p) => `<option value="${RIS.escapeHtml(p.study_name)}">`)
+          .join('');
+      }
+
+      function addExtraVisitItem(preset) {
+        extraItemSeq += 1;
+        const holder = document.createElement('div');
+        holder.innerHTML = extraItemTemplate(extraItemSeq);
+        const card = holder.firstElementChild;
+        els.visitItemsContainer.appendChild(card);
+        if (preset) {
+          card.querySelector('[data-item-modality]').value = preset.modality;
+          card.querySelector('[data-item-name]').value = preset.study_name || '';
+          card.querySelector('[data-item-original]').value = preset.default_price ?? 0;
+        }
+        recalcExtraItem(card);
+        updateVisitTotals();
+        card.querySelector('[data-item-name]').focus();
+        return card;
+      }
+
+      function renumberExtraItems() {
+        els.visitItemsContainer.querySelectorAll('[data-extra-item]').forEach((card, idx) => {
+          const noEl = card.querySelector('[data-item-no]');
+          if (noEl) noEl.textContent = String(idx + 2);
+        });
+      }
+
+      function collectExtraVisitItems() {
+        return Array.from(els.visitItemsContainer.querySelectorAll('[data-extra-item]')).map((card) => {
+          const original = Math.max(0, Number(card.querySelector('[data-item-original]').value) || 0);
+          const discount = Math.max(0, Number(card.querySelector('[data-item-discount]').value) || 0);
+          const price = Math.max(0, Math.round((original - discount) * 100) / 100);
+          const paid = Math.max(0, Number(card.querySelector('[data-item-paid]').value) || 0);
+          return {
+            modality: card.querySelector('[data-item-modality]').value,
+            study_name: card.querySelector('[data-item-name]').value.trim(),
+            original_price: original,
+            discount_amount: discount,
+            price,
+            paid_amount: paid,
+            remaining_amount: Math.max(0, Math.round((price - paid) * 100) / 100),
+            payment_method: card.querySelector('[data-item-payment]').value,
+            technician_notes: ''
+          };
+        });
+      }
+
+      // Every extra visit item must state its original price explicitly — a
+      // blank field can never be silently saved as a free service (an entered
+      // 0 stays valid). Runs before collectExtraVisitItems() on submit.
+      function assertExtraVisitItemsValid() {
+        const cards = Array.from(els.visitItemsContainer.querySelectorAll('[data-extra-item]'));
+        for (let i = 0; i < cards.length; i += 1) {
+          const no = i + 2;
+          const nameValue = String(cards[i].querySelector('[data-item-name]')?.value || '').trim();
+          if (!nameValue) throw new Error(`اسم العنصر رقم ${no} في الزيارة مطلوب.`);
+          const rawPrice = String(cards[i].querySelector('[data-item-original]')?.value ?? '').trim();
+          if (rawPrice === '') throw new Error(`السعر الأصلي للعنصر رقم ${no} في الزيارة مطلوب (اكتب 0 للخدمة المجانية).`);
+          const priceNum = Number(rawPrice);
+          if (!Number.isFinite(priceNum) || priceNum < 0) throw new Error(`السعر الأصلي للعنصر رقم ${no} غير صالح.`);
+        }
+      }
+
+      function updateVisitTotals() {
+        if (!els.visitItemsContainer || !els.visitTotalsPrice) return;
+        const extra = collectExtraVisitItems();
+        const count = 1 + extra.length;
+        const original = Math.max(0, Number(els.originalPrice.value) || 0);
+        const discount = Math.max(0, Number(els.discountAmount.value) || 0);
+        const price = netPrice();
+        const paid = els.paidAmount.value === '' ? 0 : Math.max(0, Number(els.paidAmount.value) || 0);
+        const remaining = Math.max(0, Math.round((price - paid) * 100) / 100);
+        const sum = (key) => Math.round(extra.reduce((acc, it) => acc + (Number(it[key]) || 0), 0) * 100) / 100;
+        const r2 = (n) => Math.round(n * 100) / 100;
+        const totals = {
+          count,
+          original_price: r2(original + sum('original_price')),
+          discount_amount: r2(discount + sum('discount_amount')),
+          price: r2(price + sum('price')),
+          paid_amount: r2(paid + sum('paid_amount')),
+          remaining_amount: r2(remaining + sum('remaining_amount'))
+        };
+        els.visitItemsCount.textContent = String(count);
+        els.visitTotalsPrice.textContent = RIS.formatCurrency(totals.price);
+        els.visitTotalsDiscount.textContent = RIS.formatCurrency(totals.discount_amount);
+        els.visitTotalsPaid.textContent = RIS.formatCurrency(totals.paid_amount);
+        els.visitTotalsRemaining.textContent = RIS.formatCurrency(totals.remaining_amount);
+      }
+
+      els.addVisitItemBtn?.addEventListener('click', () => addExtraVisitItem());
+
+      els.visitItemsContainer?.addEventListener('input', (e) => {
+        const card = e.target.closest('[data-extra-item]');
+        if (!card) return;
+        if (e.target.matches('[data-item-paid]')) e.target.dataset.manual = '1';
+        recalcExtraItem(card);
+        updateVisitTotals();
+      });
+
+      els.visitItemsContainer?.addEventListener('change', (e) => {
+        const card = e.target.closest('[data-extra-item]');
+        if (!card) return;
+        if (e.target.matches('[data-item-name]')) {
+          const preset = matchPresetFor(card.querySelector('[data-item-modality]').value, e.target.value);
+          const orig = card.querySelector('[data-item-original]');
+          if (preset && (!orig.value || Number(orig.value) === 0)) {
+            orig.value = preset.default_price ?? 0;
+            card.querySelector('[data-item-paid]').dataset.manual = '0';
+          }
+          recalcExtraItem(card);
+          updateVisitTotals();
+        }
+      });
+
+      els.visitItemsContainer?.addEventListener('click', (e) => {
+        const removeBtn = e.target.closest('[data-remove-item]');
+        if (!removeBtn) return;
+        const card = removeBtn.closest('[data-extra-item]');
+        if (card) card.remove();
+        renumberExtraItems();
+        updateVisitTotals();
       });
 
       // ─── Returning Patient Selection & Smart Duplicate Detection ────────────
@@ -1816,6 +2067,7 @@
         setSelectedModality(defaultMod);
         setSelectedPaymentMethod('Cash');
         els.paidAmount.dataset.manual = '0';
+        if (els.visitItemsContainer) els.visitItemsContainer.innerHTML = '';
         syncRegistrationDebtorUI();
         updateFinancialDisplay();
       }
@@ -1927,6 +2179,7 @@
           const rows = await RIS.apiFetch('/api/presets');
           state.presets = Array.isArray(rows) ? rows : [];
           renderQuickPresets();
+          updateVisitServiceCatalog();
         } catch (err) {
           if (err && err.isNavigationAbort) return;
           if (!silent) RIS.showToast(err.message, 'error');
@@ -2444,7 +2697,30 @@
         } else if (action === 'wa-referring') {
           openReferringDoctorWaModal(study);
         } else if (action === 'receipt') {
-          RIS.previewThermalReceipt(study, btn.dataset.queue);
+          // Job Order covers the whole visit: load every item of the visit so
+          // the receipt table lists them all (single-item visits skip the call).
+          // If that load fails we never print a partial receipt — show the
+          // error and let reception retry the button.
+          let receiptStudy = study;
+          // Authoritative visit details are needed for every grouped visit
+          // AND for a surviving non-anchor item (visit_id ≠ id): after the
+          // anchor is cancelled/deleted its own row alone would print the
+          // wrong Visit/Order accession and miss the surviving siblings.
+          const needsVisitDetails = Number(study.visit_study_count) > 1
+            || (study.visit_id && Number(study.visit_id) !== Number(study.id));
+          if (needsVisitDetails) {
+            try {
+              receiptStudy = await RIS.apiFetch(`/api/studies/${encodeURIComponent(study.id)}`);
+            } catch (err) {
+              RIS.showToast((err && err.message) || 'تعذر تحميل عناصر الزيارة؛ لم تتم طباعة الإيصال. حاول مرة أخرى.', 'error');
+              return;
+            }
+            if (!receiptStudy || !Array.isArray(receiptStudy.visit_items) || !receiptStudy.visit_items.length) {
+              RIS.showToast('بيانات الزيارة غير مكتملة؛ لم تتم طباعة الإيصال. حاول مرة أخرى.', 'error');
+              return;
+            }
+          }
+          RIS.previewThermalReceipt(receiptStudy, btn.dataset.queue);
         } else if (action === 'report') {
           guardUnpaidStudyDelivery(study, () => {
             if (study.status === 'completed' && study.comprehensive_pdf_url) RIS.openApprovedPrint(study);
@@ -2897,6 +3173,30 @@
             technician_notes: els.technicianNotes.value.trim()
           };
 
+          // Multi-item visit: item 1 (the main form) + every added card, all
+          // registered under ONE Visit / Order id with independent Study ids.
+          const visitItem1 = {
+            modality: payload.modality,
+            study_name: payload.study_name,
+            preset_id: payload.preset_id,
+            original_price: payload.original_price,
+            discount_amount: payload.discount_amount,
+            price: payload.price,
+            paid_amount: payload.paid_amount,
+            payment_method: payload.payment_method,
+            technician_notes: payload.technician_notes
+          };
+          const extraVisitItems = (() => {
+            assertExtraVisitItemsValid();
+            return collectExtraVisitItems();
+          })();
+          for (let i = 0; i < extraVisitItems.length; i += 1) {
+            const it = extraVisitItems[i];
+            if (!it.study_name) throw new Error(`اسم العنصر رقم ${i + 2} في الزيارة مطلوب.`);
+            if (it.paid_amount > it.price) throw new Error(`المدفوع للعنصر رقم ${i + 2} لا يمكن أن يزيد عن تكلفته.`);
+          }
+          payload.items = [visitItem1, ...extraVisitItems];
+
           const created = await RIS.apiFetch('/api/studies', {
             method: 'POST',
             body: payload
@@ -2905,7 +3205,13 @@
           state.lastCreatedStudy = created;
           els.printLastReceiptBtn.disabled = false;
           resetFormCompletely();
-          RIS.showToast(`تم تسجيل الحالة بنجاح — رقم الملف (Case ID): ${created.patient_code} · ${created.accession_number}`, 'success');
+          const itemCount = Array.isArray(created.items) && created.items.length ? created.items.length : 1;
+          RIS.showToast(
+            itemCount > 1
+              ? `تم تسجيل الزيارة بنجاح (${itemCount} عناصر) — رقم الملف (Case ID): ${created.patient_code} · رقم الزيارة: ${created.visit_accession_number || created.accession_number}`
+              : `تم تسجيل الحالة بنجاح — رقم الملف (Case ID): ${created.patient_code} · ${created.accession_number}`,
+            'success'
+          );
           await Promise.all([loadStudies(true), loadStats(), loadReceptionDebts(true)]);
           RIS.previewThermalReceipt(created, created.queue_number);
 
