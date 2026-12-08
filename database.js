@@ -262,6 +262,9 @@ async function createSchemaTables() {
       signed_by_name TEXT NOT NULL DEFAULT '',
       signed_at DATETIME DEFAULT NULL,
       whatsapp_sent_at DATETIME DEFAULT NULL,
+      visit_id INTEGER DEFAULT NULL,
+      receptionist_name TEXT NOT NULL DEFAULT '',
+      created_by INTEGER DEFAULT NULL,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY (patient_id) REFERENCES patients(id) ON DELETE CASCADE,
       FOREIGN KEY (assigned_doctor_id) REFERENCES users(id) ON DELETE SET NULL
@@ -568,6 +571,19 @@ async function createExtensionTablesIfNeeded() {
   if (!studyCols.has('receipt_printed_by')) {
     await run('ALTER TABLE studies ADD COLUMN receipt_printed_by INTEGER DEFAULT NULL REFERENCES users(id) ON DELETE SET NULL');
   }
+  // Multi-item visits: all studies registered in one reception visit share the
+  // anchor study's id as visit_id (legacy rows keep NULL = their own visit).
+  // receptionist_name / created_by snapshot the logged-in receptionist at
+  // registration time so the receipt copy never changes afterwards.
+  if (!studyCols.has('visit_id')) {
+    await run('ALTER TABLE studies ADD COLUMN visit_id INTEGER DEFAULT NULL');
+  }
+  if (!studyCols.has('receptionist_name')) {
+    await run(`ALTER TABLE studies ADD COLUMN receptionist_name TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!studyCols.has('created_by')) {
+    await run('ALTER TABLE studies ADD COLUMN created_by INTEGER DEFAULT NULL');
+  }
   try {
     if (!studyCols.has('images_purged')) {
       await run('ALTER TABLE studies ADD COLUMN images_purged INTEGER DEFAULT 0');
@@ -584,6 +600,7 @@ async function createExtensionTablesIfNeeded() {
   await run("UPDATE studies SET report_stage = 'draft' WHERE status = 'in_progress' AND report_stage = 'none'");
   await run('CREATE INDEX IF NOT EXISTS idx_studies_uid ON studies(study_instance_uid)');
   await run('CREATE INDEX IF NOT EXISTS idx_studies_accession ON studies(accession_number)');
+  await run('CREATE INDEX IF NOT EXISTS idx_studies_visit ON studies(visit_id)');
   await run('CREATE INDEX IF NOT EXISTS idx_studies_entity ON studies(contracted_entity_id)');
   await run('CREATE INDEX IF NOT EXISTS idx_studies_package ON studies(package_id)');
   await run('CREATE INDEX IF NOT EXISTS idx_studies_remaining ON studies(remaining_amount)');

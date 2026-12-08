@@ -222,6 +222,19 @@
             <span class="font-mono text-[11px] font-bold text-[#1e293b] bg-slate-100 border border-slate-300 px-2 py-0.5 rounded-md" id="hdrAccession"></span>
           </div>
         </div>
+
+        <!-- Multi-Item Visit Tabs: one tab per study/service of the SAME visit -->
+        <div id="visitStudyTabs" class="hidden w-full flex flex-wrap items-center gap-2 pt-2.5 mt-2 border-t border-slate-200" role="tablist" aria-label="عناصر الزيارة"></div>
+      </div>
+
+      <!-- Prominent active-item banner above the report area (multi-item visits) -->
+      <div id="visitActiveItemBanner" class="hidden px-4 py-2.5 bg-[#0B1F3A] border-b-2 border-teal-400 text-white">
+        <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span class="text-[11px] font-extrabold bg-teal-400 text-[#0B1F3A] px-2 py-0.5 rounded whitespace-nowrap" id="visitActiveItemNo">—</span>
+          <span class="font-display text-lg font-extrabold leading-tight" id="visitActiveItemName">—</span>
+          <span class="font-mono text-sm font-bold text-teal-300 border border-teal-400/70 px-2 py-0.5 rounded" id="visitActiveItemType">—</span>
+          <span class="text-[11px] font-bold text-slate-300 mr-auto" id="visitActiveItemStatus"></span>
+        </div>
       </div>
 
       <div id="hdrTechNotesWrap" class="hidden px-4 py-1.5 bg-amber-50 border-b border-amber-300 text-xs text-amber-950">
@@ -1060,6 +1073,12 @@
         hdrStudyName: document.getElementById('hdrStudyName'),
         hdrStatusText: document.getElementById('hdrStatusText'),
         hdrTechNotesWrap: document.getElementById('hdrTechNotesWrap'),
+        visitStudyTabs: document.getElementById('visitStudyTabs'),
+        visitActiveItemBanner: document.getElementById('visitActiveItemBanner'),
+        visitActiveItemNo: document.getElementById('visitActiveItemNo'),
+        visitActiveItemName: document.getElementById('visitActiveItemName'),
+        visitActiveItemType: document.getElementById('visitActiveItemType'),
+        visitActiveItemStatus: document.getElementById('visitActiveItemStatus'),
         hdrTechNotes: document.getElementById('hdrTechNotes'),
         docPriorHistoryAlertBar: document.getElementById('docPriorHistoryAlertBar'),
         docPriorHistoryAlertText: document.getElementById('docPriorHistoryAlertText'),
@@ -1754,6 +1773,16 @@
                 <div class="text-xs text-slate-300 truncate">${RIS.escapeHtml(s.study_name)}</div>
                 ${showDayChip ? `<span class="text-[10px] font-mono text-slate-400 bg-slate-900/80 border border-slate-700/70 px-1.5 py-0.5 rounded shrink-0" dir="ltr">${RIS.escapeHtml(studyDay)}</span>` : ''}
               </div>
+              ${(() => {
+                const vCount = Number(s.visit_study_count) || 1;
+                if (vCount < 2) return '';
+                const vIds = String(s.visit_study_ids || '').split(',').filter(Boolean);
+                const vNames = String(s.visit_study_names || '').split(' · ');
+                return `<div class="visit-chip-row" title="عناصر الزيارة الموحدة">${vNames.map((nm, i) => {
+                  const own = String(vIds[i] || '') === String(s.id);
+                  return `<span class="visit-chip ${own ? 'is-own' : ''}">${i + 1}. ${RIS.escapeHtml(nm)}</span>`;
+                }).join('')}</div>`;
+              })()}
               <div class="flex items-center justify-between gap-2 mt-2 text-[11px]">
                 <span class="font-mono text-slate-400 truncate"><span class="text-teal-300 font-extrabold">ID ${RIS.escapeHtml(s.patient_code)}</span> · ${RIS.escapeHtml(s.accession_number)} · <span class="${imgCount > 0 ? 'text-cyan-300 font-semibold' : 'text-slate-500'}">${imgCount} صور</span>${isPacsReady ? ' · <span class="text-emerald-300 font-extrabold">PACS ✓</span>' : ''}${totalExams > 1 ? ` · <span class="text-teal-300 font-semibold">${totalExams} ${RIS.escapeHtml(vocab.servicePlural)}</span>` : ''}</span>
                 <span class="font-bold ${statusColor} shrink-0">${RIS.escapeHtml(statusLabel)}</span>
@@ -2257,12 +2286,100 @@
         els.reportEditor.innerHTML = sanitized;
       }
 
+      // ─── Multi-Item Visit: one tab per study/service of the same visit ────
+      function visitItemStatusLabel(status) {
+        if (status === 'completed') return '✓ تقرير مكتمل ومعتمد';
+        if (status === 'in_review') return 'قيد مراجعة الطبيب';
+        if (status === 'ready_for_review') return 'جاهز للمراجعة';
+        if (status === 'in_progress') return 'قيد الكتابة';
+        if (status === 'cancelled') return 'ملغي';
+        return 'بانتظار التقرير';
+      }
+
+      function renderVisitTabs(study) {
+        const tabsEl = els.visitStudyTabs;
+        const banner = els.visitActiveItemBanner;
+        if (!tabsEl || !banner) return;
+        const items = Array.isArray(study.visit_items) && study.visit_items.length > 1 ? study.visit_items : null;
+        if (!items) {
+          tabsEl.classList.add('hidden');
+          banner.classList.add('hidden');
+          tabsEl.innerHTML = '';
+          return;
+        }
+        const activeIdx = Math.max(0, items.findIndex((it) => String(it.id) === String(state.selectedStudyId)));
+        tabsEl.innerHTML = items.map((it, idx) => {
+          const active = String(it.id) === String(state.selectedStudyId);
+          const done = it.status === 'completed';
+          const mark = done ? '✓' : (it.status === 'in_review' || it.status === 'ready_for_review') ? '◐' : '○';
+          return `
+            <button
+              type="button"
+              role="tab"
+              aria-pressed="${active}"
+              data-visit-tab="${it.id}"
+              class="visit-tab-btn ${active ? 'is-active' : ''} ${done ? 'is-done' : ''}"
+              title="${RIS.escapeHtml(it.study_name)} · ${RIS.escapeHtml(visitItemStatusLabel(it.status))}"
+            >
+              <span class="visit-tab-no">${idx + 1}.</span>
+              <span class="visit-tab-name">${RIS.escapeHtml(it.study_name)}</span>
+              <span class="visit-tab-type">${RIS.escapeHtml(it.modality)}</span>
+              <span class="visit-tab-status">${mark}</span>
+            </button>`;
+        }).join('');
+        tabsEl.classList.remove('hidden');
+        const active = items[activeIdx];
+        banner.classList.remove('hidden');
+        if (els.visitActiveItemNo) els.visitActiveItemNo.textContent = `عنصر ${activeIdx + 1} من ${items.length}`;
+        if (els.visitActiveItemName) els.visitActiveItemName.textContent = active.study_name || '—';
+        if (els.visitActiveItemType) {
+          const typeMeta = window.RISFacilityMode && window.RISFacilityMode.MODALITY_META ? window.RISFacilityMode.MODALITY_META[active.modality] : null;
+          els.visitActiveItemType.textContent = (typeMeta && typeMeta.labelAr) ? typeMeta.labelAr : (active.modality || '—');
+        }
+        if (els.visitActiveItemStatus) els.visitActiveItemStatus.textContent = visitItemStatusLabel(active.status);
+      }
+
+      function hydrateVisitTabs(study) {
+        if (Array.isArray(study.visit_items) || Number(study.visit_study_count) < 2) return;
+        RIS.apiFetch(`/api/studies/${encodeURIComponent(study.id)}`)
+          .then((detail) => {
+            if (!detail || String(state.selectedStudyId) !== String(study.id)) return;
+            const fresh = { ...study, ...detail };
+            state.studiesMap.set(String(fresh.id), fresh);
+            renderVisitTabs(fresh);
+          })
+          .catch(() => { /* keep the row-level info only */ });
+      }
+
+      async function openVisitSibling(studyId) {
+        let target = state.studiesMap.get(String(studyId));
+        if (!target) {
+          try {
+            target = await RIS.apiFetch(`/api/studies/${encodeURIComponent(studyId)}`);
+            state.studiesMap.set(String(target.id), target);
+          } catch (err) {
+            RIS.showToast(err.message, 'error');
+            return;
+          }
+        }
+        selectStudy(target.id);
+      }
+
+      els.visitStudyTabs?.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-visit-tab]');
+        if (!btn) return;
+        if (String(btn.dataset.visitTab) === String(state.selectedStudyId)) return;
+        void openVisitSibling(btn.dataset.visitTab);
+      });
+
       function selectStudy(studyId) {
         if (state.selectedStudyId && String(state.selectedStudyId) !== String(studyId) && getSerializedReportHtml() !== state.editorBaseline
           && !window.confirm('توجد تعديلات غير محفوظة. احفظ المسودة أولاً، أو اضغط موافق لترك التعديلات والانتقال للحالة الأخرى.')) return;
         const study = state.studiesMap.get(String(studyId));
         if (!study) return;
         state.selectedStudyId = study.id;
+        renderVisitTabs(study);
+        hydrateVisitTabs(study);
         state.selectedStudyImages = [];
         state.patientPriorStudies = [];
         // Show the doctor signature block in its real position on the A4 sheet

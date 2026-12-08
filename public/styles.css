@@ -2641,3 +2641,18 @@ body.doctor-workstation #risToastContainer {
 .wa-share-footer .btn-atelier-primary { padding:9px 16px; border-radius:9px; font-size:13px; font-weight:700; }
 .wa-share-dialog button:disabled { opacity:.5; cursor:not-allowed; }
 @media (max-width:700px) { .wa-share-overlay { padding:7px; } .wa-share-body { grid-template-columns:minmax(0,1fr); } .wa-share-file { min-height:300px; } .wa-share-file iframe { min-height:300px; } .wa-share-header { padding:14px 18px; } }
+
+/* ── Multi-Item Visit tabs + worklist chips (doctor workstation) ────────── */
+.visit-tab-btn { display:inline-flex; align-items:center; gap:6px; padding:7px 12px; border-radius:10px; border:1.5px solid #94a3b8; background:#fff; color:#0f172a; font-size:13px; font-weight:800; cursor:pointer; transition:all .15s ease; max-width:100%; }
+.visit-tab-btn:hover { border-color:#0f766e; background:#ecfdf5; }
+.visit-tab-btn.is-active { background:#0f766e; border-color:#0f766e; color:#fff; box-shadow:0 2px 8px rgba(15,118,110,.35); }
+.visit-tab-btn .visit-tab-no { font-family:monospace; font-weight:900; opacity:.75; }
+.visit-tab-btn .visit-tab-name { font-size:14px; font-weight:900; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:260px; }
+.visit-tab-btn .visit-tab-type { font-family:monospace; font-size:10.5px; font-weight:800; padding:1px 6px; border-radius:6px; background:rgba(15,118,110,.12); }
+.visit-tab-btn.is-active .visit-tab-type { background:rgba(255,255,255,.2); }
+.visit-tab-btn .visit-tab-status { font-size:12px; font-weight:900; }
+.visit-tab-btn.is-done .visit-tab-status { color:#059669; }
+.visit-tab-btn.is-active.is-done .visit-tab-status { color:#a7f3d0; }
+.visit-chip-row { display:flex; flex-wrap:wrap; gap:4px; margin-top:6px; }
+.visit-chip { font-size:10px; font-weight:700; padding:2px 7px; border-radius:999px; border:1px solid #cbd5e1; background:#f8fafc; color:#334155; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.visit-chip.is-own { background:#ccfbf1; border-color:#14b8a6; color:#0f766e; font-weight:900; }
