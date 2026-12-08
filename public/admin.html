@@ -854,6 +854,9 @@
               placeholder="MRIS1.eyJ2IjoxLCJoYXJkd2FyZV9pZCI6Ik1LL..."
               class="atelier-input font-mono text-xs text-left flex-1 bg-white"
             >
+            <button type="button" id="pasteLicenseKeyBtn" title="لصق مفتاح الترخيص من الحافظة" class="px-4 py-2.5 text-xs sm:text-sm font-extrabold whitespace-nowrap text-slate-700 bg-slate-100 hover:bg-slate-200 active:bg-slate-300 rounded-xl transition-colors">
+              لصق المفتاح
+            </button>
             <button type="submit" id="activateLicenseBtn" class="btn-atelier-primary px-6 py-2.5 text-xs sm:text-sm font-extrabold whitespace-nowrap">
               تفعيل
             </button>
@@ -1999,6 +2002,7 @@
         licenseDetailSummary: document.getElementById('licenseDetailSummary'),
         licenseForm: document.getElementById('licenseActivateForm'),
         licenseKeyInput: document.getElementById('licenseKeyInput'),
+        pasteLicenseKeyBtn: document.getElementById('pasteLicenseKeyBtn'),
         activateLicenseBtn: document.getElementById('activateLicenseBtn'),
         licenseFeedbackMsg: document.getElementById('licenseFeedbackMsg'),
         address: document.getElementById('set_address'),
@@ -2226,6 +2230,46 @@
         });
       }
 
+      // "لصق المفتاح" helper: the License Key input itself always stays fully
+      // paste-friendly (Ctrl+V / right-click -> Paste, no readonly/disabled);
+      // this button additionally reads the clipboard via navigator.clipboard.readText()
+      // and feeds the value into the same visible input with input/change events.
+      if (brandingEls.pasteLicenseKeyBtn && brandingEls.licenseKeyInput) {
+        const showLicenseFeedback = (message, tone) => {
+          if (brandingEls.licenseFeedbackMsg) {
+            brandingEls.licenseFeedbackMsg.textContent = message;
+            brandingEls.licenseFeedbackMsg.className = tone === 'success'
+              ? 'text-xs font-bold pt-1 text-emerald-700'
+              : tone === 'warning'
+                ? 'text-xs font-bold pt-1 text-amber-700'
+                : 'text-xs font-bold pt-1 text-rose-700';
+          }
+          RIS.showToast(message, tone === 'success' ? 'success' : tone === 'warning' ? 'warning' : 'error', 5000);
+        };
+
+        brandingEls.pasteLicenseKeyBtn.addEventListener('click', async () => {
+          const input = brandingEls.licenseKeyInput;
+          try {
+            if (!navigator.clipboard || typeof navigator.clipboard.readText !== 'function') {
+              throw new Error('clipboard-read-unavailable');
+            }
+            const pasted = await navigator.clipboard.readText();
+            const value = (pasted || '').trim();
+            if (!value) {
+              showLicenseFeedback('الحافظة فارغة — انسخ مفتاح الترخيص أولاً ثم اضغط "لصق المفتاح" مرة أخرى.', 'warning');
+              return;
+            }
+            input.focus();
+            input.value = value;
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+            showLicenseFeedback('تم لصق مفتاح الترخيص من الحافظة بنجاح.', 'success');
+          } catch (_) {
+            showLicenseFeedback('تم رفض إذن الوصول إلى الحافظة — اسمح للمتصفح بالوصول للحافظة أو الصق المفتاح يدوياً داخل الخانة (Ctrl+V).', 'error');
+          }
+        });
+      }
+
       if (brandingEls.licenseForm) {
         brandingEls.licenseForm.addEventListener('submit', async (e) => {
           e.preventDefault();
@@ -2242,6 +2286,7 @@
           try {
             const resp = await RIS.apiFetch('/api/license/activate', {
               method: 'POST',
+              credentials: 'include',
               body: JSON.stringify({ license_key: rawKey })
             });
             if (resp.settings) {

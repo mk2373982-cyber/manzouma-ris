@@ -1194,9 +1194,24 @@ async function migrateUsersMustChangePasswordIfNeeded() {
 // A dedicated connection keeps multi-statement finance transactions isolated from
 // unrelated awaits on the application's shared connection. BEGIN IMMEDIATE also
 // serializes payouts, collection and shift closure across concurrent requests.
+//
+// Transactions are additionally queued in JS before opening their connection:
+// letting many BEGIN IMMEDIATE calls race each other can starve the driver's
+// shared worker pool (waiters block the pool while the current writer still
+// needs a worker to execute its statements), which surfaces as SQLITE_BUSY
+// timeouts for everyone. Queueing preserves the exact same serialization
+// guarantees while guaranteeing the active writer always gets a worker.
+let transactionQueue = Promise.resolve();
+
 function withTransaction(work) {
   if (closingConnection || !db) return Promise.reject(Object.assign(new Error('قاعدة البيانات قيد الاستعادة؛ أعد المحاولة بعد اكتمالها.'), {status:503}));
-  const pending = runTransaction(work);
+  const pending = transactionQueue.then(() => {
+    if (closingConnection || !db) {
+      return Promise.reject(Object.assign(new Error('قاعدة البيانات قيد الاستعادة؛ أعد المحاولة بعد اكتمالها.'), {status:503}));
+    }
+    return runTransaction(work);
+  });
+  transactionQueue = pending.then(() => {}, () => {});
   activeTransactions.add(pending);
   pending.finally(() => activeTransactions.delete(pending)).catch(() => {});
   return pending;
@@ -1220,7 +1235,23 @@ async function runTransaction(work) {
     await tx.run('PRAGMA busy_timeout = 5000');
     await tx.run('PRAGMA synchronous = NORMAL');
     await tx.run('PRAGMA foreign_keys = ON');
-    await tx.run('BEGIN IMMEDIATE'); began = true;
+    // BEGIN IMMEDIATE can still surface SQLITE_BUSY after the full busy-timeout
+    // window when a burst of concurrent finance writes queues up behind one
+    // writer. A failed BEGIN starts no transaction at all, so retrying it is
+    // always safe; each retry also frees the driver worker thread between
+    // attempts so the current writer can drain the queue.
+    let beginAttempts = 0;
+    for (;;) {
+      try {
+        await tx.run('BEGIN IMMEDIATE');
+        began = true;
+        break;
+      } catch (beginErr) {
+        if (!beginErr || beginErr.code !== 'SQLITE_BUSY' || beginAttempts >= 4) throw beginErr;
+        beginAttempts += 1;
+        await new Promise(resolve => setTimeout(resolve, 75 * beginAttempts + Math.floor(Math.random() * 75)));
+      }
+    }
     const result = await work(tx);
     await tx.run('COMMIT'); began = false;
     return result;
