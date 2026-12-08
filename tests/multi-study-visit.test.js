@@ -343,7 +343,7 @@ test('doctor workstation opens a visit with per-item tabs, active-item banner an
         ]
       }
     })).data;
-    const [item1] = created.items;
+    const [item1, item2] = created.items;
 
     // ── Boot the real doctor page against the real server ──────────────────
     const docHtml = read('public', 'doctor.html');
@@ -390,7 +390,15 @@ test('doctor workstation opens a visit with per-item tabs, active-item banner an
       },
       'two visit tabs'
     );
-    assert.equal(tabButtons[0].getAttribute('aria-pressed'), 'true', 'first tab active after opening item 1');
+    // ARIA tab semantics: aria-selected + aria-controls wiring to the panel.
+    assert.equal(tabButtons[0].getAttribute('role'), 'tab');
+    assert.equal(tabButtons[0].getAttribute('aria-selected'), 'true', 'first tab active after opening item 1');
+    assert.equal(tabButtons[0].getAttribute('aria-controls'), 'liveAlamalA4Sheet');
+    assert.equal(tabButtons[1].getAttribute('aria-selected'), 'false');
+    assert.equal(tabButtons[1].getAttribute('aria-controls'), 'liveAlamalA4Sheet');
+    const panel = w.document.getElementById('liveAlamalA4Sheet');
+    assert.equal(panel.getAttribute('role'), 'tabpanel');
+    assert.equal(panel.getAttribute('aria-labelledby'), `visit-tab-${item1.id}`, 'panel labelled by the active tab');
     assert.ok(tabButtons[0].textContent.includes('CT Brain'));
     assert.ok(tabButtons[1].textContent.includes('X-Ray Chest'));
 
@@ -408,8 +416,9 @@ test('doctor workstation opens a visit with per-item tabs, active-item banner an
       'banner switches to item 2'
     );
     const refreshedTabs = [...w.document.querySelectorAll('#visitStudyTabs [data-visit-tab]')];
-    assert.equal(refreshedTabs[1].getAttribute('aria-pressed'), 'true', 'second tab active after switch');
-    assert.equal(refreshedTabs[0].getAttribute('aria-pressed'), 'false');
+    assert.equal(refreshedTabs[1].getAttribute('aria-selected'), 'true', 'second tab active after switch');
+    assert.equal(refreshedTabs[0].getAttribute('aria-selected'), 'false');
+    assert.equal(panel.getAttribute('aria-labelledby'), `visit-tab-${item2.id}`, 'panel label follows the active tab');
     assert.equal(w.document.getElementById('visitActiveItemNo').textContent.trim(), 'عنصر 2 من 2');
     assert.equal(w.document.getElementById('visitActiveItemType').textContent.trim(), 'أشعة عادية');
 

@@ -52,10 +52,29 @@
     .configured-sheet.is-preprinted .alamal-dual-footer {display:none!important;}
     .configured-page-number {position:absolute;bottom:var(--number-bottom,20mm);left:12mm;right:12mm;text-align:right;font:9px Arial;color:#475569;z-index:4;}
     .configured-receipt {direction:rtl;background:white;color:#111;font-family:'IBM Plex Sans Arabic',Tahoma,Arial,sans-serif;box-sizing:border-box;}
-    .configured-wide {width:210mm;height:297mm;padding:7mm 10mm;display:grid;grid-template-rows:1fr 10mm 1fr;}
-    .configured-wide.is-single {width:210mm;height:148mm;display:block;}
+    /* min-height (never a fixed height): typical visits keep the exact
+       two-half-sheets split, while a long items table grows its own copy and
+       flows the cut line + second copy further down instead of letting rows
+       cross the cut line or get clipped. */
+    .configured-wide {width:210mm;min-height:297mm;padding:7mm 10mm;display:block;box-sizing:border-box;}
+    .configured-wide.is-single {width:210mm;min-height:148mm;display:block;}
+    .configured-cut {height:10mm;}
     /* Job Order copy: RTL, black-on-white, high contrast for fax/carbon copies. */
-    .configured-copy {height:100%;min-height:0;border:2px solid #000;color:#000;padding:4mm 5mm;box-sizing:border-box;overflow-wrap:anywhere;display:flex;flex-direction:column;justify-content:space-between;gap:2.5mm;background:#fff;border-radius:0;}
+    .configured-copy {min-height:136.5mm;height:auto;min-width:0;border:2px solid #000;color:#000;padding:4mm 5mm;box-sizing:border-box;overflow-wrap:anywhere;display:flex;flex-direction:column;justify-content:space-between;gap:2.5mm;background:#fff;border-radius:0;}
+    .configured-wide.is-single .configured-copy {min-height:134mm;}
+    /* Item-density scaling: more items → tighter rows so typical multi-item
+       visits still fit on one sheet before the growth policy kicks in. */
+    .configured-wide.is-compact .jo-table {font-size:10px;}
+    .configured-wide.is-compact .jo-table th,.configured-wide.is-compact .jo-table td {padding:1.1mm 0.7mm;}
+    .configured-wide.is-compact .jo-table th {font-size:9.5px;}
+    .configured-wide.is-compact .jo-patient {font-size:12px;line-height:1.6;}
+    .configured-wide.is-ultra .jo-table {font-size:9px;}
+    .configured-wide.is-ultra .jo-table th,.configured-wide.is-ultra .jo-table td {padding:0.7mm 0.5mm;}
+    .configured-wide.is-ultra .jo-table th {font-size:8.5px;}
+    .configured-wide.is-ultra .jo-patient {font-size:11.5px;line-height:1.5;}
+    .configured-wide.is-ultra .jo-title-box {font-size:15px;padding:1.1mm 7mm;}
+    .configured-wide.is-ultra .job-order-header .jo-brand {font-size:12.5px;}
+    .jo-table tr {break-inside:avoid;page-break-inside:avoid;}
     .job-order-header {display:flex;justify-content:space-between;align-items:center;gap:4mm;border-bottom:2px solid #000;padding-bottom:2mm;}
     .job-order-header .jo-brand {text-align:right;font-size:14px;line-height:1.3;font-weight:900;}
     .job-order-header .jo-brand-en {font-size:10px;font-weight:600;}
@@ -181,8 +200,17 @@
     if (size.startsWith('thermal')) return `<div class="configured-receipt configured-thermal ${size==='thermal_58mm'?'is-narrow':''}" data-receipt-size="${size}">${legacyReceipt(study,queue,cfg)}</div>`;
     const labels = jobOrderLabels();
     const mode = jobOrderMode();
-    const visitId = study.visit_accession_number || study.accession_number || '—';
+    // Visit/Order id = the anchor item's accession. A sibling reprint (detail
+    // response) carries visit_items but may lack visit_accession_number, so
+    // resolve the anchor from the ordered item list before the row fallback.
+    const visitId = study.visit_accession_number
+      || (Array.isArray(study.visit_items) && study.visit_items.length ? study.visit_items[0].accession_number : null)
+      || study.accession_number || '—';
     const items = jobOrderItems(study);
+    // Density: tighten row padding/font as the items table grows so typical
+    // 2–5 item visits keep the classic layout and larger visits fit before
+    // the copy-height growth policy takes over (rows are never dropped).
+    const densityClass = items.length >= 11 ? ' is-ultra' : items.length >= 6 ? ' is-compact' : '';
     const totals = jobOrderTotals(study, items);
     const money = (v) => RIS.formatCurrency(Number(v) || 0);
     const originalOf = (it) => (Number(it.original_price) > 0 ? Number(it.original_price) : (Number(it.price) || 0));
@@ -254,7 +282,7 @@
           <span class="jo-doctor">${escape(labels.treatingDoctorLabel)}: <b>${str(doctorName)}</b></span>
         </footer>
       </article>`;
-    return `<div class="configured-receipt configured-wide ${size==='a5_half'?'is-single':''}" data-receipt-size="${size}">${copy('نسخة المريض')}${size==='a4_split'?'<div class="configured-cut"><span>✂ خط القص — نسخة المركز بالأسفل</span></div>'+copy('نسخة المركز'):''}</div>`;
+    return `<div class="configured-receipt configured-wide ${size==='a5_half'?'is-single':''}${densityClass}" data-receipt-size="${size}">${copy('نسخة المريض')}${size==='a4_split'?'<div class="configured-cut"><span>✂ خط القص — نسخة المركز بالأسفل</span></div>'+copy('نسخة المركز'):''}</div>`;
   }
   function reportShell(study, doctor, override) {
     const cfg = settings(override), a5 = cfg.report_paper_size === 'A5';
@@ -443,7 +471,7 @@
     host.innerHTML = '';
   }
   let previewRevision = 0, closeCurrentPreview = null;
-  async function preview(html, title, mode, share = null) {
+  async function preview(html, title, mode, share = null, onPrint = null) {
     if (closeCurrentPreview) closeCurrentPreview();
     const overlay = document.createElement('div'); overlay.className='configured-preview';overlay.id='configuredPrintPreview';
     overlay.setAttribute('role','dialog'); overlay.setAttribute('aria-modal','true');overlay.setAttribute('aria-label', title);
@@ -462,7 +490,12 @@
     closeCurrentPreview = close;
     overlay.querySelector('[data-close]').onclick=close;
     overlay.onclick=event=>{if(event.target===overlay) close();};
-    overlay.querySelector('[data-print]').onclick=()=>execute(html,mode).catch(error=>RIS.showToast(error.message,'error'));
+    // Recording runs AFTER the browser print dialog closes (window.print
+    // blocks), so the server-side whole-visit receipt lock is guaranteed for
+    // every receipt printed through this preview — Job Order and thermal.
+    overlay.querySelector('[data-print]').onclick=()=>execute(html,mode)
+      .then(()=>{ if (typeof onPrint === 'function') return onPrint(); })
+      .catch(error=>RIS.showToast(error.message,'error'));
     // Smart WhatsApp share for the receipt: real PDF File → native share on
     // mobile / auto-download + wa.me chat on desktop (unified in common.js).
     const waShareBtn = overlay.querySelector('[data-share-wa]');
@@ -487,6 +520,28 @@
     const cfg = override ? settings(override) : settings(await RIS.loadCenterSettings(true));
     const pages = await paginate(study,doctor,cfg); await execute(documentHtml(pages),'report');
   }
+  // Record a printed receipt on the server (whole-visit lock) and refresh the
+  // reception table through the shared ris:receipt-printed event.
+  function recordReceiptPrinted(study) {
+    if (!study || !study.id) return Promise.resolve();
+    return RIS.apiFetch(`/api/studies/${encodeURIComponent(study.id)}/receipt-printed`, {
+      method: 'POST',
+      body: JSON.stringify({})
+    })
+      .then((resp) => {
+        if (resp && resp.study) {
+          study.receipt_printed_count = resp.study.receipt_printed_count;
+          study.receipt_locked = resp.study.receipt_locked;
+        } else {
+          study.receipt_printed_count = (Number(study.receipt_printed_count) || 0) + 1;
+          study.receipt_locked = true;
+        }
+        window.dispatchEvent(new CustomEvent('ris:receipt-printed', { detail: { study_id: study.id, study } }));
+      })
+      .catch(() => {
+        RIS.showToast('تمت الطباعة، لكن تعذر تسجيلها على الخادم؛ سجّل الطباعة من جديد لقفل بيانات الزيارة.', 'warning', 4500);
+      });
+  }
   async function previewReceipt(study,queue,override) {
     try {
       const cfg = override ? settings(override) : settings(await RIS.loadCenterSettings(true));
@@ -495,7 +550,8 @@
         receipt(study,queue,cfg),
         `معاينة الإيصال — ${cfg.receipt_paper_size}`,
         'receipt',
-        { study, queue, paperWidthMm, html: () => receipt(study, queue, cfg) }
+        { study, queue, paperWidthMm, html: () => receipt(study, queue, cfg) },
+        () => recordReceiptPrinted(study)
       );
     } catch(error) {RIS.showToast(error.message,'error');}
   }

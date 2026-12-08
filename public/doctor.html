@@ -729,7 +729,7 @@
           <div id="paperScaleOuter" class="mx-auto" dir="ltr">
             <div id="paperScaleInner" style="transform-origin: top left;">
 
-              <article id="liveAlamalA4Sheet" class="alamal-a4-sheet">
+              <article id="liveAlamalA4Sheet" class="alamal-a4-sheet" role="tabpanel">
                 <div id="paperCustomBgSlot"></div>
                 <div id="paperWatermarkSlot"></div>
 
@@ -1596,6 +1596,9 @@
           renderWorklist();
           if (state.selectedStudyId && state.studiesMap.has(String(state.selectedStudyId))) {
             populateA4FromStudy(state.studiesMap.get(String(state.selectedStudyId)));
+            // Keep visit tabs/banner in sync after every refresh (15s poll,
+            // realtime events, save/approval callbacks).
+            syncVisitTabsForSelection();
           }
         } catch (err) {
           if (err && err.isNavigationAbort) return;
@@ -2300,11 +2303,13 @@
         const tabsEl = els.visitStudyTabs;
         const banner = els.visitActiveItemBanner;
         if (!tabsEl || !banner) return;
+        const panel = document.getElementById('liveAlamalA4Sheet');
         const items = Array.isArray(study.visit_items) && study.visit_items.length > 1 ? study.visit_items : null;
         if (!items) {
           tabsEl.classList.add('hidden');
           banner.classList.add('hidden');
           tabsEl.innerHTML = '';
+          if (panel) panel.removeAttribute('aria-labelledby');
           return;
         }
         const activeIdx = Math.max(0, items.findIndex((it) => String(it.id) === String(state.selectedStudyId)));
@@ -2316,7 +2321,9 @@
             <button
               type="button"
               role="tab"
-              aria-pressed="${active}"
+              id="visit-tab-${it.id}"
+              aria-selected="${active}"
+              aria-controls="liveAlamalA4Sheet"
               data-visit-tab="${it.id}"
               class="visit-tab-btn ${active ? 'is-active' : ''} ${done ? 'is-done' : ''}"
               title="${RIS.escapeHtml(it.study_name)} · ${RIS.escapeHtml(visitItemStatusLabel(it.status))}"
@@ -2329,6 +2336,8 @@
         }).join('');
         tabsEl.classList.remove('hidden');
         const active = items[activeIdx];
+        // The report sheet is the tab panel: label it with the active tab.
+        if (panel) panel.setAttribute('aria-labelledby', `visit-tab-${active.id}`);
         banner.classList.remove('hidden');
         if (els.visitActiveItemNo) els.visitActiveItemNo.textContent = `عنصر ${activeIdx + 1} من ${items.length}`;
         if (els.visitActiveItemName) els.visitActiveItemName.textContent = active.study_name || '—';
@@ -2339,29 +2348,72 @@
         if (els.visitActiveItemStatus) els.visitActiveItemStatus.textContent = visitItemStatusLabel(active.status);
       }
 
+      // Merge ONLY visit metadata into a cache entry. A tab-hydration detail
+      // response that resolves after a successful save/list refresh must never
+      // replace newer report_text, status or financials with older data.
+      function mergeVisitMetadata(current, detail) {
+        const ownStatus = current && current.status;
+        const detailItems = Array.isArray(detail.visit_items)
+          ? detail.visit_items.map((it) => (current && String(it.id) === String(current.id) && ownStatus ? { ...it, status: ownStatus } : it))
+          : detail.visit_items;
+        return {
+          ...current,
+          visit_items: detailItems,
+          visit_totals: detail.visit_totals,
+          visit_study_count: detail.visit_study_count ?? (current && current.visit_study_count),
+          visit_study_names: detail.visit_study_names ?? (current && current.visit_study_names),
+          visit_study_ids: detail.visit_study_ids ?? (current && current.visit_study_ids),
+          visit_accession_number: detail.visit_accession_number ?? (current && current.visit_accession_number)
+        };
+      }
+      window.RIS.mergeVisitMetadata = mergeVisitMetadata;
+
       function hydrateVisitTabs(study) {
         if (Array.isArray(study.visit_items) || Number(study.visit_study_count) < 2) return;
         RIS.apiFetch(`/api/studies/${encodeURIComponent(study.id)}`)
           .then((detail) => {
             if (!detail || String(state.selectedStudyId) !== String(study.id)) return;
-            const fresh = { ...study, ...detail };
+            const fresh = mergeVisitMetadata(state.studiesMap.get(String(study.id)) || study, detail);
             state.studiesMap.set(String(fresh.id), fresh);
             renderVisitTabs(fresh);
           })
           .catch(() => { /* keep the row-level info only */ });
       }
 
+      // Refresh the visit tabs/banner whenever the worklist refreshes (poll,
+      // realtime, save/approval callbacks) so statuses never go stale.
+      function syncVisitTabsForSelection() {
+        if (!state.selectedStudyId) return;
+        const sel = state.studiesMap.get(String(state.selectedStudyId));
+        if (!sel) return;
+        if (Array.isArray(sel.visit_items)) {
+          renderVisitTabs(sel);
+        } else if (Number(sel.visit_study_count) >= 2) {
+          hydrateVisitTabs(sel);
+        } else if (els.visitStudyTabs && !els.visitStudyTabs.classList.contains('hidden')) {
+          // The visit collapsed to a single visible item (e.g. sibling
+          // cancelled): drop the stale tabs/banner.
+          renderVisitTabs(sel);
+        }
+      }
+
+      // Monotonic token: a sibling fetch that resolves after newer navigation
+      // (a cached row click or another tab) must not steal the selection.
+      let visitNavSeq = 0;
       async function openVisitSibling(studyId) {
+        const token = ++visitNavSeq;
         let target = state.studiesMap.get(String(studyId));
         if (!target) {
           try {
             target = await RIS.apiFetch(`/api/studies/${encodeURIComponent(studyId)}`);
-            state.studiesMap.set(String(target.id), target);
           } catch (err) {
             RIS.showToast(err.message, 'error');
             return;
           }
+          if (token !== visitNavSeq) return; // superseded by newer navigation
+          state.studiesMap.set(String(target.id), target);
         }
+        if (token !== visitNavSeq) return;
         selectStudy(target.id);
       }
 
@@ -2377,6 +2429,9 @@
           && !window.confirm('توجد تعديلات غير محفوظة. احفظ المسودة أولاً، أو اضغط موافق لترك التعديلات والانتقال للحالة الأخرى.')) return;
         const study = state.studiesMap.get(String(studyId));
         if (!study) return;
+        // Any accepted navigation invalidates in-flight sibling fetches so a
+        // delayed response can never overwrite a newer selection.
+        visitNavSeq += 1;
         state.selectedStudyId = study.id;
         renderVisitTabs(study);
         hydrateVisitTabs(study);
@@ -3205,11 +3260,19 @@
               })
             ]);
           } finally { clearTimeout(timer); }
-          state.studiesMap.set(String(studyId), result.study);
+          // The word-import response carries no visit_* fields: preserve them
+          // from the cached entry so the tabs/banner do not lose their data.
+          const prevEntry = state.studiesMap.get(String(studyId)) || {};
+          const visitFields = {};
+          for (const visitKey of ['visit_items', 'visit_totals', 'visit_study_count', 'visit_study_names', 'visit_study_ids', 'visit_accession_number']) {
+            if (prevEntry[visitKey] !== undefined) visitFields[visitKey] = prevEntry[visitKey];
+          }
+          state.studiesMap.set(String(studyId), { ...result.study, ...visitFields });
           if (String(state.selectedStudyId) === String(studyId)) {
             hydrateEditorFromSavedHtml(result.study.report_text || '');
             state.editorBaseline = getSerializedReportHtml();
             populateA4FromStudy(result.study);
+            syncVisitTabsForSelection();
           }
           RIS.showToast(result.renderer === 'fallback'
             ? 'تم استيراد النص وتجهيز مسودة PDF بالتنسيق المبسط؛ راجع كل الصفحات قبل الاعتماد.'

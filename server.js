@@ -2784,6 +2784,32 @@ async function logStudyEdit(tx, { studyId, oldValues, newValues, reason, actorId
 
 // ─── Studies CRUD ───────────────────────────────────────────────────────────
 
+// ── Shared provider-privacy policy for study reads ──────────────────────────
+// ONE rule everywhere (worklist, study detail, sibling visit items, visit
+// totals, worklist visit aggregates): a doctor only reads studies assigned to
+// them — plus unassigned studies unless strict_provider_privacy is on.
+// Reception and admin are never scoped. Reused by GET /api/studies, its
+// visit_* aggregates, and the GET /api/studies/:id visit projection so a
+// doctor can never see a sibling assigned to another provider.
+async function studyProviderScope(user) {
+  if (!user || user.role !== 'doctor') return null;
+  const toggles = await getEffectiveFeatureToggles();
+  return { userId: Number(user.id), strict: Boolean(toggles.strict_provider_privacy) };
+}
+function providerScopeSql(scope, alias) {
+  if (!scope) return { sql: '', params: [] };
+  const prov = `COALESCE(${alias}.performing_provider_id, ${alias}.assigned_doctor_id)`;
+  return scope.strict
+    ? { sql: `${prov} = ?`, params: [scope.userId] }
+    : { sql: `(${prov} IS NULL OR ${prov} = ?)`, params: [scope.userId] };
+}
+function providerScopeAllows(scope, row) {
+  if (!scope) return true;
+  const prov = Number(row && (row.performing_provider_id || row.assigned_doctor_id)) || null;
+  if (!prov) return !scope.strict;
+  return prov === scope.userId;
+}
+
 app.get('/api/studies', requireAuth, async (req, res) => {
   try {
     const conditions = [];
@@ -2832,14 +2858,15 @@ app.get('/api/studies', requireAuth, async (req, res) => {
     // and enforces provider queue privacy (never exposing another doctor's assigned cases).
     if (req.user && req.user.role === 'doctor') {
       conditions.push(`s.status NOT IN ('cancelled', 'rescheduled')`);
-      const toggles = await getEffectiveFeatureToggles();
-      if (toggles.strict_provider_privacy || req.query.assigned_only === '1') {
-        conditions.push(`COALESCE(s.performing_provider_id, s.assigned_doctor_id) = ?`);
-        params.push(req.user.id);
-      } else {
-        conditions.push(`(COALESCE(s.performing_provider_id, s.assigned_doctor_id) IS NULL OR COALESCE(s.performing_provider_id, s.assigned_doctor_id) = ?)`);
-        params.push(req.user.id);
-      }
+    }
+    const readScope = await studyProviderScope(req.user);
+    const effectiveScope = readScope && (readScope.strict || req.query.assigned_only === '1')
+      ? { ...readScope, strict: true }
+      : readScope;
+    if (effectiveScope) {
+      const scoped = providerScopeSql(effectiveScope, 's');
+      conditions.push(scoped.sql);
+      params.push(...scoped.params);
     } else if (req.query.performing_provider_id) {
       const provId = parsePositiveId(req.query.performing_provider_id);
       if (provId) {
@@ -2848,6 +2875,12 @@ app.get('/api/studies', requireAuth, async (req, res) => {
       }
     }
 
+    // Visit aggregates follow the same provider policy as the outer row filter
+    // (doctor callers only see sibling names/ids of visits they may read).
+    // Their bind parameters precede the WHERE parameters in the SQL text.
+    const visitAggScope = providerScopeSql(effectiveScope, 'sv');
+    const visitAggSql = visitAggScope.sql ? ` AND ${visitAggScope.sql}` : '';
+    const visitAggParams = [...visitAggScope.params, ...visitAggScope.params, ...visitAggScope.params];
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     const rows = await db.all(
       `SELECT s.*,
@@ -2872,9 +2905,9 @@ app.get('/api/studies', requireAuth, async (req, res) => {
               pp.remaining_amount AS package_remaining_amount,
               (SELECT COUNT(*) FROM studies s2 WHERE s2.patient_id = s.patient_id) AS patient_study_count,
               (SELECT COUNT(*) FROM approval_requests ar WHERE ar.study_id = s.id AND ar.status = 'pending') AS pending_approvals_count,
-              (SELECT COUNT(*) FROM studies sv WHERE COALESCE(sv.visit_id, sv.id) = COALESCE(s.visit_id, s.id) AND sv.status <> 'cancelled') AS visit_study_count,
-              (SELECT group_concat(sv.study_name, ' · ') FROM studies sv WHERE COALESCE(sv.visit_id, sv.id) = COALESCE(s.visit_id, s.id) AND sv.status <> 'cancelled') AS visit_study_names,
-              (SELECT group_concat(sv.id, ',') FROM studies sv WHERE COALESCE(sv.visit_id, sv.id) = COALESCE(s.visit_id, s.id) AND sv.status <> 'cancelled') AS visit_study_ids
+              (SELECT COUNT(*) FROM studies sv WHERE COALESCE(sv.visit_id, sv.id) = COALESCE(s.visit_id, s.id) AND sv.status <> 'cancelled'${visitAggSql}) AS visit_study_count,
+              (SELECT group_concat(sv.study_name, ' · ') FROM studies sv WHERE COALESCE(sv.visit_id, sv.id) = COALESCE(s.visit_id, s.id) AND sv.status <> 'cancelled'${visitAggSql}) AS visit_study_names,
+              (SELECT group_concat(sv.id, ',') FROM studies sv WHERE COALESCE(sv.visit_id, sv.id) = COALESCE(s.visit_id, s.id) AND sv.status <> 'cancelled'${visitAggSql}) AS visit_study_ids
        FROM studies s
        INNER JOIN patients p ON p.id = s.patient_id
        LEFT JOIN users doc ON doc.id = COALESCE(s.performing_provider_id, s.assigned_doctor_id)
@@ -2883,7 +2916,7 @@ app.get('/api/studies', requireAuth, async (req, res) => {
        ${whereClause}
        ORDER BY s.id DESC
        LIMIT 500`,
-      params
+      [...visitAggParams, ...params]
     );
     res.json(rows.map(attachStudyFolderMeta));
   } catch (err) {
@@ -2928,20 +2961,28 @@ app.get('/api/studies/:id', requireAuth, async (req, res) => {
       [id]
     );
     if (!row) return res.status(404).json({ error: 'الفحص غير موجود.' });
-    const assignedProv = row.performing_provider_id || row.assigned_doctor_id;
-    if (req.user && req.user.role === 'doctor' && assignedProv && Number(assignedProv) !== Number(req.user.id)) {
+    // Same provider-privacy rule as the worklist: a doctor may only open their
+    // own cases (plus unassigned ones unless strict privacy is on).
+    const readScope = await studyProviderScope(req.user);
+    if (!providerScopeAllows(readScope, row)) {
       return res.status(403).json({ error: 'هذه الحالة مسندة لطبيب/أخصائي آخر.', code: 'PROVIDER_PRIVACY_LOCKED' });
     }
     // Every item of the same visit (Visit / Order) for tabs + Job Order receipt.
+    // Scope rule: non-cancelled siblings only — the same set the worklist
+    // aggregates report — and for doctors only siblings within their provider
+    // scope (amounts included), so visit_totals never leaks another provider.
     const visitAnchorId = row.visit_id || row.id;
+    const siblingScope = providerScopeSql(readScope, 's');
+    const siblingScopeSql = siblingScope.sql ? ` AND ${siblingScope.sql}` : '';
     const visitItems = await db.all(
       `SELECT s.id, s.accession_number, s.modality, s.study_name, s.price, s.original_price, s.discount_amount,
               s.paid_amount, s.remaining_amount, s.payment_method, s.status, s.visit_id, s.created_at,
               s.receptionist_name, s.receipt_printed_count
        FROM studies s
        WHERE COALESCE(s.visit_id, s.id) = ?
+         AND s.status <> 'cancelled'${siblingScopeSql}
        ORDER BY s.id ASC`,
-      [visitAnchorId]
+      [visitAnchorId, ...siblingScope.params]
     );
     const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
     const visitTotals = {
@@ -2952,10 +2993,22 @@ app.get('/api/studies/:id', requireAuth, async (req, res) => {
       paid_amount: round2(visitItems.reduce((acc, it) => acc + (Number(it.paid_amount) || 0), 0)),
       remaining_amount: round2(visitItems.reduce((acc, it) => acc + (Number(it.remaining_amount) || 0), 0))
     };
+    // Every reprint of any sibling must show the SAME original Visit/Order
+    // accession: resolve the visit anchor itself (never the reprinting row).
+    let visitAccessionNumber = row.accession_number;
+    if (visitAnchorId !== row.id) {
+      const anchor = await db.get(
+        `SELECT accession_number, performing_provider_id, assigned_doctor_id FROM studies WHERE id = ?`,
+        [visitAnchorId]
+      );
+      if (anchor && providerScopeAllows(readScope, anchor)) visitAccessionNumber = anchor.accession_number;
+      else if (visitItems.length) visitAccessionNumber = visitItems[0].accession_number;
+    }
     res.json({
       ...attachStudyFolderMeta(row),
       visit_items: visitItems,
-      visit_totals: visitTotals
+      visit_totals: visitTotals,
+      visit_accession_number: visitAccessionNumber
     });
   } catch (err) {
     console.error('GET /api/studies/:id error:', err);
@@ -3793,7 +3846,7 @@ app.delete('/api/presets/:id', requireRoles('admin'), async (req, res) => {
 // Validates ONE registration item (study/service) of a visit. Legacy single
 // item bodies pass their own top-level body here, so every field name and
 // error message stays exactly as before.
-function validateVisitItem(itemBody, licenseState) {
+function validateVisitItem(itemBody, licenseState, { requireExplicitOriginalPrice = false } = {}) {
   const modality = itemBody.modality;
   if (!ALLOWED_MODALITIES.includes(modality)) {
     throw financeError(400, 'نوع القسم / الجهاز غير صالح.');
@@ -3815,6 +3868,13 @@ function validateVisitItem(itemBody, licenseState) {
   const priceRaw = parseNonNegativeNumber(rawPriceInput, null);
   if (priceRaw === null) {
     throw financeError(400, 'التكلفة يجب أن تكون رقماً صحيحاً غير سالب.');
+  }
+  // Extra visit items (index > 0) must carry an EXPLICIT original price so a
+  // blank field can never be silently stored as a free service; an explicit
+  // zero stays valid for genuinely free services.
+  if (requireExplicitOriginalPrice
+    && (itemBody.original_price === undefined || itemBody.original_price === null || itemBody.original_price === '')) {
+    throw financeError(400, 'السعر الأصلي مطلوب لكل عنصر إضافي في الزيارة (اكتب 0 للخدمة المجانية).');
   }
   const original_price = itemBody.original_price !== undefined && itemBody.original_price !== ''
     ? parseNonNegativeNumber(itemBody.original_price, null)
@@ -3896,11 +3956,14 @@ app.post('/api/studies', requireRoles('reception', 'admin'), async (req, res) =>
       return res.status(400).json({ error: 'عدد عناصر الزيارة يتجاوز الحد المسموح (20 عنصر كحد أقصى).' });
     }
     const validatedItems = [];
-    for (const itemBody of rawItems) {
+    for (let itemIndex = 0; itemIndex < rawItems.length; itemIndex += 1) {
+      const itemBody = rawItems[itemIndex];
       if (!itemBody || typeof itemBody !== 'object' || Array.isArray(itemBody)) {
         return res.status(400).json({ error: 'بيانات عنصر الزيارة غير صالحة.' });
       }
-      validatedItems.push(validateVisitItem(itemBody, licenseState));
+      validatedItems.push(validateVisitItem(itemBody, licenseState, {
+        requireExplicitOriginalPrice: Array.isArray(req.body.items) && req.body.items.length > 0 && itemIndex > 0
+      }));
     }
     const rawEntityId = req.body.contracted_entity_id !== undefined && req.body.contracted_entity_id !== '' && req.body.contracted_entity_id !== null
       ? parsePositiveId(req.body.contracted_entity_id)
@@ -5357,7 +5420,10 @@ function enforceReceiptLockForNonAdmin(mode) {
   };
 }
 
-app.post('/api/studies/:id/receipt-printed', requireAuth, async (req, res) => {
+// Recording a printed Job Order locks the visit's finances, so only the
+// printing roles (reception / admin) may call it — the same gate the rest of
+// the reception receipt workflow uses.
+app.post('/api/studies/:id/receipt-printed', requireRoles('reception', 'admin'), async (req, res) => {
   try {
     const id = parsePositiveId(req.params.id);
     if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });

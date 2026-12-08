@@ -1834,7 +1834,7 @@
             <div class="grid grid-cols-3 gap-2.5">
               <div>
                 <label class="block text-[11px] font-semibold text-slate-700 mb-1">السعر الأصلي (ج.م) *</label>
-                <input type="number" data-item-original min="0" step="0.01" placeholder="0" class="atelier-input font-mono tabular-nums text-xs font-semibold">
+                <input type="number" data-item-original min="0" step="0.01" placeholder="0" required class="atelier-input font-mono tabular-nums text-xs font-semibold">
               </div>
               <div>
                 <label class="block text-[11px] font-semibold text-slate-700 mb-1">الخصم (ج.م)</label>
@@ -1928,6 +1928,22 @@
             technician_notes: ''
           };
         });
+      }
+
+      // Every extra visit item must state its original price explicitly — a
+      // blank field can never be silently saved as a free service (an entered
+      // 0 stays valid). Runs before collectExtraVisitItems() on submit.
+      function assertExtraVisitItemsValid() {
+        const cards = Array.from(els.visitItemsContainer.querySelectorAll('[data-extra-item]'));
+        for (let i = 0; i < cards.length; i += 1) {
+          const no = i + 2;
+          const nameValue = String(cards[i].querySelector('[data-item-name]')?.value || '').trim();
+          if (!nameValue) throw new Error(`اسم العنصر رقم ${no} في الزيارة مطلوب.`);
+          const rawPrice = String(cards[i].querySelector('[data-item-original]')?.value ?? '').trim();
+          if (rawPrice === '') throw new Error(`السعر الأصلي للعنصر رقم ${no} في الزيارة مطلوب (اكتب 0 للخدمة المجانية).`);
+          const priceNum = Number(rawPrice);
+          if (!Number.isFinite(priceNum) || priceNum < 0) throw new Error(`السعر الأصلي للعنصر رقم ${no} غير صالح.`);
+        }
       }
 
       function updateVisitTotals() {
@@ -2683,11 +2699,20 @@
         } else if (action === 'receipt') {
           // Job Order covers the whole visit: load every item of the visit so
           // the receipt table lists them all (single-item visits skip the call).
+          // If that load fails we never print a partial receipt — show the
+          // error and let reception retry the button.
           let receiptStudy = study;
           if (Number(study.visit_study_count) > 1) {
             try {
               receiptStudy = await RIS.apiFetch(`/api/studies/${encodeURIComponent(study.id)}`);
-            } catch (_) { /* fall back to the row data */ }
+            } catch (err) {
+              RIS.showToast((err && err.message) || 'تعذر تحميل عناصر الزيارة؛ لم تتم طباعة الإيصال. حاول مرة أخرى.', 'error');
+              return;
+            }
+            if (!receiptStudy || !Array.isArray(receiptStudy.visit_items) || !receiptStudy.visit_items.length) {
+              RIS.showToast('بيانات الزيارة غير مكتملة؛ لم تتم طباعة الإيصال. حاول مرة أخرى.', 'error');
+              return;
+            }
           }
           RIS.previewThermalReceipt(receiptStudy, btn.dataset.queue);
         } else if (action === 'report') {
@@ -3155,7 +3180,10 @@
             payment_method: payload.payment_method,
             technician_notes: payload.technician_notes
           };
-          const extraVisitItems = collectExtraVisitItems();
+          const extraVisitItems = (() => {
+            assertExtraVisitItemsValid();
+            return collectExtraVisitItems();
+          })();
           for (let i = 0; i < extraVisitItems.length; i += 1) {
             const it = extraVisitItems[i];
             if (!it.study_name) throw new Error(`اسم العنصر رقم ${i + 2} في الزيارة مطلوب.`);

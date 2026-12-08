@@ -601,6 +601,10 @@ async function createExtensionTablesIfNeeded() {
   await run('CREATE INDEX IF NOT EXISTS idx_studies_uid ON studies(study_instance_uid)');
   await run('CREATE INDEX IF NOT EXISTS idx_studies_accession ON studies(accession_number)');
   await run('CREATE INDEX IF NOT EXISTS idx_studies_visit ON studies(visit_id)');
+  // Expression index matching the visit-projection predicate
+  // COALESCE(visit_id, id) so sibling lookups stay indexed for both grouped
+  // visits (visit_id set) and legacy single studies (visit_id NULL).
+  await run('CREATE INDEX IF NOT EXISTS idx_studies_visit_key ON studies(COALESCE(visit_id, id))');
   await run('CREATE INDEX IF NOT EXISTS idx_studies_entity ON studies(contracted_entity_id)');
   await run('CREATE INDEX IF NOT EXISTS idx_studies_package ON studies(package_id)');
   await run('CREATE INDEX IF NOT EXISTS idx_studies_remaining ON studies(remaining_amount)');
@@ -774,7 +778,12 @@ async function migrateStudiesStatusConstraintIfNeeded() {
     total_amount: oldCols.has('price') ? '"price"' : '0',
     debtor_type: "'patient'",
     contracted_entity_id: 'NULL',
-    package_id: 'NULL'
+    package_id: 'NULL',
+    // receptionist_name is NOT NULL on the rebuilt schema: the later guarded
+    // ALTER in createExtensionTablesIfNeeded runs AFTER this rebuild, so the
+    // copy must supply a valid default or a populated legacy database would
+    // fail with "NOT NULL constraint failed: studies.receptionist_name".
+    receptionist_name: "''"
   };
   await run('PRAGMA foreign_keys = OFF');
   await run('PRAGMA legacy_alter_table = ON');
@@ -910,6 +919,8 @@ async function createIndexes() {
   await run(`CREATE INDEX IF NOT EXISTS idx_studies_patient ON studies(patient_id)`);
   await run(`CREATE INDEX IF NOT EXISTS idx_studies_accession ON studies(accession_number)`);
   await run(`CREATE INDEX IF NOT EXISTS idx_studies_status ON studies(status)`);
+  await run(`CREATE INDEX IF NOT EXISTS idx_studies_visit ON studies(visit_id)`);
+  await run(`CREATE INDEX IF NOT EXISTS idx_studies_visit_key ON studies(COALESCE(visit_id, id))`);
   await run(`CREATE INDEX IF NOT EXISTS idx_studies_assigned_doctor ON studies(assigned_doctor_id)`);
   await run(`CREATE INDEX IF NOT EXISTS idx_studies_modality ON studies(modality)`);
   await run(`CREATE INDEX IF NOT EXISTS idx_studies_created ON studies(created_at)`);
