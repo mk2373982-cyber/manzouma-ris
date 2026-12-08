@@ -63,6 +63,12 @@ If nodeExe = "" Then
   nodeExe = "node.exe"
 End If
 
+' Windows 7 / 8.1: skip Node's unsupported-OS refusal (NODE_SKIP_PLATFORM_CHECK)
+' before spawning any Node runtime. Harmless on Windows 10/11.
+On Error Resume Next
+shell.Environment("PROCESS")("NODE_SKIP_PLATFORM_CHECK") = "1"
+On Error GoTo 0
+
 cmd = """" & nodeExe & """ """ & listenerJs & """ """ & cleanUrl & """"
 shell.CurrentDirectory = scriptDir
 shell.Run cmd, 0, False

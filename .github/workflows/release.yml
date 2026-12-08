@@ -20,10 +20,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js (engines minimum)
+      # Node 18 is the runtime that still executes on Windows 7 SP1 x64:
+      # Node 20.3+ binaries statically import GetSystemTimePreciseAsFileTime
+      # (Windows 8+) and fail to load in KERNEL32.dll on Windows 7, which no
+      # environment variable can bypass. NODE_SKIP_PLATFORM_CHECK=1 (set by
+      # every silent launcher) covers the OS-version refusal on Win7/8.1.
+      - name: Setup Node.js 18 (Windows 7-compatible toolchain)
         uses: actions/setup-node@v6
         with:
-          node-version: '22.12.0'
+          node-version: '18'
           cache: npm
 
       - name: Install server dependencies
@@ -51,11 +56,13 @@ jobs:
       - name: Compile Manzouma-Word-Setup.exe (Word helper installer)
         shell: pwsh
         run: |
-          $env:PKG_TARGET = "node22-win-x64"
+          # node18-win-x64: last pkg base binaries that load on Windows 7 SP1
+          # (no GetSystemTimePreciseAsFileTime import in KERNEL32.dll).
+          $env:MANZOUMA_PKG_TARGET = "node18-win-x64"
           npm run build:word-helper
           if (-not (Test-Path "desktop-listener\dist\Manzouma-Word-Helper.exe")) {
             Write-Host "Building Manzouma-Word-Helper.exe directly via pkg..."
-            npx --prefix desktop-listener pkg desktop-listener --targets node22-win-x64 --output "desktop-listener\dist\Manzouma-Word-Helper.exe"
+            npx --prefix desktop-listener pkg desktop-listener --targets node18-win-x64 --output "desktop-listener\dist\Manzouma-Word-Helper.exe"
           }
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "desktop-listener\installer\setup.iss"
 
