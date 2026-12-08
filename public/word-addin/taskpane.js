@@ -438,7 +438,8 @@
 
     const pacsBtn = byId('openPacsBtn');
     if (pacsBtn) {
-      pacsBtn.hidden = !s.pacs_viewer_url;
+      // Single source of truth: imaging department + valid viewer URL.
+      updatePacsVisibility();
       pacsBtn.textContent = s.images_ready ? '🩻 صور PACS جاهزة ✓' : '🩻 عارض PACS';
     }
   }
@@ -609,6 +610,29 @@
     polyclinic: 'المستندات الطبية'
   };
 
+  // PACS is offered only for an IMAGING study (radiology department) with a
+  // server-built, valid viewer URL. LAB/CLINIC/PHYSIO studies — including
+  // polyclinic studies routed to those departments — never see the shortcut.
+  function hasValidPacsUrl(study) {
+    const url = study && typeof study.pacs_viewer_url === 'string' ? study.pacs_viewer_url.trim() : '';
+    return /^https?:\/\/\S+$/i.test(url);
+  }
+
+  function isPacsVisible() {
+    if (!state.facility || !state.study) return false;
+    if (!hasValidPacsUrl(state.study)) return false;
+    const fm = window.RISFacilityMode;
+    if (!fm || typeof fm.isPacsAllowed !== 'function') return false;
+    return Boolean(fm.isPacsAllowed(state.facility, state.study));
+  }
+
+  function updatePacsVisibility() {
+    const visible = isPacsVisible();
+    const pacsBtn = byId('openPacsBtn');
+    if (pacsBtn) pacsBtn.hidden = !visible;
+    return visible;
+  }
+
   function renderFacilityQuickActions(cfg) {
     const wrap = byId('helperQuickActions');
     if (!wrap) return;
@@ -618,6 +642,7 @@
     const chips = [];
     for (const action of actions) {
       if (action.capability && modeCfg && !(modeCfg.capabilities || {})[action.capability]) continue;
+      if (action.key === 'pacs' && !isPacsVisible()) continue;
       if (action.toggle && cfg.feature_toggles && cfg.feature_toggles[action.toggle] === false) continue;
       if (action.soon) {
         chips.push(`<button type="button" class="btn btn-ghost" disabled style="opacity:.6; cursor:not-allowed;" title="ميزة قادمة — غير مفعّلة حالياً">${action.icon} ${escapeHtml(action.label)} · قريباً</button>`);
@@ -661,9 +686,9 @@
       });
     }
 
-    // PACS actions exist only for imaging facilities (server-verified mode).
-    const pacsBtn = byId('openPacsBtn');
-    if (pacsBtn && modeCfg) pacsBtn.hidden = !modeCfg.capabilities.pacs;
+    // PACS actions exist only for imaging studies with a valid viewer URL
+    // (server-verified mode AND radiology department AND viewer URL).
+    updatePacsVisibility();
 
     const tplTab = byId('tabBtnTemplates');
     if (tplTab) {
@@ -1083,6 +1108,8 @@
       renderTemplatesPanel();
       renderSnippetsPanel();
       renderPriorsPanel();
+      updatePacsVisibility();
+      if (state.facility) renderFacilityQuickActions(state.facility);
       setSyncIndicator(true, state.mode === 'companion' ? 'متصل بـ Word 2016+ ✓' : 'متصل لحظياً ✓');
     } catch (err) {
       setSyncIndicator(false, 'غير متصل');
@@ -1117,7 +1144,7 @@
     byId('refreshContextBtn').addEventListener('click', () => { void loadCaseContext(false); });
 
     byId('openPacsBtn').addEventListener('click', () => {
-      if (state.study && state.study.pacs_viewer_url) {
+      if (isPacsVisible()) {
         window.open(state.study.pacs_viewer_url, '_blank', 'noopener');
       }
     });

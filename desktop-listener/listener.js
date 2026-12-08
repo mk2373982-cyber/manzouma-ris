@@ -21,6 +21,13 @@ const APP_VERSION = '1.0.0';
 const APP_FOLDER_NAME = 'ManzoumaWordHelper';
 const DEFAULT_DAEMON_PORT = 54320;
 const MAX_LOG_BYTES = 2 * 1024 * 1024;
+const DAEMON_AUTH_FILE_NAME = 'daemon-auth.json';
+// Absolute ceiling for the DOCX download ONLY (never applies to the editing session).
+const DOCX_DOWNLOAD_DEADLINE_MS = 45000;
+// Hard cap on downloaded DOCX bytes — protects the single-Word session queue.
+const DOCX_MAX_BYTES = 25 * 1024 * 1024;
+// Dedupe window for handed-off commands (survives a CLI retry double-click).
+const RECENT_COMMAND_TTL_MS = 10 * 60 * 1000;
 const DOCX_MAGIC = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
 
 /**
@@ -49,6 +56,7 @@ function resolveAppPaths(customBaseDir = '', env = process.env, platform = proce
   const logsDir = path.join(appDataDir, 'logs');
   const logFilePath = path.join(logsDir, 'word-helper.log');
   const daemonStateFile = path.join(appDataDir, 'daemon-state.json');
+  const daemonAuthFile = path.join(appDataDir, DAEMON_AUTH_FILE_NAME);
 
   fs.mkdirSync(sessionsDir, { recursive: true });
   fs.mkdirSync(logsDir, { recursive: true });
@@ -58,7 +66,8 @@ function resolveAppPaths(customBaseDir = '', env = process.env, platform = proce
     sessionsDir,
     logsDir,
     logFilePath,
-    daemonStateFile
+    daemonStateFile,
+    daemonAuthFile
   };
 }
 
@@ -109,6 +118,94 @@ function createHelperLogger({ appDataDir = '', delegate = null, silentConsole = 
       }
     }
   };
+}
+
+
+// ─── Daemon IPC authentication (user-scoped shared secret) ─────────────────
+// A process listening on 127.0.0.1 proves nothing about WHOSE process it is.
+// The daemon keeps a random 256-bit secret in a user-scoped file (mode 0600
+// on POSIX, owned by the current uid — refused otherwise; on Windows the
+// per-user LOCALAPPDATA ACL plays the same role). The CLI never sends the
+// manzouma:// URL (which carries the Word launch bearer token) until the
+// loopback responder has PROVEN knowledge of the secret via an HMAC
+// challenge-response (POST /handshake). Port squatters and other users'
+// processes therefore never receive tokens or patient document URLs.
+function writeDaemonAuthFile(filePath, secret, port) {
+  try {
+    const payload = JSON.stringify({ token: secret, pid: process.pid, port, createdAt: new Date().toISOString() });
+    fs.writeFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readDaemonAuthFile(filePath) {
+  try {
+    if (process.platform !== 'win32') {
+      const stat = fs.statSync(filePath);
+      const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+      if (uid !== null && stat.uid !== uid) return null;   // different owner — refuse
+      if ((stat.mode & 0o077) !== 0) return null;          // readable by group/other — refuse
+    }
+    const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const token = String((data && data.token) || '');
+    if (!/^[0-9a-f]{64}$/i.test(token)) return null;
+    return { token: token.toLowerCase(), pid: Number(data.pid) || 0, port: Number(data.port) || 0 };
+  } catch {
+    return null;
+  }
+}
+
+function removeDaemonAuthFile(filePath) {
+  try { fs.rmSync(filePath, { force: true }); } catch {}
+}
+
+function daemonProof(secretHex, nonce) {
+  return crypto.createHmac('sha256', Buffer.from(secretHex, 'hex')).update(String(nonce).toLowerCase()).digest('hex');
+}
+
+function proofsMatch(expectedHex, gotHex) {
+  const a = Buffer.from(String(expectedHex), 'hex');
+  const b = Buffer.from(String(gotHex || ''), 'hex');
+  return a.length > 0 && a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+/**
+ * Reads a fetch Response into a Buffer with a hard byte ceiling. Aborts the
+ * body stream as soon as the limit is exceeded so a slow-drip or endless
+ * response cannot pin the single-Word session queue.
+ */
+async function readResponseBufferWithLimit(response, maxBytes) {
+  const declared = Number(response && response.headers && typeof response.headers.get === 'function'
+    ? response.headers.get('content-length') || 0
+    : 0);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw new Error(`Word report download exceeds the ${Math.round(maxBytes / 1024 / 1024)} MB limit.`);
+  }
+  const body = response && response.body;
+  if (body && typeof body.getReader === 'function') {
+    const reader = body.getReader();
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = Buffer.from(value);
+      total += chunk.length;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch {}
+        throw new Error(`Word report download exceeds the ${Math.round(maxBytes / 1024 / 1024)} MB limit.`);
+      }
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks);
+  }
+  const bytes = Buffer.from(await response.arrayBuffer());
+  if (bytes.length > maxBytes) {
+    throw new Error(`Word report download exceeds the ${Math.round(maxBytes / 1024 / 1024)} MB limit.`);
+  }
+  return bytes;
 }
 
 function sha256Hex(buffer) {
@@ -205,28 +302,51 @@ async function readUnlockedDocx(filePath, retries = 15, delayMs = 120) {
   throw lastError || new Error('Unable to read saved DOCX file.');
 }
 
-async function downloadStudyDocx({ serverOrigin, caseId, token, templateId, forceTemplate, fetchImpl = fetch }) {
+async function downloadStudyDocx({ serverOrigin, caseId, token, templateId, forceTemplate, fetchImpl = fetch, deadlineMs = DOCX_DOWNLOAD_DEADLINE_MS, maxBytes = DOCX_MAX_BYTES }) {
   const params = new URLSearchParams();
   if (templateId) params.set('template_id', String(templateId));
   if (forceTemplate) params.set('force_template', '1');
   if (serverOrigin) params.set('server_url', String(serverOrigin));
   const qs = params.toString() ? `?${params.toString()}` : '';
-  const response = await fetchImpl(`${serverOrigin}/api/studies/${caseId}/word-report${qs}`, {
-    method: 'GET',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  // ABSOLUTE deadline: a slow-drip server that keeps the socket open cannot
+  // extend it — the timer is armed once and never reset by incoming chunks.
+  // It guards ONLY the download; the clinician's editing session is unbounded.
+  const controller = new AbortController();
+  let rejectDeadline = () => {};
+  const deadlinePromise = new Promise((_, reject) => { rejectDeadline = reject; });
+  const deadline = setTimeout(() => {
+    rejectDeadline(new Error('Word report download timed out.'));
+    try { controller.abort(new Error('Word report download timed out.')); } catch { controller.abort(); }
+  }, Math.max(20, Number(deadlineMs) || DOCX_DOWNLOAD_DEADLINE_MS));
+  // The race guarantees the deadline fires even if a hostile fetchImpl
+  // ignores the AbortSignal entirely (slow-drip / stalled sockets).
+  const withDeadline = (promise) => Promise.race([promise, deadlinePromise]);
+  try {
+    const response = await withDeadline(fetchImpl(`${serverOrigin}/api/studies/${caseId}/word-report${qs}`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      },
+      signal: controller.signal
+    }));
+    if (!response.ok) {
+      const errPayload = await response.json().catch(() => ({}));
+      throw new Error(errPayload.error || `Failed to download Word report (HTTP ${response.status}).`);
     }
-  });
-  if (!response.ok) {
-    const errPayload = await response.json().catch(() => ({}));
-    throw new Error(errPayload.error || `Failed to download Word report (HTTP ${response.status}).`);
+    const bytes = await withDeadline(readResponseBufferWithLimit(response, Math.max(1024, Number(maxBytes) || DOCX_MAX_BYTES)));
+    if (bytes.length < 4 || !bytes.subarray(0, 4).equals(DOCX_MAGIC)) {
+      throw new Error('Downloaded file is not a valid .docx archive.');
+    }
+    return bytes;
+  } catch (err) {
+    if (err && (err.name === 'AbortError' || /aborted|timed out/i.test(String(err.message || '')))) {
+      throw new Error('Word report download timed out — check the connection to the RIS server and try again.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(deadline);
   }
-  const bytes = Buffer.from(await response.arrayBuffer());
-  if (bytes.length < 4 || !bytes.subarray(0, 4).equals(DOCX_MAGIC)) {
-    throw new Error('Downloaded file is not a valid .docx archive.');
-  }
-  return bytes;
 }
 
 async function uploadStudyDocx({
@@ -758,49 +878,95 @@ $timer.Start()
   };
 }
 
-async function probeExistingDaemon(port) {
+/**
+ * Minimal JSON POST over loopback with an explicit outcome:
+ *   { outcome: 'response', statusCode, body } — full HTTP response received
+ *   { outcome: 'unavailable' }                — connection refused/reset (nothing accepted the command)
+ *   { outcome: 'timeout' }                    — no verdict within the window (the daemon MAY have accepted it)
+ */
+function httpPostJson(port, pathName, payloadObj, { headers = {}, timeoutMs = 1200 } = {}) {
   return new Promise((resolve) => {
-    const req = http.get({ host: '127.0.0.1', port, path: '/health', timeout: 900 }, (res) => {
+    let payload;
+    try {
+      payload = JSON.stringify(payloadObj);
+    } catch {
+      return resolve({ outcome: 'unavailable' });
+    }
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      path: pathName,
+      method: 'POST',
+      timeout: timeoutMs,
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(payload),
+        ...headers
+      }
+    }, (res) => {
       let body = '';
       res.setEncoding('utf8');
-      res.on('data', (chunk) => { body += chunk; });
-      res.on('end', () => {
-        try {
-          const parsed = JSON.parse(body);
-          resolve(Boolean(parsed && parsed.ok && parsed.service === 'manzouma-word-helper'));
-        } catch {
-          resolve(false);
-        }
-      });
+      res.on('data', (chunk) => { if (body.length < 16384) body += chunk; });
+      res.on('end', () => resolve({ outcome: 'response', statusCode: res.statusCode, body }));
     });
-    req.on('error', () => resolve(false));
-    req.on('timeout', () => { req.destroy(); resolve(false); });
+    req.on('error', () => resolve({ outcome: 'unavailable' }));
+    req.on('timeout', () => { req.destroy(); resolve({ outcome: 'timeout' }); });
+    req.end(payload);
   });
 }
 
 /**
- * Hands a manzouma:// command to an already-running background daemon via
- * POST /open. Returns true only on the daemon's 202 acknowledgement so the
- * caller can skip booting a second helper process for the same command.
+ * Challenge-response against the loopback daemon using the user-scoped secret
+ * file. /health is only a liveness hint and is deliberately NOT trusted:
+ * the daemon must return HMAC-SHA256(secret, nonce) before we send it
+ * anything sensitive (the manzouma:// URL carries the Word launch token).
  */
-async function postDaemonOpen(port, rawUrl) {
-  return new Promise((resolve) => {
-    const payload = JSON.stringify({ url: rawUrl });
-    const req = http.request({
-      host: '127.0.0.1',
-      port,
-      path: '/open',
-      method: 'POST',
-      timeout: 900,
-      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }
-    }, (res) => {
-      res.resume();
-      resolve(res.statusCode === 202);
-    });
-    req.on('error', () => resolve(false));
-    req.on('timeout', () => { req.destroy(); resolve(false); });
-    req.end(payload);
+async function daemonChallenge(port, authFile) {
+  const auth = authFile ? readDaemonAuthFile(authFile) : null;
+  if (!auth) return { ok: false, reason: 'no-auth-file', outcome: 'unavailable' };
+  const nonce = crypto.randomBytes(24).toString('hex');
+  const res = await httpPostJson(port, '/handshake', { nonce }, { timeoutMs: 900 });
+  if (res.outcome !== 'response') return { ok: false, reason: 'handshake-unreachable', outcome: res.outcome };
+  if (res.statusCode !== 200) return { ok: false, reason: 'handshake-rejected', outcome: 'response' };
+  let proof = '';
+  try {
+    proof = String(JSON.parse(res.body).proof || '');
+  } catch {
+    return { ok: false, reason: 'handshake-malformed', outcome: 'response' };
+  }
+  if (!proofsMatch(daemonProof(auth.token, nonce), proof)) {
+    return { ok: false, reason: 'bad-proof', outcome: 'response' };
+  }
+  return { ok: true, auth };
+}
+
+async function probeExistingDaemon(port, authFile) {
+  const challenge = await daemonChallenge(port, authFile);
+  return challenge.ok;
+}
+
+/**
+ * Hands a manzouma:// command to the background daemon via POST /open.
+ * Returns the raw outcome so the caller can classify:
+ *   'delivered'   — daemon acknowledged with 202 (executed at most once, cmdId-deduped)
+ *   'rejected'    — HTTP 4xx before acceptance: safe to fall back inline
+ *   'unavailable' — nothing listening / handshake failed: safe to fall back inline
+ *   'ambiguous'   — timeout/5xx after send: the daemon may have accepted it — never double-run
+ */
+async function postDaemonOpen(port, rawUrl, auth, cmdId) {
+  const res = await httpPostJson(port, '/open', { url: rawUrl, cmdId }, {
+    headers: { Authorization: `Bearer ${auth.token}` },
+    timeoutMs: 1200
   });
+  if (res.outcome === 'unavailable') return { outcome: 'unavailable' };
+  if (res.outcome === 'timeout') return { outcome: 'ambiguous', reason: 'timeout' };
+  if (res.statusCode === 202) {
+    let duplicate = false;
+    try { duplicate = Boolean(JSON.parse(res.body).duplicate); } catch {}
+    return { outcome: 'delivered', duplicate };
+  }
+  if (res.statusCode >= 400 && res.statusCode < 500) return { outcome: 'rejected', statusCode: res.statusCode };
+  return { outcome: 'ambiguous', statusCode: res.statusCode };
 }
 
 async function startBackgroundHelperDaemon(options = {}) {
@@ -814,16 +980,40 @@ async function startBackgroundHelperDaemon(options = {}) {
     ? Number(options.port)
     : (Number(process.env.MANZOUMA_DAEMON_PORT) || DEFAULT_DAEMON_PORT);
 
-  if (requestedPort > 0 && await probeExistingDaemon(requestedPort)) {
+  if (requestedPort > 0 && await probeExistingDaemon(requestedPort, appPaths.daemonAuthFile)) {
     logger.log(`[Manzouma Word Helper] Background daemon already running on 127.0.0.1:${requestedPort}.`);
     return { alreadyRunning: true, port: requestedPort, appPaths, close: async () => {} };
   }
+
+  // Fresh secret per daemon start; the user-scoped auth file is the ONLY
+  // channel through which the CLI can learn it.
+  const daemonSecret = crypto.randomBytes(32).toString('hex');
 
   ensureWindowsProtocolRegistered({ logger });
 
   // Sessions handed to the daemon run strictly one after another (single
   // Word instance; a slow save never interleaves with the next command).
   let sessionQueue = Promise.resolve();
+
+  // Commands already accepted inside the dedupe window — a retried handoff
+  // (double-clicked protocol link) is acknowledged but never re-executed.
+  const recentCommands = new Map();
+  const pruneRecentCommands = (now) => {
+    for (const [cmdId, expiresAt] of recentCommands) {
+      if (expiresAt <= now) recentCommands.delete(cmdId);
+    }
+  };
+  const readRequestBody = (req, limit, onDone) => {
+    let raw = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk) => { if (raw.length < limit) raw += chunk; });
+    req.on('end', () => onDone(raw));
+    req.on('error', () => onDone(''));
+  };
+  const writeJson = (res, statusCode, payload) => {
+    res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(payload));
+  };
 
   const server = http.createServer((req, res) => {
     const origin = String(req.headers.origin || '');
@@ -841,6 +1031,31 @@ async function startBackgroundHelperDaemon(options = {}) {
     }
 
     const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+
+    // HMAC challenge-response. Reveals only proof-of-possession of the
+    // user-scoped secret — never the secret, never tokens, never patient data.
+    if (req.method === 'POST' && reqUrl.pathname === '/handshake') {
+      readRequestBody(req, 4096, (raw) => {
+        try {
+          const body = JSON.parse(raw || '{}');
+          const nonce = String(body.nonce || '').toLowerCase();
+          if (!/^[0-9a-f]{16,128}$/.test(nonce)) {
+            return writeJson(res, 400, { ok: false, error: 'invalid nonce' });
+          }
+          writeJson(res, 200, {
+            ok: true,
+            service: 'manzouma-word-helper',
+            version: APP_VERSION,
+            pid: process.pid,
+            proof: daemonProof(daemonSecret, nonce)
+          });
+        } catch {
+          writeJson(res, 400, { ok: false, error: 'invalid handshake payload' });
+        }
+      });
+      return;
+    }
+
     if (req.method === 'GET' && reqUrl.pathname === '/health') {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({
@@ -855,26 +1070,41 @@ async function startBackgroundHelperDaemon(options = {}) {
     }
 
     if (req.method === 'POST' && reqUrl.pathname === '/open') {
-      let raw = '';
-      req.setEncoding('utf8');
-      req.on('data', (chunk) => {
-        if (raw.length < 16384) raw += chunk;
-      });
-      req.on('end', () => {
+      // Authenticate BEFORE touching the payload: without the user-scoped
+      // secret the URL (which carries the Word launch bearer token) is
+      // never parsed, logged or executed.
+      const presented = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim().toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(presented)) {
+        return writeJson(res, 401, { ok: false, error: 'unauthorized' });
+      }
+      const a = Buffer.from(presented, 'hex');
+      const b = Buffer.from(daemonSecret, 'hex');
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        return writeJson(res, 401, { ok: false, error: 'unauthorized' });
+      }
+      readRequestBody(req, 16384, (raw) => {
         try {
           const body = JSON.parse(raw || '{}');
           const parsed = parseProtocolUrl(body.url || '');
+          const cmdId = String(body.cmdId || '').trim().toLowerCase();
+          const validCmdId = /^[0-9a-f]{12,64}$/.test(cmdId) ? cmdId : '';
+          const now = Date.now();
+          pruneRecentCommands(now);
+          if (validCmdId && recentCommands.has(validCmdId)) {
+            // Already accepted — acknowledge without re-executing.
+            logger.log(`[Manzouma Word Helper] Duplicate command ${validCmdId.slice(0, 8)}… suppressed (case #${parsed.caseId}).`);
+            return writeJson(res, 202, { ok: true, duplicate: true, caseId: parsed.caseId });
+          }
+          if (validCmdId) recentCommands.set(validCmdId, now + RECENT_COMMAND_TTL_MS);
           // Serialize sessions inside the single daemon: one Word instance,
           // no interleaved COM commands, no duplicate concurrent documents.
           sessionQueue = sessionQueue.then(() =>
             runWordListenerSession(parsed, { appDataDir: appPaths.appDataDir, silentConsole: true })
               .catch((err) => logger.error('[Manzouma Word Helper] Session error:', err.message))
           );
-          res.writeHead(202, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: true, caseId: parsed.caseId }));
+          writeJson(res, 202, { ok: true, caseId: parsed.caseId });
         } catch (err) {
-          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: false, error: err.message }));
+          writeJson(res, 400, { ok: false, error: err.message });
         }
       });
       return;
@@ -885,12 +1115,25 @@ async function startBackgroundHelperDaemon(options = {}) {
   });
 
   const activePort = await new Promise((resolve, reject) => {
-    server.once('error', reject);
+    server.once('error', (err) => {
+      if (err && err.code === 'EADDRINUSE') {
+        reject(new Error(`Port ${requestedPort} is held by another process that did not authenticate as this user's helper. Restart the helper (or the PC) and try again.`));
+        return;
+      }
+      reject(err);
+    });
     server.listen(requestedPort, '127.0.0.1', () => {
       const addr = server.address();
       resolve(typeof addr === 'object' && addr ? addr.port : requestedPort);
     });
   });
+
+  if (!writeDaemonAuthFile(appPaths.daemonAuthFile, daemonSecret, activePort)) {
+    // Without the auth file no CLI can ever hand commands to us — fail fast
+    // instead of running a daemon that silently rejects every handoff.
+    await new Promise((resolve) => server.close(() => resolve()));
+    throw new Error(`Unable to write the daemon auth file at ${appPaths.daemonAuthFile}. Check folder permissions.`);
+  }
 
   const trayHandle = options.enableTray === false
     ? { pid: 0, stop: () => {} }
@@ -919,6 +1162,7 @@ async function startBackgroundHelperDaemon(options = {}) {
     closed = true;
     trayHandle.stop();
     try { fs.rmSync(appPaths.daemonStateFile, { force: true }); } catch {}
+    removeDaemonAuthFile(appPaths.daemonAuthFile);
     await new Promise((resolve) => server.close(() => resolve()));
     logger.log('[Manzouma Word Helper] Background daemon stopped cleanly.');
   };
@@ -964,18 +1208,41 @@ async function runCli(argv = process.argv.slice(2)) {
     return { mode: 'daemon', port: daemon.port, alreadyRunning: daemon.alreadyRunning };
   }
 
-  const logger = createHelperLogger({ silentConsole: Boolean(process.pkg) });
-  // Single-instance fast path: when the background daemon is already alive,
-  // hand the command to it (POST /open, HTTP 202 ack) instead of booting a
-  // second helper — the daemon keeps Word warm and reuses one process.
+  const appPaths = resolveAppPaths();
+  const logger = createHelperLogger({ appDataDir: appPaths.appDataDir, silentConsole: Boolean(process.pkg) });
+  // Single-instance fast path: when the background daemon is already alive AND
+  // proves possession of the user-scoped secret (HMAC challenge-response),
+  // hand the command to it instead of booting a second helper — the daemon
+  // keeps Word warm and reuses one process.
   if (typeof firstArg === 'string' && /^manzouma:/i.test(firstArg.trim())) {
     const daemonPort = Number(process.env.MANZOUMA_DAEMON_PORT) || DEFAULT_DAEMON_PORT;
-    if (daemonPort > 0 && await probeExistingDaemon(daemonPort)) {
-      const handedOff = await postDaemonOpen(daemonPort, firstArg.trim());
-      if (handedOff) {
-        logger.log('[Manzouma Word Helper] Command handed to the running background daemon.');
-        return { mode: 'daemon-handoff', port: daemonPort };
+    if (daemonPort > 0) {
+      const challenge = await daemonChallenge(daemonPort, appPaths.daemonAuthFile);
+      if (challenge.ok) {
+        const cmdId = crypto.randomBytes(12).toString('hex');
+        const hand = await postDaemonOpen(daemonPort, firstArg.trim(), challenge.auth, cmdId);
+        if (hand.outcome === 'delivered') {
+          logger.log(hand.duplicate
+            ? '[Manzouma Word Helper] Duplicate command suppressed by the background daemon.'
+            : '[Manzouma Word Helper] Command handed to the running background daemon.');
+          return { mode: 'daemon-handoff', port: daemonPort, duplicate: Boolean(hand.duplicate) };
+        }
+        if (hand.outcome === 'rejected') {
+          // The daemon explicitly refused the command BEFORE accepting it —
+          // running inline is safe and preserves the clinician's flow.
+          logger.error(`[Manzouma Word Helper] Daemon rejected the command (HTTP ${hand.statusCode}); running inline instead.`);
+        } else {
+          // Ambiguous: timeout/5xx after the request left us. The daemon may
+          // already have accepted the command — re-running inline could open
+          // TWO Word sessions for one click, so we stop here with a clear
+          // message instead of double-executing.
+          const msg = 'تعذر التأكد من وصول الأمر إلى المساعد الخلفي (لا يوجد رد نهائي). لن يتم تكرار التنفيذ تلقائياً؛ أعد المحاولة من شاشة الطبيب إن لم تفتح نافذة Word.';
+          logger.error(`[Manzouma Word Helper] ${msg}`);
+          throw new Error(msg);
+        }
       }
+      // challenge.ok === false → no proof of a same-user daemon; fall through
+      // and run the session inline (the URL is never sent to the port picker).
     }
   }
   try {
@@ -1009,5 +1276,7 @@ module.exports = {
   uploadStudyDocx,
   runWordListenerSession,
   startBackgroundHelperDaemon,
-  runCli
+  runCli,
+  DOCX_DOWNLOAD_DEADLINE_MS,
+  DOCX_MAX_BYTES
 };

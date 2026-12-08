@@ -330,14 +330,14 @@ test('valid license activation dynamically switches Lab, Clinic (Rx PDF), and Po
     }
   })).data;
 
-  // Word launch token is blocked in lab mode
-  const wordBlocked = await env.call(`/api/studies/${labStudy.id}/word-launch-token`, {
+  // Word Companion is licensed in every facility mode — the lab study can mint a launch token
+  const wordLaunch = await env.call(`/api/studies/${labStudy.id}/word-launch-token`, {
     cookie: doctor,
     method: 'POST',
-    expected: 403,
+    expected: 201,
     body: {}
   });
-  assert.equal(wordBlocked.data.code, 'CAPABILITY_NOT_LICENSED');
+  assert.match(wordLaunch.data.token, /^wlt_[0-9a-f]{64}$/);
 
   // Finalize structured numeric Lab Report with abnormal Low & High values
   const labClinicalData = {

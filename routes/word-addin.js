@@ -6,7 +6,8 @@ const crypto = require('node:crypto');
 const express = require('express');
 const licensing = require('../lib/licensing');
 
-const ALLOWED_MODALITIES = ['X-Ray', 'CT', 'MRI', 'US'];
+// Every licensed facility modality (radiology + lab + clinic + physio + polyclinic).
+const ALLOWED_MODALITIES = ['X-Ray', 'CT', 'MRI', 'US', 'LAB', 'CLINIC', 'PHYSIO'];
 
 function escapeHtmlText(str) {
   return String(str ?? '')
@@ -255,7 +256,15 @@ function createWordAddinRouter({
       const study = await db.get('SELECT id, modality, study_name FROM studies WHERE id = ?', [id]);
       if (!study) return res.status(404).json({ error: 'الفحص غير موجود.' });
 
-      const modality = ALLOWED_MODALITIES.includes(req.body?.modality) ? req.body.modality : study.modality;
+      // An explicit-but-unknown modality is rejected outright — never
+      // silently re-tagged with the study's modality.
+      const requested = req.body?.modality !== undefined && req.body?.modality !== null && req.body?.modality !== ''
+        ? String(req.body.modality).trim()
+        : '';
+      if (requested && !ALLOWED_MODALITIES.includes(requested)) {
+        return res.status(400).json({ error: 'نوع الجهاز غير صالح.' });
+      }
+      const modality = requested || study.modality;
       if (!ALLOWED_MODALITIES.includes(modality)) {
         return res.status(400).json({ error: 'نوع الجهاز غير صالح.' });
       }

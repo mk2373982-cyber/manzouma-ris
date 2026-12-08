@@ -4826,21 +4826,40 @@ async function authenticateWordAddinRead(req, res, next) {
       ? authHeader.replace(/^Bearer\s+/i, '').trim()
       : (/^wlt_[0-9a-f]{64}$/i.test(queryToken) ? queryToken : '');
     if (rawToken) {
+      // Study-scoped routes (/studies/:id/...) bind the token to that study.
+      // Token-authenticated routes WITHOUT a study parameter (the Smart
+      // Helper facility config) resolve the token on its own: expiry,
+      // role (doctor/admin) and active-user checks still apply, and the
+      // response carries no patient data — study isolation is untouched
+      // for every study-scoped route.
+      const hasStudyParam = Boolean(req.params && req.params.id !== undefined);
       const studyId = parsePositiveId(req.params.id);
-      if (!studyId) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
+      if (hasStudyParam && !studyId) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
       const tokenHash = db.hashSessionToken(rawToken);
-      const row = await db.get(
-        `SELECT w.token_hash, w.study_id, w.template_id, w.signature_name, w.finalized_at,
-                u.id, u.username, u.full_name, u.role, u.is_active
-         FROM word_launch_tokens w
-         INNER JOIN users u ON u.id = w.user_id
-         WHERE w.token_hash = ?
-           AND w.study_id = ?
-           AND w.expires_at > datetime('now')
-           AND u.is_active = 1
-         LIMIT 1`,
-        [tokenHash, studyId]
-      );
+      const row = studyId
+        ? await db.get(
+          `SELECT w.token_hash, w.study_id, w.template_id, w.signature_name, w.finalized_at,
+                  u.id, u.username, u.full_name, u.role, u.is_active
+           FROM word_launch_tokens w
+           INNER JOIN users u ON u.id = w.user_id
+           WHERE w.token_hash = ?
+             AND w.study_id = ?
+             AND w.expires_at > datetime('now')
+             AND u.is_active = 1
+           LIMIT 1`,
+          [tokenHash, studyId]
+        )
+        : await db.get(
+          `SELECT w.token_hash, w.study_id, w.template_id, w.signature_name, w.finalized_at,
+                  u.id, u.username, u.full_name, u.role, u.is_active
+           FROM word_launch_tokens w
+           INNER JOIN users u ON u.id = w.user_id
+           WHERE w.token_hash = ?
+             AND w.expires_at > datetime('now')
+             AND u.is_active = 1
+           LIMIT 1`,
+          [tokenHash]
+        );
       if (!row) {
         return res.status(401).json({ error: 'رمز جلسة الإضافة غير صالح أو منتهي الصلاحية.', code: 'UNAUTHENTICATED' });
       }
@@ -4957,7 +4976,7 @@ app.post('/api/studies/:id/word-launch-token', requireRoles('doctor', 'admin'), 
     }
     if (!licenseState.capabilities.wordCompanion) {
       return res.status(403).json({
-        error: 'فتح التقارير عبر Microsoft Word متاح فقط في ترخيص مراكز الأشعة أو المجمع الطبي الشامل.',
+        error: 'ميزة Microsoft Word غير متاحة ضمن ترخيص هذا المركز.',
         code: 'CAPABILITY_NOT_LICENSED'
       });
     }
