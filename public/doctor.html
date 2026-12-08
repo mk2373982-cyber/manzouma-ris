@@ -2999,6 +2999,44 @@
         anchor.remove();
       }
 
+      // Launch intent survives token re-minting: each retry click gets a FRESH
+      // wlt_ token, but the daemon dedupes on this client-stable id so an
+      // ambiguous acknowledgement can never spawn a second Word session.
+      // Intentional re-opens after the TTL (or for another study) mint a new id.
+      const WORD_LAUNCH_INTENT_TTL_MS = 3 * 60 * 1000;
+      function wordLaunchIntentKey(studyId) {
+        return `ris_word_launch_intent:${studyId}`;
+      }
+      function stableWordLaunchId(studyId) {
+        try {
+          const key = wordLaunchIntentKey(studyId);
+          const raw = sessionStorage.getItem(key);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed.launchId === 'string' && /^[A-Za-z0-9_-]{12,64}$/.test(parsed.launchId)
+                && typeof parsed.createdAt === 'number' && (Date.now() - parsed.createdAt) < WORD_LAUNCH_INTENT_TTL_MS) {
+              return parsed.launchId;
+            }
+            sessionStorage.removeItem(key);
+          }
+          const bytes = new Uint8Array(12);
+          if (window.crypto && typeof window.crypto.getRandomValues === 'function') {
+            window.crypto.getRandomValues(bytes);
+          } else {
+            for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+          }
+          const launchId = Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
+          sessionStorage.setItem(key, JSON.stringify({ launchId, createdAt: Date.now() }));
+          return launchId;
+        } catch (_) {
+          // sessionStorage unavailable — fall back to a per-call id (daemon
+          // still dedupes exact double-clicks via cmdId within its window).
+          const bytes = new Uint8Array(12);
+          for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+          return Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
+        }
+      }
+
       async function launchZeroDownloadWord(options = {}) {
         const studyId = state.selectedStudyId;
         const study = studyId ? state.studiesMap.get(String(studyId)) : null;
@@ -3030,7 +3068,8 @@
           const params = new URLSearchParams({
             caseId: String(studyId),
             server: window.location.origin,
-            token: launchData.token
+            token: launchData.token,
+            launchId: stableWordLaunchId(studyId)
           });
           if (selectedTemplateId) params.set('templateId', String(selectedTemplateId));
           if (options.forceTemplate) params.set('forceTemplate', '1');

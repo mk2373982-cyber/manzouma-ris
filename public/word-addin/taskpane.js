@@ -710,8 +710,11 @@
     try {
       const cfg = await addinFetch('/api/word-addin/config');
       if (cfg && cfg.facility_mode) applyFacilityConfig(cfg);
-    } catch {
-      /* Progressive enhancement: generic labels stay if the fetch fails. */
+    } catch (err) {
+      // Progressive enhancement: generic labels stay. The refresh button
+      // re-runs this loader, so a transient failure self-heals on explicit
+      // user refresh — surface that once, quietly.
+      showToast('تعذر تحديث إعدادات المنشأة — يمكن إعادة المحاولة من زر «تحديث».', 'warning');
     }
   }
 
@@ -1141,7 +1144,13 @@
     byId('btnActionPartial').addEventListener('click', () => { void executeReportSave('partial'); });
     byId('btnActionFinal').addEventListener('click', () => { void executeReportSave('final'); });
     byId('btnActionPrint').addEventListener('click', () => { void handlePrintReport(); });
-    byId('refreshContextBtn').addEventListener('click', () => { void loadCaseContext(false); });
+    byId('refreshContextBtn').addEventListener('click', () => {
+      // Explicit refresh retries BOTH loads — a transiently failed facility
+      // config fetch (e.g. license renewal just missed) is re-attempted here,
+      // not only at startup.
+      void loadFacilityConfig();
+      void loadCaseContext(false);
+    });
 
     byId('openPacsBtn').addEventListener('click', () => {
       if (isPacsVisible()) {

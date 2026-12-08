@@ -28,6 +28,8 @@ const DOCX_DOWNLOAD_DEADLINE_MS = 45000;
 const DOCX_MAX_BYTES = 25 * 1024 * 1024;
 // Dedupe window for handed-off commands (survives a CLI retry double-click).
 const RECENT_COMMAND_TTL_MS = 10 * 60 * 1000;
+// Hard cap on a non-2xx response body (error payloads are tiny JSON).
+const ERROR_BODY_MAX_BYTES = 64 * 1024;
 const DOCX_MAGIC = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
 
 /**
@@ -69,6 +71,21 @@ function resolveAppPaths(customBaseDir = '', env = process.env, platform = proce
     daemonStateFile,
     daemonAuthFile
   };
+}
+
+/**
+ * Per-user daemon port. Two different Windows accounts on one PC get
+ * distinct LOCALAPPDATA roots, so hashing the (lower-cased) appDataDir
+ * yields distinct, stable ports — no registry, no global state, Win7-safe.
+ * Explicit port override (env/option) always wins; the daemon writes the
+ * port it actually bound into daemon-auth.json as the CLI's source of truth.
+ */
+const DERIVED_PORT_BASE = 54000;
+const DERIVED_PORT_SPAN = 1000;           // 54000..54999
+const PORT_BIND_ATTEMPTS = 10;            // tolerate a small hash-collision or squatter band
+function deriveDaemonPort(appDataDir) {
+  const digest = crypto.createHash('sha256').update(String(appDataDir || '').toLowerCase()).digest();
+  return DERIVED_PORT_BASE + (digest.readUInt16BE(0) % DERIVED_PORT_SPAN);
 }
 
 function formatLogEntry(level, args) {
@@ -131,13 +148,43 @@ function createHelperLogger({ appDataDir = '', delegate = null, silentConsole = 
 // challenge-response (POST /handshake). Port squatters and other users'
 // processes therefore never receive tokens or patient document URLs.
 function writeDaemonAuthFile(filePath, secret, port) {
-  try {
-    const payload = JSON.stringify({ token: secret, pid: process.pid, port, createdAt: new Date().toISOString() });
-    fs.writeFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600 });
-    return true;
-  } catch {
-    return false;
+  const payload = JSON.stringify({ token: secret, pid: process.pid, port, createdAt: new Date().toISOString() });
+  // Exclusive creation (wx) — never silently overwrite/adopt a pre-existing,
+  // possibly attacker-planted, file. If one exists and is a regular file (not
+  // a symlink) owned by us, replace it exactly once, then re-check.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = fs.openSync(filePath, 'wx', 0o600);
+      try {
+        fs.writeSync(fd, payload, null, 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      // wx ignores the mode bits on some platforms — enforce restrictive perms after the fact.
+      if (process.platform !== 'win32') {
+        try { fs.chmodSync(filePath, 0o600); } catch { /* best effort */ }
+      }
+      return true;
+    } catch (err) {
+      if (attempt === 0 && err && err.code === 'EEXIST') {
+        let stat = null;
+        try { stat = fs.lstatSync(filePath); } catch { return false; }
+        if (!stat.isFile() || stat.isSymbolicLink()) return false;   // refuse symlinks/devices
+        if (process.platform !== 'win32') {
+          const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+          if (uid !== null && stat.uid !== uid) return false;          // not ours
+        }
+        try { fs.rmSync(filePath, { force: true }); } catch { return false; }
+        continue;
+      }
+      if (attempt === 0) {
+        // First attempt failed for a non-EEXIST reason — no retry.
+        return false;
+      }
+      return false;
+    }
   }
+  return false;
 }
 
 function readDaemonAuthFile(filePath) {
@@ -261,6 +308,11 @@ function parseProtocolUrl(rawInput) {
     throw new Error('Invalid or missing authentication token.');
   }
 
+  const rawLaunchId = (parsed.searchParams.get('launchId') || '').trim();
+  if (rawLaunchId && !/^[A-Za-z0-9_-]{12,64}$/.test(rawLaunchId)) {
+    throw new Error('Invalid launchId parameter.');
+  }
+
   const rawTemplateId = (parsed.searchParams.get('templateId') || '').trim();
   if (rawTemplateId && !/^[1-9]\d*$/.test(rawTemplateId)) {
     throw new Error('Invalid templateId parameter.');
@@ -277,6 +329,7 @@ function parseProtocolUrl(rawInput) {
     caseId: Number(caseId),
     serverOrigin,
     token,
+    launchId: rawLaunchId || '',
     templateId: templateId ? Number(templateId) : null,
     mode,
     signature,
@@ -331,8 +384,21 @@ async function downloadStudyDocx({ serverOrigin, caseId, token, templateId, forc
       signal: controller.signal
     }));
     if (!response.ok) {
-      const errPayload = await response.json().catch(() => ({}));
-      throw new Error(errPayload.error || `Failed to download Word report (HTTP ${response.status}).`);
+      // Error bodies are bounded too: an oversized or never-ending error
+      // stream must not pin the queue either. Any failure to parse → generic message.
+      const errBytes = await withDeadline(
+        readResponseBufferWithLimit(response, ERROR_BODY_MAX_BYTES).catch(() => null)
+      );
+      let serverMsg = '';
+      if (errBytes) {
+        try {
+          const payload = JSON.parse(errBytes.toString('utf8'));
+          if (payload && typeof payload.error === 'string' && payload.error.trim()) {
+            serverMsg = payload.error.trim().slice(0, 300);
+          }
+        } catch { /* fall back to generic */ }
+      }
+      throw new Error(serverMsg || `Failed to download Word report (HTTP ${response.status}).`);
     }
     const bytes = await withDeadline(readResponseBufferWithLimit(response, Math.max(1024, Number(maxBytes) || DOCX_MAX_BYTES)));
     if (bytes.length < 4 || !bytes.subarray(0, 4).equals(DOCX_MAGIC)) {
@@ -878,6 +944,66 @@ $timer.Start()
   };
 }
 
+function psSingleQuotedLiteral(text) {
+  // PowerShell single-quoted string: literal, ' escaped by doubling.
+  return `'${String(text).replace(/'/g, "''")}'`;
+}
+
+/**
+ * Windows 7-compatible user-visible failure dialog. Uses PowerShell
+ * System.Windows.Forms.MessageBox (available in every supported desktop
+ * Windows since XP) — no WebView, no extra installers. Word launch happens
+ * in a silent helper (no console), so logging alone is invisible to the
+ * clinician; a failure they never see leaves the click feeling dead.
+ * Never throws: notification failure must not cascade.
+ */
+function showWindowsMessageBox(title, message) {
+  if (process.platform !== 'win32') return false;
+  try {
+    const script = 'Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.MessageBox]::Show('
+      + `${psSingleQuotedLiteral(message)}, ${psSingleQuotedLiteral(title)}, 0, 16) | Out-Null`;
+    const encoded = Buffer.from(script, 'utf16le').toString('base64');
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+      { stdio: 'ignore', windowsHide: true, detached: true });
+    child.on('error', () => {});
+    if (typeof child.unref === 'function') child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const WORD_NOTIFY_TITLE = 'MedCore — Word Helper';
+function wordFailureNotice(err) {
+  // Server-provided Arabic messages are passed through; anything else becomes a safe generic. Never leaks tokens/stacks.
+  const raw = err && typeof err.message === 'string' ? err.message.trim() : '';
+  const safe = raw && !/wlt_[0-9a-f]{16,}/i.test(raw) ? raw.slice(0, 240) : 'تعذر فتح التقرير في Microsoft Word.';
+  return `${safe}
+
+تأكد من الاتصال بالخادم ثم اضغط «الفتح في Word» مرة أخرى من شاشة الطبيب. إن تكررت المشكلة أعد تشغيل المساعد من قائمة ابدأ.`;
+}
+
+/**
+ * GET /health with an explicit verdict:
+ *   'refused' — TCP connect itself was refused: NOTHING valid answered (non-delivery proven)
+ *   'alive'   — full HTTP response from SOMETHING (identity unknown — not trusted by itself)
+ *   'unknown' — timeout/reset/anything else: we cannot prove either side
+ */
+function httpGetReachable(port, { timeoutMs = 800 } = {}) {
+  return new Promise((resolve) => {
+    const req = http.get({ host: '127.0.0.1', port, path: '/health', timeout: timeoutMs }, (res) => {
+      res.resume();
+      res.on('end', () => resolve('alive'));
+      res.on('error', () => resolve('alive'));
+    });
+    req.on('error', (err) => {
+      const code = err && err.code;
+      resolve(code === 'ECONNREFUSED' ? 'refused' : 'unknown');
+    });
+    req.on('timeout', () => { req.destroy(); resolve('unknown'); });
+  });
+}
+
 /**
  * Minimal JSON POST over loopback with an explicit outcome:
  *   { outcome: 'response', statusCode, body } — full HTTP response received
@@ -909,7 +1035,7 @@ function httpPostJson(port, pathName, payloadObj, { headers = {}, timeoutMs = 12
       res.on('data', (chunk) => { if (body.length < 16384) body += chunk; });
       res.on('end', () => resolve({ outcome: 'response', statusCode: res.statusCode, body }));
     });
-    req.on('error', () => resolve({ outcome: 'unavailable' }));
+    req.on('error', (err) => resolve({ outcome: 'unavailable', code: err && err.code ? err.code : 'error' }));
     req.on('timeout', () => { req.destroy(); resolve({ outcome: 'timeout' }); });
     req.end(payload);
   });
@@ -976,13 +1102,28 @@ async function startBackgroundHelperDaemon(options = {}) {
     delegate: options.logger || null,
     silentConsole: options.silentConsole !== undefined ? Boolean(options.silentConsole) : true
   });
-  const requestedPort = options.port !== undefined
+  const explicitPort = options.port !== undefined
     ? Number(options.port)
-    : (Number(process.env.MANZOUMA_DAEMON_PORT) || DEFAULT_DAEMON_PORT);
+    : (Number(process.env.MANZOUMA_DAEMON_PORT) || 0);
+  const implicitPort = explicitPort <= 0;
+  const derivedBase = implicitPort ? deriveDaemonPort(appPaths.appDataDir) : explicitPort;
 
-  if (requestedPort > 0 && await probeExistingDaemon(requestedPort, appPaths.daemonAuthFile)) {
-    logger.log(`[Manzouma Word Helper] Background daemon already running on 127.0.0.1:${requestedPort}.`);
-    return { alreadyRunning: true, port: requestedPort, appPaths, close: async () => {} };
+  // Same-user daemon discovery. Prefer the port the previous daemon recorded
+  // in the auth file (covers collisions it moved past and pre-upgrade 54320),
+  // then the derived base. /health alone is never trusted — the HMAC
+  // challenge-response in probeExistingDaemon is what authenticates it.
+  const probeCandidates = explicitPort > 0 ? [explicitPort] : (() => {
+    const recorded = readDaemonAuthFile(appPaths.daemonAuthFile);
+    const list = [];
+    if (recorded && recorded.port > 0) list.push(recorded.port);
+    for (let p = derivedBase; p < derivedBase + PORT_BIND_ATTEMPTS; p += 1) list.push(p);
+    return [...new Set(list)];
+  })();
+  for (const candidate of probeCandidates) {
+    if (candidate > 0 && await probeExistingDaemon(candidate, appPaths.daemonAuthFile)) {
+      logger.log(`[Manzouma Word Helper] Background daemon already running on 127.0.0.1:${candidate}.`);
+      return { alreadyRunning: true, port: candidate, appPaths, close: async () => {} };
+    }
   }
 
   // Fresh secret per daemon start; the user-scoped auth file is the ONLY
@@ -990,6 +1131,9 @@ async function startBackgroundHelperDaemon(options = {}) {
   const daemonSecret = crypto.randomBytes(32).toString('hex');
 
   ensureWindowsProtocolRegistered({ logger });
+
+  // Test seam: production always uses the real Word listener; tests inject a probe.
+  const sessionRunner = typeof options.sessionRunner === 'function' ? options.sessionRunner : runWordListenerSession;
 
   // Sessions handed to the daemon run strictly one after another (single
   // Word instance; a slow save never interleaves with the next command).
@@ -1088,19 +1232,31 @@ async function startBackgroundHelperDaemon(options = {}) {
           const parsed = parseProtocolUrl(body.url || '');
           const cmdId = String(body.cmdId || '').trim().toLowerCase();
           const validCmdId = /^[0-9a-f]{12,64}$/.test(cmdId) ? cmdId : '';
+          // Launch identity: a client-stable intent id survives token-reminting
+          // retries (the doctor screen re-mints the token on every click).
+          // Dedupe on it so an ambiguous-ack retry can never spawn a second
+          // Word session; intentional new opens get a fresh id after TTL.
+          const launchId = String(parsed.launchId || '');
+          const dedupeKey = launchId ? `launch:${launchId}` : validCmdId;
           const now = Date.now();
           pruneRecentCommands(now);
-          if (validCmdId && recentCommands.has(validCmdId)) {
+          if (dedupeKey && recentCommands.has(dedupeKey)) {
             // Already accepted — acknowledge without re-executing.
-            logger.log(`[Manzouma Word Helper] Duplicate command ${validCmdId.slice(0, 8)}… suppressed (case #${parsed.caseId}).`);
+            logger.log(`[Manzouma Word Helper] Duplicate launch ${dedupeKey.slice(0, 15).replace('launch:', '')}… suppressed (case #${parsed.caseId}).`);
             return writeJson(res, 202, { ok: true, duplicate: true, caseId: parsed.caseId });
           }
-          if (validCmdId) recentCommands.set(validCmdId, now + RECENT_COMMAND_TTL_MS);
+          if (dedupeKey) recentCommands.set(dedupeKey, now + RECENT_COMMAND_TTL_MS);
           // Serialize sessions inside the single daemon: one Word instance,
           // no interleaved COM commands, no duplicate concurrent documents.
           sessionQueue = sessionQueue.then(() =>
-            runWordListenerSession(parsed, { appDataDir: appPaths.appDataDir, silentConsole: true })
-              .catch((err) => logger.error('[Manzouma Word Helper] Session error:', err.message))
+            Promise.resolve()
+              .then(() => sessionRunner(parsed, { appDataDir: appPaths.appDataDir, silentConsole: true }))
+              .catch((err) => {
+                logger.error('[Manzouma Word Helper] Session error:', err && err.message ? err.message : err);
+                // Silent helper: without a dialog the clinician cannot tell the
+                // click died. Never includes tokens or patient data.
+                showWindowsMessageBox(WORD_NOTIFY_TITLE, wordFailureNotice(err));
+              })
           );
           writeJson(res, 202, { ok: true, caseId: parsed.caseId });
         } catch (err) {
@@ -1114,19 +1270,38 @@ async function startBackgroundHelperDaemon(options = {}) {
     res.end(JSON.stringify({ ok: false, error: 'Not found' }));
   });
 
-  const activePort = await new Promise((resolve, reject) => {
-    server.once('error', (err) => {
-      if (err && err.code === 'EADDRINUSE') {
-        reject(new Error(`Port ${requestedPort} is held by another process that did not authenticate as this user's helper. Restart the helper (or the PC) and try again.`));
-        return;
-      }
+  const listenOnce = (port) => new Promise((resolve, reject) => {
+    const onError = (err) => {
+      server.removeListener('error', onError);
       reject(err);
-    });
-    server.listen(requestedPort, '127.0.0.1', () => {
+    };
+    server.once('error', onError);
+    server.listen(port, '127.0.0.1', () => {
+      server.removeListener('error', onError);
       const addr = server.address();
-      resolve(typeof addr === 'object' && addr ? addr.port : requestedPort);
+      resolve(typeof addr === 'object' && addr ? addr.port : port);
     });
   });
+  // Implicit port: walk DERIVED_PORT_BASE..+9 until we bind. Explicit port
+  // behaves exactly as configured (one attempt).
+  let activePort;
+  let lastBindError = null;
+  const bindAttempts = implicitPort ? PORT_BIND_ATTEMPTS : 1;
+  for (let i = 0; i < bindAttempts && activePort === undefined; i += 1) {
+    try {
+      activePort = await listenOnce(derivedBase + i);
+    } catch (err) {
+      lastBindError = err;
+      if (!err || err.code !== 'EADDRINUSE') break;   // real socket error — stop
+      // Someone else holds this port: if it is our own helper for this user it
+      // would have authenticated during the probe above; reaching here means a
+      // foreign or stale process — fold to the next candidate.
+    }
+  }
+  if (activePort === undefined) {
+    const portHint = explicitPort > 0 ? explicitPort : `${derivedBase}–${derivedBase + bindAttempts - 1}`;
+    throw new Error(`Port ${portHint} is held by another process that did not authenticate as this user's helper. Restart the helper (or the PC) and try again.${lastBindError && lastBindError.code ? ` (${lastBindError.code})` : ''}`);
+  }
 
   if (!writeDaemonAuthFile(appPaths.daemonAuthFile, daemonSecret, activePort)) {
     // Without the auth file no CLI can ever hand commands to us — fail fast
@@ -1215,8 +1390,15 @@ async function runCli(argv = process.argv.slice(2)) {
   // hand the command to it instead of booting a second helper — the daemon
   // keeps Word warm and reuses one process.
   if (typeof firstArg === 'string' && /^manzouma:/i.test(firstArg.trim())) {
-    const daemonPort = Number(process.env.MANZOUMA_DAEMON_PORT) || DEFAULT_DAEMON_PORT;
+    // Same port derivation as the daemon (env override wins); the recorded
+    // auth file covers migration from pre-derivation builds.
+    const explicit = Number(process.env.MANZOUMA_DAEMON_PORT) || 0;
+    const recorded = readDaemonAuthFile(appPaths.daemonAuthFile);
+    const daemonPort = explicit > 0
+      ? explicit
+      : (recorded && recorded.port > 0 ? recorded.port : deriveDaemonPort(appPaths.appDataDir));
     if (daemonPort > 0) {
+      const reachability = await httpGetReachable(daemonPort, { timeoutMs: 800 });
       const challenge = await daemonChallenge(daemonPort, appPaths.daemonAuthFile);
       if (challenge.ok) {
         const cmdId = crypto.randomBytes(12).toString('hex');
@@ -1228,8 +1410,8 @@ async function runCli(argv = process.argv.slice(2)) {
           return { mode: 'daemon-handoff', port: daemonPort, duplicate: Boolean(hand.duplicate) };
         }
         if (hand.outcome === 'rejected') {
-          // The daemon explicitly refused the command BEFORE accepting it —
-          // running inline is safe and preserves the clinician's flow.
+          // Non-delivery proven: the daemon responded 4xx BEFORE accepting,
+          // so it never executed — inline fallback is safe (and better UX).
           logger.error(`[Manzouma Word Helper] Daemon rejected the command (HTTP ${hand.statusCode}); running inline instead.`);
         } else {
           // Ambiguous: timeout/5xx after the request left us. The daemon may
@@ -1238,18 +1420,32 @@ async function runCli(argv = process.argv.slice(2)) {
           // message instead of double-executing.
           const msg = 'تعذر التأكد من وصول الأمر إلى المساعد الخلفي (لا يوجد رد نهائي). لن يتم تكرار التنفيذ تلقائياً؛ أعد المحاولة من شاشة الطبيب إن لم تفتح نافذة Word.';
           logger.error(`[Manzouma Word Helper] ${msg}`);
+          showWindowsMessageBox(WORD_NOTIFY_TITLE, wordFailureNotice(new Error(msg)));
           throw new Error(msg);
         }
+      } else if (reachability !== 'refused') {
+        // SOMETHING is listening on the daemon port but cannot be
+        // authenticated (or we cannot tell). Overlapping the existing
+        // process with a second inline Word session is exactly what must not
+        // happen — stop with a clear, actionable message.
+        const msg = 'المساعد الخلفي يستمع لكن تعذر التحقق من هويته. لن يتم فتح جلسة ثانية بجانب جلسة قائمة. أعد تشغيل المساعد من قائمة ابدأ ثم حاول مرة أخرى — إن تكررت المشكلة راجع مسؤول النظام.';
+        logger.error(`[Manzouma Word Helper] ${msg} (reachability: ${reachability})`);
+        showWindowsMessageBox(WORD_NOTIFY_TITLE, wordFailureNotice(new Error(msg)));
+        throw new Error(msg);
+      } else {
+        // 'refused' — TCP connect itself was refused: nothing executed this
+        // command (non-delivery proven on this port). Inline fallback is safe.
+        logger.log('[Manzouma Word Helper] No daemon listening — running inline.');
       }
-      // challenge.ok === false → no proof of a same-user daemon; fall through
-      // and run the session inline (the URL is never sent to the port picker).
     }
   }
   try {
     const result = await runWordListenerSession(firstArg);
     return { mode: 'session', result };
   } catch (err) {
-    logger.error('[Manzouma Word Helper] Fatal session error:', err.message || err);
+    logger.error('[Manzouma Word Helper] Fatal session error:', err && err.message ? err.message : err);
+    // Silent helper: surface the failure to the user (no tokens, no stack).
+    showWindowsMessageBox(WORD_NOTIFY_TITLE, wordFailureNotice(err));
     throw err;
   }
 }

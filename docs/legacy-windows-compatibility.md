@@ -9,7 +9,7 @@ _Last updated: 2026-12-08 · Scope: Word Helper (desktop-listener), MedCore serv
 | Windows OS | x64 (AMD64/Intel64) | x86 (32-bit OS) | Notes |
 |---|---|---|---|
 | Windows 7 SP1 | **Target — supported floor** (`MinVersion=6.1sp1` in both Inno installers) | **Not supported** (all shipped binaries are x64) | Needs SP1 + latest servicing stack updates; TLS 1.2 enabled for any outbound HTTPS (e.g. licensing server). Offline/LAN `http://` deployments unaffected. |
-| Windows 8 | Target | Not supported | Mainstream. |
+| Windows 8 | Target — not yet physically verified | Not supported | See honesty banner; nothing here is SKU-verified. |
 | Windows 8.1 | Target | Not supported | Supported floor for some Server SKUs; same Node-18 story. |
 | Windows 10 (all supported builds) | Target | Not supported | Fully supported. |
 | Windows 11 | Target | Not supported | Fully supported. |
@@ -44,8 +44,8 @@ Enforced by `tests/win7-compat.test.js` and the Inno installers — verified on 
 
 ## 3. The taskpane add-in on legacy stacks (accurate statement)
 
-- The add-in (`public/word-addin/taskpane.js`) uses ES2015+ syntax (arrow functions, template literals, optional chaining). Microsoft hosts Office.js add-ins inside an embedded browser whose engine is chosen by the *Office build*, not by us: Word 2016+ / Microsoft 365 normally provide a Chromium/Edge-WebView2-class host (or Trident IE11 on older Office 2016 perpetual builds in some locales/Skus).
-- Therefore: on Word 2010/2013 the add-in **does not load at all** — by design. Essential functions are unaffected (see §1). On Word 2016 perpetual with an IE11-class host the add-in may fail to render; the doctor keeps full functionality via the Smart Helper. **We do not claim ES5 compatibility for the add-in in this release.** If a center runs legacy Word 2016, the documented workflow is the Smart Helper link, exactly like Word 2010/2013.
+- The add-in (`public/word-addin/taskpane.js`) uses ES2015+ syntax. Microsoft hosts Office.js add-ins inside an embedded browser whose engine is chosen by the *Office build*, not by us; the historical picture ranges from Trident (IE11-class, old perpetual Word 2016 builds) to Chromium/WebView2-class hosts (recent perpetual and Microsoft 365 builds). **We do not assert any specific host engine for any specific SKU — it is not verifiable from CI and varies by build/locale.**
+- Therefore: on Word 2010/2013 the add-in **does not load at all** — by design. Essential functions are unaffected (see §1). On older perpetual Word the add-in may fail to render entirely; the doctor keeps full functionality via the Smart Helper. **We do not claim ES5 compatibility for the add-in in this release.** If a center runs legacy Word, the documented workflow is the Smart Helper link, exactly like Word 2010/2013.
 - `WebView2` is **not required** for any essential function and is not installed or probed by the RIS server, the installer, or the helper. (One server-side CORS comment mentions Office.js WebView2 hosts — that is a header allowance, not a dependency.)
 
 ## 4. Known unsupported / limited combinations (documented, not silently broken)
@@ -65,11 +65,12 @@ Enforced by `tests/win7-compat.test.js` and the Inno installers — verified on 
 
 Architecture guarantees (this release):
 
-- **One daemon per user per machine.** `manzouma://` → HKCU command → `wscript launch-silent.vbs` → helper CLI → authenticated handoff → the existing background daemon. A second Startup launch detects the live daemon via an HMAC challenge-response and exits without spawning a second listener (`alreadyRunning`).
+- **One daemon per user per machine — port conflict safe.** `manzouma://` → HKCU command → `wscript launch-silent.vbs` → helper CLI → authenticated handoff → the existing background daemon. Different Windows user accounts on the same PC never fight over one port: with no explicit override, each user's daemon derives a stable port from a SHA-256 of their per-user LOCALAPPDATA directory (range 54000–54999) and, on a collision/foreign process, binds the next few candidates; the actual bound port is recorded in the user-scoped `daemon-auth.json` and is the CLI's source of truth (the legacy fixed port 54320 remains an explicit opt-in via `MANZOUMA_DAEMON_PORT` only). A second Startup launch from the same user detects the live daemon via the HMAC challenge-response and exits without spawning a second listener (`alreadyRunning`).
 - **Login autostart** registered by `desktop-listener/installer/setup.iss` (Startup folder, silent, hidden console; system-tray host optional).
 - **Word reuse.** Consecutive opens reuse Word through the shell document-association path (`start`) instead of cold-booting `winword.exe` per case; sessions are serialized through the single daemon — one click never interleaves COM commands with another case.
-- **No user prompt, ever, for the handoff.** The URL (carrying the `wlt_` launch token) is handed over only after the loopback peer proves possession of the **user-scoped** 256-bit secret (`daemon-auth.json`, 0600 on POSIX, per-user LOCALAPPDATA ACL on Windows) via `HMAC-SHA256(secret, nonce)` challenge-response. A ported/squatting process cannot harvest tokens — CI test asserts the token never reaches the log file and never reaches a responder without the secret.
-- **Duplicate suppression.** Every handed command carries a `cmdId`; the daemon acknowledges repeats (`202 {duplicate:true}`) without re-executing. Timeouts after the request left the CLI are treated as ambiguous and **never** trigger an inline re-run (no double Word session per click).
+- **No user prompt, ever, for the handoff.** The URL (carrying the `wlt_` launch token) is handed over only after the loopback peer proves possession of the **user-scoped** 256-bit secret (`daemon-auth.json` — created with exclusive creation `wx`, verified against the owning uid on POSIX, and forced to mode 0600 after creation; never followed through symlinks; per-user LOCALAPPDATA ACL on Windows) via `HMAC-SHA256(secret, nonce)` challenge-response. A ported/squatting process cannot harvest tokens — the CI suite asserts the URL/token never reaches a responder without the secret, never appears in the log, and the CLI **refuses** to fall back to an inline session when something answers that it cannot authenticate (no overlapping Word sessions). An inline fallback happens **only** when delivery is proven impossible (TCP connection refused on the daemon port) or explicitly refused by the daemon (HTTP 4xx before acceptance).
+- **Duplicate suppression — even across token re-mints.** Every handed command carries a `cmdId`, and the doctor screen additionally mints a stable per-study `launchId` (3-minute intent TTL, sessionStorage) that survives the fresh `wlt_` token issued on every retry click. The daemon dedupes on `launchId` (falling back to `cmdId`) within a 10-minute window: repeats get `202 {duplicate:true}` without re-executing. Timeouts after the request left the CLI are treated as ambiguous and **never** trigger an inline re-run (no double Word session per click). Intentional re-opens after the TTL mint a fresh `launchId` and run normally.
+- **User-visible failure.** The helper is silent by design, so a failed Word launch now also shows a Windows MessageBox (PowerShell `System.Windows.Forms`, Windows 7-compatible, token/patient-safe Arabic message) in addition to the log — the click can never die silently.
 
 Measured on this workspace (Linux loopback, indicative — **not** Windows numbers):
 
@@ -85,8 +86,9 @@ The 45 s absolute download deadline and the 25 MB DOCX ceiling guard the **downl
 ## 6. Security notes (this release)
 
 - Tokens and patient data are never logged by the helper; the launch token travels only inside (a) the DOCX custom properties of the file it unlocks, (b) the `Authorization: Bearer` header to the RIS server, (c) the authenticated loopback handoff to the user's own daemon — all three are deliberate, minimal channels.
-- The daemon's `/health` endpoint intentionally proves nothing; identity comes from the HMAC proof. `/open` without the secret returns `401 {"error":"unauthorized"}` before the payload is parsed.
-- The auth file is deleted when the daemon shuts down; a stale file from a crash only allows the user's *next* daemon to re-handshake — it never grants access to another user's sessions (per-user file, per-user daemon).
+- The daemon's `/health` endpoint intentionally proves nothing; identity comes from the HMAC proof. `/open` without the secret returns `401 {"error":"unauthorized"}` before the payload is parsed, and the command never reaches the session queue.
+- The auth file is written exclusively (`wx`), tightened to mode 0600, refused through symlinks, and deleted when the daemon shuts down. A stale file from a crash lets only the user's *next* daemon re-handshake with a fresh secret — it grants nothing to another user or process (per-user file, per-user daemon, per-user port derivation).
+- `/api/word-addin/config` accepts the taskpane Bearer launch token for facility configuration (no patient data in the response); study-scoped routes keep hard study isolation.
 
 ## 7. Manual verification matrix — must be run on physical hardware
 
@@ -102,7 +104,7 @@ For each cell: install as a **standard user** → reboot → confirm autostart (
 | 32-bit Word on x64 Windows | ☐ (COM bitness-independent) | ☐ | ☐ | ☐ | ☐ | ☐ | ☐ |
 | x86 Windows | ✗ unsupported — do not test | | | | | | |
 
-Also verify, per machine class: second concurrent user cannot see/hijack the first user's helper (separate daemons/auth files); PACS chip appears only on imaging studies; `/api/word-addin/config` with a valid `wlt_` Bearer returns 200 and contains no patient identifiers (DevTools/Fiddler); a tampered `daemon-auth.json` makes handoff fail *closed* (inline fallback, token never forwarded).
+Also verify, per machine class: second concurrent user cannot see/hijack the first user's helper (separate daemons, per-user derived ports, separate auth files); PACS chip appears only on imaging studies; `/api/word-addin/config` with a valid `wlt_` Bearer returns 200 and contains no patient identifiers (DevTools/Fiddler); a tampered or deleted `daemon-auth.json` makes handoff fail *closed* with a clear dialog — **no** inline session is started and the token is never forwarded; a visibly-dead helper (port closed) falls back inline and the DOCX download error surfaces in a MessageBox.
 
 ## 8. Sign-off (to be completed on physical machines)
 

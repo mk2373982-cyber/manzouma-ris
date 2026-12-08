@@ -284,13 +284,43 @@ test('downloadStudyDocx: succeeds within deadline; enforces deadline, byte ceili
     /limit/i
   );
 
-  // (g) non-OK with server-provided Arabic message → surfaced verbatim
+  // (g) non-OK with server-provided Arabic message → surfaced verbatim (bounded error body)
   await assert.rejects(
     downloadStudyDocx({
       serverOrigin, caseId: 7, token,
-      fetchImpl: async () => ({ ok: false, status: 502, headers: { get: () => null }, json: async () => ({ error: 'الخادم غير متاح' }) })
+      fetchImpl: async () => ({
+        ok: false, status: 502, headers: { get: () => null },
+        arrayBuffer: async () => arrayBufferOf(Buffer.from(JSON.stringify({ error: 'الخادم غير متاح' })))
+      })
     }),
     /الخادم غير متاح/
+  );
+
+  // (g2) error response whose body NEVER arrives → absolute deadline still fires (queue released)
+  const errStart = Date.now();
+  await assert.rejects(
+    downloadStudyDocx({
+      serverOrigin, caseId: 7, token, deadlineMs: 60,
+      fetchImpl: async () => ({
+        ok: false, status: 502, headers: { get: () => null },
+        body: { getReader: () => ({ read: () => new Promise(() => {}), cancel: async () => {} }) }
+      })
+    }),
+    /timed out/i
+  );
+  assert.ok(Date.now() - errStart < 10000, 'error-body deadline must fire promptly');
+
+  // (g3) error response declaring an enormous body → rejected without unbounded reading
+  await assert.rejects(
+    downloadStudyDocx({
+      serverOrigin, caseId: 7, token,
+      fetchImpl: async () => ({
+        ok: false, status: 502,
+        headers: { get: (name) => (String(name).toLowerCase() === 'content-length' ? String(10 * 1024 * 1024) : null) },
+        arrayBuffer: async () => arrayBufferOf(Buffer.from('{"error":"huge"}'))
+      })
+    }),
+    /Failed to download Word report/
   );
 
   // (h) missing DOCX magic → rejected
@@ -308,11 +338,48 @@ function manzoumaUrl(caseId = 424242) {
   return `manzouma://open?caseId=${caseId}&server=${encodeURIComponent('http://127.0.0.1:9')}&token=${'wlt_' + 'a'.repeat(64)}`;
 }
 
+test('daemon auth file: pre-existing insecure file is replaced with 0600; a symlink is refused outright', { timeout: 60000 }, async (t) => {
+  const appDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'manzouma-authfile-test-'));
+  t.after(() => fs.rmSync(appDataDir, { recursive: true, force: true }));
+  const authFile = path.join(appDataDir, 'daemon-auth.json');
+
+  // 1) Pre-existing 0644 file (ours, valid format) → must be replaced securely.
+  fs.writeFileSync(authFile, JSON.stringify({ token: 'e'.repeat(64), pid: 111, port: 1 }), { encoding: 'utf8', mode: 0o644 });
+  if (process.platform !== 'win32') fs.chmodSync(authFile, 0o644);   // force readable-by-others
+  const daemon = await startBackgroundHelperDaemon({ appDataDir, port: 0, enableTray: false });
+  t.after(async () => { await daemon.close(); });
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(authFile).mode & 0o077, 0, 'daemon must tighten the auth file to user-private (0600)');
+    assert.notEqual(JSON.parse(fs.readFileSync(authFile, 'utf8')).token, 'e'.repeat(64), 'foreign secret must not survive');
+  }
+  await daemon.close();
+
+  // 2) Symlink at the auth path → daemon must refuse to start (never write through it).
+  if (process.platform !== 'win32') {
+    const victim = path.join(appDataDir, 'victim.txt');
+    fs.writeFileSync(victim, 'do-not-touch');
+    fs.rmSync(authFile, { force: true });
+    fs.symlinkSync(victim, authFile);
+    await assert.rejects(
+      startBackgroundHelperDaemon({ appDataDir, port: 0, enableTray: false }),
+      /auth file/i
+    );
+    assert.equal(fs.readFileSync(victim, 'utf8'), 'do-not-touch', 'symlink target must never be overwritten');
+  }
+});
+
 test('daemon IPC: auth file is user-scoped (0600), /open requires the shared secret, /handshake proves it, cmdId dedupes commands', { timeout: 60000 }, async (t) => {
   const appDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'manzouma-ipc-test-'));
   t.after(() => fs.rmSync(appDataDir, { recursive: true, force: true }));
 
-  const daemon = await startBackgroundHelperDaemon({ appDataDir, port: 0, enableTray: false });
+  const executed = [];
+  let failOnce = false;
+  const sessionRunner = async (parsed) => {
+    executed.push({ caseId: parsed.caseId, launchId: parsed.launchId || '', at: Date.now() });
+    if (failOnce) { failOnce = false; throw new Error('simulated oversized/failed download — queue must be released'); }
+    return { ok: true };
+  };
+  const daemon = await startBackgroundHelperDaemon({ appDataDir, port: 0, enableTray: false, sessionRunner });
   t.after(async () => { await daemon.close(); });
   assert.equal(daemon.alreadyRunning, false);
   const port = daemon.port;
@@ -361,8 +428,8 @@ test('daemon IPC: auth file is user-scoped (0600), /open requires the shared sec
   });
   assert.equal(badHs.status, 400);
 
-  // Authenticated /open: first call executes (202), retry with the same cmdId
-  // is acknowledged as a duplicate WITHOUT re-executing.
+  // Authenticated /open: first call EXECUTES the session runner (202), retry
+  // with the same cmdId is acknowledged as a duplicate WITHOUT re-executing.
   const openPayload = { url: manzoumaUrl(), cmdId: 'ab'.repeat(12) };
   const first = await fetch(`http://127.0.0.1:${port}/open`, {
     method: 'POST',
@@ -371,6 +438,8 @@ test('daemon IPC: auth file is user-scoped (0600), /open requires the shared sec
   });
   assert.equal(first.status, 202);
   assert.deepEqual(await first.json(), { ok: true, caseId: 424242 });
+  await waitForCondition(() => executed.length === 1, 5000);
+  assert.equal(executed[0].caseId, 424242);
 
   const second = await fetch(`http://127.0.0.1:${port}/open`, {
     method: 'POST',
@@ -380,9 +449,60 @@ test('daemon IPC: auth file is user-scoped (0600), /open requires the shared sec
   assert.equal(second.status, 202);
   const secondBody = await second.json();
   assert.equal(secondBody.duplicate, true, 'same cmdId must be deduped, never re-executed');
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(executed.length, 1, 'duplicate command must not re-execute the session runner');
 
-  // A DIFFERENT command is still accepted — the queue is not wedged by the
-  // (expected) failure of the first session against the unreachable origin.
+  // Unauthorized /open must NEVER reach the session runner.
+  await fetch(`http://127.0.0.1:${port}/open`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${'0'.repeat(64)}` },
+    body: JSON.stringify({ url: manzoumaUrl(777777), cmdId: 'ee'.repeat(12) })
+  });
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(executed.some((e) => e.caseId === 777777), false, 'unauthorized /open must not execute the session runner');
+
+  // Launch identity: a NEW token with the SAME client launchId is still a
+  // duplicate (the doctor screen re-mints tokens on every retry click).
+  const launchId = 'l'.repeat(24);
+  const freshTokenUrl = (caseId) => `manzouma://open?caseId=${caseId}&server=${encodeURIComponent('http://127.0.0.1:9')}&token=${'wlt_' + 'b'.repeat(64)}&launchId=${launchId}`;
+  const a = await fetch(`http://127.0.0.1:${port}/open`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${auth.token}` },
+    body: JSON.stringify({ url: freshTokenUrl(888888), cmdId: '11'.repeat(12) })
+  });
+  assert.equal(a.status, 202);
+  // Parsed launchId made it through the protocol parser into the runner.
+  await waitForCondition(() => executed.some((e) => e.caseId === 888888), 5000);
+  // Same intent, DIFFERENT token + DIFFERENT cmdId → still deduped.
+  const b = await fetch(`http://127.0.0.1:${port}/open`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${auth.token}` },
+    body: JSON.stringify({ url: freshTokenUrl(888888), cmdId: '22'.repeat(12) })
+  });
+  assert.equal(b.status, 202);
+  assert.equal((await b.json()).duplicate, true, 'same launchId with a re-minted token must dedupe');
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(executed.filter((e) => e.caseId === 888888).length, 1, 'launchId retry must never re-execute');
+  // A DIFFERENT launchId (intentional new open) MUST execute again.
+  const c = await fetch(`http://127.0.0.1:${port}/open`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${auth.token}` },
+    body: JSON.stringify({ url: freshTokenUrl(888888).replace(launchId, 'l'.repeat(23) + 'x'), cmdId: '33'.repeat(12) })
+  });
+  assert.equal(c.status, 202);
+  await waitForCondition(() => executed.filter((e) => e.caseId === 888888).length === 2, 5000);
+
+  // Queue survives a thrown session — failure releases the single-Word queue.
+  failOnce = true;
+  const failRes = await fetch(`http://127.0.0.1:${port}/open`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${auth.token}` },
+    body: JSON.stringify({ url: manzoumaUrl(999901), cmdId: '77'.repeat(12) })
+  });
+  assert.equal(failRes.status, 202);
+  await waitForCondition(() => executed.some((e) => e.caseId === 999901), 5000);
+
+  // A DIFFERENT command (new study) is still accepted — the queue is not wedged.
   const third = await fetch(`http://127.0.0.1:${port}/open`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${auth.token}` },
@@ -447,8 +567,10 @@ test('runCli refuses to forward the URL to a loopback responder it cannot authen
     ...process.env, MANZOUMA_APPDATA_DIR: appDataDir, MANZOUMA_DAEMON_PORT: String(roguePort)
   });
 
-  // The CLI may fall back to the inline session (which then fails against the
-  // unreachable origin) — but it must NEVER deliver the URL to the squatter.
+  // The squatter answers /handshake with a bogus proof, so the CLI must:
+  // (a) NEVER deliver the URL/token to it, (b) NEVER fall back to an inline
+  // session either — overlapping the (possibly real, stuck) helper process is
+  // exactly what must not happen — and (c) exit non-zero with a clear message.
   const handedOff = rogueRequests.some((r) => r.url === '/open');
   assert.equal(handedOff, false, 'the manzouma:// URL must not reach the unauthenticated responder');
   assert.equal(
@@ -456,26 +578,62 @@ test('runCli refuses to forward the URL to a loopback responder it cannot authen
     false,
     'the launch token must not reach the unauthenticated responder'
   );
-  assert.ok(child.status !== 0 || true, 'inline fallback may exit non-zero; the security property is what matters');
+  assert.notEqual(child.status, 0, 'CLI must refuse to run inline when an unauthenticated process occupies the daemon port');
+  assert.match(String(child.stderr) + String(child.stdout), /تعذر التحقق/, 'CLI must explain that the daemon identity could not be verified');
 });
 
-test('daemon without an auth file (e.g. first run pre-upgrade) → CLI does not hand off and does not crash', { timeout: 60000 }, async (t) => {
+test('daemon exists but cannot be authenticated → CLI refuses an inline session and never sends the URL', { timeout: 60000 }, async (t) => {
   const appDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'manzouma-noauth-test-'));
   t.after(() => fs.rmSync(appDataDir, { recursive: true, force: true }));
-  // No daemon-auth.json on purpose; rogue/stale port that answers /health only.
+  // No daemon-auth.json on purpose; the port answers /health like a real
+  // helper would — but identity can never be established, so the CLI must
+  // refuse: no handoff, no inline fallback, no overlap.
+  const seen = [];
   const fake = require('node:http').createServer((req, res) => {
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, service: 'manzouma-word-helper' }));
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      seen.push({ method: req.method, url: req.url, body });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, service: 'manzouma-word-helper' }));
+    });
   });
   await new Promise((resolve) => fake.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => fake.close(resolve)));
 
+  const rawToken = 'wlt_' + 'a'.repeat(64);
   const child = await runHelper([LISTENER_PATH, manzoumaUrl()], {
     ...process.env, MANZOUMA_APPDATA_DIR: appDataDir, MANZOUMA_DAEMON_PORT: String(fake.address().port)
   });
-  // No auth file → inline fallback (unreachable origin → non-zero exit is
-  // expected) — crucially, the health probe alone never unlocks a handoff.
-  assert.equal(typeof child.status, 'number');
+  assert.notEqual(child.status, 0, 'CLI must refuse to run inline when identity cannot be established');
+  assert.match(String(child.stderr) + String(child.stdout), /تعذر التحقق/, 'CLI must explain the refusal');
+  assert.equal(seen.some((r) => r.url === '/open'), false, 'URL must never reach an unauthenticated process');
+  assert.equal(seen.some((r) => String(r.body).includes(rawToken)), false, 'token must never reach an unauthenticated process');
+});
+
+test('proven non-delivery (TCP refused on the daemon port) → inline fallback IS attempted', { timeout: 60000 }, async (t) => {
+  const net = require('node:net');
+  // Grab an ephemeral port and close it so nothing is listening there.
+  const freePort = await new Promise((resolve) => {
+    const probe = net.createServer();
+    probe.listen(0, '127.0.0.1', () => {
+      const p = probe.address().port;
+      probe.close(() => resolve(p));
+    });
+  });
+  const appDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'manzouma-refused-test-'));
+  t.after(() => fs.rmSync(appDataDir, { recursive: true, force: true }));
+
+  const child = await runHelper([LISTENER_PATH, manzoumaUrl()], {
+    ...process.env, MANZOUMA_APPDATA_DIR: appDataDir, MANZOUMA_DAEMON_PORT: String(freePort)
+  });
+  // Non-delivery is proven (connection refused), so the CLI falls back to the
+  // inline path — which then fails fast against the unreachable origin. The
+  // log must show the fallback was taken (never taken when alive-but-unproven).
+  const logFile = path.join(appDataDir, 'logs', 'word-helper.log');
+  const log = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : '';
+  assert.match(log, /No daemon listening — running inline/, 'inline fallback requires proven non-delivery');
+  assert.notEqual(child.status, 0);
 });
 
 // ─── 8. Clipboard paste filter mirrors the server allowlist (no BMP) ───────
@@ -655,15 +813,18 @@ test('PACS shortcut follows the licensed mode AND the study department AND a val
     const dom = await bootCompanionTaskpane({ base, studyId: study.id, token });
     const w = dom.window;
     try {
+      // Witness 1: patient context loaded (loadCaseContext applied).
       await waitForCondition(() => {
         const label = w.document.getElementById('patientNameLabel');
         return label && label.textContent.includes(scenario.fullName);
       }, 15000);
-      // Give the PACS visibility pass a chance to settle after context load.
+      // Witness 2: facility config applied — the helper chips rendered
+      // (applyFacilityConfig ran, which is the last PACS-visibility writer).
       await waitForCondition(() => {
-        const btn = w.document.getElementById('openPacsBtn');
-        return btn && (btn.hidden || btn.textContent.includes('PACS'));
-      }, 5000).catch(() => {});
+        const wrap = w.document.getElementById('helperQuickActions');
+        return wrap && !wrap.hidden && wrap.querySelectorAll('button').length > 0;
+      }, 15000);
+      // Both writers have run — visibility is now deterministic, assert it.
       const btn = w.document.getElementById('openPacsBtn');
       assert.equal(btn.hidden, !scenario.visible, `${scenario.name}: openPacsBtn visibility mismatch`);
       const chip = w.document.querySelector('#helperQuickActions [data-helper-action="pacs"]');
@@ -672,4 +833,39 @@ test('PACS shortcut follows the licensed mode AND the study department AND a val
       w.close();
     }
   }
+});
+
+test('per-user daemon ports: distinct appDataDirs both bind; a second live daemon on the same user dir is detected and never duplicated', { timeout: 60000 }, async (t) => {
+  const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'manzouma-portsA-'));
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'manzouma-portsB-'));
+  t.after(() => fs.rmSync(dirA, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dirB, { recursive: true, force: true }));
+
+  // Two different user profiles derive (or fall through) to working daemons.
+  const daemonA = await startBackgroundHelperDaemon({ appDataDir: dirA, port: 0, enableTray: false });
+  t.after(async () => { await daemonA.close(); });
+  const daemonB = await startBackgroundHelperDaemon({ appDataDir: dirB, port: 0, enableTray: false });
+  t.after(async () => { await daemonB.close(); });
+  assert.ok(daemonA.port > 0 && daemonB.port > 0);
+  assert.notEqual(daemonA.port, daemonB.port, 'different user profiles must not fight over one port');
+
+  // Both recorded their ACTUAL bound port in their own user-scoped auth file.
+  const authA = JSON.parse(fs.readFileSync(path.join(dirA, 'daemon-auth.json'), 'utf8'));
+  const authB = JSON.parse(fs.readFileSync(path.join(dirB, 'daemon-auth.json'), 'utf8'));
+  assert.equal(authA.port, daemonA.port);
+  assert.equal(authB.port, daemonB.port);
+
+  // Same user dir, daemon already live → the second start is detected and
+  // does NOT spawn a competitor; ports stay equal.
+  const daemonA2 = await startBackgroundHelperDaemon({ appDataDir: dirA, port: 0, enableTray: false });
+  assert.equal(daemonA2.alreadyRunning, true);
+  assert.equal(daemonA2.port, daemonA.port);
+});
+
+test('implicit per-user port lands in the documented derivation range', { timeout: 60000 }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'manzouma-portsRng-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const daemon = await startBackgroundHelperDaemon({ appDataDir: dir, port: undefined, enableTray: false });
+  t.after(async () => { await daemon.close(); });
+  assert.ok(daemon.port >= 54000 && daemon.port < 55000 + 10, `derived port ${daemon.port} out of documented range`);
 });
