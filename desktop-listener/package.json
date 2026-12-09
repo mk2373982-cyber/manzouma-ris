@@ -20,7 +20,6 @@
   },
   "scripts": {
     "start": "node listener.js",
-    "daemon": "node listener.js --daemon",
     "self-test": "node listener.js --self-test",
     "build:word-helper": "node build-word-helper.js",
     "build:installer": "npm run build:word-helper && iscc installer/setup.iss"

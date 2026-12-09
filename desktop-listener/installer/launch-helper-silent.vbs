@@ -25,21 +25,12 @@ On Error Resume Next
 shell.Environment("PROCESS")("NODE_SKIP_PLATFORM_CHECK") = "1"
 On Error GoTo 0
 
-If WScript.Arguments.Count = 0 Then
-  cmd = """" & helperExe & """ --daemon"
-  shell.CurrentDirectory = appDir
-  shell.Run cmd, 0, False
-  WScript.Quit 0
+If WScript.Arguments.Count < 1 Then
+  ' No background mode exists: the helper launches strictly on demand.
+  WScript.Quit 1
 End If
 
 arg = Trim(WScript.Arguments(0))
-If LCase(arg) = "--daemon" Or LCase(arg) = "--startup" Or LCase(arg) = "--tray" Then
-  cmd = """" & helperExe & """ --daemon"
-  shell.CurrentDirectory = appDir
-  shell.Run cmd, 0, False
-  WScript.Quit 0
-End If
-
 cleanUrl = Replace(arg, """", "")
 If LCase(Left(cleanUrl, 11)) <> "manzouma://" Then
   WScript.Quit 1

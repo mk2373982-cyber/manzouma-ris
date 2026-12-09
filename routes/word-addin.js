@@ -4,8 +4,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const express = require('express');
+const licensing = require('../lib/licensing');
 
-const ALLOWED_MODALITIES = ['X-Ray', 'CT', 'MRI', 'US'];
+// Every licensed facility modality (radiology + lab + clinic + physio + polyclinic).
+const ALLOWED_MODALITIES = ['X-Ray', 'CT', 'MRI', 'US', 'LAB', 'CLINIC', 'PHYSIO'];
 
 function escapeHtmlText(str) {
   return String(str ?? '')
@@ -71,6 +73,7 @@ function createWordAddinRouter({
   resolveRequestServerOrigin,
   financeError,
   financeFail,
+  getEffectiveFeatureToggles,
   whatsAppOutboxGetter
 }) {
   const router = express.Router();
@@ -128,6 +131,32 @@ function createWordAddinRouter({
       print_view_url: `${origin}/api/word-addin/studies/${studyId}/print-view${tokenQs}`
     };
   }
+
+  // Verified facility configuration for the license-aware Smart Helper: the
+  // helper must never trust a client-selected facility mode — it reads the
+  // license-set mode, signed add-on entitlements and effective feature
+  // toggles straight from the server (renewals apply on next fetch, no
+  // helper reinstall required).
+  router.get('/config', authenticateWordAddinRead, async (_req, res) => {
+    try {
+      const settings = await db.getCenterSettings();
+      const licenseState = await db.getSystemLicenseState();
+      const facilityMode = settings.facility_mode || settings.facility_type || 'radiology';
+      res.json({
+        facility_mode: facilityMode,
+        license: {
+          status: licenseState.status || 'unknown',
+          is_active: Boolean(licenseState.is_active)
+        },
+        licensed_features: {
+          prior_studies_archive: licensing.hasLicensedFeature(licenseState.features, 'prior_studies_archive')
+        },
+        feature_toggles: await getEffectiveFeatureToggles()
+      });
+    } catch (err) {
+      financeFail(res, err, 'تعذر تحميل إعدادات المنشأة للمساعد الذكي.');
+    }
+  });
 
   // Full case context + Personal/Center templates + Prior Reports for the Word Sidebar
   router.get('/studies/:id/context', authenticateWordAddinRead, async (req, res) => {
@@ -209,6 +238,25 @@ function createWordAddinRouter({
     }
   });
 
+  // Minimal authenticated study-status probe for the Word Helper's post-close
+  // completion check: returns ONLY id/status/report_stage — never patient rows,
+  // prior reports or templates — and never mutates anything.
+  router.get('/studies/:id/status', authenticateWordAddinRead, async (req, res) => {
+    try {
+      const id = parsePositiveId(req.params.id);
+      if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
+      const row = await db.get(
+        'SELECT id, status, report_stage, assigned_doctor_id FROM studies WHERE id = ?',
+        [id]
+      );
+      if (!row) return res.status(404).json({ error: 'الفحص غير موجود.' });
+      assertReportAuthor(row, req.user);
+      return res.json({ study: { id: row.id, status: row.status, report_stage: row.report_stage || 'none' } });
+    } catch (err) {
+      financeFail(res, err, 'تعذر تحميل حالة الفحص.');
+    }
+  });
+
   // List templates grouped into personal & center
   router.get('/studies/:id/templates', authenticateWordAddinRead, async (req, res) => {
     try {
@@ -227,7 +275,15 @@ function createWordAddinRouter({
       const study = await db.get('SELECT id, modality, study_name FROM studies WHERE id = ?', [id]);
       if (!study) return res.status(404).json({ error: 'الفحص غير موجود.' });
 
-      const modality = ALLOWED_MODALITIES.includes(req.body?.modality) ? req.body.modality : study.modality;
+      // An explicit-but-unknown modality is rejected outright — never
+      // silently re-tagged with the study's modality.
+      const requested = req.body?.modality !== undefined && req.body?.modality !== null && req.body?.modality !== ''
+        ? String(req.body.modality).trim()
+        : '';
+      if (requested && !ALLOWED_MODALITIES.includes(requested)) {
+        return res.status(400).json({ error: 'نوع الجهاز غير صالح.' });
+      }
+      const modality = requested || study.modality;
       if (!ALLOWED_MODALITIES.includes(modality)) {
         return res.status(400).json({ error: 'نوع الجهاز غير صالح.' });
       }

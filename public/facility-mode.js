@@ -48,7 +48,7 @@
       capabilities: {
         radiologyEditor: false,
         pacs: false,
-        wordCompanion: false,
+        wordCompanion: true,
         labEditor: true,
         clinicPrescription: false,
         physioRehab: false
@@ -74,7 +74,7 @@
       capabilities: {
         radiologyEditor: false,
         pacs: false,
-        wordCompanion: false,
+        wordCompanion: true,
         labEditor: false,
         clinicPrescription: true,
         physioRehab: false
@@ -100,7 +100,7 @@
       capabilities: {
         radiologyEditor: false,
         pacs: false,
-        wordCompanion: false,
+        wordCompanion: true,
         labEditor: false,
         clinicPrescription: false,
         physioRehab: true
@@ -244,7 +244,7 @@
         block_unpaid_delivery: false,
         enable_petty_cash_shifts: true,
         lock_after_receipt_print: true,
-        enable_word_helper: false,
+        enable_word_helper: true,
         enable_smart_macros: true,
         enable_daily_auto_backup: true
       }
@@ -261,7 +261,7 @@
         block_unpaid_delivery: false,
         enable_petty_cash_shifts: true,
         lock_after_receipt_print: true,
-        enable_word_helper: false,
+        enable_word_helper: true,
         enable_smart_macros: true,
         enable_daily_auto_backup: true
       }
@@ -278,7 +278,7 @@
         block_unpaid_delivery: false,
         enable_petty_cash_shifts: true,
         lock_after_receipt_print: true,
-        enable_word_helper: false,
+        enable_word_helper: true,
         enable_smart_macros: true,
         enable_daily_auto_backup: true
       }
@@ -621,10 +621,9 @@
     if (!cfg.capabilities || !cfg.capabilities.wordCompanion) return false;
     const toggles = getEffectiveFeatureToggles(s);
     if (toggles.enable_word_helper === false) return false;
-    if (study) {
-      const dept = resolveStudyDepartment(study, s);
-      if (dept !== 'radiology') return false;
-    }
+    // Word documents apply to every specialty (radiology reports, lab
+    // reports, clinic prescriptions, physio plans): the helper adapts its
+    // commands to the verified facility mode instead of hiding per-dept.
     return true;
   }
 

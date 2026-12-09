@@ -143,9 +143,9 @@ const FEATURE_TOGGLE_CATALOG = Object.freeze([
   {
     key: 'enable_word_helper',
     label_ar: 'تفعيل مساعد الكتابة المباشرة في Microsoft Word (Word Helper)',
-    desc_ar: 'إظهار زر الفتح في الوورد ومربع اختيار المسار للأطباء؛ عند إيقافه يُستخدم محرر المتصفح المدمج فقط دون أي نوافذ اختيار.',
-    modes: ['radiology', 'polyclinic'],
-    defaultFor: (m) => m === 'radiology' || m === 'polyclinic'
+    desc_ar: 'إظهار زر الفتح في الوورد ومربع اختيار المسار للأطباء؛ عند إيقافه يُستخدم محرر المتصفح المدمج فقط دون أي نوافذ اختيار. متاح لجميع أنواع المنشآت — يتكيّف المساعد مع تخصص المنشأة تلقائياً.',
+    modes: ['radiology', 'lab', 'clinic', 'physio', 'polyclinic'],
+    defaultFor: () => true
   },
   {
     key: 'enable_smart_macros',
@@ -4826,21 +4826,40 @@ async function authenticateWordAddinRead(req, res, next) {
       ? authHeader.replace(/^Bearer\s+/i, '').trim()
       : (/^wlt_[0-9a-f]{64}$/i.test(queryToken) ? queryToken : '');
     if (rawToken) {
+      // Study-scoped routes (/studies/:id/...) bind the token to that study.
+      // Token-authenticated routes WITHOUT a study parameter (the Smart
+      // Helper facility config) resolve the token on its own: expiry,
+      // role (doctor/admin) and active-user checks still apply, and the
+      // response carries no patient data — study isolation is untouched
+      // for every study-scoped route.
+      const hasStudyParam = Boolean(req.params && req.params.id !== undefined);
       const studyId = parsePositiveId(req.params.id);
-      if (!studyId) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
+      if (hasStudyParam && !studyId) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
       const tokenHash = db.hashSessionToken(rawToken);
-      const row = await db.get(
-        `SELECT w.token_hash, w.study_id, w.template_id, w.signature_name, w.finalized_at,
-                u.id, u.username, u.full_name, u.role, u.is_active
-         FROM word_launch_tokens w
-         INNER JOIN users u ON u.id = w.user_id
-         WHERE w.token_hash = ?
-           AND w.study_id = ?
-           AND w.expires_at > datetime('now')
-           AND u.is_active = 1
-         LIMIT 1`,
-        [tokenHash, studyId]
-      );
+      const row = studyId
+        ? await db.get(
+          `SELECT w.token_hash, w.study_id, w.template_id, w.signature_name, w.finalized_at,
+                  u.id, u.username, u.full_name, u.role, u.is_active
+           FROM word_launch_tokens w
+           INNER JOIN users u ON u.id = w.user_id
+           WHERE w.token_hash = ?
+             AND w.study_id = ?
+             AND w.expires_at > datetime('now')
+             AND u.is_active = 1
+           LIMIT 1`,
+          [tokenHash, studyId]
+        )
+        : await db.get(
+          `SELECT w.token_hash, w.study_id, w.template_id, w.signature_name, w.finalized_at,
+                  u.id, u.username, u.full_name, u.role, u.is_active
+           FROM word_launch_tokens w
+           INNER JOIN users u ON u.id = w.user_id
+           WHERE w.token_hash = ?
+             AND w.expires_at > datetime('now')
+             AND u.is_active = 1
+           LIMIT 1`,
+          [tokenHash]
+        );
       if (!row) {
         return res.status(401).json({ error: 'رمز جلسة الإضافة غير صالح أو منتهي الصلاحية.', code: 'UNAUTHENTICATED' });
       }
@@ -4957,7 +4976,7 @@ app.post('/api/studies/:id/word-launch-token', requireRoles('doctor', 'admin'), 
     }
     if (!licenseState.capabilities.wordCompanion) {
       return res.status(403).json({
-        error: 'فتح التقارير عبر Microsoft Word متاح فقط في ترخيص مراكز الأشعة أو المجمع الطبي الشامل.',
+        error: 'ميزة Microsoft Word غير متاحة ضمن ترخيص هذا المركز.',
         code: 'CAPABILITY_NOT_LICENSED'
       });
     }
@@ -9627,6 +9646,7 @@ app.use(
     resolveRequestServerOrigin,
     financeError,
     financeFail,
+    getEffectiveFeatureToggles,
     whatsAppOutboxGetter: () => whatsAppOutbox
   })
 );
@@ -10140,29 +10160,6 @@ function getDiskSpaceMetrics(targetDir = UPLOADS_DIR, simulatedFreeGb = null) {
   };
 }
 
-async function probeWordHelperDaemon() {
-  const helperPort = Number(process.env.MANZOUMA_DAEMON_PORT) || 54320;
-  const helperUrl = String(process.env.MANZOUMA_HELPER_HEALTH_URL || `http://127.0.0.1:${helperPort}/health`).trim();
-  try {
-    const res = await fetch(helperUrl, {
-      method: 'GET',
-      signal: AbortSignal.timeout(4000)
-    });
-    if (!res.ok) {
-      return { reachable: false, status: `http_${res.status}`, port: helperPort };
-    }
-    const body = await res.json().catch(() => ({}));
-    return {
-      reachable: Boolean(body && body.ok),
-      status: body && body.ok ? 'online' : 'degraded',
-      version: body && body.version ? body.version : null,
-      port: helperPort
-    };
-  } catch (_) {
-    return { reachable: false, status: 'not_running', port: helperPort };
-  }
-}
-
 app.get('/api/health', async (req, res) => {
   const startedAt = Date.now();
   try {
@@ -10187,10 +10184,7 @@ app.get('/api/health', async (req, res) => {
     const pruneMinAgeDays = settingsRow && Number(settingsRow.prune_min_age_days) > 0 ? Number(settingsRow.prune_min_age_days) : 180;
     const disk = getDiskSpaceMetrics(UPLOADS_DIR);
 
-    const [pacsHealth, wordHelperHealth] = await Promise.all([
-      pacsService.checkHealth().catch((err) => ({ configured: true, reachable: false, status: 'offline', error: err.message })),
-      probeWordHelperDaemon().catch(() => ({ reachable: false, status: 'not_running' }))
-    ]);
+    const pacsHealth = await pacsService.checkHealth().catch((err) => ({ configured: true, reachable: false, status: 'offline', error: err.message }));
 
     res.json({
       ok: Boolean(aliveRow && aliveRow.alive === 1),
@@ -10214,8 +10208,7 @@ app.get('/api/health', async (req, res) => {
         low_disk_warning: disk.total_bytes > 0 && disk.free_gb < minFreeGb
       },
       services: {
-        orthanc_pacs: pacsHealth,
-        word_helper: wordHelperHealth
+        orthanc_pacs: pacsHealth
       }
     });
   } catch (err) {

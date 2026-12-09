@@ -5,6 +5,11 @@
     mode: 'officejs', // 'companion' (Local COM Bridge) | 'officejs' (Word.run)
     bridgePort: null,
     bridgeUrl: '',
+    // Session-scoped credential for the local COM bridge (per helper session,
+    // minted by the Word Helper — never the RIS launch token). Presented as
+    // the X-Manzouma-Bridge-Token header on every bridge call; the SSE stream
+    // passes it as a query parameter because EventSource cannot set headers.
+    bridgeToken: '',
     studyId: null,
     launchToken: '',
     serverUrl: '',
@@ -17,6 +22,7 @@
     modalityFilter: '',
     printPdfUrl: '',
     printViewUrl: '',
+    facility: null,
     sseSource: null,
     bridgeSseSource: null,
     recognition: null,
@@ -113,6 +119,31 @@
 
   // ─── Local COM Bridge Client (http://127.0.0.1:<bridgePort>) ──────────────
 
+  function timeoutSignal(ms) {
+    // Win7-compatible: AbortSignal.timeout may not exist in older WebViews.
+    const controller = new AbortController();
+    const timer = setTimeout(() => { try { controller.abort(); } catch (_) { /* ignore */ } }, ms);
+    return { signal: controller.signal, cancel: () => clearTimeout(timer) };
+  }
+
+  // The abort signal makes a real browser cancel the network op; the race
+  // guarantees the await settles even if a fetch implementation ignores the
+  // signal (old WebViews, test stubs). Never limits editing time — every
+  // call is a discrete HTTP request, not the editing session.
+  function withDeadline(promise, ms) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const err = new Error('انتهت مهلة الاتصال — تحقق من الشبكة ثم حاول مرة أخرى.');
+        err.name = 'TimeoutError';
+        reject(err);
+      }, ms);
+      Promise.resolve(promise).then(
+        (value) => { clearTimeout(timer); resolve(value); },
+        (err) => { clearTimeout(timer); reject(err); }
+      );
+    });
+  }
+
   async function bridgeFetch(endpoint, options) {
     const opts = options || {};
     if (!state.bridgeUrl) {
@@ -122,14 +153,51 @@
     if (opts.jsonBody !== undefined) {
       headers['Content-Type'] = 'application/json';
     }
-    const response = await fetch(`${state.bridgeUrl}${endpoint}`, {
-      method: opts.method || 'GET',
-      headers,
-      body: opts.jsonBody !== undefined ? JSON.stringify(opts.jsonBody) : undefined
-    });
-    const data = await response.json().catch(() => ({}));
+    if (state.bridgeToken) {
+      headers['X-Manzouma-Bridge-Token'] = state.bridgeToken;
+    }
+    // ABSOLUTE deadline on the loopback bridge call — a wedged Word COM
+    // session must surface as an error, never as a permanently disabled
+    // taskpane. Save/print calls pass a larger explicit timeout.
+    const timeoutMs = Math.max(1000, Number(opts.timeoutMs) || 20000);
+    const { signal, cancel } = timeoutSignal(timeoutMs);
+    let response;
+    let data;
+    try {
+      // The deadline covers the ENTIRE exchange — connect, response headers
+      // AND the body read (not just the headers). A wedged Word COM session
+      // that sends headers but never finishes the body now surfaces as an
+      // error; Save/Print catch it and reset busy state via their finally
+      // blocks, so the taskpane stays usable without a page reload.
+      const result = await withDeadline((async () => {
+        const res = await fetch(`${state.bridgeUrl}${endpoint}`, {
+          method: opts.method || 'GET',
+          headers,
+          body: opts.jsonBody !== undefined ? JSON.stringify(opts.jsonBody) : undefined,
+          signal
+        });
+        const payload = await res.json().catch(() => ({}));
+        return { res, payload };
+      })(), timeoutMs);
+      response = result.res;
+      data = result.payload;
+    } catch (err) {
+      cancel();
+      if (err && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
+        throw new Error('انتهت مهلة الاتصال بجسر Word المحلي — تأكد أن مستند Word ما زال مفتوحاً ثم حاول مرة أخرى.');
+      }
+      throw err;
+    }
+    cancel();
+    if (response.status === 401) {
+      // The bridge never relaxes its session-token authentication. A 401 here
+      // means this add-in page did not present the session bridge token —
+      // almost always because the Word Helper was upgraded before the
+      // MedCore server that serves this page (server-first upgrade order).
+      throw new Error('رفض الجسر المحلي الطلب (401): رمز جلسة الجسر مفقود أو غير صالح. إذا كنت قد رقّيت مساعد Word قبل خادم MedCore فحدّث الخادم أولاً ثم أعد فتح التقرير.');
+    }
     if (!response.ok) {
-      throw new Error(data.error || `تعذر التواصل مع مستند Word المفتوح (${response.status}).`);
+      throw new Error((data && data.error) || `تعذر التواصل مع مستند Word المفتوح (${response.status}).`);
     }
     return data;
   }
@@ -369,17 +437,45 @@
     if (opts.jsonBody !== undefined) {
       headers['Content-Type'] = 'application/json';
     }
-    const response = await fetch(url, {
-      method: opts.method || 'GET',
-      headers,
-      credentials: state.launchToken ? 'omit' : 'same-origin',
-      body: opts.rawBody !== undefined
-        ? opts.rawBody
-        : (opts.jsonBody !== undefined ? JSON.stringify(opts.jsonBody) : undefined)
-    });
-    const data = await response.json().catch(() => ({}));
+    // ABSOLUTE deadline on the RIS server call — a stalled response must
+    // surface as a toast, never as a silently dead button. Uploads of large
+    // documents pass a larger explicit timeoutMs.
+    const timeoutMs = Math.max(1000, Number(opts.timeoutMs) || 30000);
+    const { signal, cancel } = timeoutSignal(timeoutMs);
+    let response;
+    let data;
+    try {
+      // The deadline covers the ENTIRE exchange — connect, response headers
+      // AND the body read (not just the headers). A server that sends
+      // headers but never finishes the body now surfaces as an error instead
+      // of pinning the busy state forever; callers stay usable without a
+      // page reload. Uploads of large documents pass a larger explicit
+      // timeoutMs (unchanged).
+      const result = await withDeadline((async () => {
+        const res = await fetch(url, {
+          method: opts.method || 'GET',
+          headers,
+          credentials: state.launchToken ? 'omit' : 'same-origin',
+          signal,
+          body: opts.rawBody !== undefined
+            ? opts.rawBody
+            : (opts.jsonBody !== undefined ? JSON.stringify(opts.jsonBody) : undefined)
+        });
+        const payload = await res.json().catch(() => ({}));
+        return { res, payload };
+      })(), timeoutMs);
+      response = result.res;
+      data = result.payload;
+    } catch (err) {
+      cancel();
+      if (err && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
+        throw new Error('انتهت مهلة الاتصال بالسيرفر — تحقق من الشبكة ثم حاول مرة أخرى.');
+      }
+      throw err;
+    }
+    cancel();
     if (!response.ok) {
-      throw new Error(data.error || `خطأ في الاتصال بالسيرفر (${response.status})`);
+      throw new Error((data && data.error) || `خطأ في الاتصال بالسيرفر (${response.status})`);
     }
     return data;
   }
@@ -437,7 +533,8 @@
 
     const pacsBtn = byId('openPacsBtn');
     if (pacsBtn) {
-      pacsBtn.hidden = !s.pacs_viewer_url;
+      // Single source of truth: imaging department + valid viewer URL.
+      updatePacsVisibility();
       pacsBtn.textContent = s.images_ready ? '🩻 صور PACS جاهزة ✓' : '🩻 عارض PACS';
     }
   }
@@ -555,6 +652,167 @@
     byId('panelPriors').hidden = tabName !== 'priors';
   }
 
+  // ─── License-aware Smart Helper (facility-specific commands) ───────────────
+  // ONE shared helper; the command list adapts to the SERVER-VERIFIED facility
+  // mode (never a client-selected mode). Implemented actions call real
+  // taskpane functions; unimplemented document types stay disabled and are
+  // marked "قريباً" — never offered for purchase or activation.
+  const MODE_HELPER_ACTIONS = {
+    radiology: [
+      { key: 'templates', icon: '📂', label: 'قوالب التقارير', run: () => switchActiveTab('templates') },
+      { key: 'snippets', icon: '⚡', label: 'المقتطفات السريعة', run: () => switchActiveTab('snippets'), toggle: 'enable_smart_macros' },
+      { key: 'priors', icon: '🗂', label: 'التقارير السابقة', run: () => switchActiveTab('priors') },
+      { key: 'pacs', icon: '🩻', label: 'صور الفحص', run: () => byId('openPacsBtn')?.click(), capability: 'pacs' },
+      { key: 'guard', icon: '🛡', label: 'فحص الجودة', run: () => byId('runClinicalGuardBtn')?.click() }
+    ],
+    lab: [
+      { key: 'templates', icon: '📂', label: 'قوالب التقارير المعملية', run: () => switchActiveTab('templates') },
+      { key: 'snippets', icon: '⚡', label: 'المقتطفات السريعة', run: () => switchActiveTab('snippets'), toggle: 'enable_smart_macros' },
+      { key: 'priors', icon: '🗂', label: 'التقارير السابقة', run: () => switchActiveTab('priors') },
+      { key: 'lab_results', icon: '🧪', label: 'إدراج نتائج التحاليل', soon: true },
+      { key: 'guard', icon: '🛡', label: 'فحص الجودة', run: () => byId('runClinicalGuardBtn')?.click() }
+    ],
+    clinic: [
+      { key: 'templates', icon: '💊', label: 'الروشتات والتقارير', run: () => switchActiveTab('templates') },
+      { key: 'snippets', icon: '⚡', label: 'المقتطفات السريعة', run: () => switchActiveTab('snippets'), toggle: 'enable_smart_macros' },
+      { key: 'priors', icon: '🗂', label: 'المستندات السابقة', run: () => switchActiveTab('priors') },
+      { key: 'certificate', icon: '📜', label: 'شهادة طبية', soon: true },
+      { key: 'guard', icon: '🛡', label: 'فحص الجودة', run: () => byId('runClinicalGuardBtn')?.click() }
+    ],
+    physio: [
+      { key: 'templates', icon: '📋', label: 'التقييمات وخطط العلاج', run: () => switchActiveTab('templates') },
+      { key: 'snippets', icon: '⚡', label: 'المقتطفات السريعة', run: () => switchActiveTab('snippets'), toggle: 'enable_smart_macros' },
+      { key: 'priors', icon: '🗂', label: 'مستندات المتابعة السابقة', run: () => switchActiveTab('priors') },
+      { key: 'session_report', icon: '🗓', label: 'تقرير جلسة', soon: true },
+      { key: 'guard', icon: '🛡', label: 'فحص الجودة', run: () => byId('runClinicalGuardBtn')?.click() }
+    ],
+    polyclinic: [
+      { key: 'templates', icon: '📂', label: 'قوالب أقسام المجمع', run: () => switchActiveTab('templates') },
+      { key: 'snippets', icon: '⚡', label: 'المقتطفات السريعة', run: () => switchActiveTab('snippets'), toggle: 'enable_smart_macros' },
+      { key: 'priors', icon: '🗂', label: 'التقارير السابقة', run: () => switchActiveTab('priors') },
+      { key: 'pacs', icon: '🩻', label: 'صور الفحص', run: () => byId('openPacsBtn')?.click(), capability: 'pacs' },
+      { key: 'lab_results', icon: '🧪', label: 'إدراج نتائج التحاليل', soon: true },
+      { key: 'certificate', icon: '📜', label: 'شهادة طبية', soon: true },
+      { key: 'guard', icon: '🛡', label: 'فحص الجودة', run: () => byId('runClinicalGuardBtn')?.click() }
+    ]
+  };
+
+  const MODE_TAB_LABELS = {
+    radiology: 'التقارير',
+    lab: 'التقارير المعملية',
+    clinic: 'الروشتات',
+    physio: 'التقييمات والخطط',
+    polyclinic: 'المستندات الطبية'
+  };
+
+  // PACS is offered only for an IMAGING study (radiology department) with a
+  // server-built, valid viewer URL. LAB/CLINIC/PHYSIO studies — including
+  // polyclinic studies routed to those departments — never see the shortcut.
+  function hasValidPacsUrl(study) {
+    const url = study && typeof study.pacs_viewer_url === 'string' ? study.pacs_viewer_url.trim() : '';
+    return /^https?:\/\/\S+$/i.test(url);
+  }
+
+  function isPacsVisible() {
+    if (!state.facility || !state.study) return false;
+    if (!hasValidPacsUrl(state.study)) return false;
+    const fm = window.RISFacilityMode;
+    if (!fm || typeof fm.isPacsAllowed !== 'function') return false;
+    return Boolean(fm.isPacsAllowed(state.facility, state.study));
+  }
+
+  function updatePacsVisibility() {
+    const visible = isPacsVisible();
+    const pacsBtn = byId('openPacsBtn');
+    if (pacsBtn) pacsBtn.hidden = !visible;
+    return visible;
+  }
+
+  function renderFacilityQuickActions(cfg) {
+    const wrap = byId('helperQuickActions');
+    if (!wrap) return;
+    const actions = MODE_HELPER_ACTIONS[cfg.facility_mode] || MODE_HELPER_ACTIONS.radiology;
+    const fm = window.RISFacilityMode;
+    const modeCfg = fm && typeof fm.getModeConfig === 'function' ? fm.getModeConfig(cfg.facility_mode) : null;
+    const chips = [];
+    for (const action of actions) {
+      if (action.capability && modeCfg && !(modeCfg.capabilities || {})[action.capability]) continue;
+      if (action.key === 'pacs' && !isPacsVisible()) continue;
+      if (action.toggle && cfg.feature_toggles && cfg.feature_toggles[action.toggle] === false) continue;
+      if (action.soon) {
+        chips.push(`<button type="button" class="btn btn-ghost" disabled style="opacity:.6; cursor:not-allowed;" title="ميزة قادمة — غير مفعّلة حالياً">${action.icon} ${escapeHtml(action.label)} · قريباً</button>`);
+      } else {
+        chips.push(`<button type="button" class="btn btn-ghost" data-helper-action="${escapeHtml(action.key)}">${action.icon} ${escapeHtml(action.label)}</button>`);
+      }
+    }
+    wrap.innerHTML = chips.join('');
+    wrap.hidden = chips.length === 0;
+    wrap.querySelectorAll('[data-helper-action]').forEach((btn) => {
+      const action = actions.find((a) => a.key === btn.getAttribute('data-helper-action'));
+      if (action && typeof action.run === 'function') {
+        btn.addEventListener('click', () => {
+          try { action.run(); } catch { /* panel unavailable in this context */ }
+        });
+      }
+    });
+  }
+
+  function applyFacilityConfig(cfg) {
+    state.facility = cfg;
+    const fm = window.RISFacilityMode;
+    const modeCfg = fm && typeof fm.getModeConfig === 'function' ? fm.getModeConfig(cfg.facility_mode) : null;
+    const chip = byId('facilityModeChip');
+    if (chip) {
+      chip.textContent = modeCfg ? (modeCfg.badgeAr || modeCfg.labelAr) : String(cfg.facility_mode || '');
+      chip.hidden = false;
+      chip.title = modeCfg ? (modeCfg.labelEn || modeCfg.labelAr || '') : '';
+    }
+    if (modeCfg && modeCfg.labelAr) document.title = `MedCore Smart Helper — ${modeCfg.labelAr}`;
+
+    // Template modality pills follow the licensed facility mode only.
+    const pillsHost = byId('templateModalityPills');
+    if (pillsHost && modeCfg && Array.isArray(modeCfg.modalities) && modeCfg.modalities.length) {
+      pillsHost.innerHTML = ['<button type="button" class="mod-pill" data-mod="">الكل</button>']
+        .concat(modeCfg.modalities.map((mod) =>
+          `<button type="button" class="mod-pill" data-mod="${escapeHtml(mod)}">${escapeHtml(mod)}</button>`))
+        .join('');
+      pillsHost.querySelectorAll('.mod-pill').forEach((pill) => {
+        pill.classList.toggle('is-active', (pill.getAttribute('data-mod') || '') === state.modalityFilter);
+      });
+    }
+
+    // PACS actions exist only for imaging studies with a valid viewer URL
+    // (server-verified mode AND radiology department AND viewer URL).
+    updatePacsVisibility();
+
+    const tplTab = byId('tabBtnTemplates');
+    if (tplTab) {
+      const label = MODE_TAB_LABELS[cfg.facility_mode] || MODE_TAB_LABELS.radiology;
+      tplTab.innerHTML = `${escapeHtml(label)} (<span id="templatesTotalCount">0</span>)`;
+      const countEl = byId('templatesTotalCount');
+      if (countEl) {
+        countEl.textContent = String(
+          (Array.isArray(state.templates.personal) ? state.templates.personal.length : 0)
+          + (Array.isArray(state.templates.center) ? state.templates.center.length : 0)
+        );
+      }
+    }
+
+    renderFacilityQuickActions(cfg);
+  }
+
+  async function loadFacilityConfig() {
+    try {
+      const cfg = await addinFetch('/api/word-addin/config');
+      if (cfg && cfg.facility_mode) applyFacilityConfig(cfg);
+    } catch (err) {
+      // Progressive enhancement: generic labels stay. The refresh button
+      // re-runs this loader, so a transient failure self-heals on explicit
+      // user refresh — surface that once, quietly.
+      showToast('تعذر تحديث إعدادات المنشأة — يمكن إعادة المحاولة من زر «تحديث».', 'warning');
+    }
+  }
+
   // ─── Smart Clinical Guard Execution ───────────────────────────────────────
 
   function openClinicalGuardModal(evaluation, showOverride) {
@@ -632,6 +890,7 @@
         }
         const bridgeRes = await bridgeFetch('/save-and-close', {
           method: 'POST',
+          timeoutMs: 90000,
           jsonBody: {
             status: stage,
             close: shouldCloseWord,
@@ -660,6 +919,7 @@
           if (signatureName) qs.set('signature_name', signatureName);
           result = await addinFetch(`/api/studies/${state.studyId}/word-sync?${qs.toString()}`, {
             method: 'POST',
+            timeoutMs: 60000,
             headers: {
               'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
             },
@@ -719,6 +979,7 @@
       try {
         const bridgeRes = await bridgeFetch('/print-document', {
           method: 'POST',
+          timeoutMs: 90000,
           jsonBody: { signature_name: signatureName }
         });
         if (bridgeRes && bridgeRes.syncResult && bridgeRes.syncResult.study) {
@@ -899,7 +1160,8 @@
     }
 
     if (state.mode === 'companion' && state.bridgeUrl) {
-      const bridgeEs = new EventSource(`${state.bridgeUrl}/events`);
+      const bridgeEventsUrl = `${state.bridgeUrl}/events${state.bridgeToken ? `?token=${encodeURIComponent(state.bridgeToken)}` : ''}`;
+      const bridgeEs = new EventSource(bridgeEventsUrl);
       bridgeEs.addEventListener('bridge:finalized', (ev) => {
         try {
           const payload = JSON.parse(ev.data || '{}');
@@ -948,6 +1210,8 @@
       renderTemplatesPanel();
       renderSnippetsPanel();
       renderPriorsPanel();
+      updatePacsVisibility();
+      if (state.facility) renderFacilityQuickActions(state.facility);
       setSyncIndicator(true, state.mode === 'companion' ? 'متصل بـ Word 2016+ ✓' : 'متصل لحظياً ✓');
     } catch (err) {
       setSyncIndicator(false, 'غير متصل');
@@ -979,10 +1243,16 @@
     byId('btnActionPartial').addEventListener('click', () => { void executeReportSave('partial'); });
     byId('btnActionFinal').addEventListener('click', () => { void executeReportSave('final'); });
     byId('btnActionPrint').addEventListener('click', () => { void handlePrintReport(); });
-    byId('refreshContextBtn').addEventListener('click', () => { void loadCaseContext(false); });
+    byId('refreshContextBtn').addEventListener('click', () => {
+      // Explicit refresh retries BOTH loads — a transiently failed facility
+      // config fetch (e.g. license renewal just missed) is re-attempted here,
+      // not only at startup.
+      void loadFacilityConfig();
+      void loadCaseContext(false);
+    });
 
     byId('openPacsBtn').addEventListener('click', () => {
-      if (state.study && state.study.pacs_viewer_url) {
+      if (isPacsVisible()) {
         window.open(state.study.pacs_viewer_url, '_blank', 'noopener');
       }
     });
@@ -1200,6 +1470,10 @@
       state.mode = 'companion';
       state.bridgePort = Number(rawBridgePort);
       state.bridgeUrl = `http://127.0.0.1:${state.bridgePort}`;
+      // Session-scoped bridge credential minted by the Word Helper for THIS
+      // session only. Not a RIS token; useless outside this session.
+      const rawBridgeToken = (params.get('bridgeToken') || '').trim();
+      state.bridgeToken = /^[A-Za-z0-9_-]{16,128}$/.test(rawBridgeToken) ? rawBridgeToken : '';
     } else {
       state.mode = 'officejs';
       await ensureOfficeJsLoadedIfNeeded();
@@ -1225,6 +1499,9 @@
       state.serverUrl = window.location.origin;
     }
 
+    // License-aware helper: fetch the verified facility configuration in
+    // parallel so the first paint is never delayed by it.
+    void loadFacilityConfig();
     await loadCaseContext(false);
     subscribeStudyRealtime();
 

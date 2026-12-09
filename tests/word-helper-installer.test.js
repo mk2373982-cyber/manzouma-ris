@@ -16,7 +16,6 @@ const {
   resolveAppDataDir,
   resolveAppPaths,
   createHelperLogger,
-  startBackgroundHelperDaemon,
   runWordListenerSession
 } = require('../desktop-listener/listener');
 const { validateSourceArtifacts } = require('../desktop-listener/build-word-helper');
@@ -85,7 +84,7 @@ function mountDoctorDom(base, cookie) {
   };
 }
 
-test('Zero-Code Word Helper: %LOCALAPPDATA%\\ManzoumaWordHelper paths, rotating logs, CLI self-test & single-instance silent daemon', async (t) => {
+test('Zero-Code Word Helper: %LOCALAPPDATA%\\ManzoumaWordHelper paths, rotating logs, CLI self-test & on-demand session launch', async (t) => {
   // 1. Windows %LOCALAPPDATA%\ManzoumaWordHelper resolution avoids C:\Program Files write issues
   const winAppData = resolveAppDataDir(
     '',
@@ -98,7 +97,7 @@ test('Zero-Code Word Helper: %LOCALAPPDATA%\\ManzoumaWordHelper paths, rotating 
   );
   assert.doesNotMatch(winAppData, /Program Files/i);
 
-  // 2. Real filesystem sandbox verification for sessions, logs, CLI --self-test & daemon
+  // 2. Real filesystem sandbox verification for sessions, logs, CLI --self-test
   const sandboxLocalAppData = fs.mkdtempSync(path.join(os.tmpdir(), 'manzouma-appdata-'));
   t.after(() => fs.rmSync(sandboxLocalAppData, { recursive: true, force: true }));
 
@@ -134,36 +133,7 @@ test('Zero-Code Word Helper: %LOCALAPPDATA%\\ManzoumaWordHelper paths, rotating 
   assert.equal(selfTestJson.appDataDir, sandboxLocalAppData);
   assert.equal(selfTestJson.sessionsDir, paths.sessionsDir);
 
-  // 4. Silent background daemon (/health + single-instance detection + clean shutdown)
-  const daemon1 = await startBackgroundHelperDaemon({
-    appDataDir: sandboxLocalAppData,
-    port: 0,
-    enableTray: false
-  });
-  t.after(() => daemon1.close());
-  assert.equal(daemon1.alreadyRunning, false);
-  assert.ok(daemon1.port > 0);
-  assert.ok(fs.existsSync(paths.daemonStateFile));
-
-  const healthRes = await fetch(`http://127.0.0.1:${daemon1.port}/health`);
-  assert.equal(healthRes.status, 200);
-  const healthJson = await healthRes.json();
-  assert.equal(healthJson.ok, true);
-  assert.equal(healthJson.service, 'manzouma-word-helper');
-  assert.equal(healthJson.appDataDir, sandboxLocalAppData);
-
-  // Starting a second daemon on the same port detects the active instance cleanly
-  const daemon2 = await startBackgroundHelperDaemon({
-    appDataDir: sandboxLocalAppData,
-    port: daemon1.port,
-    enableTray: false
-  });
-  assert.equal(daemon2.alreadyRunning, true);
-
-  await daemon1.close();
-  assert.equal(fs.existsSync(paths.daemonStateFile), false);
-
-  // 5. runWordListenerSession defaults temporary .docx storage to %LOCALAPPDATA%\ManzoumaWordHelper\sessions
+  // 4. runWordListenerSession defaults temporary .docx storage to %LOCALAPPDATA%\ManzoumaWordHelper\sessions
   const fakeDocx = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from('test-docx-payload')]);
   let observedDocxPath = '';
   await runWordListenerSession(
@@ -226,7 +196,8 @@ test('Zero-Code Word Helper: pkg bundler config, build:word-helper script & Inno
   // Inspect silent VBScript wrapper (Window Style 0 = SW_HIDE, zero CMD console window)
   const silentVbs = fs.readFileSync(path.join(ROOT_DIR, 'desktop-listener/installer/launch-helper-silent.vbs'), 'utf8');
   assert.match(silentVbs, /Manzouma-Word-Helper\.exe/);
-  assert.match(silentVbs, /--daemon/);
+  assert.doesNotMatch(silentVbs, /--daemon/);
+  assert.doesNotMatch(silentVbs, /--startup|--tray/);
   assert.match(silentVbs, /manzouma:\/\//);
   assert.match(silentVbs, /shell\.Run cmd, 0, False/);
 
@@ -244,10 +215,25 @@ test('Zero-Code Word Helper: pkg bundler config, build:word-helper script & Inno
   assert.match(iss, /Subkey: "Software\\Classes\\manzouma\\shell\\open\\command"/);
   assert.match(iss, /wscript\.exe"" \/\/B \/\/Nologo ""\{app\}\\\{#MySilentLauncher\}"" ""%1""/);
 
-  // 3. Registers silent Windows Startup (Hidden / System Tray, zero CMD flash)
-  assert.match(iss, /Subkey: "Software\\Microsoft\\Windows\\CurrentVersion\\Run"/);
-  assert.match(iss, /ValueName: "ManzoumaWordHelper"/);
-  assert.match(iss, /Flags: nowait runhidden/);
+  // 3. NO background service: no Startup registration is EVER created. The ONLY
+  //    CurrentVersion\Run lines anywhere in the script are the upgrade-time
+  //    deletions of the OBSOLETE 'ManzoumaWordHelper' startup value written by
+  //    legacy builds — value-only (ValueType: none + deletevalue), HKLM and
+  //    HKCU, never the Run key, never any other value, never carrying data.
+  const runKeyLines = iss.split('\n').filter((line) => /CurrentVersion\\Run/.test(line));
+  assert.ok(runKeyLines.length >= 2, 'the obsolete legacy Run value is removed on upgrades (HKLM and HKCU)');
+  for (const line of runKeyLines) {
+    assert.match(line, /Subkey: "Software\\Microsoft\\Windows\\CurrentVersion\\Run"/);
+    assert.match(line, /ValueName: "ManzoumaWordHelper"/);
+    assert.match(line, /ValueType: none/);
+    assert.match(line, /Flags: deletevalue/);
+    assert.doesNotMatch(line, /ValueData/);
+    assert.doesNotMatch(line, /uninsdeletekey|uninsdeletevalue/i);
+  }
+  assert.doesNotMatch(iss, /ValueName: "ManzoumaWordHelper"; ValueData/);
+  assert.doesNotMatch(iss, /nowait runhidden/);
+  // The manzouma:// protocol command is what launches the helper on demand.
+  assert.match(iss, /wscript\.exe"" \/\/B \/\/Nologo ""\{app\}\\\{#MySilentLauncher\}"" ""%1""/);
 
   // 4. Official Control Panel & Start Menu Uninstaller
   assert.match(iss, /Uninstallable=yes/);
@@ -256,7 +242,57 @@ test('Zero-Code Word Helper: pkg bundler config, build:word-helper script & Inno
   assert.match(iss, /\{uninstallexe\}/);
 });
 
-test('Adaptive facility_mode & Admin enable_word_helper toggle hide Word Helper & PACS in lab/clinic/physio and support browser-only radiology mode', { timeout: 60000 }, async (t) => {
+test('Inno Setup (setup.iss) round-4 contract: unsynchronized DOCX survive inherited legacy uninstall records during upgrades and uninstall', () => {
+  const iss = fs.readFileSync(path.join(ROOT_DIR, 'desktop-listener', 'installer', 'setup.iss'), 'utf8');
+  // The sessions tree is defensively COPIED (never moved/renamed/deleted) into
+  // timestamped sibling folders next to sessions\ — destinations no
+  // sessions-scoped uninstall rule (current or inherited legacy) can reach.
+  assert.match(iss, /CurInstallStepChanged/, 'upgrade step mirrors sessions away from inherited uninstall records');
+  // Uninstall is ABORT-SAFE: InitializeUninstall (invoked by Inno BEFORE any
+  // uninstall step) performs the required sessions backup and returns False —
+  // aborting the whole uninstall — when any required copy fails.
+  // Install/upgrade is ABORT-SAFE too: InitializeSetup (invoked by Inno before
+  // the wizard touches anything — i.e. before the previous version's
+  // uninstaller can run its inherited legacy records) performs the required
+  // sessions backup and returns False — aborting the whole install — when any
+  // required copy fails.
+  assert.match(iss, /function InitializeSetup\(\): Boolean/, 'InitializeSetup guards the install before any destructive step');
+  const initSetup = iss.slice(iss.indexOf('function InitializeSetup'), iss.indexOf('function InitializeUninstall'));
+  assert.match(initSetup, /Result := BackupSessionsTree\('on-upgrade'\)/, 'install outcome derives from the required backup');
+  assert.match(initSetup, /if not Result then/, 'a failed required backup aborts the install before anything is touched');
+  assert.match(iss, /function InitializeUninstall\(\): Boolean/, 'InitializeUninstall guards the uninstall before any destructive step');
+  const initUninstall = iss.slice(iss.indexOf('function InitializeUninstall'), iss.indexOf('procedure CurInstallStepChanged'));
+  assert.match(initUninstall, /Result := BackupSessionsTree\('on-uninstall'\)/, 'uninstall outcome derives from the required backup');
+  assert.match(initUninstall, /if not Result then/, 'a failed required backup aborts the uninstall before any removal runs');
+  assert.match(iss, /preserved-/);
+  assert.match(iss, /FileCopy/, 'originals are copied, not moved');
+  const code = iss.slice(iss.indexOf('[Code]'));
+  // Strip Pascal single-line comments before scanning so prose mentioning
+  // deletes/licenses cannot trip the checks:
+  const codeNoComments = code.split('\n').filter((line) => !/^\s*\/\//.test(line)).join('\n');
+  // Timestamped backup root uses only supported Inno functions:
+  assert.match(codeNoComments, /GetDateTimeString\('yyyymmdd-hhnnss', #0, #0\)/, 'current timestamp via supported GetDateTimeString');
+  assert.doesNotMatch(codeNoComments, /FormatDateTime|Now\b/, 'unsupported FormatDateTime/Now must not appear');
+  // Copy failures are counted and abort a required uninstall backup:
+  assert.match(codeNoComments, /Failed := Failed \+ 1/, 'backup failures are counted, never silently swallowed');
+  // Preservation covers EVERY Windows user profile, not only the (elevated)
+  // account running the installer: each clinician's own %LOCALAPPDATA%\
+  // ManzoumaWordHelper\sessions is discovered from ProfileList, and a profile
+  // list that cannot be enumerated refuses to proceed at all.
+  assert.match(codeNoComments, /RegGetSubkeyNames\(HKLM, 'SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList'/, 'every registered Windows user profile is enumerated');
+  assert.match(codeNoComments, /AppData\\Local\\ManzoumaWordHelper\\sessions/, 'each profile\'s own sessions tree is preserved');
+  assert.match(codeNoComments, /if not CollectSessionsRoots\(Roots\) then/, 'an unenumerable profile list aborts instead of proceeding blindly');
+  // The rescue code must never delete or rename anything:
+  assert.doesNotMatch(codeNoComments, /DeleteFile|DelTree|RenameFile|RemoveDir\s*\(\s*SessionsRoot/i, 'the backup must never delete or move session files');
+  // Settings and licensing never enter the sessions tree and are never touched:
+  assert.doesNotMatch(codeNoComments, /license|licens/i, 'no licensing artifact is read, copied or written by the backup');
+  // [UninstallDelete] remains free of any effective deletion at all:
+  const section = /\[UninstallDelete\]([\s\S]*?)(?=\n\[|$)/i.exec(iss)[1];
+  const effective = section.split('\n').filter((line) => !/^\s*;/.test(line)).join('\n');
+  assert.equal(effective.trim(), '', '[UninstallDelete] must stay empty (comments only)');
+});
+
+test('Adaptive facility_mode: Word Helper available in all five modes, PACS stays imaging-only, Admin toggle & browser-only radiology mode still work', { timeout: 60000 }, async (t) => {
   const devKeys = makeEd25519KeyPair();
   const env = await startTestServer(t, {
     RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey
@@ -318,12 +354,13 @@ test('Adaptive facility_mode & Admin enable_word_helper toggle hide Word Helper 
     await activateMode(mode);
     const study = await createCase(mod, exam);
 
-    // Check /api/settings available_feature_toggles does NOT expose enable_word_helper in lab/clinic/physio
+    // enable_word_helper is offered in EVERY facility mode now: the helper
+    // adapts to the license instead of being hidden outside radiology.
     const settingsJson = (await env.call('/api/settings', { cookie: adminCookie })).data;
     assert.equal(
       settingsJson.available_feature_toggles.some((item) => item.key === 'enable_word_helper'),
-      false,
-      `enable_word_helper hidden from Admin toggle catalog in ${mode} mode`
+      true,
+      `enable_word_helper exposed in Admin toggle catalog in ${mode} mode`
     );
 
     const dom = mountDoctorDom(base, doctorCookie);
@@ -331,11 +368,14 @@ test('Adaptive facility_mode & Admin enable_word_helper toggle hide Word Helper 
       await waitForCondition(() => Boolean(dom.window.document.querySelector(`[data-study-id="${study.id}"]`)));
       dom.window.document.querySelector(`[data-study-id="${study.id}"]`).click();
 
-      // Word workflow chooser modal must NOT appear
-      assert.equal(dom.window.document.getElementById('risWorkflowDialog'), null, `No Word modal in ${mode}`);
-      // Header Word Helper, System Editor switcher, and PACS View Images buttons are all hidden
-      assert.equal(dom.window.document.getElementById('writeReportWordBtn').classList.contains('hidden'), true, `Word button hidden in ${mode}`);
-      assert.equal(dom.window.document.getElementById('openSystemEditorBtn').classList.contains('hidden'), true, `Switcher hidden in ${mode}`);
+      // Word workflow chooser now appears for every specialty (Word is the
+      // primary document environment across all five facility modes).
+      assert.ok(dom.window.document.getElementById('risWorkflowDialog'), `Word chooser shown in ${mode}`);
+      dom.window.document.querySelector('#risWorkflowDialog [data-editor="system"]').click();
+      // Header Word Helper + System Editor fallback are visible; PACS stays
+      // imaging-only (radiology capability), never a lab/clinic/physio action.
+      assert.equal(dom.window.document.getElementById('writeReportWordBtn').classList.contains('hidden'), false, `Word button visible in ${mode}`);
+      assert.equal(dom.window.document.getElementById('openSystemEditorBtn').classList.contains('hidden'), false, `Switcher visible in ${mode}`);
       assert.equal(dom.window.document.getElementById('viewPacsImagesBtn').classList.contains('hidden'), true, `PACS button hidden in ${mode}`);
 
       // Reception DICOM Worklist export links are also hidden in lab/clinic/physio
@@ -413,11 +453,14 @@ test('Adaptive facility_mode & Admin enable_word_helper toggle hide Word Helper 
   const polyDom = mountDoctorDom(base, doctorCookie);
   try {
     await waitForCondition(() => Boolean(polyDom.window.document.querySelector(`[data-study-id="${polyMri.id}"]`)));
-    // Selecting Lab case inside Polyclinic hides Word & PACS
+    // Selecting Lab case inside Polyclinic now shows the Word chooser too
+    // (Word documents are primary for every specialty); PACS stays
+    // radiology-only.
     polyDom.window.document.querySelector(`[data-study-id="${polyLab.id}"]`).click();
-    assert.equal(polyDom.window.document.getElementById('risWorkflowDialog'), null);
-    assert.equal(polyDom.window.document.getElementById('writeReportWordBtn').classList.contains('hidden'), true);
-    assert.equal(polyDom.window.document.getElementById('viewPacsImagesBtn').classList.contains('hidden'), true);
+    assert.ok(polyDom.window.document.getElementById('risWorkflowDialog'), 'Word chooser shown for lab case in polyclinic');
+    polyDom.window.document.querySelector('#risWorkflowDialog [data-editor="system"]').click();
+    assert.equal(polyDom.window.document.getElementById('writeReportWordBtn').classList.contains('hidden'), false, 'Word button visible for lab case in polyclinic');
+    assert.equal(polyDom.window.document.getElementById('viewPacsImagesBtn').classList.contains('hidden'), true, 'PACS hidden for lab case in polyclinic');
 
     // Selecting MRI case inside Polyclinic shows Word & PACS
     polyDom.window.document.querySelector(`[data-study-id="${polyMri.id}"]`).click();
@@ -427,5 +470,63 @@ test('Adaptive facility_mode & Admin enable_word_helper toggle hide Word Helper 
     assert.equal(polyDom.window.document.getElementById('viewPacsImagesBtn').classList.contains('hidden'), false);
   } finally {
     await polyDom.close();
+  }
+});
+
+test('Ctrl+V clipboard image paste uploads into the active study workspace', { timeout: 60000 }, async (t) => {
+  const env = await startTestServer(t);
+  const admin = await env.login('admin', 'testadmin');
+  const created = (await env.call('/api/studies', {
+    cookie: admin,
+    method: 'POST',
+    expected: 201,
+    body: { full_name: 'مريض اللصق', age: 40, gender: 'ذكر', modality: 'CT', study_name: 'CT Paste Test', price: 0, paid_amount: 0 }
+  })).data;
+  const study = created.study || created;
+
+  const dom = mountDoctorDom(env.base, admin);
+  try {
+    await waitForCondition(() => Boolean(dom.window.document.querySelector(`[data-study-id="${study.id}"]`)));
+    dom.window.document.querySelector(`[data-study-id="${study.id}"]`).click();
+
+    // Replace the real uploader with a spy: this test owns the PASTE → upload
+    // wiring (the upload endpoint itself is covered by the upload API tests).
+    const uploads = [];
+    const origUpload = dom.window.RIS.uploadStudyImagesWithProgress;
+    dom.window.RIS.uploadStudyImagesWithProgress = async (studyId, fileList, onProgress) => {
+      uploads.push({ studyId, files: Array.from(fileList || []) });
+      if (typeof onProgress === 'function') onProgress(50);
+      return { images: [], documents: [], uploaded: [] };
+    };
+
+    const pngBytes = Uint8Array.from(
+      atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='),
+      (c) => c.charCodeAt(0)
+    );
+    const file = new dom.window.File([pngBytes], 'paste-screenshot.png', { type: 'image/png' });
+    const pasteEvent = new dom.window.Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(pasteEvent, 'clipboardData', { value: { files: [file] } });
+    dom.window.document.dispatchEvent(pasteEvent);
+
+    await waitForCondition(() => uploads.length === 1, 4000);
+    assert.equal(uploads[0].studyId, study.id, 'pasted file targets the ACTIVE study (no cross-patient attach)');
+    assert.equal(uploads[0].files.length, 1);
+    assert.equal(uploads[0].files[0].name, 'paste-screenshot.png');
+    await waitForCondition(
+      () => !dom.window.document.getElementById('docUploadProgressWrap').classList.contains('hidden'),
+      2000,
+      20
+    );
+
+    // A text-only paste (no files) must never trigger an upload.
+    const textPaste = new dom.window.Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(textPaste, 'clipboardData', { value: { files: [], getData: () => 'plain text' } });
+    dom.window.document.dispatchEvent(textPaste);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(uploads.length, 1, 'text-only paste never uploads');
+
+    dom.window.RIS.uploadStudyImagesWithProgress = origUpload;
+  } finally {
+    await dom.close();
   }
 });

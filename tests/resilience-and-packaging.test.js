@@ -69,8 +69,7 @@ test('SQLite WAL + NORMAL sync + foreign keys + busy_timeout, /api/health fault 
   });
 
   const env = await startTestServer(t, {
-    ORTHANC_URL: `http://127.0.0.1:${stalledPort}`,
-    MANZOUMA_DAEMON_PORT: '59997'
+    ORTHANC_URL: `http://127.0.0.1:${stalledPort}`
   });
 
   const startedMs = Date.now();
@@ -90,7 +89,7 @@ test('SQLite WAL + NORMAL sync + foreign keys + busy_timeout, /api/health fault 
   assert.equal(typeof health.storage.free_gb, 'number');
   assert.equal(health.services.orthanc_pacs.reachable, false);
   assert.equal(health.services.orthanc_pacs.status, 'offline');
-  assert.equal(health.services.word_helper.reachable, false);
+  assert.equal(health.services.word_helper, undefined, 'the on-demand-only helper has no background process to probe');
   // Stalled Orthanc must time out cleanly around 4s and never hang the server
   assert.ok(elapsedMs < 6500, `Expected isolated ~4s timeout, took ${elapsedMs}ms`);
 

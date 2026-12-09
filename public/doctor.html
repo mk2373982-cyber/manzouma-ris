@@ -2999,6 +2999,9 @@
         anchor.remove();
       }
 
+      // Double-clicks are made safe by the helper's per-user exclusive lock:
+      // the second click simply reports that a session is already running —
+      // no daemon, no dedupe window, no guessing.
       async function launchZeroDownloadWord(options = {}) {
         const studyId = state.selectedStudyId;
         const study = studyId ? state.studiesMap.get(String(studyId)) : null;
@@ -3399,7 +3402,7 @@
         structuredEls.clinicPanel?.classList.toggle('hidden', dept !== 'clinic');
         structuredEls.physioPanel?.classList.toggle('hidden', dept !== 'physio');
 
-        // Hide radiology-only PACS & Word Helper buttons in Lab / Clinic / Physio or when disabled by Admin
+        // PACS button is imaging-studies only; Word Helper buttons follow the license (all five modes) or Admin toggles
         const locked = Boolean(study && (study.status === 'completed' || study.status === 'cancelled'));
         if (typeof fm.applyDoctorModeUI === 'function') {
           fm.applyDoctorModeUI(document, null, study);
@@ -3978,6 +3981,60 @@
           RIS.showToast('اسحب ملف .docx هنا؛ الصور وPDF تُرفع في منطقة المرفقات.', 'warning');
         }
       }));
+
+      // Ctrl+V clipboard images enter the SAME upload path as the dropzone and
+      // file picker, so pasted screenshots land in the active study folder
+      // (multi-file pastes upload together; text pastes are untouched).
+      // Mirror the SERVER allowlist exactly (ext + MIME pairs, no BMP) so a
+      // pasted batch can never bounce off the server's fileFilter — valid
+      // files upload, unsupported ones are skipped with an Arabic notice.
+      const PASTE_IMAGE_MIMES = { 'image/jpeg': '.jpg', 'image/jpg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif' };
+      const PASTE_IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif']);
+      const PASTE_DOC_MIMES = new Set(['application/pdf', 'application/x-pdf', 'application/octet-stream']);
+      const PASTE_DOC_EXTS = new Set(['.pdf']);
+      // Clipboard images often arrive without a usable filename extension
+      // (empty name, or a bare "blob") — the server's file filter requires a
+      // valid extension, so give the File one inferred from its MIME type.
+      // Types we cannot map are returned untouched and get skipped below.
+      function withClipboardFileExtension(file, index) {
+        const name = String((file && file.name) || '');
+        if (/\.[A-Za-z0-9]{1,8}$/.test(name)) return file;
+        const mime = String((file && file.type) || '').toLowerCase();
+        const ext = PASTE_IMAGE_MIMES[mime] || (PASTE_DOC_MIMES.has(mime) ? '.pdf' : '');
+        if (!ext) return file;
+        try {
+          const base = name && !/^blob$/i.test(name) ? name.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40) : 'pasted';
+          return new File([file], `${base}-${Date.now()}-${index}${ext}`, { type: file.type, lastModified: file.lastModified || Date.now() });
+        } catch {
+          return file;
+        }
+      }
+      function isPasteUploadable(file) {
+        const name = String(file && file.name || '');
+        const mime = String(file && file.type || '').toLowerCase();
+        const extMatch = /\.[A-Za-z0-9]{1,8}$/.exec(name);
+        // Prefer the filename extension; clipboard images often arrive unnamed.
+        const ext = (extMatch ? extMatch[0] : (PASTE_IMAGE_MIMES[mime] || '')).toLowerCase();
+        const imageMimeOk = !mime || Boolean(PASTE_IMAGE_MIMES[mime]); // no MIME → judge by extension only
+        const docMimeOk = !mime || PASTE_DOC_MIMES.has(mime);
+        if (PASTE_IMAGE_EXTS.has(ext)) return imageMimeOk;
+        if (PASTE_DOC_EXTS.has(ext)) return docMimeOk;
+        return false;
+      }
+      document.addEventListener('paste', (event) => {
+        if (!state.selectedStudyId || !els.docDropzone) return;
+        const files = Array.from(event.clipboardData?.files || []).map(withClipboardFileExtension);
+        if (!files.length) return;
+        const uploadable = files.filter(isPasteUploadable);
+        const skipped = files.length - uploadable.length;
+        if (!uploadable.length) {
+          if (skipped) RIS.showToast('الملفات الملصقة غير مدعومة — المسموح: JPG، PNG، WEBP، GIF أو PDF.', 'warning');
+          return;
+        }
+        event.preventDefault();
+        if (skipped) RIS.showToast(`تم تجاهل ${skipped} ملف (BMP وغيره من الأنواع غير المدعومة) ورفع الباقي.`, 'warning', 3500);
+        void handleDocImageUpload(uploadable);
+      });
 
       async function deleteDoctorAttachment(studyId, filename) {
         const send = pin => RIS.apiFetch(`/api/studies/${studyId}/images/${encodeURIComponent(filename)}`, {
