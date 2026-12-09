@@ -99,11 +99,12 @@ test('reclaim never deletes a lock that turns out to be live (pid recycled betwe
   const lockPath = path.join(dir, 'word-helper.lock');
   // The recorded pid is ALIVE (this process) — e.g. the dead pid was recycled.
   const live = { pid: process.pid, lockId: 'ef'.repeat(16), mode: 'helper', startedAt: new Date().toISOString() };
-  fs.writeFileSync(lockPath, JSON.stringify(live), { encoding: 'utf8', mode: 0o600 });
+  const payload = JSON.stringify(live);
+  fs.writeFileSync(lockPath, payload, { encoding: 'utf8', mode: 0o600 });
 
   const outcome = reclaimStaleHelperLock(lockPath);
   assert.equal(outcome, 'contended', 'a live lock must not be reclaimed');
-  assert.deepEqual(JSON.parse(fs.readFileSync(lockPath, 'utf8')).lockId, live.lockId, 'the live lock must be restored byte-for-byte');
+  assert.equal(fs.readFileSync(lockPath, 'utf8'), payload, 'the live lock must be restored byte-for-byte');
   assert.equal(fs.readdirSync(dir).filter((name) => name.includes('.stale-')).length, 0, 'a successful restore leaves no quarantine behind');
 });
 
@@ -145,28 +146,30 @@ test('a live-recorded lock superseded during restore keeps the new owner\'s lock
   const dir = freshAppDataDir(t, 'lock-race-live');
   const lockPath = path.join(dir, 'word-helper.lock');
   // The recorded pid is alive (this process) yet the lock is being reclaimed —
-  // and a concurrent helper grabs lockPath before the restore relink lands.
+  // and a concurrent helper grabs lockPath before the restore write lands.
   const live = { pid: process.pid, lockId: 'ef'.repeat(16), mode: 'helper', startedAt: new Date().toISOString() };
-  fs.writeFileSync(lockPath, JSON.stringify(live), { encoding: 'utf8', mode: 0o600 });
+  const payload = JSON.stringify(live);
+  fs.writeFileSync(lockPath, payload, { encoding: 'utf8', mode: 0o600 });
 
   const freshLockId = 'bb'.repeat(16);
-  const realLinkSync = fs.linkSync;
-  fs.linkSync = function patchedLinkSync(existingPath, destination) {
-    if (destination === lockPath) {
-      fs.writeFileSync(lockPath, JSON.stringify({
+  const realWriteFileSync = fs.writeFileSync;
+  fs.writeFileSync = function patchedWriteFileSync(target, data, options) {
+    if (String(target) === lockPath && options && options.flag === 'wx') {
+      // A concurrent helper wins the race to create the fresh live lock.
+      realWriteFileSync(target, JSON.stringify({
         pid: process.pid, lockId: freshLockId, mode: 'helper', startedAt: new Date().toISOString()
       }), { flag: 'wx', mode: 0o600 });
       const err = new Error('EEXIST: file already exists');
       err.code = 'EEXIST';
       throw err;
     }
-    return realLinkSync.apply(fs, arguments);
+    return realWriteFileSync.apply(fs, arguments);
   };
   let outcome;
   try {
     outcome = reclaimStaleHelperLock(lockPath);
   } finally {
-    fs.linkSync = realLinkSync;
+    fs.writeFileSync = realWriteFileSync;
   }
   assert.equal(outcome, 'contended');
   assert.deepEqual(
@@ -175,8 +178,36 @@ test('a live-recorded lock superseded during restore keeps the new owner\'s lock
     'the newly acquired live lock must survive the reclaim attempt untouched'
   );
   const leftovers = fs.readdirSync(dir).filter((name) => name.includes('.stale-'));
-  assert.equal(leftovers.length, 1, 'the superseded live record is kept as evidence, never silently deleted');
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, leftovers[0]), 'utf8')).pid, live.pid);
+  assert.equal(leftovers.length, 1, 'the displaced live record is kept as evidence, never silently deleted');
+  assert.deepEqual(fs.readFileSync(path.join(dir, leftovers[0]), 'utf8'), payload, 'the evidence keeps the original live payload byte-for-byte');
+});
+
+test('restore failure (lock directory not writable) keeps the live record as evidence and refuses to double-start', (t) => {
+  const dir = freshAppDataDir(t, 'lock-eperm');
+  const lockPath = path.join(dir, 'word-helper.lock');
+  const live = { pid: process.pid, lockId: '99'.repeat(16), mode: 'helper', startedAt: new Date().toISOString() };
+  const payload = JSON.stringify(live);
+  fs.writeFileSync(lockPath, payload, { encoding: 'utf8', mode: 0o600 });
+
+  const realWriteFileSync = fs.writeFileSync;
+  fs.writeFileSync = function patchedWriteFileSync(target, data, options) {
+    if (String(target) === lockPath && options && options.flag === 'wx') {
+      const err = new Error('EPERM: operation not permitted');
+      err.code = 'EPERM';
+      throw err;
+    }
+    return realWriteFileSync.apply(fs, arguments);
+  };
+  let outcome;
+  try {
+    outcome = reclaimStaleHelperLock(lockPath);
+  } finally {
+    fs.writeFileSync = realWriteFileSync;
+  }
+  assert.equal(outcome, 'contended', 'the caller must refuse rather than race the live owner');
+  const leftovers = fs.readdirSync(dir).filter((name) => name.includes('.stale-'));
+  assert.equal(leftovers.length, 1, 'the live record is kept as evidence, never deleted');
+  assert.equal(fs.readFileSync(path.join(dir, leftovers[0]), 'utf8'), payload);
 });
 
 // ─── 2. Document recovery integrity (bridge save path) ─────────────────────
@@ -195,7 +226,7 @@ function syncFailingFetch(syncLog) {
       const body = JSON.stringify({ error: 'server exploded' });
       return { ok: false, status: 500, headers: { get: () => null }, arrayBuffer: async () => Buffer.from(body) };
     }
-    if (u.includes('/context')) {
+    if (u.includes('/status')) {
       return { ok: false, status: 503, json: async () => ({}) };
     }
     throw new Error(`unexpected fetch ${method} ${u}`);
@@ -275,7 +306,7 @@ function contextFetch({ syncLog, context }) {
     if (method === 'GET' && u.includes('/word-report')) {
       return { ok: true, status: 200, headers: { get: () => null }, arrayBuffer: async () => FAKE_DOCX };
     }
-    if (u.includes('/word-addin/studies/') && u.includes('/context')) {
+    if (u.includes('/word-addin/studies/') && u.includes('/status')) {
       if (context.kind === 'hang-body') {
         // Headers arrive, the body stream never produces a byte.
         return { ok: true, status: 200, headers: { get: () => null }, body: new ReadableStream({ start() { /* never emits */ } }) };
@@ -439,11 +470,28 @@ function bootCompanionTaskpane({ base, studyId, token, bridgePort }) {
     }
     now = end;
   };
+  // Deterministic deadline tests: track per-pathname whether the response
+  // headers arrived and whether the taskpane STARTED consuming the body
+  // (res.json()). The fake bridge hangs after headers, so tests advance the
+  // JSDOM clock only after body consumption is provably in flight — never on
+  // a wall-clock heuristic.
+  const bridgeIo = new Map();
+  w.__bridgeIo = bridgeIo;
   w.fetch = (url, opts = {}) => {
     const u = String(url);
     const isBridge = u.startsWith(`http://127.0.0.1:${bridgePort}`);
-    const withAuth = isBridge ? opts : { ...opts, headers: { ...(opts.headers || {}), Authorization: `Bearer ${token}` } };
-    return globalThis.fetch(isBridge ? u : new URL(u, base), withAuth);
+    if (isBridge) {
+      const pathname = new URL(u).pathname;
+      const entry = bridgeIo.get(pathname) || { headers: 0, bodyConsumptionStarted: 0 };
+      bridgeIo.set(pathname, entry);
+      return globalThis.fetch(u, opts).then((res) => {
+        entry.headers += 1;
+        const realJson = res.json.bind(res);
+        res.json = (...args) => { entry.bodyConsumptionStarted += 1; return realJson(...args); };
+        return res;
+      });
+    }
+    return globalThis.fetch(new URL(u, base), { ...opts, headers: { ...(opts.headers || {}), Authorization: `Bearer ${token}` } });
   };
   w.eval(FACILITY_MODE_JS);
   w.eval(CLINICAL_GUARD_JS);
@@ -462,8 +510,6 @@ async function waitForCondition(predicate, timeoutMs = 8000, intervalMs = 25) {
     await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }
 }
-
-const flushReal = async (ms = 25) => new Promise((resolve) => setTimeout(resolve, ms));
 
 test('Save and Print stay usable after a bridge timeout (body never completes) — no page reload needed', { timeout: 60000 }, async (t) => {
   const { base, call, login } = await startTestServer(t, { RIS_SOFFICE_PATH: '/nonexistent/soffice' });
@@ -506,7 +552,8 @@ test('Save and Print stay usable after a bridge timeout (body never completes) �
   // ── Save with a hanging body → absolute deadline wins, taskpane recovers ──
   doc.getElementById('btnActionDraft').click();
   assert.equal(doc.getElementById('btnActionDraft').disabled, true, 'busy while the save is in flight');
-  await flushReal();          // let the /document-text preflight resolve for real
+  // Body consumption of the hanging save response is provably underway:
+  await waitForCondition(() => (w.__bridgeIo.get('/save-and-close')?.bodyConsumptionStarted || 0) >= 1, 5000);
   w.advance(91000);           // blow through the 90s save deadline on the JSDOM clock
   await waitForCondition(() => (doc.getElementById('addinToast')?.textContent || '').includes('انتهت مهلة الاتصال بجسر Word المحلي'), 3000);
   assert.equal(doc.getElementById('btnActionDraft').disabled, false, 'Save is usable again after the timeout');
@@ -524,7 +571,7 @@ test('Save and Print stay usable after a bridge timeout (body never completes) �
   bridge.setSilent();   // the bridge goes back to headers-then-silence
   doc.getElementById('btnActionPrint').click();
   assert.equal(doc.getElementById('btnActionPrint').disabled, true, 'busy while Print is in flight');
-  await flushReal();
+  await waitForCondition(() => (w.__bridgeIo.get('/print-document')?.bodyConsumptionStarted || 0) >= 1, 5000);
   w.advance(91000);     // blow through the 90s print deadline on the JSDOM clock
   await waitForCondition(() => (doc.getElementById('addinToast')?.textContent || '').includes('انتهت مهلة الاتصال بجسر Word المحلي'), 3000);
   assert.equal(doc.getElementById('btnActionPrint').disabled, false, 'Print is usable again after the timeout');
@@ -604,4 +651,163 @@ test('clipboard pastes without filename extensions get an inferred File extensio
   assert.equal(png.size, pngBytes.length, 'the original bytes are untouched');
   assert.equal(pdf.size, pdfBytes.length, 'the original bytes are untouched');
   assert.ok(captured.toasts.some((msg) => msg.includes('تم تجاهل 1 ملف')), 'the skipped BMP is reported to the clinician');
+});
+
+// ─── 1. Uninstaller must never delete unsynchronized clinical documents ─────
+
+for (const installerPath of [path.join(ROOT_DIR, 'desktop-listener', 'installer', 'setup.iss'),
+  path.join(ROOT_DIR, 'installer', 'medcore-setup.iss')]) {
+  test(`uninstaller never recursively deletes the helper sessions directory (${path.relative(ROOT_DIR, installerPath)})`, () => {
+    const iss = fs.readFileSync(installerPath, 'utf8');
+    const match = /\[UninstallDelete\]([\s\S]*?)(?=\n\[|$)/i.exec(iss);
+    // Strip Inno Setup comment lines (; ...) — the safety comment names the
+    // sessions directory on purpose; what matters is what gets deleted.
+    const section = match ? match[1] : '';
+    const effective = section.split('\n').filter((line) => !/^\s*;/.test(line)).join('\n');
+    assert.ok(!/sessions/i.test(effective), `${installerPath}: [UninstallDelete] must never touch the sessions directory — it may hold the only copy of an unsynchronized clinical document`);
+    const effectiveAll = iss.split('\n').filter((line) => !/^\s*;/.test(line)).join('\n');
+    assert.ok(!/filesandordirs[^\n]*sessions/i.test(effectiveAll), 'no recursive delete of the sessions directory anywhere in the installer script');
+  });
+}
+
+// ─── 2. Another client completed the study; local unsynchronized edits ──────
+
+function remoteCompletedFetch(syncLog) {
+  return async (url, opts = {}) => {
+    const method = opts.method || 'GET';
+    const u = String(url);
+    if (method === 'GET' && u.includes('/word-report')) {
+      return { ok: true, status: 200, headers: { get: () => null }, arrayBuffer: async () => FAKE_DOCX };
+    }
+    if (method === 'GET' && u.includes('/word-addin/studies/') && u.includes('/status')) {
+      const payload = { study: { id: 1, status: 'completed', report_stage: 'final' } };
+      return { ok: true, status: 200, headers: { get: () => null }, arrayBuffer: async () => Buffer.from(JSON.stringify(payload)) };
+    }
+    if (method === 'POST' && u.includes('/word-sync')) {
+      syncLog.push(u);
+      const payload = { ok: true, study: { id: 1, status: 'in_progress', report_stage: 'draft' } };
+      return { ok: true, status: 200, json: async () => payload, arrayBuffer: async () => Buffer.from(JSON.stringify(payload)) };
+    }
+    throw new Error(`unexpected fetch ${method} ${u}`);
+  };
+}
+
+test('study completed elsewhere + unsynchronized local edits: live document is preserved in place, never overwritten, clinician is notified', { timeout: 60000 }, async (t) => {
+  const appDataDir = freshAppDataDir(t, 'remote-completed');
+  let capturedDocx = '';
+  const syncLog = [];
+  const result = await runWordListenerSession(
+    { caseId: 78, token: `wlt_${'e'.repeat(64)}`, serverOrigin: 'http://127.0.0.1:9', mode: 'ask' },
+    {
+      appDataDir,
+      silentConsole: true,
+      bridgePort: false,
+      debounceMs: 25,
+      lockPollMs: 20,
+      fetchImpl: remoteCompletedFetch(syncLog),
+      launchEditor: async (docxPath) => {
+        capturedDocx = docxPath;
+        fs.writeFileSync(docxPath, EDITED_DOCX);   // the clinician edited the document
+        return { waitForExit: async () => {} };
+      },
+      launchCompanion: async () => ({ pid: 0, close: async () => {} }),
+      dockWindows: async () => ({ docked: true }),
+      startBeforePrintMonitor: async () => ({ stop: async () => {} }),
+      promptFinalize: async () => { throw new Error('promptFinalize must not run when the server already completed the study'); }
+    }
+  );
+
+  assert.equal(result.finalized, true, 'the remote completion is honoured');
+  assert.equal(syncLog.filter((u) => String(u).includes('status=final')).length, 0, 'the approved report on the server is never re-uploaded or overwritten');
+  assert.equal(result.recoveryPath, path.dirname(capturedDocx), 'the live session directory is preserved and reported');
+  assert.ok(fs.existsSync(capturedDocx), 'the live DOCX with the local edits is never moved or deleted');
+  assert.deepEqual(fs.readFileSync(capturedDocx), EDITED_DOCX, 'the live DOCX keeps the newest unsynchronized edits');
+  assert.equal(fs.existsSync(capturedDocx) && fs.existsSync(path.dirname(capturedDocx)), true);
+
+  const logFile = path.join(appDataDir, 'logs', 'word-helper.log');
+  const log = fs.readFileSync(logFile, 'utf8');
+  assert.match(log, /completed on the server/i, 'the helper log records the remote completion reason');
+  assert.ok(log.includes(capturedDocx), 'the helper log names the exact path of the authoritative local document');
+});
+
+test('study completed elsewhere with NO local edits: session directory cleans up normally', { timeout: 60000 }, async (t) => {
+  const appDataDir = freshAppDataDir(t, 'remote-clean');
+  let capturedDocx = '';
+  const syncLog = [];
+  const result = await runWordListenerSession(
+    { caseId: 79, token: `wlt_${'f'.repeat(64)}`, serverOrigin: 'http://127.0.0.1:9', mode: 'ask' },
+    {
+      appDataDir,
+      silentConsole: true,
+      bridgePort: false,
+      debounceMs: 25,
+      lockPollMs: 20,
+      fetchImpl: remoteCompletedFetch(syncLog),
+      launchEditor: async (docxPath) => {
+        capturedDocx = docxPath;   // no local edits
+        return { waitForExit: async () => {} };
+      },
+      launchCompanion: async () => ({ pid: 0, close: async () => {} }),
+      dockWindows: async () => ({ docked: true }),
+      startBeforePrintMonitor: async () => ({ stop: async () => {} }),
+      promptFinalize: async () => { throw new Error('promptFinalize must not run when the server already completed the study'); }
+    }
+  );
+  assert.equal(result.finalized, true);
+  assert.equal(result.recoveryPath, undefined, 'no recovery path is reported when there is nothing local to preserve');
+  assert.equal(fs.existsSync(capturedDocx), false, 'an untouched session directory is cleaned up as usual');
+});
+
+// ─── 3. The minimal study-status endpoint: shape, auth, no heavy payload ──
+
+test('/api/word-addin/studies/:id/status returns only the status and is launch-token authenticated', { timeout: 90000 }, async (t) => {
+  const { base, call, login } = await startTestServer(t, { RIS_SOFFICE_PATH: '/nonexistent/soffice' });
+  const admin = await login('admin', 'testadmin');
+  const createdA = (await call('/api/users', {
+    cookie: admin,
+    method: 'POST',
+    expected: 201,
+    body: { username: 'dr_st_a', password: 'Password123!', full_name: 'د. أ', role: 'doctor' }
+  })).data;
+  const doctorAId = (createdA.user || createdA).id;
+  await call('/api/users', {
+    cookie: admin,
+    method: 'POST',
+    expected: 201,
+    body: { username: 'dr_st_b', password: 'Password123!', full_name: 'د. ب', role: 'doctor' }
+  });
+  const doctorA = await login('dr_st_a', 'Password123!');
+  const doctorB = await login('dr_st_b', 'Password123!');
+
+  const study = (await call('/api/studies', {
+    cookie: admin,
+    method: 'POST',
+    expected: 201,
+    body: {
+      full_name: 'مريض الحالة', modality: 'CT', study_name: 'CT Head',
+      price: 100, paid_amount: 100, performing_provider_id: doctorAId
+    }
+  })).data;
+  const launch = (await call(`/api/studies/${study.id}/word-launch-token`, {
+    cookie: doctorA, method: 'POST', expected: 201, body: { mode: 'draft' }
+  })).data;
+
+  const res = await fetch(`${base}/api/word-addin/studies/${study.id}/status`, {
+    headers: { Authorization: `Bearer ${launch.token}` }
+  });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.deepEqual(Object.keys(body), ['study'], 'the response is exactly the study object — no priors, no templates, no patient row');
+  assert.deepEqual(Object.keys(body.study).sort(), ['id', 'report_stage', 'status'].sort(), 'the study object carries only id/status/report_stage');
+  assert.equal(body.study.id, study.id);
+  assert.equal(typeof body.study.status, 'string');
+  assert.ok(!('full_name' in body.study) && !('patient_id' in body.study), 'no patient data is exposed');
+
+  const anonymous = await fetch(`${base}/api/word-addin/studies/${study.id}/status`);
+  assert.equal(anonymous.status, 401, 'the endpoint requires authentication');
+
+  const otherDoctor = await fetch(`${base}/api/word-addin/studies/${study.id}/status`, {
+    headers: { cookie: doctorB }
+  });
+  assert.equal(otherDoctor.status, 403, 'a doctor who is not the assigned author cannot read the study status');
 });

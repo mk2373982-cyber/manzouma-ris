@@ -129,7 +129,9 @@ function readHelperLock(lockPath) {
 // live lock. The lock is first renamed to a unique quarantine name (atomic),
 // and the reclamation decision is made on the quarantined inode, never on
 // lockPath — a lock created at lockPath in the meantime is a different inode
-// and stays untouched. Returns 'reclaimed' | 'contended' | 'error'.
+// and stays untouched. Returns 'reclaimed' | 'contended' | 'error'. The only
+// restore path uses exclusive 'wx' creation with the original bytes, so no
+// filesystem capability beyond basic file creation is required.
 function reclaimStaleHelperLock(lockPath) {
   const quarantine = `${lockPath}.stale-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
   try {
@@ -138,20 +140,24 @@ function reclaimStaleHelperLock(lockPath) {
     // Someone else already reclaimed it or replaced it — treat as contention.
     return 'contended';
   }
-  const quarantined = readHelperLock(quarantine);
+  let rawQuarantined = null;
+  try { rawQuarantined = fs.readFileSync(quarantine, 'utf8'); } catch { rawQuarantined = null; }
+  const quarantined = rawQuarantined === null ? null : readHelperLock(quarantine);
   if (quarantined && isPidAlive(quarantined.pid)) {
     // The lock was NOT actually stale (pid recycled, or the payload changed
-    // between the caller's check and the rename). Put it back WITHOUT
-    // clobbering a lock created while we had it aside: linkSync fails EEXIST
-    // when lockPath is taken, in which case the new owner's lock stays put
-    // and the live record is kept as the quarantine file (never deleted).
+    // between the caller's check and the rename). Put the SAME payload back at
+    // lockPath with exclusive 'wx' creation — never overwriting a lock another
+    // helper acquired while we had this one aside, and working on filesystems
+    // without hard-link support (FAT/exFAT). On success the quarantine is
+    // removed; on EEXIST the new owner's lock stays put; on any other failure
+    // the live record is kept as the quarantine file and nothing is deleted.
     try {
-      fs.linkSync(quarantine, lockPath);
+      fs.writeFileSync(lockPath, rawQuarantined, { flag: 'wx', mode: 0o600 });
       try { fs.rmSync(quarantine, { force: true }); } catch { /* best effort */ }
     } catch (err) {
       if (!(err && err.code === 'EEXIST')) {
-        // No hard-link support (EPERM/EXDEV...). Leave the quarantine file in
-        // place instead of risking the new owner's lock — never destructive.
+        // Lock directory effectively unwritable — the live record stays as
+        // evidence and the caller refuses to start a competitor.
         try { fs.chmodSync(quarantine, 0o600); } catch { /* best effort */ }
       }
     }
@@ -751,14 +757,15 @@ async function runWordListenerSession(rawUrl, options = {}) {
   // copy permanently stale. Keep the live document exactly where it is, never
   // delete it, and point the clinician at that exact path. Never throws; no
   // outdated copy is ever presented as the work to save.
-  const preserveSessionForRecovery = async (reason) => {
+  const preserveSessionForRecovery = async (reason, userNotice = '') => {
     if (preservedRecoveryPath) return preservedRecoveryPath;
     const reasonText = reason && reason.message ? reason.message : String(reason || '');
     preservedRecoveryPath = sessionDir;
     logger.error(`[Manzouma Word Helper] Unsynchronized work for case #${config.caseId} preserved in place at ${docxPath}${reasonText ? ` (reason: ${reasonText.slice(0, 160)})` : ''}.`);
     showWindowsMessageBox(
       WORD_NOTIFY_TITLE,
-      `تعذر حفظ التقرير على الخادم، لكن مستندك المحدّث محفوظ على هذا الجهاز في المسار:\n${docxPath}\n\nانسخ الملف إلى مكان آمن أو تواصل مع مسؤول النظام قبل إغلاقه. لا تعتمد على أي نسخة قديمة.`
+      userNotice
+        || `تعذر حفظ التقرير على الخادم، لكن مستندك المحدّث محفوظ على هذا الجهاز في المسار:\n${docxPath}\n\nانسخ الملف إلى مكان آمن أو تواصل مع مسؤول النظام قبل إغلاقه. لا تعتمد على أي نسخة قديمة.`
     );
     return preservedRecoveryPath;
   };
@@ -1005,7 +1012,7 @@ async function runWordListenerSession(rawUrl, options = {}) {
           rejectDeadline(new Error('Context check timed out.'));
         }, contextDeadlineMs);
         let ctxWork = (async () => {
-          const res = await fetchImpl(`${config.serverOrigin}/api/word-addin/studies/${config.caseId}/context`, {
+          const res = await fetchImpl(`${config.serverOrigin}/api/word-addin/studies/${config.caseId}/status`, {
             method: 'GET',
             headers: { Authorization: `Bearer ${config.token}` },
             signal: ctxController.signal
@@ -1043,6 +1050,15 @@ async function runWordListenerSession(rawUrl, options = {}) {
           try { await enqueueSync('draft', '', true); } catch (err) { finalSyncError = err; }
         }
         if (finalSyncError) await preserveSessionForRecovery(finalSyncError);
+      } else if (sessionModified) {
+        // Another client already completed (approved) the study on the server
+        // while this Word held unsynchronized local edits. NEVER overwrite the
+        // approved report and NEVER discard the local document: keep the live
+        // DOCX exactly where it is and tell the clinician precisely that.
+        await preserveSessionForRecovery(
+          new Error('The study was completed on the server by another client; this session\'s edits were not uploaded.'),
+          `اكتملت مطالعة هذا الفحص على الخادم من جهاز آخر أثناء عملك. لن يُستبدل التقرير المعتمد أبداً.\n\nتعديلاتك المحلية غير المتزامنة محفوظة على هذا الجهاز في المسار:\n${docxPath}\n\nانسخ الملف إلى مكان آمن أو تواصل مع مسؤول النظام قبل إغلاقه. لا تعتمد على أي نسخة قديمة.`
+        );
       }
     }
 

@@ -238,6 +238,25 @@ function createWordAddinRouter({
     }
   });
 
+  // Minimal authenticated study-status probe for the Word Helper's post-close
+  // completion check: returns ONLY id/status/report_stage — never patient rows,
+  // prior reports or templates — and never mutates anything.
+  router.get('/studies/:id/status', authenticateWordAddinRead, async (req, res) => {
+    try {
+      const id = parsePositiveId(req.params.id);
+      if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
+      const row = await db.get(
+        'SELECT id, status, report_stage, assigned_doctor_id FROM studies WHERE id = ?',
+        [id]
+      );
+      if (!row) return res.status(404).json({ error: 'الفحص غير موجود.' });
+      assertReportAuthor(row, req.user);
+      return res.json({ study: { id: row.id, status: row.status, report_stage: row.report_stage || 'none' } });
+    } catch (err) {
+      financeFail(res, err, 'تعذر تحميل حالة الفحص.');
+    }
+  });
+
   // List templates grouped into personal & center
   router.get('/studies/:id/templates', authenticateWordAddinRead, async (req, res) => {
     try {

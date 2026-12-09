@@ -84,6 +84,8 @@ Filename: "{sys}\wscript.exe"; Parameters: "//B //Nologo ""{app}\{#MySilentLaunc
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#MyAppExeName} /T"; Flags: runhidden; RunOnceId: "StopManzoumaWordHelperOnUninstall"
 
 [UninstallDelete]
-; Optional cleanup of transient runtime state in %LOCALAPPDATA%\ManzoumaWordHelper\sessions
-Type: filesandordirs; Name: "{localappdata}\ManzoumaWordHelper\sessions"
+; NEVER delete %LOCALAPPDATA%\ManzoumaWordHelper\sessions — it may hold the only
+; copy of an unsynchronized clinical document (the DOCX the clinician was
+; editing). Uninstalling/reinstalling/upgrading must leave such work untouched.
+; Only strictly-runtime state (no clinical data) is removed here.
 Type: files; Name: "{localappdata}\ManzoumaWordHelper\daemon-state.json"

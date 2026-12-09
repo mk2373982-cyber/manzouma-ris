@@ -304,7 +304,7 @@ function sessionFetchImpl(behavior) {
     if (method === 'GET' && String(url).includes('/word-report')) {
       return { ok: true, status: 200, headers: { get: () => null }, arrayBuffer: async () => FAKE_DOCX };
     }
-    if (String(url).includes('/word-addin/studies/') && String(url).includes('/context')) {
+    if (String(url).includes('/word-addin/studies/') && String(url).includes('/status')) {
       if (behavior.contextNeverResolves) return new Promise(() => {});
       return { ok: false, status: 503, json: async () => ({}) };
     }
