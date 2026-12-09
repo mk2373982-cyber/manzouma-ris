@@ -1,6 +1,7 @@
 'use strict';
 
 const http = require('http');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { spawn, execFile } = require('child_process');
@@ -225,6 +226,40 @@ function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
   });
 }
 
+function sha256Hex(buffer) {
+  return crypto.createHash('sha256').update(buffer).digest('hex');
+}
+
+// Constant-time comparison that never leaks length: both sides are hashed
+// before comparison, so a prefix guess is equally effective against every
+// position of the expected secret.
+function sessionTokensMatch(provided, expected) {
+  try {
+    const a = Buffer.from(sha256Hex(String(provided || '')), 'utf8');
+    const b = Buffer.from(sha256Hex(String(expected || '')), 'utf8');
+    return crypto.timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+
+// EventSource cannot set HTTP headers, so the SSE endpoint accepts the
+// session token as a query parameter instead. Every other endpoint requires
+// the X-Manzouma-Bridge-Token header.
+function providedSessionToken(req, pathname) {
+  const header = req.headers['x-manzouma-bridge-token'];
+  const fromHeader = Array.isArray(header) ? header[0] : header;
+  if (typeof fromHeader === 'string' && fromHeader.trim()) return fromHeader.trim();
+  if (pathname === '/events') {
+    try {
+      const url = new URL(req.url || '/', 'http://127.0.0.1');
+      const fromQuery = url.searchParams.get('token');
+      if (typeof fromQuery === 'string' && fromQuery.trim()) return fromQuery.trim();
+    } catch { /* fall through to unauthorized */ }
+  }
+  return '';
+}
+
 function sendJson(res, statusCode, payload) {
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
@@ -248,11 +283,20 @@ async function startLocalComBridge({
   docxPath,
   comDriver,
   onSaveAndClose,
-  onPrintDocument
+  onPrintDocument,
+  bridgeToken
 } = {}) {
   const driver = comDriver || createWindowsWordComDriver(docxPath);
   const allowedOrigin = serverOrigin ? new URL(serverOrigin).origin : '';
   const sseClients = new Set();
+  // Session-scoped shared secret for the COM bridge. The helper generates one
+  // per editing session and hands it to the companion window; when the caller
+  // does not provide one we mint an internal one so the bridge is NEVER
+  // reachable without a token (fail-closed). The token dies with the session.
+  const sessionToken = String(bridgeToken || '').trim() || crypto.randomBytes(24).toString('hex');
+  // In-flight request tracking: bridge.close() must not release/destroy
+  // accepted work (and the DOCX behind it) before it finishes.
+  const pendingRequests = new Set();
 
   function broadcast(eventName, payload) {
     const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload || {})}\n\n`;
@@ -265,7 +309,7 @@ async function startLocalComBridge({
     }
   }
 
-  const server = http.createServer(async (req, res) => {
+  const handleRequest = async (req, res) => {
     const requestOrigin = req.headers.origin ? String(req.headers.origin).trim() : '';
 
     if (requestOrigin) {
@@ -279,20 +323,30 @@ async function startLocalComBridge({
     }
 
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Manzouma-Bridge-Token');
     res.setHeader('Access-Control-Allow-Private-Network', 'true');
-
-    if (req.method === 'OPTIONS') {
-      res.writeHead(204);
-      res.end();
-      return undefined;
-    }
 
     let pathname = '/';
     try {
       pathname = new URL(req.url || '/', `http://${host}`).pathname;
     } catch {
       pathname = '/';
+    }
+
+    // CORS preflight stays unauthenticated (it carries no credentials by
+    // design) and never touches Word.
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return undefined;
+    }
+
+    // Every other endpoint requires the session-scoped bridge token: the
+    // same-user loopback is NOT a trust boundary for driving the clinician's
+    // Word document. The companion window, the before-print hook and the
+    // tests all present it explicitly; everyone else gets a flat 401.
+    if (!sessionTokensMatch(providedSessionToken(req, pathname), sessionToken)) {
+      return sendJson(res, 401, { error: 'Unauthorized: missing or invalid session bridge token.' });
     }
 
     try {
@@ -433,6 +487,24 @@ async function startLocalComBridge({
     } catch (err) {
       return sendJson(res, 500, { error: err.message || 'Word COM Bridge operation failed.' });
     }
+  };
+
+  // Track every accepted request for its entire lifetime (connection accepted
+  // through response finished). bridge.close() drains this set before it
+  // closes the listener, so an accepted Save-and-Close — including its
+  // synchronization callback — can never be abandoned mid-flight by session
+  // cleanup.
+  const server = http.createServer((req, res) => {
+    let tracked;
+    try {
+      tracked = handleRequest(req, res);
+    } catch (err) {
+      tracked = Promise.reject(err);
+    }
+    const pending = Promise.resolve(tracked).catch(() => undefined).finally(() => {
+      pendingRequests.delete(pending);
+    });
+    pendingRequests.add(pending);
   });
 
   const listenOn = (targetPort) => new Promise((resolve, reject) => {
@@ -462,22 +534,41 @@ async function startLocalComBridge({
   const address = server.address();
   const actualPort = address && typeof address === 'object' ? address.port : port;
 
+  // Hard ceiling for draining accepted requests before the bridge tears down:
+  // longer than the 45 s upload deadline plus COM overhead, so a normally
+  // completing Save-and-Close is never cut short — but a wedged operation
+  // cannot block session cleanup forever. When the ceiling is hit the pending
+  // requests are counted and reported via close()'s result so the caller can
+  // preserve the session DOCX instead of deleting under in-flight work.
+  const PENDING_DRAIN_CAP_MS = 75000;
+
   return {
     server,
     port: actualPort,
     url: `http://${host}:${actualPort}`,
     broadcast,
+    bridgeToken: sessionToken,
     close: () => new Promise((resolve) => {
       for (const clientRes of sseClients) {
         try { clientRes.end(); } catch { /* ignore */ }
       }
       sseClients.clear();
-      try {
-        server.closeAllConnections?.();
-        server.close(() => resolve());
-      } catch {
-        resolve();
-      }
+      const drainDeadline = Date.now() + PENDING_DRAIN_CAP_MS;
+      const drain = () => {
+        if (pendingRequests.size === 0 || Date.now() >= drainDeadline) {
+          const abandoned = pendingRequests.size;
+          try {
+            server.closeAllConnections?.();
+            server.close(() => resolve({ abandoned }));
+          } catch {
+            resolve({ abandoned });
+          }
+          return;
+        }
+        const timer = setTimeout(drain, 25);
+        if (typeof timer.unref === 'function') timer.unref();
+      };
+      drain();
     })
   };
 }
@@ -488,7 +579,7 @@ async function startLocalComBridge({
  * and triggers POST http://127.0.0.1:<bridgePort>/word-before-print so the report is automatically
  * finalized, compiled into Unified Signed PDF, queued to WhatsApp, and reflected in the Companion UI.
  */
-function defaultStartBeforePrintMonitor({ docxPath, bridgeUrl }) {
+function defaultStartBeforePrintMonitor({ docxPath, bridgeUrl, bridgeToken }) {
   if (process.platform !== 'win32' || !bridgeUrl) {
     return { pid: 0, stop: async () => {} };
   }
@@ -535,7 +626,7 @@ try {
           if ($printedDoc) { $printedDoc.Save() }
         } catch {}
         try {
-          Invoke-RestMethod -Method Post -Uri $bridgeEndpoint -ContentType "application/json; charset=utf-8" -Body '{"source":"DocumentBeforePrint"}' -TimeoutSec 15 | Out-Null
+          Invoke-RestMethod -Method Post -Uri $bridgeEndpoint -ContentType "application/json; charset=utf-8" -Headers @{ 'X-Manzouma-Bridge-Token' = $env:MANZOUMA_BRIDGE_TOKEN } -Body '{"source":"DocumentBeforePrint"}' -TimeoutSec 15 | Out-Null
         } catch {}
       }
     } else {
@@ -559,7 +650,8 @@ try {
       env: {
         ...process.env,
         MANZOUMA_DOCX_PATH: String(docxPath || ''),
-        MANZOUMA_BRIDGE_URL: String(bridgeUrl || '')
+        MANZOUMA_BRIDGE_URL: String(bridgeUrl || ''),
+        MANZOUMA_BRIDGE_TOKEN: String(bridgeToken || '')
       },
       stdio: 'ignore',
       windowsHide: true

@@ -208,7 +208,8 @@ function sessionFetchImpl(behavior) {
     }
     if (method === 'POST' && String(url).includes('/word-sync')) {
       if (behavior.syncStatus === 200) {
-        return { ok: true, status: 200, json: async () => ({ ok: true, study: { id: 1, status: 'in_progress' } }) };
+        const isFinalSync = String(url).includes('status=final');
+        return { ok: true, status: 200, json: async () => ({ ok: true, study: { id: 1, status: isFinalSync ? 'completed' : 'in_progress' } }) };
       }
       return { ok: false, status: 500, headers: { get: () => null }, json: async () => ({ error: 'server exploded' }), arrayBuffer: async () => Buffer.from(JSON.stringify({ error: 'server exploded' })) };
     }

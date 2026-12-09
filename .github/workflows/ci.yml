@@ -30,6 +30,35 @@ jobs:
       # Fail on moderate+ advisories unless documented in scripts/check-audit.js.
       - run: npm run check:audit
 
+  word-helper-installer:
+    # Compiles the Word Helper's Inno Setup script with the real Windows
+    # ISCC.exe on every push — this is the only place [Code] (Pascal) is
+    # actually machine-verified, so the helper installer can never ship with
+    # a silently-broken script.
+    name: word-helper installer (ISCC)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '18' # match the release toolchain (Windows 7-compatible pkg target)
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop-listener/package-lock.json
+      - run: npm ci
+      - run: npm ci --prefix desktop-listener
+      - name: Build Manzouma-Word-Helper.exe (Node 18, node18-win-x64)
+        env:
+          MANZOUMA_PKG_TARGET: node18-win-x64
+        run: npm run build:word-helper
+      - name: Install Inno Setup 6
+        run: choco install innosetup -y
+      - name: Compile desktop-listener/installer/setup.iss with ISCC
+        shell: pwsh
+        run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "desktop-listener\installer\setup.iss"'
+
   install-compatibility:
     name: install (${{ matrix.os }}, Node ${{ matrix.node-version }})
     runs-on: ${{ matrix.os }}

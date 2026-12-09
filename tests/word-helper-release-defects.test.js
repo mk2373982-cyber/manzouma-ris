@@ -192,6 +192,7 @@ function syncFailingFetch(syncLog) {
 test('a failed bridge save keeps the authoritative edited DOCX in place; nothing is moved or deleted', { timeout: 60000 }, async (t) => {
   const appDataDir = freshAppDataDir(t, 'recovery-bridge');
   let capturedDocx = '';
+  let capturedCompanionUrl = '';
   let bridgePort = 0;
   const syncLog = [];
   let resolvePort;
@@ -222,7 +223,7 @@ test('a failed bridge save keeps the authoritative edited DOCX in place; nothing
         resolvePort(bridgePort);
         return { waitForExit: () => exitPromise };
       },
-      launchCompanion: async () => ({ pid: 0, close: async () => {} }),
+      launchCompanion: async ({ companionUrl }) => { capturedCompanionUrl = companionUrl; return { pid: 0, close: async () => {} }; },
       dockWindows: async () => ({ docked: true }),
       startBeforePrintMonitor: async () => ({ stop: async () => {} }),
       promptFinalize: async () => false
@@ -232,9 +233,13 @@ test('a failed bridge save keeps the authoritative edited DOCX in place; nothing
   t.after(() => resolveExit());
   const bp = await portPromise;
   assert.ok(bp > 0, 'the session must report the local COM bridge port');
+  // The session-scoped bridge credential is delivered via the companion URL.
+  await waitForCondition(() => Boolean(capturedCompanionUrl), 5000);
+  const bridgeToken = new URLSearchParams(new URL(capturedCompanionUrl).search).get('bridgeToken');
+  assert.ok(bridgeToken, 'the companion URL carries the session bridge token');
   const saveRes = await globalThis.fetch(`http://127.0.0.1:${bp}/save-and-close`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', origin: 'http://127.0.0.1:9' },
+    headers: { 'content-type': 'application/json', origin: 'http://127.0.0.1:9', 'x-manzouma-bridge-token': bridgeToken },
     body: JSON.stringify({ status: 'draft', close: false, signature_name: 'د. اختبار' })
   });
   assert.equal(saveRes.status, 500, 'the save surfaces the sync failure to the caller');
@@ -282,7 +287,8 @@ function contextFetch({ syncLog, context }) {
     }
     if (method === 'POST' && u.includes('/word-sync')) {
       syncLog.push(u);
-      const payload = { ok: true, study: { id: 1, status: 'in_progress', report_stage: 'draft' } };
+      const isFinalSync = String(u).includes('status=final');
+      const payload = { ok: true, study: { id: 1, status: isFinalSync ? 'completed' : 'in_progress', report_stage: isFinalSync ? 'final' : 'draft' } };
       return { ok: true, status: 200, json: async () => payload, arrayBuffer: async () => Buffer.from(JSON.stringify(payload)) };
     }
     throw new Error(`unexpected fetch ${method} ${u}`);
@@ -641,7 +647,8 @@ function remoteCompletedFetch(syncLog) {
     }
     if (method === 'POST' && u.includes('/word-sync')) {
       syncLog.push(u);
-      const payload = { ok: true, study: { id: 1, status: 'in_progress', report_stage: 'draft' } };
+      const isFinalSync = String(u).includes('status=final');
+      const payload = { ok: true, study: { id: 1, status: isFinalSync ? 'completed' : 'in_progress', report_stage: isFinalSync ? 'final' : 'draft' } };
       return { ok: true, status: 200, json: async () => payload, arrayBuffer: async () => Buffer.from(JSON.stringify(payload)) };
     }
     throw new Error(`unexpected fetch ${method} ${u}`);

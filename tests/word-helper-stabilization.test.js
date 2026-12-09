@@ -54,7 +54,9 @@ function baseFetch(behavior = {}) {
     if (method === 'POST' && u.includes('/word-sync')) {
       syncLog.push(u);
       if (behavior.syncStatus === 200 || !behavior.syncStatus) {
-        return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ ok: true, study: { id: 1, status: 'in_progress', report_stage: 'draft' } }), arrayBuffer: async () => Buffer.from(JSON.stringify({ ok: true })) };
+        const isFinalSync = String(u).includes('status=final');
+        const finalPayload = { ok: true, study: { id: 1, status: isFinalSync ? 'completed' : 'in_progress', report_stage: isFinalSync ? 'final' : 'draft' } };
+        return { ok: true, status: 200, headers: { get: () => null }, json: async () => finalPayload, arrayBuffer: async () => Buffer.from(JSON.stringify(finalPayload)) };
       }
       return { ok: false, status: 500, headers: { get: () => null }, json: async () => ({ error: 'server exploded' }), arrayBuffer: async () => Buffer.from(JSON.stringify({ error: 'server exploded' })) };
     }

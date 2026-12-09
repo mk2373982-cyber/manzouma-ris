@@ -92,7 +92,8 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#MyAppExeName} /T"; Flags: 
 ; is removed here — the helper writes no other global runtime state.
 ; Inherited uninstall records from legacy builds (which deleted sessions\) are
 ; mitigated by the timestamped backups written by the [Code] section below —
-; see "Unsynchronized patient DOCX protection" for details.
+; and, on uninstall, by ABORTING the uninstall entirely when a required
+; backup fails (see InitializeUninstall). Nothing is removed here.
 
 [Code]
 // ---------------------------------------------------------------------------
@@ -107,20 +108,34 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#MyAppExeName} /T"; Flags: 
 // folder adjacent to sessions\ — inside subfolders that no sessions-scoped
 // uninstall rule (current or inherited legacy) can reach.
 // No file is ever moved, renamed or deleted by this code: the originals stay
-// exactly where they are (Word may hold handles), and the backup is a pure,
-// best-effort addition. Original DOCX files, RIS server settings and the RIS
-// license state (server-side SQLite DB) are never touched — the helper stores
-// no settings, and nothing licensed lives under sessions\.
+// exactly where they are (Word may hold handles), and the backup is a pure
+// addition. Original DOCX files, RIS server settings and the RIS license
+// state (server-side SQLite DB) are never touched — the helper stores no
+// settings, and nothing licensed lives under sessions\.
 // Backups are preserved on disk after uninstall; the center is responsible
 // for removing them once it confirms every report is safely synchronized.
+//
+// ON UNINSTALL THIS BACKUP IS REQUIRED, NOT OPTIONAL: if the sessions tree
+// holds any file and the copy does not fully succeed, InitializeUninstall
+// returns False and the uninstaller ABORTS before any destructive step runs
+// ([UninstallRun], inherited legacy uninstall records, or file deletion) —
+// the machine keeps the only copy of every unsynchronized clinical document.
+// On upgrade (ssPostInstall) the backup stays best-effort because the
+// install itself deletes nothing under sessions\.
 // ---------------------------------------------------------------------------
-procedure CopyDirectoryTree(const Src, Dst: string; var Copied: Integer);
+procedure CopyDirectoryTree(const Src, Dst: string; var Copied: Integer; var Failed: Integer);
 var
   FindRec: TFindRec;
   SrcPath, DstPath: string;
 begin
   if not FindFirst(Src + '\*', FindRec) then
+  begin
+    // The directory exists but could not be enumerated — we cannot prove it
+    // holds no clinical work, so the caller must not treat it as empty.
+    Failed := Failed + 1;
+    Log('Manzouma Word Helper: could not enumerate ' + Src + ' — backup incomplete.');
     Exit;
+  end;
   try
     repeat
       if (FindRec.Name = '.') or (FindRec.Name = '..') then
@@ -128,14 +143,22 @@ begin
       SrcPath := Src + '\' + FindRec.Name;
       DstPath := Dst + '\' + FindRec.Name;
       if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
-        CopyDirectoryTree(SrcPath, DstPath, Copied)
+        CopyDirectoryTree(SrcPath, DstPath, Copied, Failed)
       else
       begin
         try
           ForceDirectories(ExtractFileDir(DstPath));
           if FileCopy(SrcPath, DstPath, False) then
-            Copied := Copied + 1;
+          begin
+            if FileExists(DstPath) then
+              Copied := Copied + 1
+            else
+              Failed := Failed + 1; // silent copy failure — never "succeed" it
+          end
+          else
+            Failed := Failed + 1;
         except
+          Failed := Failed + 1;
           Log('Manzouma Word Helper: could not back up ' + SrcPath + ' (skipped; original left untouched).');
         end;
       end;
@@ -145,49 +168,88 @@ begin
   end;
 end;
 
-function BackupSessionsTree(const Phase: string): Integer;
+// BackupSessionsTree — returns True when the caller may proceed (no backup
+// was required, or the required backup fully succeeded) and False when a
+// required backup FAILED and destructive work must not begin.
+function BackupSessionsTree(const Phase: string): Boolean;
 var
   SessionsRoot, BackupRoot: string;
   Copied: Integer;
+  Failed: Integer;
 begin
-  Result := 0;
+  Result := True;
+  SessionsRoot := ExpandConstant('{localappdata}\ManzoumaWordHelper\sessions');
+  if not DirExists(SessionsRoot) then
+  begin
+    Log('Manzouma Word Helper: no sessions directory at ' + SessionsRoot + ' — nothing to preserve.');
+    Exit;
+  end;
+  BackupRoot := ExpandConstant('{localappdata}\ManzoumaWordHelper')
+    + '\preserved-' + Phase + '-' + GetDateTimeString('yyyymmdd-hhnnss', #0, #0);
+  Copied := 0;
+  Failed := 0;
   try
-    SessionsRoot := ExpandConstant('{localappdata}\ManzoumaWordHelper\sessions');
-    if not DirExists(SessionsRoot) then
+    if not ForceDirectories(BackupRoot) then
     begin
-      Log('Manzouma Word Helper: no sessions directory at ' + SessionsRoot + ' — nothing to preserve.');
-      Exit;
-    end;
-    BackupRoot := ExpandConstant('{localappdata}\ManzoumaWordHelper')
-      + '\preserved-' + Phase + '-' + FormatDateTime('yyyymmdd-hhnnss', Now);
-    Copied := 0;
-    CopyDirectoryTree(SessionsRoot, BackupRoot, Copied);
-    Result := Copied;
-    if Copied = 0 then
-    begin
-      // Never leave an empty backup folder behind.
-      try
-        RemoveDir(BackupRoot);
-      except
-      end;
-      Log('Manzouma Word Helper: sessions directory held no files — nothing to preserve.');
+      Failed := Failed + 1;
+      Log('Manzouma Word Helper: could not create backup root ' + BackupRoot + '.');
     end
     else
-      Log('Manzouma Word Helper: preserved ' + IntToStr(Copied) + ' session file(s) to ' + BackupRoot);
+      CopyDirectoryTree(SessionsRoot, BackupRoot, Copied, Failed);
   except
-    // Best effort only — never fail an install/uninstall over a backup step.
-    Log('Manzouma Word Helper: sessions backup step failed; originals left untouched.');
+    Failed := Failed + 1;
+    Log('Manzouma Word Helper: sessions backup step failed for ' + SessionsRoot + '.');
+  end;
+  if Copied = 0 then
+  begin
+    // Never leave an empty backup folder behind.
+    try
+      RemoveDir(BackupRoot);
+    except
+    end;
+  end;
+  if (Copied = 0) and (Failed = 0) then
+  begin
+    Log('Manzouma Word Helper: sessions directory held no files — nothing to preserve.');
+    Exit;
+  end;
+  if Failed > 0 then
+  begin
+    // Leave whatever was copied ON DISK (never delete a partial backup — it
+    // may hold clinical documents) and ask the caller to stop.
+    Log('Manzouma Word Helper: sessions backup INCOMPLETE (copied ' + IntToStr(Copied)
+      + ', failed ' + IntToStr(Failed) + ') — refusing to proceed.');
+    Result := False;
+    Exit;
+  end;
+  Log('Manzouma Word Helper: preserved ' + IntToStr(Copied) + ' session file(s) to ' + BackupRoot);
+end;
+
+// Runs BEFORE the uninstaller touches anything (before [UninstallRun],
+// before inherited legacy uninstall records, before any file deletion).
+// Returning False aborts the uninstall completely.
+function InitializeUninstall(): Boolean;
+var
+  SessionsRoot: string;
+begin
+  Result := BackupSessionsTree('on-uninstall');
+  if not Result then
+  begin
+    SessionsRoot := ExpandConstant('{localappdata}\ManzoumaWordHelper\sessions');
+    MsgBox('إلغاء التثبيت توقف: تعذر نسخ مجلد مستندات Word العلاجية احتياطياً إلى مجلد آمن.' #13#10
+      + 'هذه الملفات قد تكون النسخة الوحيدة من تقارير لم تُزامن مع الخادم.' #13#10
+      + 'لم يتم حذف أو تعديل أي شيء. انسخ المجلد التالي يدوياً إلى مكان آمن '#13#10
+      + SessionsRoot #13#10
+      + 'ثم أعد محاولة إلغاء التثبيت. راجع سجلات المثبت أو مسؤول النظام للمساعدة.',
+      mbError, MB_OK);
   end;
 end;
 
 procedure CurInstallStepChanged(CurInstallStep: TSetupStep);
 begin
   if CurInstallStep = ssPostInstall then
+    // Install-time backup stays best-effort: the install itself deletes
+    // nothing under sessions\, and aborting a half-finished upgrade would be
+    // worse than preserving with a loud log line.
     BackupSessionsTree('on-upgrade');
-end;
-
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-begin
-  if CurUninstallStep = usUninstall then
-    BackupSessionsTree('on-uninstall');
 end;

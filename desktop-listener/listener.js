@@ -546,13 +546,20 @@ async function hasActiveWordLockFile(sessionDir) {
   }
 }
 
-function buildCompanionWindowUrl({ serverOrigin, caseId, token, bridgePort }) {
+function buildCompanionWindowUrl({ serverOrigin, caseId, token, bridgePort, bridgeToken }) {
   const qs = new URLSearchParams({
     studyId: String(caseId),
     token: String(token),
     server: String(serverOrigin),
     bridgePort: String(bridgePort)
   });
+  // Session-scoped credential for the local COM bridge (minted per helper
+  // session — NOT the RIS launch token). The companion window presents it as
+  // X-Manzouma-Bridge-Token on every bridge call and as ?token= on the SSE
+  // stream (EventSource cannot set headers). It dies with the session.
+  if (bridgeToken) {
+    qs.set('bridgeToken', String(bridgeToken));
+  }
   return `${serverOrigin}/word-addin/index.html?${qs.toString()}`;
 }
 
@@ -577,6 +584,10 @@ async function runWordListenerSession(rawUrl, options = {}) {
 
   logger.log(`[Manzouma Word Helper] Opening session for case #${config.caseId} from ${config.serverOrigin}`);
 
+  // Per-session credential for this session's local COM bridge. Minted here
+  // (never derived from the RIS launch token), scoped to this one editing
+  // session, and dead the moment the bridge closes.
+  const bridgeToken = crypto.randomBytes(24).toString('hex');
   const sessionNonce = crypto.randomBytes(6).toString('hex');
   const sessionDir = path.join(tempBase, `case_${config.caseId}_${sessionNonce}`);
   await fsp.mkdir(sessionDir, { recursive: true, mode: 0o700 });
@@ -677,11 +688,26 @@ async function runWordListenerSession(rawUrl, options = {}) {
           autoWhatsapp: shouldAutoWhatsapp,
           fetchImpl
         });
-        lastSyncedHash = currentHash;
         if (targetStatus === 'final') {
+          // Verify the server actually persisted the FINAL status — a 200
+          // with an unexpected payload is a failed finalization, never a
+          // silent success. This holds even when the report bytes are
+          // unchanged (a re-finalizing save-and-close still must confirm
+          // status === 'completed'), and on failure the DOCX is preserved
+          // for recovery by the callers below.
+          const serverStatus = response && response.study && typeof response.study.status === 'string'
+            ? response.study.status.trim().toLowerCase()
+            : '';
+          if (serverStatus !== 'completed') {
+            const err = new Error('تعذر تأكيد اعتماد التقرير على الخادم (الحالة غير مكتملة). تأكد من مزامنة الفحص ثم حاول الاعتماد مرة أخرى.');
+            err.code = 'FINAL_STATUS_UNVERIFIED';
+            err.finalStatus = serverStatus || 'unknown';
+            throw err;
+          }
           finalizedViaBridge = true;
           lastFinalSyncResult = response;
         }
+        lastSyncedHash = currentHash;
         syncHistory.push({ status: targetStatus, hash: currentHash, response });
         logger.log(`[Manzouma Listener] Synced case #${config.caseId} (${targetStatus}).`);
         return response;
@@ -705,6 +731,7 @@ async function runWordListenerSession(rawUrl, options = {}) {
         caseId: config.caseId,
         docxPath,
         comDriver: resolvedComDriver,
+        bridgeToken,
         onSaveAndClose: async ({ close, status, signatureName }) => {
           const normalizedStatus = ['draft', 'partial', 'final'].includes(String(status || '').toLowerCase())
             ? String(status).toLowerCase()
@@ -753,7 +780,8 @@ async function runWordListenerSession(rawUrl, options = {}) {
         serverOrigin: config.serverOrigin,
         caseId: config.caseId,
         token: config.token,
-        bridgePort: bridge.port
+        bridgePort: bridge.port,
+        bridgeToken
       })
       : '';
 
@@ -850,7 +878,8 @@ async function runWordListenerSession(rawUrl, options = {}) {
     if (bridge) {
       beforePrintMonitor = startBeforePrintMonitor({
         docxPath,
-        bridgeUrl: bridge.url
+        bridgeUrl: bridge.url,
+        bridgeToken
       });
     }
 
@@ -986,8 +1015,14 @@ async function runWordListenerSession(rawUrl, options = {}) {
     await uploadChain;
     if (bridge) {
       const activePort = bridge.port;
-      await bridge.close();
+      const closeOutcome = await bridge.close();
       bridge = null;
+      if (closeOutcome && Number(closeOutcome.abandoned) > 0) {
+        // The bridge had to be torn down with accepted operations still in
+        // flight — those operations (e.g. an accepted Save-and-Close) were
+        // never allowed to finish against a deleted DOCX. Keep the document.
+        await preserveSessionForRecovery(new Error('The local bridge was closed while report operations were still in flight.'));
+      }
       if (!preservedRecoveryPath) {
         await fsp.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
       }
@@ -1035,7 +1070,11 @@ async function runWordListenerSession(rawUrl, options = {}) {
       await companionHandle.close().catch(() => {});
     }
     if (bridge) {
-      await bridge.close().catch(() => {});
+      const closeOutcome = await bridge.close().catch(() => null);
+      bridge = null;
+      if (closeOutcome && Number(closeOutcome.abandoned) > 0) {
+        await preserveSessionForRecovery(new Error('The local bridge closed with report operations still in flight.'));
+      }
     }
     if (!cleanedUp && options.keepTempOnError !== true && !preservedRecoveryPath) {
       // Error path: the clinician's possibly-unsynchronized edits must
@@ -1098,7 +1137,7 @@ const WORD_NOTIFY_TITLE = 'MedCore — Word Helper';
 // this message's length for any real LOCALAPPDATA path.
 function buildStaleLockNotice(lockPath) {
   const fullPath = String(lockPath || '').trim();
-  return `تعذر التأكد من جلسة سابقة للمساعد (ملف قيد تشغيل من عملية متوقفة). لا يتم حذف ملف القيد تلقائياً حفاظاً على مستنداتك. إن تأكدت أن لا توجد جلسة وورد مفتوحة من المساعد، احذف الملف ثم أعد المحاولة:\n${fullPath}\n(لا يحتوي الملف على أي بيانات طبية).`;
+  return `تعذر التأكد من جلسة سابقة للمساعد (ملف قيد تشغيل من عملية متوقفة). لا يتم حذف ملف القيد تلقائياً حفاظاً على مستنداتك.\n\nلا تحذف ملف القيد إلا بعد تحقق الشرطين التاليين معاً:\n1) أن تكون عملية المساعد (Manzouma-Word-Helper) الخاصة بهذه الجلسة قد انتهت فعلياً — تأكد من مدير المهام أنها لم تعد موجودة (ليس مجرد أنها لا تستجيب).\n2) أن يكون مستند Word بعينه الخاص بهذه الجلسة (ملف Report_Case_*.docx داخل مجلد sessions) مغلقاً فعلاً داخل Word — تحقق من أن Word لا يعرضه في أي نافذة ومن قائمته «المستندات المفتوحة».\n\nانتهاء مهلة الثواني الثلاث بعد خروج عملية الإطلاق لا يعني أن المستند أُغلق، ولا يُعتد بها دليلاً على الإغلاق. وإن تعذر عليك التأكد من إغلاق المستند، فلا تحذف ملف القيد ولا تحذف المستند ولا تنقله؛ انسخ المستند أولاً إلى مكان آمن ثم تواصل مع مسؤول النظام.\n\nعند تحقق الشرطين معاً: احذف الملف ثم أعد المحاولة:\n${fullPath}\n(لا يحتوي الملف على أي بيانات طبية).`;
 }
 
 function wordFailureNotice(err) {

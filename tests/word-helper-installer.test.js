@@ -248,14 +248,24 @@ test('Inno Setup (setup.iss) round-4 contract: unsynchronized DOCX survive inher
   // timestamped sibling folders next to sessions\ — destinations no
   // sessions-scoped uninstall rule (current or inherited legacy) can reach.
   assert.match(iss, /CurInstallStepChanged/, 'upgrade step mirrors sessions away from inherited uninstall records');
-  assert.match(iss, /CurUninstallStepChanged/, 'uninstall step mirrors sessions before any removal runs');
-  assert.match(iss, /usUninstall/);
+  // Uninstall is ABORT-SAFE: InitializeUninstall (invoked by Inno BEFORE any
+  // uninstall step) performs the required sessions backup and returns False —
+  // aborting the whole uninstall — when any required copy fails.
+  assert.match(iss, /function InitializeUninstall\(\): Boolean/, 'InitializeUninstall guards the uninstall before any destructive step');
+  const initUninstall = iss.slice(iss.indexOf('function InitializeUninstall'), iss.indexOf('procedure CurInstallStepChanged'));
+  assert.match(initUninstall, /Result := BackupSessionsTree\('on-uninstall'\)/, 'uninstall outcome derives from the required backup');
+  assert.match(initUninstall, /if not Result then/, 'a failed required backup aborts the uninstall before any removal runs');
   assert.match(iss, /preserved-/);
   assert.match(iss, /FileCopy/, 'originals are copied, not moved');
   const code = iss.slice(iss.indexOf('[Code]'));
   // Strip Pascal single-line comments before scanning so prose mentioning
   // deletes/licenses cannot trip the checks:
   const codeNoComments = code.split('\n').filter((line) => !/^\s*\/\//.test(line)).join('\n');
+  // Timestamped backup root uses only supported Inno functions:
+  assert.match(codeNoComments, /GetDateTimeString\('yyyymmdd-hhnnss', #0, #0\)/, 'current timestamp via supported GetDateTimeString');
+  assert.doesNotMatch(codeNoComments, /FormatDateTime|Now\b/, 'unsupported FormatDateTime/Now must not appear');
+  // Copy failures are counted and abort a required uninstall backup:
+  assert.match(codeNoComments, /Failed := Failed \+ 1/, 'backup failures are counted, never silently swallowed');
   // The rescue code must never delete or rename anything:
   assert.doesNotMatch(codeNoComments, /DeleteFile|DelTree|RenameFile|RemoveDir\s*\(\s*SessionsRoot/i, 'the backup must never delete or move session files');
   // Settings and licensing never enter the sessions tree and are never touched:

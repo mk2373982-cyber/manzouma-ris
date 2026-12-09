@@ -158,12 +158,15 @@ test('Local COM Bridge HTTP Server: strict CORS + Private Network Access, /inser
   const occupiedPort = blocker.address().port;
   t.after(() => blocker.close());
 
+  const BRIDGE_TEST_TOKEN = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
   const bridge = await startLocalComBridge({
     port: occupiedPort, // forces fallback to free loopback port!
     serverOrigin: 'http://192.168.1.50:3000',
     caseId: 77,
     docxPath,
     comDriver: sim.driver,
+    bridgeToken: BRIDGE_TEST_TOKEN,
     onSaveAndClose: async ({ close, status, signatureName }) => {
       syncedPayloads.push({ status, signatureName, close, diskSize: fs.statSync(docxPath).size });
       if (close) finalClosedTriggered += 1;
@@ -204,7 +207,8 @@ test('Local COM Bridge HTTP Server: strict CORS + Private Network Access, /inser
     method: 'POST',
     headers: {
       Origin: 'http://192.168.1.50:3000',
-      'Content-Type': 'application/json'
+      'Content-Type': 'application/json',
+      'X-Manzouma-Bridge-Token': BRIDGE_TEST_TOKEN
     },
     body: JSON.stringify({ text: 'الكبد والطحال بحجم طبيعي.\nIMPRESSION: Normal chest CT.\n' })
   });
@@ -217,7 +221,8 @@ test('Local COM Bridge HTTP Server: strict CORS + Private Network Access, /inser
     method: 'POST',
     headers: {
       Origin: 'http://192.168.1.50:3000',
-      'Content-Type': 'application/json'
+      'Content-Type': 'application/json',
+      'X-Manzouma-Bridge-Token': BRIDGE_TEST_TOKEN
     },
     body: JSON.stringify({
       snippets: [{ code: '#nl', text: 'Normal liver size and homogeneous parenchymal attenuation.' }]
@@ -228,7 +233,7 @@ test('Local COM Bridge HTTP Server: strict CORS + Private Network Access, /inser
 
   // 5. GET /document-text returns updated text + active selection
   const docRes = await globalThis.fetch(`${bridge.url}/document-text`, {
-    headers: { Origin: 'http://192.168.1.50:3000' }
+    headers: { Origin: 'http://192.168.1.50:3000', 'X-Manzouma-Bridge-Token': BRIDGE_TEST_TOKEN }
   });
   assert.equal(docRes.status, 200);
   const docJson = await docRes.json();
@@ -241,7 +246,8 @@ test('Local COM Bridge HTTP Server: strict CORS + Private Network Access, /inser
     method: 'POST',
     headers: {
       Origin: 'http://192.168.1.50:3000',
-      'Content-Type': 'application/json'
+      'Content-Type': 'application/json',
+      'X-Manzouma-Bridge-Token': BRIDGE_TEST_TOKEN
     },
     body: JSON.stringify({ status: 'draft', close: false })
   });
@@ -258,7 +264,8 @@ test('Local COM Bridge HTTP Server: strict CORS + Private Network Access, /inser
     method: 'POST',
     headers: {
       Origin: 'http://192.168.1.50:3000',
-      'Content-Type': 'application/json'
+      'Content-Type': 'application/json',
+      'X-Manzouma-Bridge-Token': BRIDGE_TEST_TOKEN
     },
     body: JSON.stringify({ status: 'final', close: true, signature_name: 'Dr. Tarek Radiology' })
   });
@@ -333,11 +340,12 @@ test('Auto-Docking & Lifecycle Management (listener.js) + Hybrid Mode UI (taskpa
     serverOrigin: 'http://192.168.1.50:3000',
     caseId: studyAId,
     token: 'tok-abc',
-    bridgePort: 54321
+    bridgePort: 54321,
+    bridgeToken: 'sess-token-0123456789abcdef'
   });
   assert.equal(
     sampleUrl,
-    `http://192.168.1.50:3000/word-addin/index.html?studyId=${studyAId}&token=tok-abc&server=${encodeURIComponent('http://192.168.1.50:3000')}&bridgePort=54321`
+    `http://192.168.1.50:3000/word-addin/index.html?studyId=${studyAId}&token=tok-abc&server=${encodeURIComponent('http://192.168.1.50:3000')}&bridgePort=54321&bridgeToken=sess-token-0123456789abcdef`
   );
 
   // ── Scenario A: Doctor edits in Word 2016 and closes Word manually -> Companion Window auto-closes & draft uploads
@@ -840,6 +848,7 @@ test('Doctor UI Cleanup + Direct Word COM Printing (/print-document & DocumentBe
 
     let simWord2 = null;
     let activeBridgePort2 = 0;
+    let capturedCompanionUrl2 = '';
     let resolveWord2Exit;
     const word2ExitPromise = new Promise((resolve) => { resolveWord2Exit = resolve; });
     let companionDom2 = null;
@@ -911,6 +920,7 @@ test('Doctor UI Cleanup + Direct Word COM Printing (/print-document & DocumentBe
         },
         launchCompanion: async ({ companionUrl, bridgePort }) => {
           activeBridgePort2 = bridgePort;
+          capturedCompanionUrl2 = companionUrl;
           companionDom2 = new JSDOM(addinHtml, {
             url: companionUrl,
             runScripts: 'outside-only',
@@ -939,9 +949,11 @@ test('Doctor UI Cleanup + Direct Word COM Printing (/print-document & DocumentBe
       ));
 
       // Simulate Word's DocumentBeforePrint COM event firing when doctor presses Ctrl+P inside Word!
+      const sessionBridgeToken2 = new URLSearchParams(new URL(capturedCompanionUrl2).search).get('bridgeToken');
+      assert.ok(sessionBridgeToken2, 'Companion URL carries the session-scoped bridge token');
       const beforePrintRes = await globalThis.fetch(`http://127.0.0.1:${activeBridgePort2}/word-before-print`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Manzouma-Bridge-Token': sessionBridgeToken2 },
         body: JSON.stringify({ source: 'DocumentBeforePrint' })
       });
       assert.equal(beforePrintRes.status, 200);

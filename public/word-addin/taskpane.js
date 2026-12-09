@@ -5,6 +5,11 @@
     mode: 'officejs', // 'companion' (Local COM Bridge) | 'officejs' (Word.run)
     bridgePort: null,
     bridgeUrl: '',
+    // Session-scoped credential for the local COM bridge (per helper session,
+    // minted by the Word Helper — never the RIS launch token). Presented as
+    // the X-Manzouma-Bridge-Token header on every bridge call; the SSE stream
+    // passes it as a query parameter because EventSource cannot set headers.
+    bridgeToken: '',
     studyId: null,
     launchToken: '',
     serverUrl: '',
@@ -147,6 +152,9 @@
     const headers = { ...(opts.headers || {}) };
     if (opts.jsonBody !== undefined) {
       headers['Content-Type'] = 'application/json';
+    }
+    if (state.bridgeToken) {
+      headers['X-Manzouma-Bridge-Token'] = state.bridgeToken;
     }
     // ABSOLUTE deadline on the loopback bridge call — a wedged Word COM
     // session must surface as an error, never as a permanently disabled
@@ -1145,7 +1153,8 @@
     }
 
     if (state.mode === 'companion' && state.bridgeUrl) {
-      const bridgeEs = new EventSource(`${state.bridgeUrl}/events`);
+      const bridgeEventsUrl = `${state.bridgeUrl}/events${state.bridgeToken ? `?token=${encodeURIComponent(state.bridgeToken)}` : ''}`;
+      const bridgeEs = new EventSource(bridgeEventsUrl);
       bridgeEs.addEventListener('bridge:finalized', (ev) => {
         try {
           const payload = JSON.parse(ev.data || '{}');
@@ -1454,6 +1463,10 @@
       state.mode = 'companion';
       state.bridgePort = Number(rawBridgePort);
       state.bridgeUrl = `http://127.0.0.1:${state.bridgePort}`;
+      // Session-scoped bridge credential minted by the Word Helper for THIS
+      // session only. Not a RIS token; useless outside this session.
+      const rawBridgeToken = (params.get('bridgeToken') || '').trim();
+      state.bridgeToken = /^[A-Za-z0-9_-]{16,128}$/.test(rawBridgeToken) ? rawBridgeToken : '';
     } else {
       state.mode = 'officejs';
       await ensureOfficeJsLoadedIfNeeded();
