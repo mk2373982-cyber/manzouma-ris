@@ -16,7 +16,6 @@ const {
   resolveAppDataDir,
   resolveAppPaths,
   createHelperLogger,
-  startBackgroundHelperDaemon,
   runWordListenerSession
 } = require('../desktop-listener/listener');
 const { validateSourceArtifacts } = require('../desktop-listener/build-word-helper');
@@ -85,7 +84,7 @@ function mountDoctorDom(base, cookie) {
   };
 }
 
-test('Zero-Code Word Helper: %LOCALAPPDATA%\\ManzoumaWordHelper paths, rotating logs, CLI self-test & single-instance silent daemon', async (t) => {
+test('Zero-Code Word Helper: %LOCALAPPDATA%\\ManzoumaWordHelper paths, rotating logs, CLI self-test & on-demand session launch', async (t) => {
   // 1. Windows %LOCALAPPDATA%\ManzoumaWordHelper resolution avoids C:\Program Files write issues
   const winAppData = resolveAppDataDir(
     '',
@@ -98,7 +97,7 @@ test('Zero-Code Word Helper: %LOCALAPPDATA%\\ManzoumaWordHelper paths, rotating 
   );
   assert.doesNotMatch(winAppData, /Program Files/i);
 
-  // 2. Real filesystem sandbox verification for sessions, logs, CLI --self-test & daemon
+  // 2. Real filesystem sandbox verification for sessions, logs, CLI --self-test
   const sandboxLocalAppData = fs.mkdtempSync(path.join(os.tmpdir(), 'manzouma-appdata-'));
   t.after(() => fs.rmSync(sandboxLocalAppData, { recursive: true, force: true }));
 
@@ -134,36 +133,7 @@ test('Zero-Code Word Helper: %LOCALAPPDATA%\\ManzoumaWordHelper paths, rotating 
   assert.equal(selfTestJson.appDataDir, sandboxLocalAppData);
   assert.equal(selfTestJson.sessionsDir, paths.sessionsDir);
 
-  // 4. Silent background daemon (/health + single-instance detection + clean shutdown)
-  const daemon1 = await startBackgroundHelperDaemon({
-    appDataDir: sandboxLocalAppData,
-    port: 0,
-    enableTray: false
-  });
-  t.after(() => daemon1.close());
-  assert.equal(daemon1.alreadyRunning, false);
-  assert.ok(daemon1.port > 0);
-  assert.ok(fs.existsSync(paths.daemonStateFile));
-
-  const healthRes = await fetch(`http://127.0.0.1:${daemon1.port}/health`);
-  assert.equal(healthRes.status, 200);
-  const healthJson = await healthRes.json();
-  assert.equal(healthJson.ok, true);
-  assert.equal(healthJson.service, 'manzouma-word-helper');
-  assert.equal(healthJson.appDataDir, sandboxLocalAppData);
-
-  // Starting a second daemon on the same port detects the active instance cleanly
-  const daemon2 = await startBackgroundHelperDaemon({
-    appDataDir: sandboxLocalAppData,
-    port: daemon1.port,
-    enableTray: false
-  });
-  assert.equal(daemon2.alreadyRunning, true);
-
-  await daemon1.close();
-  assert.equal(fs.existsSync(paths.daemonStateFile), false);
-
-  // 5. runWordListenerSession defaults temporary .docx storage to %LOCALAPPDATA%\ManzoumaWordHelper\sessions
+  // 4. runWordListenerSession defaults temporary .docx storage to %LOCALAPPDATA%\ManzoumaWordHelper\sessions
   const fakeDocx = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from('test-docx-payload')]);
   let observedDocxPath = '';
   await runWordListenerSession(
@@ -226,7 +196,8 @@ test('Zero-Code Word Helper: pkg bundler config, build:word-helper script & Inno
   // Inspect silent VBScript wrapper (Window Style 0 = SW_HIDE, zero CMD console window)
   const silentVbs = fs.readFileSync(path.join(ROOT_DIR, 'desktop-listener/installer/launch-helper-silent.vbs'), 'utf8');
   assert.match(silentVbs, /Manzouma-Word-Helper\.exe/);
-  assert.match(silentVbs, /--daemon/);
+  assert.doesNotMatch(silentVbs, /--daemon/);
+  assert.doesNotMatch(silentVbs, /--startup|--tray/);
   assert.match(silentVbs, /manzouma:\/\//);
   assert.match(silentVbs, /shell\.Run cmd, 0, False/);
 
@@ -244,10 +215,12 @@ test('Zero-Code Word Helper: pkg bundler config, build:word-helper script & Inno
   assert.match(iss, /Subkey: "Software\\Classes\\manzouma\\shell\\open\\command"/);
   assert.match(iss, /wscript\.exe"" \/\/B \/\/Nologo ""\{app\}\\\{#MySilentLauncher\}"" ""%1""/);
 
-  // 3. Registers silent Windows Startup (Hidden / System Tray, zero CMD flash)
-  assert.match(iss, /Subkey: "Software\\Microsoft\\Windows\\CurrentVersion\\Run"/);
-  assert.match(iss, /ValueName: "ManzoumaWordHelper"/);
-  assert.match(iss, /Flags: nowait runhidden/);
+  // 3. NO background service: no Startup/Run registration, no auto-start on install
+  assert.doesNotMatch(iss, /CurrentVersion\\Run/);
+  assert.doesNotMatch(iss, /ValueName: "ManzoumaWordHelper"/);
+  assert.doesNotMatch(iss, /nowait runhidden/);
+  // The manzouma:// protocol command is what launches the helper on demand.
+  assert.match(iss, /wscript\.exe"" \/\/B \/\/Nologo ""\{app\}\\\{#MySilentLauncher\}"" ""%1""/);
 
   // 4. Official Control Panel & Start Menu Uninstaller
   assert.match(iss, /Uninstallable=yes/);

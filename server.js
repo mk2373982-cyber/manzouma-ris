@@ -10160,92 +10160,6 @@ function getDiskSpaceMetrics(targetDir = UPLOADS_DIR, simulatedFreeGb = null) {
   };
 }
 
-// The Word Helper daemon binds a PER-USER port (SHA-256 of the per-user
-// LOCALAPPDATA folder, range 54000-54999) since the multi-user safety change;
-// the port it actually bound is recorded in the user-scoped daemon-auth.json.
-// Probing the retired fixed port 54320 misreported a healthy daemon as
-// offline, so discovery mirrors the helper's own precedence:
-//   MANZOUMA_HELPER_HEALTH_URL > MANZOUMA_DAEMON_PORT > recorded auth file > derived port > legacy 54320.
-// Deployment note: a machine-wide service account whose profile differs from
-// the interactive clinic user cannot see their daemon — set MANZOUMA_DAEMON_PORT
-// in that case. The probe reports source so ops can tell how the port was found.
-const MANZOUMA_HELPER_APP_FOLDER = 'ManzoumaWordHelper';
-
-function resolveManzoumaHelperAppDataDir() {
-  const explicit = String(process.env.MANZOUMA_APPDATA_DIR || '').trim();
-  if (explicit) return path.resolve(explicit);
-  const localAppData = String(process.env.LOCALAPPDATA || '').trim();
-  if (localAppData) return path.join(localAppData, MANZOUMA_HELPER_APP_FOLDER);
-  if (process.platform === 'win32') return path.join(os.homedir(), 'AppData', 'Local', MANZOUMA_HELPER_APP_FOLDER);
-  return path.join(os.tmpdir(), MANZOUMA_HELPER_APP_FOLDER);
-}
-
-function deriveDaemonPortLocal(appDataDir) {
-  // Must mirror desktop-listener/listener.js deriveDaemonPort exactly —
-  // tests/word-helper-stability-fixes.test.js locks the parity.
-  const digest = crypto.createHash('sha256').update(String(appDataDir || '').toLowerCase()).digest();
-  return 54000 + (digest.readUInt16BE(0) % 1000);
-}
-
-function readRecordedDaemonPort(appDataDir) {
-  // Mirror desktop-listener/listener.js readDaemonAuthFile hygiene (regular
-  // file, owned by this uid, not group/other-accessible on POSIX) and return
-  // ONLY the port — the shared secret is never read for health output.
-  try {
-    const authFile = path.join(appDataDir, 'daemon-auth.json');
-    if (process.platform !== 'win32') {
-      const stat = fs.statSync(authFile);
-      const uid = typeof process.getuid === 'function' ? process.getuid() : null;
-      if (uid !== null && stat.uid !== uid) return 0;
-      if ((stat.mode & 0o077) !== 0) return 0;
-    }
-    const data = JSON.parse(fs.readFileSync(authFile, 'utf8'));
-    const port = Number(data && data.port);
-    if (Number.isInteger(port) && port >= 1 && port <= 65535) return port;
-    return 0;
-  } catch (_) {
-    return 0;
-  }
-}
-
-function resolveHelperProbeTarget() {
-  const explicitUrl = String(process.env.MANZOUMA_HELPER_HEALTH_URL || '').trim();
-  if (explicitUrl) return { helperUrl: explicitUrl, port: 0, source: 'env-url' };
-  const explicitPort = Number(process.env.MANZOUMA_DAEMON_PORT) || 0;
-  if (explicitPort > 0) return { helperUrl: `http://127.0.0.1:${explicitPort}/health`, port: explicitPort, source: 'env-port' };
-  const appDataDir = resolveManzoumaHelperAppDataDir();
-  const recorded = readRecordedDaemonPort(appDataDir);
-  if (recorded > 0) return { helperUrl: `http://127.0.0.1:${recorded}/health`, port: recorded, source: 'recorded' };
-  if (process.platform === 'win32' || String(process.env.LOCALAPPDATA || '').trim()) {
-    const derived = deriveDaemonPortLocal(appDataDir);
-    return { helperUrl: `http://127.0.0.1:${derived}/health`, port: derived, source: 'derived' };
-  }
-  return { helperUrl: 'http://127.0.0.1:54320/health', port: 54320, source: 'legacy' };
-}
-
-async function probeWordHelperDaemon() {
-  const target = resolveHelperProbeTarget();
-  try {
-    const res = await fetch(target.helperUrl, {
-      method: 'GET',
-      signal: AbortSignal.timeout(4000)
-    });
-    if (!res.ok) {
-      return { reachable: false, status: `http_${res.status}`, port: target.port, source: target.source };
-    }
-    const body = await res.json().catch(() => ({}));
-    return {
-      reachable: Boolean(body && body.ok),
-      status: body && body.ok ? 'online' : 'degraded',
-      version: body && body.version ? body.version : null,
-      port: target.port,
-      source: target.source
-    };
-  } catch (_) {
-    return { reachable: false, status: 'not_running', port: target.port, source: target.source };
-  }
-}
-
 app.get('/api/health', async (req, res) => {
   const startedAt = Date.now();
   try {
@@ -10270,10 +10184,7 @@ app.get('/api/health', async (req, res) => {
     const pruneMinAgeDays = settingsRow && Number(settingsRow.prune_min_age_days) > 0 ? Number(settingsRow.prune_min_age_days) : 180;
     const disk = getDiskSpaceMetrics(UPLOADS_DIR);
 
-    const [pacsHealth, wordHelperHealth] = await Promise.all([
-      pacsService.checkHealth().catch((err) => ({ configured: true, reachable: false, status: 'offline', error: err.message })),
-      probeWordHelperDaemon().catch(() => ({ reachable: false, status: 'not_running' }))
-    ]);
+    const pacsHealth = await pacsService.checkHealth().catch((err) => ({ configured: true, reachable: false, status: 'offline', error: err.message }));
 
     res.json({
       ok: Boolean(aliveRow && aliveRow.alive === 1),
@@ -10297,8 +10208,7 @@ app.get('/api/health', async (req, res) => {
         low_disk_warning: disk.total_bytes > 0 && disk.free_gb < minFreeGb
       },
       services: {
-        orthanc_pacs: pacsHealth,
-        word_helper: wordHelperHealth
+        orthanc_pacs: pacsHealth
       }
     });
   } catch (err) {

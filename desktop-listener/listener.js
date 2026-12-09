@@ -5,7 +5,6 @@ const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
 const os = require('os');
-const http = require('http');
 const crypto = require('crypto');
 const { spawn, exec, execFileSync } = require('child_process');
 const {
@@ -19,12 +18,12 @@ const {
 
 const APP_VERSION = '1.0.0';
 const APP_FOLDER_NAME = 'ManzoumaWordHelper';
-const DEFAULT_DAEMON_PORT = 54320;
 const MAX_LOG_BYTES = 2 * 1024 * 1024;
-const DAEMON_AUTH_FILE_NAME = 'daemon-auth.json';
 const HELPER_LOCK_FILE_NAME = 'word-helper.lock';
 // How long a freshly written (or unparsable) lock is treated as "startup in
-// flight" instead of stale. Beyond this the lock can be reclaimed safely.
+// flight" instead of stale. Older unverifiable locks are reported as stale;
+// the helper never deletes or renames a lock it does not own — see the
+// ownership-lock comment below.
 const HELPER_LOCK_STARTUP_GRACE_MS = 15000;
 // Absolute ceiling for the DOCX download ONLY (never applies to the editing session).
 const DOCX_DOWNLOAD_DEADLINE_MS = 45000;
@@ -33,8 +32,6 @@ const DOCX_DOWNLOAD_DEADLINE_MS = 45000;
 const UPLOAD_DEADLINE_MS = 45000;
 // Hard cap on downloaded DOCX bytes — protects the single-Word session queue.
 const DOCX_MAX_BYTES = 25 * 1024 * 1024;
-// Dedupe window for handed-off commands (survives a CLI retry double-click).
-const RECENT_COMMAND_TTL_MS = 10 * 60 * 1000;
 // Hard cap on a non-2xx response body (error payloads are tiny JSON).
 const ERROR_BODY_MAX_BYTES = 64 * 1024;
 const DOCX_MAGIC = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
@@ -64,9 +61,6 @@ function resolveAppPaths(customBaseDir = '', env = process.env, platform = proce
   const sessionsDir = path.join(appDataDir, 'sessions');
   const logsDir = path.join(appDataDir, 'logs');
   const logFilePath = path.join(logsDir, 'word-helper.log');
-  const daemonStateFile = path.join(appDataDir, 'daemon-state.json');
-  const daemonAuthFile = path.join(appDataDir, DAEMON_AUTH_FILE_NAME);
-
   fs.mkdirSync(sessionsDir, { recursive: true });
   fs.mkdirSync(logsDir, { recursive: true });
 
@@ -74,29 +68,20 @@ function resolveAppPaths(customBaseDir = '', env = process.env, platform = proce
     appDataDir,
     sessionsDir,
     logsDir,
-    logFilePath,
-    daemonStateFile,
-    daemonAuthFile
+    logFilePath
   };
 }
 
-/**
- * Per-user daemon port. Two different Windows accounts on one PC get
- * distinct LOCALAPPDATA roots, so hashing the (lower-cased) appDataDir
- * yields distinct, stable ports — no registry, no global state, Win7-safe.
- * Explicit port override (env/option) always wins; the daemon writes the
- * port it actually bound into daemon-auth.json as the CLI's source of truth.
- */
 const MAX_CONTEXT_BODY_BYTES = 256 * 1024;   // the study context payload is small; anything larger is bogus
-const DERIVED_PORT_BASE = 54000;
-const DERIVED_PORT_SPAN = 1000;           // 54000..54999
-const PORT_BIND_ATTEMPTS = 10;            // tolerate a small hash-collision or squatter band
 // ─── Exclusive per-user helper ownership lock ──────────────────────────────
-// One Windows account must never run two helper sessions (or two daemons)
-// against the same Word instance. The lock file lives inside the per-user
-// LOCALAPPDATA folder and is created with exclusive 'wx' semantics. A lock
-// whose pid is dead is reclaimed; a fresh-but-unreadable lock is honoured
-// (startup in flight) until HELPER_LOCK_STARTUP_GRACE_MS passes.
+// One Windows account must never run two helper sessions against the same
+// Word instance. The lock file lives inside the per-user LOCALAPPDATA folder
+// and is created with exclusive 'wx' semantics. The helper NEVER deletes,
+// renames or replaces an existing lock — not even one recorded by a dead
+// process. That is what makes mutual exclusion absolute on every filesystem
+// (FAT/exFAT/NTFS/network shares), independent of pid-liveness races: there
+// is simply no reclaim path to race. Crash recovery is a single explicit,
+// documented step (delete the stale lock file once the dead helper is gone).
 function helperLockPath(appDataDir) {
   return path.join(appDataDir, HELPER_LOCK_FILE_NAME);
 }
@@ -125,113 +110,55 @@ function readHelperLock(lockPath) {
   }
 }
 
-// Reclaim a lock whose owner died WITHOUT ever deleting a newly acquired
-// live lock. The lock is first renamed to a unique quarantine name (atomic),
-// and the reclamation decision is made on the quarantined inode, never on
-// lockPath — a lock created at lockPath in the meantime is a different inode
-// and stays untouched. Returns 'reclaimed' | 'contended' | 'error'. The only
-// restore path uses exclusive 'wx' creation with the original bytes, so no
-// filesystem capability beyond basic file creation is required.
-function reclaimStaleHelperLock(lockPath) {
-  const quarantine = `${lockPath}.stale-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
-  try {
-    fs.renameSync(lockPath, quarantine);
-  } catch {
-    // Someone else already reclaimed it or replaced it — treat as contention.
-    return 'contended';
-  }
-  let rawQuarantined = null;
-  try { rawQuarantined = fs.readFileSync(quarantine, 'utf8'); } catch { rawQuarantined = null; }
-  const quarantined = rawQuarantined === null ? null : readHelperLock(quarantine);
-  if (quarantined && isPidAlive(quarantined.pid)) {
-    // The lock was NOT actually stale (pid recycled, or the payload changed
-    // between the caller's check and the rename). Put the SAME payload back at
-    // lockPath with exclusive 'wx' creation — never overwriting a lock another
-    // helper acquired while we had this one aside, and working on filesystems
-    // without hard-link support (FAT/exFAT). On success the quarantine is
-    // removed; on EEXIST the new owner's lock stays put; on any other failure
-    // the live record is kept as the quarantine file and nothing is deleted.
-    try {
-      fs.writeFileSync(lockPath, rawQuarantined, { flag: 'wx', mode: 0o600 });
-      try { fs.rmSync(quarantine, { force: true }); } catch { /* best effort */ }
-    } catch (err) {
-      if (!(err && err.code === 'EEXIST')) {
-        // Lock directory effectively unwritable — the live record stays as
-        // evidence and the caller refuses to start a competitor.
-        try { fs.chmodSync(quarantine, 0o600); } catch { /* best effort */ }
-      }
-    }
-    return 'contended';
-  }
-  // Verified dead (or an abandoned unreadable lock) — only the private
-  // quarantine inode is removed; lockPath is never touched.
-  try {
-    fs.rmSync(quarantine, { force: true });
-    return 'reclaimed';
-  } catch {
-    return 'error';
-  }
-}
-
 function acquireHelperLock(appDataDir, { mode = 'helper' } = {}) {
   const lockPath = helperLockPath(appDataDir);
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const lockId = crypto.randomBytes(16).toString('hex');
-    const payload = JSON.stringify({ pid: process.pid, lockId, mode, startedAt: new Date().toISOString() });
-    try {
-      const fd = fs.openSync(lockPath, 'wx', 0o600);
-      try { fs.writeSync(fd, payload, null, 'utf8'); } finally { fs.closeSync(fd); }
-      if (process.platform !== 'win32') {
-        try { fs.chmodSync(lockPath, 0o600); } catch { /* best effort */ }
-      }
-      let released = false;
-      return {
-        acquired: true,
-        lockPath,
-        lockId,
-        release() {
-          if (released) return;
-          released = true;
-          // Only remove the lock if WE still own it — after a reclaim by a
-          // newer instance, blindly deleting would orphan the new owner.
-          const current = readHelperLock(lockPath);
-          if (current && current.lockId === lockId) {
-            try { fs.rmSync(lockPath, { force: true }); } catch { /* best effort */ }
-          }
-        }
-      };
-    } catch (err) {
-      if (!err || err.code !== 'EEXIST') {
-        return { acquired: false, reason: (err && err.code) || 'lock-error' };
-      }
-      // Lock exists. Decide whether the recorded owner is alive.
-      const existing = readHelperLock(lockPath);
-      if (existing && isPidAlive(existing.pid)) {
-        return { acquired: false, reason: 'held', ownerPid: existing.pid, ownerMode: existing.mode };
-      }
-      if (!existing) {
-        // Unreadable lock: honour it while young (startup writing the payload);
-        // reclaim once it is clearly abandoned.
-        try {
-          const stat = fs.statSync(lockPath);
-          if (Date.now() - stat.mtimeMs < HELPER_LOCK_STARTUP_GRACE_MS) {
-            return { acquired: false, reason: 'starting' };
-          }
-        } catch { return { acquired: false, reason: 'lock-error' }; }
-      }
-      const outcome = reclaimStaleHelperLock(lockPath);
-      if (outcome !== 'reclaimed') {
-        return { acquired: false, reason: 'reclaim-failed' };
-      }
-      // One reclaim attempt only, then a single wx retry in the loop.
+  const lockId = crypto.randomBytes(16).toString('hex');
+  const payload = JSON.stringify({ pid: process.pid, lockId, mode, startedAt: new Date().toISOString() });
+  try {
+    const fd = fs.openSync(lockPath, 'wx', 0o600);
+    try { fs.writeSync(fd, payload, null, 'utf8'); } finally { fs.closeSync(fd); }
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(lockPath, 0o600); } catch { /* best effort */ }
     }
+    let released = false;
+    return {
+      acquired: true,
+      lockPath,
+      lockId,
+      release() {
+        if (released) return;
+        released = true;
+        // Only remove the lock if WE still own it (nobody else can hold or
+        // replace it while we hold it).
+        const current = readHelperLock(lockPath);
+        if (current && current.lockId === lockId) {
+          try { fs.rmSync(lockPath, { force: true }); } catch { /* best effort */ }
+        }
+      }
+    };
+  } catch (err) {
+    if (!err || err.code !== 'EEXIST') {
+      return { acquired: false, reason: (err && err.code) || 'lock-error' };
+    }
+    // Lock exists. NEVER touch it — classify it and refuse.
+    const existing = readHelperLock(lockPath);
+    if (existing && isPidAlive(existing.pid)) {
+      return { acquired: false, reason: 'held', ownerPid: existing.pid, ownerMode: existing.mode };
+    }
+    if (!existing) {
+      // Unreadable lock: honour it while young (startup in flight);
+      // beyond the grace window it is reported as stale — never deleted.
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs < HELPER_LOCK_STARTUP_GRACE_MS) {
+          return { acquired: false, reason: 'starting' };
+        }
+      } catch { return { acquired: false, reason: 'lock-error' }; }
+    }
+    // Recorded owner is dead (or the lock is unreadable and old): the file is
+    // kept untouched for explicit, one-time crash recovery — never raced.
+    return { acquired: false, reason: 'stale', lockPath };
   }
-  return { acquired: false, reason: 'reclaim-failed' };
-}
-
-function deriveDaemonPort(appDataDir) {
-  const digest = crypto.createHash('sha256').update(String(appDataDir || '').toLowerCase()).digest();
-  return DERIVED_PORT_BASE + (digest.readUInt16BE(0) % DERIVED_PORT_SPAN);
 }
 
 function formatLogEntry(level, args) {
@@ -283,86 +210,6 @@ function createHelperLogger({ appDataDir = '', delegate = null, silentConsole = 
   };
 }
 
-
-// ─── Daemon IPC authentication (user-scoped shared secret) ─────────────────
-// A process listening on 127.0.0.1 proves nothing about WHOSE process it is.
-// The daemon keeps a random 256-bit secret in a user-scoped file (mode 0600
-// on POSIX, owned by the current uid — refused otherwise; on Windows the
-// per-user LOCALAPPDATA ACL plays the same role). The CLI never sends the
-// manzouma:// URL (which carries the Word launch bearer token) until the
-// loopback responder has PROVEN knowledge of the secret via an HMAC
-// challenge-response (POST /handshake). Port squatters and other users'
-// processes therefore never receive tokens or patient document URLs.
-function writeDaemonAuthFile(filePath, secret, port) {
-  const payload = JSON.stringify({ token: secret, pid: process.pid, port, createdAt: new Date().toISOString() });
-  // Exclusive creation (wx) — never silently overwrite/adopt a pre-existing,
-  // possibly attacker-planted, file. If one exists and is a regular file (not
-  // a symlink) owned by us, replace it exactly once, then re-check.
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const fd = fs.openSync(filePath, 'wx', 0o600);
-      try {
-        fs.writeSync(fd, payload, null, 'utf8');
-      } finally {
-        fs.closeSync(fd);
-      }
-      // wx ignores the mode bits on some platforms — enforce restrictive perms after the fact.
-      if (process.platform !== 'win32') {
-        try { fs.chmodSync(filePath, 0o600); } catch { /* best effort */ }
-      }
-      return true;
-    } catch (err) {
-      if (attempt === 0 && err && err.code === 'EEXIST') {
-        let stat = null;
-        try { stat = fs.lstatSync(filePath); } catch { return false; }
-        if (!stat.isFile() || stat.isSymbolicLink()) return false;   // refuse symlinks/devices
-        if (process.platform !== 'win32') {
-          const uid = typeof process.getuid === 'function' ? process.getuid() : null;
-          if (uid !== null && stat.uid !== uid) return false;          // not ours
-        }
-        try { fs.rmSync(filePath, { force: true }); } catch { return false; }
-        continue;
-      }
-      if (attempt === 0) {
-        // First attempt failed for a non-EEXIST reason — no retry.
-        return false;
-      }
-      return false;
-    }
-  }
-  return false;
-}
-
-function readDaemonAuthFile(filePath) {
-  try {
-    if (process.platform !== 'win32') {
-      const stat = fs.statSync(filePath);
-      const uid = typeof process.getuid === 'function' ? process.getuid() : null;
-      if (uid !== null && stat.uid !== uid) return null;   // different owner — refuse
-      if ((stat.mode & 0o077) !== 0) return null;          // readable by group/other — refuse
-    }
-    const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    const token = String((data && data.token) || '');
-    if (!/^[0-9a-f]{64}$/i.test(token)) return null;
-    return { token: token.toLowerCase(), pid: Number(data.pid) || 0, port: Number(data.port) || 0 };
-  } catch {
-    return null;
-  }
-}
-
-function removeDaemonAuthFile(filePath) {
-  try { fs.rmSync(filePath, { force: true }); } catch {}
-}
-
-function daemonProof(secretHex, nonce) {
-  return crypto.createHmac('sha256', Buffer.from(secretHex, 'hex')).update(String(nonce).toLowerCase()).digest('hex');
-}
-
-function proofsMatch(expectedHex, gotHex) {
-  const a = Buffer.from(String(expectedHex), 'hex');
-  const b = Buffer.from(String(gotHex || ''), 'hex');
-  return a.length > 0 && a.length === b.length && crypto.timingSafeEqual(a, b);
-}
 
 /**
  * Reads a fetch Response into a Buffer with a hard byte ceiling. Aborts the
@@ -454,11 +301,6 @@ function parseProtocolUrl(rawInput) {
     throw new Error('Invalid or missing authentication token.');
   }
 
-  const rawLaunchId = (parsed.searchParams.get('launchId') || '').trim();
-  if (rawLaunchId && !/^[A-Za-z0-9_-]{12,64}$/.test(rawLaunchId)) {
-    throw new Error('Invalid launchId parameter.');
-  }
-
   const rawTemplateId = (parsed.searchParams.get('templateId') || '').trim();
   if (rawTemplateId && !/^[1-9]\d*$/.test(rawTemplateId)) {
     throw new Error('Invalid templateId parameter.');
@@ -475,7 +317,6 @@ function parseProtocolUrl(rawInput) {
     caseId: Number(caseId),
     serverOrigin,
     token,
-    launchId: rawLaunchId || '',
     templateId: templateId ? Number(templateId) : null,
     mode,
     signature,
@@ -1118,96 +959,6 @@ async function runWordListenerSession(rawUrl, options = {}) {
   }
 }
 
-function ensureWindowsProtocolRegistered({ logger = null } = {}) {
-  if (process.platform !== 'win32') return false;
-  try {
-    const execDir = path.dirname(process.execPath);
-    const silentVbs = path.join(execDir, 'launch-helper-silent.vbs');
-    const systemRoot = process.env.SystemRoot || 'C:\\Windows';
-    const wscriptExe = path.join(systemRoot, 'System32', 'wscript.exe');
-
-    let openCmd = '';
-    if (fs.existsSync(silentVbs)) {
-      openCmd = `"${wscriptExe}" //B //Nologo "${silentVbs}" "%1"`;
-    } else if (process.pkg) {
-      openCmd = `"${process.execPath}" "%1"`;
-    } else {
-      return false;
-    }
-
-    execFileSync('reg.exe', ['add', 'HKCU\\Software\\Classes\\manzouma', '/ve', '/d', 'URL:Manzouma RIS Word Helper Protocol', '/f'], { windowsHide: true });
-    execFileSync('reg.exe', ['add', 'HKCU\\Software\\Classes\\manzouma', '/v', 'URL Protocol', '/d', '', '/f'], { windowsHide: true });
-    execFileSync('reg.exe', ['add', 'HKCU\\Software\\Classes\\manzouma\\DefaultIcon', '/ve', '/d', `"${process.execPath}",0`, '/f'], { windowsHide: true });
-    execFileSync('reg.exe', ['add', 'HKCU\\Software\\Classes\\manzouma\\shell\\open\\command', '/ve', '/d', openCmd, '/f'], { windowsHide: true });
-    if (logger) logger.log('[Manzouma Word Helper] Verified HKCU manzouma:// protocol registration.');
-    return true;
-  } catch (err) {
-    if (logger) logger.error('[Manzouma Word Helper] Protocol registration check skipped:', err.message);
-    return false;
-  }
-}
-
-function spawnWindowsTrayHost({ daemonPid, logsDir }) {
-  if (process.platform !== 'win32') return { pid: 0, stop: () => {} };
-  const psTray = `
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-$parentPid = [int]$env:MANZOUMA_DAEMON_PID
-$logsDir = $env:MANZOUMA_LOGS_DIR
-$notify = New-Object System.Windows.Forms.NotifyIcon
-$notify.Icon = [System.Drawing.SystemIcons]::Application
-$notify.Text = "Manzouma Word Helper - مساعد وورد يعمل في الخلفية"
-$notify.Visible = $true
-
-$menu = New-Object System.Windows.Forms.ContextMenuStrip
-$openLogs = $menu.Items.Add("فتح مجلد السجلات (Logs)")
-$openLogs.Add_Click({
-  if ($logsDir -and (Test-Path $logsDir)) { Start-Process explorer.exe -ArgumentList $logsDir }
-})
-$exitItem = $menu.Items.Add("إيقاف المساعد (Exit)")
-$exitItem.Add_Click({
-  $notify.Visible = $false
-  try { Stop-Process -Id $parentPid -Force -ErrorAction SilentlyContinue } catch {}
-  [System.Windows.Forms.Application]::Exit()
-})
-$notify.ContextMenuStrip = $menu
-
-$timer = New-Object System.Windows.Forms.Timer
-$timer.Interval = 4000
-$timer.Add_Tick({
-  $p = Get-Process -Id $parentPid -ErrorAction SilentlyContinue
-  if (-not $p) {
-    $notify.Visible = $false
-    $timer.Stop()
-    [System.Windows.Forms.Application]::Exit()
-  }
-})
-$timer.Start()
-[System.Windows.Forms.Application]::Run()
-`;
-  const encoded = Buffer.from(psTray, 'utf16le').toString('base64');
-  const child = spawn(
-    'powershell.exe',
-    ['-NoProfile', '-NonInteractive', '-STA', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
-    {
-      env: {
-        ...process.env,
-        MANZOUMA_DAEMON_PID: String(daemonPid),
-        MANZOUMA_LOGS_DIR: String(logsDir || '')
-      },
-      stdio: 'ignore',
-      windowsHide: true
-    }
-  );
-  child.on('error', () => {});
-  return {
-    pid: child.pid || 0,
-    stop: () => {
-      try { child.kill(); } catch {}
-    }
-  };
-}
-
 /**
  * Windows 7-compatible user-visible failure dialog. Uses PowerShell
  * System.Windows.Forms.MessageBox (available in every supported desktop
@@ -1262,453 +1013,6 @@ function wordFailureNotice(err) {
 تأكد من الاتصال بالخادم ثم اضغط «الفتح في Word» مرة أخرى من شاشة الطبيب. إن تكررت المشكلة أعد تشغيل المساعد من قائمة ابدأ.`;
 }
 
-/**
- * GET /health with an explicit verdict:
- *   'refused' — TCP connect itself was refused: NOTHING valid answered (non-delivery proven)
- *   'alive'   — full HTTP response from SOMETHING (identity unknown — not trusted by itself)
- *   'unknown' — timeout/reset/anything else: we cannot prove either side
- */
-function httpGetReachable(port, { timeoutMs = 800 } = {}) {
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (verdict) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(absolute);
-      resolve(verdict);
-    };
-    const req = http.get({ host: '127.0.0.1', port, path: '/health' }, (res) => {
-      res.resume();
-      res.on('end', () => finish('alive'));
-      res.on('error', () => finish('alive'));
-    });
-    // Absolute deadline — socket idle timers reset on activity, so a
-    // slow-drip peer would otherwise hold the Word launch queue forever.
-    const absolute = setTimeout(() => {
-      try { req.destroy(new Error('timeout')); } catch { /* ignore */ }
-      finish('unknown');
-    }, Math.max(20, Number(timeoutMs) || 800) + 50);
-    req.on('error', (err) => {
-      const code = err && err.code;
-      finish(code === 'ECONNREFUSED' ? 'refused' : 'unknown');
-    });
-  });
-}
-
-/**
- * Minimal JSON POST over loopback with an explicit outcome:
- *   { outcome: 'response', statusCode, body } — full HTTP response received
- *   { outcome: 'unavailable' }                — ECONNREFUSED only (nothing was listening; non-delivery proven)
- *   { outcome: 'ambiguous', reason }          — response interrupted / reset / unexpected error AFTER send:
- *                                              the daemon MAY have accepted and executed the command
- *   { outcome: 'timeout' }                    — no verdict within the window (the daemon MAY have accepted it)
- *
- * SECURITY: only ECONNREFUSED proves non-delivery. Any other outcome after
- * the request left this process is treated as ambiguous — the caller must
- * NOT re-execute the command inline.
- */
-function httpPostJson(port, pathName, payloadObj, { headers = {}, timeoutMs = 1200 } = {}) {
-  return new Promise((resolve) => {
-    let payload;
-    try {
-      payload = JSON.stringify(payloadObj);
-    } catch {
-      return resolve({ outcome: 'unavailable' });
-    }
-    let settled = false;
-    let sawResponse = false;
-    const finish = (result) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(absolute);
-      resolve(result);
-    };
-    const req = http.request({
-      host: '127.0.0.1',
-      port,
-      path: pathName,
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(payload),
-        ...headers
-      }
-    }, (res) => {
-      sawResponse = true;
-      let body = '';
-      res.setEncoding('utf8');
-      res.on('data', (chunk) => { if (body.length < 16384) body += chunk; });
-      res.on('end', () => finish({ outcome: 'response', statusCode: res.statusCode, body }));
-      // A response that starts but never completes is emphatically NOT
-      // proof of non-delivery — the command may already have been accepted.
-      res.on('error', () => finish({ outcome: 'ambiguous', reason: 'response-interrupted' }));
-      res.on('aborted', () => finish({ outcome: 'ambiguous', reason: 'response-aborted' }));
-    });
-    // Absolute deadline — never reset by socket activity, unlike the old
-    // socket-idle timeout; fires even against a slow-drip responder.
-    const absolute = setTimeout(() => {
-      try { req.destroy(new Error('timeout')); } catch { /* ignore */ }
-      finish({ outcome: 'timeout' });
-    }, Math.max(20, Number(timeoutMs) || 1200) + 50);
-    req.on('error', (err) => {
-      const code = err && err.code ? err.code : 'error';
-      if (code === 'ECONNREFUSED') finish({ outcome: 'unavailable', code });
-      else if (sawResponse) finish({ outcome: 'ambiguous', reason: code });
-      else finish({ outcome: 'ambiguous', reason: code });
-    });
-    req.end(payload);
-  });
-}
-
-/**
- * Challenge-response against the loopback daemon using the user-scoped secret
- * file. /health is only a liveness hint and is deliberately NOT trusted:
- * the daemon must return HMAC-SHA256(secret, nonce) before we send it
- * anything sensitive (the manzouma:// URL carries the Word launch token).
- */
-async function daemonChallenge(port, authFile) {
-  const auth = authFile ? readDaemonAuthFile(authFile) : null;
-  if (!auth) return { ok: false, reason: 'no-auth-file', outcome: 'unavailable' };
-  const nonce = crypto.randomBytes(24).toString('hex');
-  const res = await httpPostJson(port, '/handshake', { nonce }, { timeoutMs: 900 });
-  if (res.outcome !== 'response') return { ok: false, reason: 'handshake-unreachable', outcome: res.outcome };
-  if (res.statusCode !== 200) return { ok: false, reason: 'handshake-rejected', outcome: 'response' };
-  let proof = '';
-  try {
-    proof = String(JSON.parse(res.body).proof || '');
-  } catch {
-    return { ok: false, reason: 'handshake-malformed', outcome: 'response' };
-  }
-  if (!proofsMatch(daemonProof(auth.token, nonce), proof)) {
-    return { ok: false, reason: 'bad-proof', outcome: 'response' };
-  }
-  return { ok: true, auth };
-}
-
-async function probeExistingDaemon(port, authFile) {
-  const challenge = await daemonChallenge(port, authFile);
-  return challenge.ok;
-}
-
-/**
- * Hands a manzouma:// command to the background daemon via POST /open.
- * Returns the raw outcome so the caller can classify:
- *   'delivered'   — daemon acknowledged with 202 (executed at most once, cmdId-deduped)
- *   'rejected'    — HTTP 4xx before acceptance: safe to fall back inline
- *   'unavailable' — nothing listening / handshake failed: safe to fall back inline
- *   'ambiguous'   — timeout/5xx after send: the daemon may have accepted it — never double-run
- */
-async function postDaemonOpen(port, rawUrl, auth, cmdId) {
-  const res = await httpPostJson(port, '/open', { url: rawUrl, cmdId }, {
-    headers: { Authorization: `Bearer ${auth.token}` },
-    timeoutMs: 1200
-  });
-  if (res.outcome === 'unavailable') return { outcome: 'unavailable' };
-  if (res.outcome === 'ambiguous') return { outcome: 'ambiguous', reason: res.reason || 'interrupted' };
-  if (res.outcome === 'timeout') return { outcome: 'ambiguous', reason: 'timeout' };
-  if (res.statusCode === 202) {
-    let duplicate = false;
-    try { duplicate = Boolean(JSON.parse(res.body).duplicate); } catch {}
-    return { outcome: 'delivered', duplicate };
-  }
-  if (res.statusCode >= 400 && res.statusCode < 500) return { outcome: 'rejected', statusCode: res.statusCode };
-  return { outcome: 'ambiguous', statusCode: res.statusCode };
-}
-
-async function startBackgroundHelperDaemon(options = {}) {
-  const appPaths = resolveAppPaths(options.appDataDir || '');
-  const logger = createHelperLogger({
-    appDataDir: appPaths.appDataDir,
-    delegate: options.logger || null,
-    silentConsole: options.silentConsole !== undefined ? Boolean(options.silentConsole) : true
-  });
-  const explicitPort = options.port !== undefined
-    ? Number(options.port)
-    : (Number(process.env.MANZOUMA_DAEMON_PORT) || 0);
-  const implicitPort = explicitPort <= 0;
-  const derivedBase = implicitPort ? deriveDaemonPort(appPaths.appDataDir) : explicitPort;
-
-  // Same-user daemon discovery. Prefer the port the previous daemon recorded
-  // in the auth file (covers collisions it moved past and pre-upgrade 54320),
-  // then the derived base. /health alone is never trusted — the HMAC
-  // challenge-response in probeExistingDaemon is what authenticates it.
-  const probeCandidates = explicitPort > 0 ? [explicitPort] : (() => {
-    const recorded = readDaemonAuthFile(appPaths.daemonAuthFile);
-    const list = [];
-    if (recorded && recorded.port > 0) list.push(recorded.port);
-    for (let p = derivedBase; p < derivedBase + PORT_BIND_ATTEMPTS; p += 1) list.push(p);
-    return [...new Set(list)];
-  })();
-  const probeForRunningDaemon = async () => {
-    for (const candidate of probeCandidates) {
-      if (candidate > 0 && await probeExistingDaemon(candidate, appPaths.daemonAuthFile)) {
-        return candidate;
-      }
-    }
-    return 0;
-  };
-
-  // Exclusive per-user ownership. Exactly one instance per LOCALAPPDATA root
-  // may bind/publish at a time; the lock also covers startup races — the
-  // loser of the race waits briefly for the winner to publish its auth file
-  // (then reports alreadyRunning) instead of spawning a second daemon.
-  const lock = acquireHelperLock(appPaths.appDataDir, { mode: 'daemon' });
-  if (!lock.acquired) {
-    logger.log(`[Manzouma Word Helper] Per-user lock held (${lock.reason || 'unknown'}); checking for a live daemon.`);
-    const deadline = Date.now() + 4000;
-    for (;;) {
-      const running = await probeForRunningDaemon();
-      if (running) {
-        logger.log(`[Manzouma Word Helper] Background daemon already running on 127.0.0.1:${running}.`);
-        return { alreadyRunning: true, port: running, appPaths, close: async () => {} };
-      }
-      if (Date.now() >= deadline) {
-        throw new Error('هناك جلسة أو نسخة مساعدة أخرى قيد التشغيل أو قيد البدء على هذا المستخدم. أغلقها ثم أعد المحاولة.');
-      }
-      await sleep(200);
-    }
-  }
-  const running = await probeForRunningDaemon();
-  if (running) {
-    lock.release();
-    logger.log(`[Manzouma Word Helper] Background daemon already running on 127.0.0.1:${running}.`);
-    return { alreadyRunning: true, port: running, appPaths, close: async () => {} };
-  }
-
-  // Fresh secret per daemon start; the user-scoped auth file is the ONLY
-  // channel through which the CLI can learn it.
-  const daemonSecret = crypto.randomBytes(32).toString('hex');
-
-  ensureWindowsProtocolRegistered({ logger });
-
-  // Test seam: production always uses the real Word listener; tests inject a probe.
-  const sessionRunner = typeof options.sessionRunner === 'function' ? options.sessionRunner : runWordListenerSession;
-
-  // Sessions handed to the daemon run strictly one after another (single
-  // Word instance; a slow save never interleaves with the next command).
-  let sessionQueue = Promise.resolve();
-
-  // Commands already accepted inside the dedupe window — a retried handoff
-  // (double-clicked protocol link) is acknowledged but never re-executed.
-  const recentCommands = new Map();
-  const pruneRecentCommands = (now) => {
-    for (const [cmdId, expiresAt] of recentCommands) {
-      if (expiresAt <= now) recentCommands.delete(cmdId);
-    }
-  };
-  const readRequestBody = (req, limit, onDone) => {
-    let raw = '';
-    req.setEncoding('utf8');
-    req.on('data', (chunk) => { if (raw.length < limit) raw += chunk; });
-    req.on('end', () => onDone(raw));
-    req.on('error', () => onDone(''));
-  };
-  const writeJson = (res, statusCode, payload) => {
-    res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify(payload));
-  };
-
-  const server = http.createServer((req, res) => {
-    const origin = String(req.headers.origin || '');
-    if (origin) {
-      res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Vary', 'Origin');
-      res.setHeader('Access-Control-Allow-Private-Network', 'true');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-    }
-    if (req.method === 'OPTIONS') {
-      res.writeHead(204);
-      res.end();
-      return;
-    }
-
-    const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
-
-    // HMAC challenge-response. Reveals only proof-of-possession of the
-    // user-scoped secret — never the secret, never tokens, never patient data.
-    if (req.method === 'POST' && reqUrl.pathname === '/handshake') {
-      readRequestBody(req, 4096, (raw) => {
-        try {
-          const body = JSON.parse(raw || '{}');
-          const nonce = String(body.nonce || '').toLowerCase();
-          if (!/^[0-9a-f]{16,128}$/.test(nonce)) {
-            return writeJson(res, 400, { ok: false, error: 'invalid nonce' });
-          }
-          writeJson(res, 200, {
-            ok: true,
-            service: 'manzouma-word-helper',
-            version: APP_VERSION,
-            pid: process.pid,
-            proof: daemonProof(daemonSecret, nonce)
-          });
-        } catch {
-          writeJson(res, 400, { ok: false, error: 'invalid handshake payload' });
-        }
-      });
-      return;
-    }
-
-    if (req.method === 'GET' && reqUrl.pathname === '/health') {
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({
-        ok: true,
-        service: 'manzouma-word-helper',
-        version: APP_VERSION,
-        pid: process.pid,
-        packaged: Boolean(process.pkg),
-        appDataDir: appPaths.appDataDir
-      }));
-      return;
-    }
-
-    if (req.method === 'POST' && reqUrl.pathname === '/open') {
-      // Authenticate BEFORE touching the payload: without the user-scoped
-      // secret the URL (which carries the Word launch bearer token) is
-      // never parsed, logged or executed.
-      const presented = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim().toLowerCase();
-      if (!/^[0-9a-f]{64}$/.test(presented)) {
-        return writeJson(res, 401, { ok: false, error: 'unauthorized' });
-      }
-      const a = Buffer.from(presented, 'hex');
-      const b = Buffer.from(daemonSecret, 'hex');
-      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-        return writeJson(res, 401, { ok: false, error: 'unauthorized' });
-      }
-      readRequestBody(req, 16384, (raw) => {
-        try {
-          const body = JSON.parse(raw || '{}');
-          const parsed = parseProtocolUrl(body.url || '');
-          const cmdId = String(body.cmdId || '').trim().toLowerCase();
-          const validCmdId = /^[0-9a-f]{12,64}$/.test(cmdId) ? cmdId : '';
-          // Launch identity: a client-stable intent id survives token-reminting
-          // retries (the doctor screen re-mints the token on every click).
-          // Dedupe on it so an ambiguous-ack retry can never spawn a second
-          // Word session; intentional new opens get a fresh id after TTL.
-          const launchId = String(parsed.launchId || '');
-          const dedupeKey = launchId ? `launch:${launchId}` : validCmdId;
-          const now = Date.now();
-          pruneRecentCommands(now);
-          if (dedupeKey && recentCommands.has(dedupeKey)) {
-            // Already accepted and still pending/uncertain — acknowledge
-            // without re-executing. After the session settles (success or
-            // pre-open failure) the entry is released, so an intentional
-            // re-open or a retry after a confirmed failure executes again.
-            logger.log(`[Manzouma Word Helper] Duplicate launch ${dedupeKey.slice(0, 15).replace('launch:', '')}… suppressed (case #${parsed.caseId}).`);
-            return writeJson(res, 202, { ok: true, duplicate: true, caseId: parsed.caseId });
-          }
-          if (dedupeKey) recentCommands.set(dedupeKey, now + RECENT_COMMAND_TTL_MS);
-          // Serialize sessions inside the single daemon: one Word instance,
-          // no interleaved COM commands, no duplicate concurrent documents.
-          // The dedupe entry is released when the session SETTLES — never
-          // before: while queued or running, retries are deduped; afterwards
-          // the launch is consumed and a new one is a new intent.
-          sessionQueue = sessionQueue.then(() =>
-            Promise.resolve()
-              .then(() => sessionRunner(parsed, { appDataDir: appPaths.appDataDir, silentConsole: true }))
-              .catch((err) => {
-                logger.error('[Manzouma Word Helper] Session error:', err && err.message ? err.message : err);
-                // Silent helper: without a dialog the clinician cannot tell the
-                // click died. Never includes tokens or patient data.
-                showWindowsMessageBox(WORD_NOTIFY_TITLE, wordFailureNotice(err));
-              })
-              .finally(() => { if (dedupeKey) recentCommands.delete(dedupeKey); })
-          );
-          writeJson(res, 202, { ok: true, caseId: parsed.caseId });
-        } catch (err) {
-          writeJson(res, 400, { ok: false, error: err.message });
-        }
-      });
-      return;
-    }
-
-    res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ ok: false, error: 'Not found' }));
-  });
-
-  const listenOnce = (port) => new Promise((resolve, reject) => {
-    const onError = (err) => {
-      server.removeListener('error', onError);
-      reject(err);
-    };
-    server.once('error', onError);
-    server.listen(port, '127.0.0.1', () => {
-      server.removeListener('error', onError);
-      const addr = server.address();
-      resolve(typeof addr === 'object' && addr ? addr.port : port);
-    });
-  });
-  // Implicit port: walk DERIVED_PORT_BASE..+9 until we bind. Explicit port
-  // behaves exactly as configured (one attempt).
-  let activePort;
-  let lastBindError = null;
-  const bindAttempts = implicitPort ? PORT_BIND_ATTEMPTS : 1;
-  for (let i = 0; i < bindAttempts && activePort === undefined; i += 1) {
-    try {
-      activePort = await listenOnce(derivedBase + i);
-    } catch (err) {
-      lastBindError = err;
-      if (!err || err.code !== 'EADDRINUSE') break;   // real socket error — stop
-      // Someone else holds this port: if it is our own helper for this user it
-      // would have authenticated during the probe above; reaching here means a
-      // foreign or stale process — fold to the next candidate.
-    }
-  }
-  if (activePort === undefined) {
-    lock.release();
-    const portHint = explicitPort > 0 ? explicitPort : `${derivedBase}–${derivedBase + bindAttempts - 1}`;
-    throw new Error(`Port ${portHint} is held by another process that did not authenticate as this user's helper. Restart the helper (or the PC) and try again.${lastBindError && lastBindError.code ? ` (${lastBindError.code})` : ''}`);
-  }
-
-  if (!writeDaemonAuthFile(appPaths.daemonAuthFile, daemonSecret, activePort)) {
-    // Without the auth file no CLI can ever hand commands to us — fail fast
-    // instead of running a daemon that silently rejects every handoff.
-    await new Promise((resolve) => server.close(() => resolve()));
-    lock.release();
-    throw new Error(`Unable to write the daemon auth file at ${appPaths.daemonAuthFile}. Check folder permissions.`);
-  }
-
-  const trayHandle = options.enableTray === false
-    ? { pid: 0, stop: () => {} }
-    : spawnWindowsTrayHost({ daemonPid: process.pid, logsDir: appPaths.logsDir });
-
-  try {
-    fs.writeFileSync(
-      appPaths.daemonStateFile,
-      JSON.stringify({
-        pid: process.pid,
-        port: activePort,
-        version: APP_VERSION,
-        packaged: Boolean(process.pkg),
-        execPath: process.execPath,
-        startedAt: new Date().toISOString()
-      }, null, 2),
-      { encoding: 'utf8' }
-    );
-  } catch {}
-
-  logger.log(`[Manzouma Word Helper] Silent background daemon started on 127.0.0.1:${activePort} (AppData: ${appPaths.appDataDir})`);
-
-  let closed = false;
-  const close = async () => {
-    if (closed) return;
-    closed = true;
-    trayHandle.stop();
-    try { fs.rmSync(appPaths.daemonStateFile, { force: true }); } catch {}
-    removeDaemonAuthFile(appPaths.daemonAuthFile);
-    await new Promise((resolve) => server.close(() => resolve()));
-    lock.release();
-    logger.log('[Manzouma Word Helper] Background daemon stopped cleanly.');
-  };
-
-  return {
-    alreadyRunning: false,
-    port: activePort,
-    appPaths,
-    close
-  };
-}
-
 async function runCli(argv = process.argv.slice(2)) {
   const firstArg = String(argv[0] || '').trim();
 
@@ -1732,83 +1036,34 @@ async function runCli(argv = process.argv.slice(2)) {
     return { mode: 'self-test', ...info };
   }
 
-  if (!firstArg || ['--daemon', '--background', '--startup', '--tray'].includes(firstArg)) {
-    const daemon = await startBackgroundHelperDaemon();
-    const shutdown = () => {
-      void daemon.close().finally(() => process.exit(0));
-    };
-    process.once('SIGINT', shutdown);
-    process.once('SIGTERM', shutdown);
-    return { mode: 'daemon', port: daemon.port, alreadyRunning: daemon.alreadyRunning };
+  if (!firstArg) {
+    // The background daemon was removed: the helper now launches strictly on
+    // demand (one exclusive session per click) and exits when it finishes.
+    const msg = 'لم يتم تمرير أمر. انقر «الفتح في Word» من شاشة الطبيب.';
+    process.stderr.write(`[Manzouma Word Helper] ${msg}\n`);
+    return { mode: 'idle' };
   }
 
   const appPaths = resolveAppPaths();
   const logger = createHelperLogger({ appDataDir: appPaths.appDataDir, silentConsole: Boolean(process.pkg) });
-  // Single-instance fast path: when the background daemon is already alive AND
-  // proves possession of the user-scoped secret (HMAC challenge-response),
-  // hand the command to it instead of booting a second helper — the daemon
-  // keeps Word warm and reuses one process.
-  if (typeof firstArg === 'string' && /^manzouma:/i.test(firstArg.trim())) {
-    // Same port derivation as the daemon (env override wins); the recorded
-    // auth file covers migration from pre-derivation builds.
-    const explicit = Number(process.env.MANZOUMA_DAEMON_PORT) || 0;
-    const recorded = readDaemonAuthFile(appPaths.daemonAuthFile);
-    const daemonPort = explicit > 0
-      ? explicit
-      : (recorded && recorded.port > 0 ? recorded.port : deriveDaemonPort(appPaths.appDataDir));
-    if (daemonPort > 0) {
-      const reachability = await httpGetReachable(daemonPort, { timeoutMs: 800 });
-      const challenge = await daemonChallenge(daemonPort, appPaths.daemonAuthFile);
-      if (challenge.ok) {
-        const cmdId = crypto.randomBytes(12).toString('hex');
-        const hand = await postDaemonOpen(daemonPort, firstArg.trim(), challenge.auth, cmdId);
-        if (hand.outcome === 'delivered') {
-          logger.log(hand.duplicate
-            ? '[Manzouma Word Helper] Duplicate command suppressed by the background daemon.'
-            : '[Manzouma Word Helper] Command handed to the running background daemon.');
-          return { mode: 'daemon-handoff', port: daemonPort, duplicate: Boolean(hand.duplicate) };
-        }
-        if (hand.outcome === 'rejected') {
-          // Non-delivery proven: the daemon responded 4xx BEFORE accepting,
-          // so it never executed — inline fallback is safe (and better UX).
-          logger.error(`[Manzouma Word Helper] Daemon rejected the command (HTTP ${hand.statusCode}); running inline instead.`);
-        } else {
-          // Ambiguous: timeout/5xx after the request left us. The daemon may
-          // already have accepted the command — re-running inline could open
-          // TWO Word sessions for one click, so we stop here with a clear
-          // message instead of double-executing.
-          const msg = 'تعذر التأكد من وصول الأمر إلى المساعد الخلفي (لا يوجد رد نهائي). لن يتم تكرار التنفيذ تلقائياً؛ أعد المحاولة من شاشة الطبيب إن لم تفتح نافذة Word.';
-          logger.error(`[Manzouma Word Helper] ${msg}`);
-          showWindowsMessageBox(WORD_NOTIFY_TITLE, wordFailureNotice(new Error(msg)));
-          throw new Error(msg);
-        }
-      } else if (reachability !== 'refused') {
-        // SOMETHING is listening on the daemon port but cannot be
-        // authenticated (or we cannot tell). Overlapping the existing
-        // process with a second inline Word session is exactly what must not
-        // happen — stop with a clear, actionable message.
-        const msg = 'المساعد الخلفي يستمع لكن تعذر التحقق من هويته. لن يتم فتح جلسة ثانية بجانب جلسة قائمة. أعد تشغيل المساعد من قائمة ابدأ ثم حاول مرة أخرى — إن تكررت المشكلة راجع مسؤول النظام.';
-        logger.error(`[Manzouma Word Helper] ${msg} (reachability: ${reachability})`);
-        showWindowsMessageBox(WORD_NOTIFY_TITLE, wordFailureNotice(new Error(msg)));
-        throw new Error(msg);
-      }
-      // 'refused' — TCP connect itself was refused: nothing executed this
-      // command (non-delivery proven on this port). Inline fallback is safe.
-    }
-  }
-  // No daemon — the command would run as an INLINE session. Exclusive
-  // per-user ownership applies here too: overlapping inline sessions (or an
-  // inline session on top of a starting daemon) must never happen. If the
-  // lock is held, refuse exactly like the unverifiable-daemon case instead
-  // of spawning a second concurrent helper session.
+  // Exclusive per-user ownership: overlapping helper sessions must never
+  // happen. If the lock is held (or left behind by a crashed helper), refuse
+  // — there is no background daemon to fall back to and no second Word
+  // session is ever started.
   const inlineLock = acquireHelperLock(appPaths.appDataDir, { mode: 'inline' });
   if (!inlineLock.acquired) {
-    const msg = 'جلسة مساعد Word أخرى قيد التشغيل أو قيد البدء على هذا المستخدم. انتظر إغلاقها ثم أعد المحاولة.';
-    logger.error(`[Manzouma Word Helper] ${msg} (lock: ${inlineLock.reason || 'held'})`);
+    let msg;
+    if (inlineLock.reason === 'stale') {
+      msg = `تعذر التأكد من جلسة سابقة للمساعد (ملف قيد تشغيل من عملية متوقفة). لا يتم حذف ملف القيد تلقائياً حفاظاً على مستنداتك. إن تأكدت أن لا توجد جلسة وورد مفتوحة من المساعد، احذف الملف ثم أعد المحاولة:\n${inlineLock.lockPath}\n(لا يحتوي الملف على أي بيانات طبية).`;
+    } else {
+      msg = 'جلسة مساعد Word أخرى قيد التشغيل أو قيد البدء على هذا المستخدم. انتظر إغلاقها ثم أعد المحاولة.';
+    }
+    logger.error(`[Manzouma Word Helper] Refused to start a helper session (lock: ${inlineLock.reason || 'held'})${inlineLock.lockPath ? ` — ${inlineLock.lockPath}` : ''}`);
     showWindowsMessageBox(WORD_NOTIFY_TITLE, wordFailureNotice(new Error(msg)));
     throw new Error(msg);
   }
-  logger.log('[Manzouma Word Helper] No daemon listening — running inline.');
+  logger.log('[Manzouma Word Helper] Running the Word session inline.');
+
   try {
     const result = await runWordListenerSession(firstArg);
     return { mode: 'session', result };
@@ -1834,22 +1089,18 @@ if (require.main === module) {
 module.exports = {
   APP_VERSION,
   APP_FOLDER_NAME,
-  DEFAULT_DAEMON_PORT,
   resolveAppDataDir,
   resolveAppPaths,
   createHelperLogger,
   acquireHelperLock,
-  reclaimStaleHelperLock,
   helperLockPath,
   parseProtocolUrl,
   buildCompanionWindowUrl,
   downloadStudyDocx,
   uploadStudyDocx,
   runWordListenerSession,
-  startBackgroundHelperDaemon,
   runCli,
   DOCX_DOWNLOAD_DEADLINE_MS,
   UPLOAD_DEADLINE_MS,
-  DOCX_MAX_BYTES,
-  deriveDaemonPort
+  DOCX_MAX_BYTES
 };

@@ -1,9 +1,10 @@
 'use strict';
 
-// Focused behavioral regression tests for the five release-blocking defects
-// fixed in this round (PR #66):
-//   1. Stale-lock reclamation must never delete a newly acquired live lock
-//      (quarantine rename + verify, atomic relink without clobbering).
+// Focused behavioral regression tests for the release-blocking defects
+// fixed in this PR #66 round:
+//   1. Word-helper ownership lock: an existing lock is NEVER renamed,
+//      deleted or replaced by another contender; a dead-pid lock blocks
+//      launch until explicit one-time manual recovery (documented).
 //   2. Document recovery keeps the AUTHORITATIVE live document in place —
 //      Word is still editing it; no stale copy is moved/deleted.
 //   3. The post-close server-context check reads the complete bounded
@@ -26,7 +27,7 @@ const { JSDOM } = require('jsdom');
 const {
   runWordListenerSession,
   acquireHelperLock,
-  reclaimStaleHelperLock
+  helperLockPath
 } = require('../desktop-listener/listener');
 const { startTestServer } = require('./helpers/server');
 const fetch = require('./helpers/fetch');
@@ -35,7 +36,7 @@ const { runPageScripts } = require('./helpers/page');
 const ROOT_DIR = path.resolve(__dirname, '..');
 const FAKE_DOCX = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from('initial-docx-payload')]);
 
-// ─── 1. Stale-lock reclamation race ────────────────────────────────────────
+// ─── 1. Ownership lock: no reclaim path exists ─────────────────────────────
 
 function freshAppDataDir(t, tag) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `manzouma-${tag}-`));
@@ -49,20 +50,25 @@ function deadPid() {
   return result.pid;
 }
 
-test('stale lock with a dead owner pid is reclaimed and no quarantine files remain', (t) => {
+test('a stale lock (dead owner pid) is reported stale and NEVER touched — no automatic reclaim exists', (t) => {
   const dir = freshAppDataDir(t, 'lock-stale');
   const lockPath = path.join(dir, 'word-helper.lock');
   const stale = { pid: deadPid(), lockId: 'ab'.repeat(16), mode: 'helper', startedAt: new Date().toISOString() };
-  fs.writeFileSync(lockPath, JSON.stringify(stale), { encoding: 'utf8', mode: 0o600 });
+  const payload = JSON.stringify(stale);
+  fs.writeFileSync(lockPath, payload, { encoding: 'utf8', mode: 0o600 });
 
   const result = acquireHelperLock(dir, { mode: 'helper' });
-  assert.equal(result.acquired, true, 'a stale lock must be reclaimable');
-  const now = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-  assert.equal(now.pid, process.pid, 'the reclaimer owns the fresh lock');
-  assert.equal(now.lockId, result.lockId);
-  assert.equal(fs.readdirSync(dir).filter((name) => name.includes('.stale-')).length, 0, 'no quarantine files may linger after a clean reclaim');
-  result.release();
-  assert.equal(fs.existsSync(lockPath), false, 'release removes the lock the process owns');
+  assert.equal(result.acquired, false, 'no automatic reclaim — the lock is kept for explicit manual recovery');
+  assert.equal(result.reason, 'stale');
+  assert.equal(fs.readFileSync(lockPath, 'utf8'), payload, 'the lock is left byte-identical');
+  assert.deepEqual(fs.readdirSync(dir), ['word-helper.lock'], 'no quarantine or side files are created');
+
+  // Documented one-time crash recovery: remove the file once the dead owner
+  // is confirmed gone — the next launch becomes the single owner.
+  fs.rmSync(lockPath, { force: true });
+  const owner = acquireHelperLock(dir, { mode: 'helper' });
+  assert.equal(owner.acquired, true);
+  owner.release();
 });
 
 test('a live lock is honoured and never deleted', (t) => {
@@ -77,7 +83,7 @@ test('a live lock is honoured and never deleted', (t) => {
   assert.deepEqual(JSON.parse(fs.readFileSync(lockPath, 'utf8')).lockId, live.lockId, 'the live lock must remain untouched');
 });
 
-test('an unreadable fresh lock is honoured (starting) and only reclaimed once abandoned', (t) => {
+test('an unreadable fresh lock is honoured (starting); unreadable AND old is reported stale — never deleted', (t) => {
   const dir = freshAppDataDir(t, 'lock-unreadable');
   const lockPath = path.join(dir, 'word-helper.lock');
   fs.writeFileSync(lockPath, 'not-json{{{', { encoding: 'utf8', mode: 0o600 });
@@ -89,125 +95,75 @@ test('an unreadable fresh lock is honoured (starting) and only reclaimed once ab
   const old = new Date(Date.now() - 60_000);
   fs.utimesSync(lockPath, old, old);
   const abandoned = acquireHelperLock(dir, { mode: 'helper' });
-  assert.equal(abandoned.acquired, true, 'an abandoned unreadable lock must be reclaimed');
-  assert.ok(fs.existsSync(lockPath));
-  abandoned.release();
+  assert.equal(abandoned.acquired, false, 'an abandoned unreadable lock is never deleted automatically');
+  assert.equal(abandoned.reason, 'stale');
+  assert.equal(fs.readFileSync(lockPath, 'utf8'), 'not-json{{{', 'the file stays untouched');
 });
 
-test('reclaim never deletes a lock that turns out to be live (pid recycled between check and rename)', (t) => {
-  const dir = freshAppDataDir(t, 'lock-reuse');
-  const lockPath = path.join(dir, 'word-helper.lock');
-  // The recorded pid is ALIVE (this process) — e.g. the dead pid was recycled.
-  const live = { pid: process.pid, lockId: 'ef'.repeat(16), mode: 'helper', startedAt: new Date().toISOString() };
-  const payload = JSON.stringify(live);
-  fs.writeFileSync(lockPath, payload, { encoding: 'utf8', mode: 0o600 });
+test('three-contender race (CodeRabbit, PR #66): no contender can ever move or replace another contender’s live lock', (t) => {
+  // The race as identified by CodeRabbit on 56dc7dd: two contenders inspect
+  // the same stale lock; the first reclaims and acquires a NEW live lock;
+  // the second renames (quarantines) that NEW live lock; a third contender
+  // then acquires the vacant path — and the first and third run inline
+  // sessions concurrently.
+  //
+  // In the current design NO helper code path renames, deletes or replaces a
+  // pre-existing lock, so the interleaving is not merely handled — it is
+  // unrepresentable. This test pins that invariant deterministically.
+  const dir = freshAppDataDir(t, 'lock-three-contender');
+  const lockPath = helperLockPath(dir);
 
-  const outcome = reclaimStaleHelperLock(lockPath);
-  assert.equal(outcome, 'contended', 'a live lock must not be reclaimed');
-  assert.equal(fs.readFileSync(lockPath, 'utf8'), payload, 'the live lock must be restored byte-for-byte');
-  assert.equal(fs.readdirSync(dir).filter((name) => name.includes('.stale-')).length, 0, 'a successful restore leaves no quarantine behind');
-});
+  const stale = { pid: deadPid(), lockId: 'aa'.repeat(16), mode: 'helper', startedAt: new Date(Date.now() - 60000).toISOString() };
+  const stalePayload = JSON.stringify(stale);
+  fs.writeFileSync(lockPath, stalePayload, { encoding: 'utf8', mode: 0o600 });
 
-test('reclaim of a dead-pid stale lock never touches a lock acquired while the quarantine was in flight', (t) => {
-  const dir = freshAppDataDir(t, 'lock-race-dead');
-  const lockPath = path.join(dir, 'word-helper.lock');
-  const stale = { pid: deadPid(), lockId: 'aa'.repeat(16), mode: 'helper', startedAt: new Date().toISOString() };
-  fs.writeFileSync(lockPath, JSON.stringify(stale), { encoding: 'utf8', mode: 0o600 });
-
-  const freshLockId = 'bb'.repeat(16);
-  // Simulate the interleaving that broke the old rmSync-based reclamation: a
-  // concurrent helper creates a FRESH live lock at lockPath in between the
-  // reclaimer's atomic rename and its removal of the quarantined inode.
-  const realRmSync = fs.rmSync;
-  fs.rmSync = function patchedRmSync(target, options) {
-    if (String(target).includes('.stale-') && !fs.existsSync(lockPath)) {
-      fs.writeFileSync(lockPath, JSON.stringify({
-        pid: process.pid, lockId: freshLockId, mode: 'helper', startedAt: new Date().toISOString()
-      }), { flag: 'wx', mode: 0o600 });
-    }
-    return realRmSync.apply(fs, arguments);
-  };
-  let outcome;
-  try {
-    outcome = reclaimStaleHelperLock(lockPath);
-  } finally {
-    fs.rmSync = realRmSync;
-  }
-  assert.equal(outcome, 'reclaimed', 'the quarantined stale inode is still collected');
-  assert.deepEqual(
-    JSON.parse(fs.readFileSync(lockPath, 'utf8')).lockId,
-    freshLockId,
-    'the newly acquired live lock at lockPath must survive the reclaim untouched'
-  );
-  assert.equal(fs.readdirSync(dir).filter((name) => name.includes('.stale-')).length, 0, 'no quarantine files remain');
-});
-
-test('a live-recorded lock superseded during restore keeps the new owner\'s lock (no clobber)', (t) => {
-  const dir = freshAppDataDir(t, 'lock-race-live');
-  const lockPath = path.join(dir, 'word-helper.lock');
-  // The recorded pid is alive (this process) yet the lock is being reclaimed —
-  // and a concurrent helper grabs lockPath before the restore write lands.
-  const live = { pid: process.pid, lockId: 'ef'.repeat(16), mode: 'helper', startedAt: new Date().toISOString() };
-  const payload = JSON.stringify(live);
-  fs.writeFileSync(lockPath, payload, { encoding: 'utf8', mode: 0o600 });
-
-  const freshLockId = 'bb'.repeat(16);
+  // Spy on every mutating fs primitive: no pre-existing lock may ever be
+  // renamed, replaced or removed by acquisition code.
+  const mutations = [];
+  const realRename = fs.renameSync;
+  const realRm = fs.rmSync;
+  const realUnlink = fs.unlinkSync;
   const realWriteFileSync = fs.writeFileSync;
-  fs.writeFileSync = function patchedWriteFileSync(target, data, options) {
-    if (String(target) === lockPath && options && options.flag === 'wx') {
-      // A concurrent helper wins the race to create the fresh live lock.
-      realWriteFileSync(target, JSON.stringify({
-        pid: process.pid, lockId: freshLockId, mode: 'helper', startedAt: new Date().toISOString()
-      }), { flag: 'wx', mode: 0o600 });
-      const err = new Error('EEXIST: file already exists');
-      err.code = 'EEXIST';
-      throw err;
-    }
-    return realWriteFileSync.apply(fs, arguments);
-  };
-  let outcome;
+  fs.renameSync = (...args) => { mutations.push(['renameSync', String(args[0]), String(args[1])]); return realRename.apply(fs, args); };
+  fs.rmSync = (...args) => { mutations.push(['rmSync', String(args[0])]); return realRm.apply(fs, args); };
+  fs.unlinkSync = (...args) => { mutations.push(['unlinkSync', String(args[0])]); return realUnlink.apply(fs, args); };
+  fs.writeFileSync = (...args) => { mutations.push(['writeFileSync', String(args[0])]); return realWriteFileSync.apply(fs, args); };
+
+  // Contenders A and B both inspect the SAME stale lock.
+  const outcomes = [];
   try {
-    outcome = reclaimStaleHelperLock(lockPath);
+    outcomes.push(acquireHelperLock(dir, { mode: 'helper' }));   // A
+    outcomes.push(acquireHelperLock(dir, { mode: 'helper' }));   // B
   } finally {
+    fs.renameSync = realRename;
+    fs.rmSync = realRm;
+    fs.unlinkSync = realUnlink;
     fs.writeFileSync = realWriteFileSync;
   }
-  assert.equal(outcome, 'contended');
-  assert.deepEqual(
-    JSON.parse(fs.readFileSync(lockPath, 'utf8')).lockId,
-    freshLockId,
-    'the newly acquired live lock must survive the reclaim attempt untouched'
-  );
-  const leftovers = fs.readdirSync(dir).filter((name) => name.includes('.stale-'));
-  assert.equal(leftovers.length, 1, 'the displaced live record is kept as evidence, never silently deleted');
-  assert.deepEqual(fs.readFileSync(path.join(dir, leftovers[0]), 'utf8'), payload, 'the evidence keeps the original live payload byte-for-byte');
-});
+  assert.ok(outcomes.every((o) => o.acquired === false && o.reason === 'stale'),
+    'contenders A and B both refuse; neither reclaims automatically');
 
-test('restore failure (lock directory not writable) keeps the live record as evidence and refuses to double-start', (t) => {
-  const dir = freshAppDataDir(t, 'lock-eperm');
-  const lockPath = path.join(dir, 'word-helper.lock');
-  const live = { pid: process.pid, lockId: '99'.repeat(16), mode: 'helper', startedAt: new Date().toISOString() };
-  const payload = JSON.stringify(live);
-  fs.writeFileSync(lockPath, payload, { encoding: 'utf8', mode: 0o600 });
+  // Atomic-ordering checkpoint: once recovery happens (manual step), exactly
+  // ONE contender can become the owner; the others observe the live lock.
+  fs.rmSync(lockPath, { force: true });
+  const contenderA = acquireHelperLock(dir, { mode: 'helper' });   // A acquires
+  const contenderB = acquireHelperLock(dir, { mode: 'helper' });   // B inspects A's live lock
+  const contenderC = acquireHelperLock(dir, { mode: 'helper' });   // C inspects A's live lock
+  assert.equal(contenderA.acquired, true, 'A acquires the freed lock');
+  assert.equal(contenderB.acquired, false);
+  assert.equal(contenderC.acquired, false);
+  assert.equal(contenderB.reason, 'held');
+  assert.equal(contenderC.reason, 'held');
+  assert.deepEqual(JSON.parse(fs.readFileSync(lockPath, 'utf8')).lockId, contenderA.lockId,
+    'the live lock at lockPath is never moved aside — A remains the single owner');
 
-  const realWriteFileSync = fs.writeFileSync;
-  fs.writeFileSync = function patchedWriteFileSync(target, data, options) {
-    if (String(target) === lockPath && options && options.flag === 'wx') {
-      const err = new Error('EPERM: operation not permitted');
-      err.code = 'EPERM';
-      throw err;
-    }
-    return realWriteFileSync.apply(fs, arguments);
-  };
-  let outcome;
-  try {
-    outcome = reclaimStaleHelperLock(lockPath);
-  } finally {
-    fs.writeFileSync = realWriteFileSync;
-  }
-  assert.equal(outcome, 'contended', 'the caller must refuse rather than race the live owner');
-  const leftovers = fs.readdirSync(dir).filter((name) => name.includes('.stale-'));
-  assert.equal(leftovers.length, 1, 'the live record is kept as evidence, never deleted');
-  assert.equal(fs.readFileSync(path.join(dir, leftovers[0]), 'utf8'), payload);
+  // C never ran a session: the mutations list contains no operation on the
+  // pre-existing lock path (A's own release later may unlink it — that is
+  // the owner removing its OWN lock, which is legitimate).
+  const preexistingMutations = mutations.filter(([, target]) => String(target) === String(lockPath));
+  assert.deepEqual(preexistingMutations, [], 'acquisition never mutates a pre-existing lock — the three-contender interleaving cannot arise');
+
+  contenderA.release();
 });
 
 // ─── 2. Document recovery integrity (bridge save path) ─────────────────────
