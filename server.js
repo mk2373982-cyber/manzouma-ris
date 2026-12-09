@@ -695,6 +695,97 @@ function denyRecordPermissionInline(req, res, permissionKey) {
   return undefined;
 }
 
+/**
+ * Write authority over an EXISTING note.
+ *
+ * A study-linked note is governed by its owning study — the same authority the
+ * read paths use — so a stale or deliberately mislabelled `department` column
+ * can never become a grant. Only an UNLINKED note falls back to its label,
+ * because there is no study to ask.
+ *
+ * Returns `{ status, body }` to refuse, or null to allow.
+ */
+async function authorizeNoteMutation(req, noteRow) {
+  const writeScope = await resolveRecordScopeFor(req.user);
+  if (!noteRow || !noteRow.study_id) {
+    if (!writeScope.canWriteDepartment(noteRow ? noteRow.department : '')) {
+      return {
+        status: 403,
+        body: {
+          error: 'هذه الملاحظة تخص قسماً آخر؛ لا تملك صلاحية تعديلها.',
+          code: 'RECORD_DEPARTMENT_DENIED'
+        }
+      };
+    }
+    return null;
+  }
+  // The study row may be gone (deleted examination) while its notes survive. An
+  // unverifiable authority is not a grant, so refuse rather than fall back to
+  // the label the withdrawing author supplied.
+  if (noteRow.study_modality === undefined || noteRow.study_modality === null) {
+    return {
+      status: 409,
+      body: {
+        error: 'الفحص المرتبط بهذه الملاحظة لم يعد موجوداً؛ لا يمكن تعديلها.',
+        code: 'RECORD_STUDY_MISSING'
+      }
+    };
+  }
+  let clinical = {};
+  try { clinical = JSON.parse(noteRow.study_clinical_data_json || '{}'); } catch (_) { clinical = {}; }
+  const description = writeScope.describeStudy(
+    { id: noteRow.study_id, modality: noteRow.study_modality },
+    clinical
+  );
+  if (!writeScope.canWriteDepartment(description.department)) {
+    return {
+      status: 403,
+      body: {
+        error: 'الفحص المرتبط بهذه الملاحظة يخص قسماً آخر؛ لا تملك صلاحية تعديلها.',
+        code: 'RECORD_DEPARTMENT_DENIED',
+        department: description.department
+      }
+    };
+  }
+  return null;
+}
+
+/**
+ * Narrows a flat note list (the standalone notes endpoint) exactly the way
+ * `restrictToCurrentVisit` narrows the projection, so the two read paths cannot
+ * disagree about which visits the caller may see.
+ *
+ * Without `view_previous_visits` a caller is confined to the ONE visit they are
+ * working on: the study named by `?study_id=`, and only when it belongs to this
+ * patient. No study context means no authorized window at all, which yields no
+ * notes rather than the patient's whole history.
+ */
+async function restrictNotesToCurrentVisit(req, patientId, notes) {
+  const permissions = req.recordPermissions || {};
+  if (recordPermissions.hasPermission(permissions, 'view_previous_visits')) return notes;
+  const selectedId = parsePositiveId(req.query.study_id);
+  if (!selectedId) return [];
+  const selected = await db.get(
+    `SELECT id, visit_id FROM studies WHERE id = ? AND patient_id = ?`,
+    [selectedId, patientId]
+  );
+  // A study id that is not this patient's — or not a study at all — grants no
+  // window. Fail closed.
+  if (!selected) return [];
+  const visitKey = selected.visit_id ? Number(selected.visit_id) : Number(selected.id);
+  const allowedStudyIds = new Set((await db.all(
+    `SELECT id FROM studies WHERE patient_id = ? AND COALESCE(visit_id, id) = ?`,
+    [patientId, visitKey]
+  )).map((row) => Number(row.id)));
+  if (!allowedStudyIds.size) return [];
+  return notes.filter((note) => {
+    // Same rule as the projection: a study-linked note follows its STUDY, an
+    // unlinked note follows the visit it was written in.
+    if (note.study_id) return allowedStudyIds.has(Number(note.study_id));
+    return Number(note.visit_id) === visitKey;
+  });
+}
+
 async function requireRecordPermissionInline(req, res, permissionKey) {
   const user = await resolveSessionUser(req);
   if (!user) {
@@ -4268,12 +4359,15 @@ app.get(
       const notes = rawNotes.filter((note) => {
         if (!note.study_id) return scope.canAccessDepartment(note.department);
         const owning = studyById.get(Number(note.study_id));
-        if (!owning) return scope.canAccessDepartment(note.department);
+        // A linked note is authorized by its OWNING STUDY, never by its stored
+        // label. If the owning row cannot be described we withhold the note —
+        // failing closed — instead of trusting an author-supplied label.
+        if (!owning) return false;
         let clinical = {};
         try { clinical = JSON.parse(owning.clinical_data_json || '{}'); } catch (_) { clinical = {}; }
         return scope.describeStudy(owning, clinical).content_visible;
       });
-      res.json({ ok: true, notes });
+      res.json({ ok: true, notes: await restrictNotesToCurrentVisit(req, patientId, notes) });
     } catch (err) {
       financeFail(res, err, 'تعذر تحميل الملاحظات السريرية.');
     }
@@ -4419,20 +4513,23 @@ app.post(
       if (body !== undefined && body.length > MEDICAL_RECORD_MAX_NOTE_BODY) {
         return res.status(400).json({ error: 'نص الملاحظة أطول من الحد المسموح.' });
       }
-      // Write scope: a note belonging to another department is not editable,
-      // even by a caller who may read across departments.
+      // Write scope for an EXISTING note is decided by the note's OWNING STUDY,
+      // never by its stored department label. The label is what the author
+      // chose; the study is the authority, and reading already authorizes a
+      // study-linked note by that study. Authorizing the mutation by the label
+      // would let a clinician whose label happens to sit in their department
+      // replace or void a note whose study is outside their write scope.
       const existingNote = await db.get(
-        'SELECT id, department FROM patient_clinical_notes WHERE id = ? AND patient_id = ?',
+        `SELECT n.id, n.department, n.study_id, s.modality AS study_modality,
+                s.clinical_data_json AS study_clinical_data_json
+         FROM patient_clinical_notes n
+         LEFT JOIN studies s ON s.id = n.study_id
+         WHERE n.id = ? AND n.patient_id = ?`,
         [noteId, patientId]
       );
       if (existingNote) {
-        const writeScope = await resolveRecordScopeFor(req.user);
-        if (!writeScope.canWriteDepartment(existingNote.department)) {
-          return res.status(403).json({
-            error: 'هذه الملاحظة تخص قسماً آخر؛ لا تملك صلاحية تعديلها.',
-            code: 'RECORD_DEPARTMENT_DENIED'
-          });
-        }
+        const deny = await authorizeNoteMutation(req, existingNote);
+        if (deny) return res.status(deny.status).json(deny.body);
       }
       const note = await medicalRecord.correctNote(db, {
         noteId,
@@ -4462,19 +4559,18 @@ app.delete(
       if (!patientId || !noteId) return res.status(400).json({ error: 'معرّف غير صالح.' });
       const patient = await loadPatientRecordAccess(req, res, patientId);
       if (!patient) return undefined;
-      // Write scope, mirroring the correction route.
+      // Write scope, mirroring the correction route: the owning study decides.
       const existingNote = await db.get(
-        'SELECT id, department FROM patient_clinical_notes WHERE id = ? AND patient_id = ?',
+        `SELECT n.id, n.department, n.study_id, s.modality AS study_modality,
+                s.clinical_data_json AS study_clinical_data_json
+         FROM patient_clinical_notes n
+         LEFT JOIN studies s ON s.id = n.study_id
+         WHERE n.id = ? AND n.patient_id = ?`,
         [noteId, patientId]
       );
       if (existingNote) {
-        const writeScope = await resolveRecordScopeFor(req.user);
-        if (!writeScope.canWriteDepartment(existingNote.department)) {
-          return res.status(403).json({
-            error: 'هذه الملاحظة تخص قسماً آخر؛ لا تملك صلاحية إلغائها.',
-            code: 'RECORD_DEPARTMENT_DENIED'
-          });
-        }
+        const deny = await authorizeNoteMutation(req, existingNote);
+        if (deny) return res.status(deny.status).json(deny.body);
       }
       // voidNote writes its own audit row inside the same transaction.
       const result = await medicalRecord.voidNote(db, {

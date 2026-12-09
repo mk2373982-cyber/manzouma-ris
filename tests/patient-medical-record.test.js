@@ -1237,6 +1237,159 @@ test('REGRESSION: the Word record routes enforce study assignment, not just the 
   await ok.arrayBuffer();
 });
 
+test('REGRESSION: the standalone notes endpoint honours the previous-visit restriction', { timeout: 120000 }, async (t) => {
+  // This route is a SECOND read path onto the same notes as the record
+  // projection. Before the fix it applied note permission and department scope
+  // but no previous-visit decision, so it could return every visit's notes
+  // including voided ones, and it did not require the record permission.
+  const devKeys = makeEd25519KeyPair();
+  const env = await startTestServer(t, { RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey, RIS_UPLOADS_DIR: makeUploadsDir(t) });
+  const admin = await env.login('admin', 'testadmin');
+  await activateLicense(env, admin, devKeys, ['prior_studies_archive'], 'radiology');
+  const doctor = await createStaff(env, admin, 'doctor', 'notesgate');
+  const doctorId = (await env.all("SELECT id FROM users WHERE username='notesgate'"))[0].id;
+
+  const patient = (await env.call('/api/patients', {
+    cookie: admin, method: 'POST', expected: 201, body: { full_name: 'مريض ملاحظات', age: 39, gender: 'أنثى' }
+  })).data;
+
+  // Two same-department visits, so ONLY the previous-visit decision separates
+  // them: department scope cannot make the assertion pass by accident.
+  const earlier = await registerVisit(env, admin, {
+    patient_id: patient.id, modality: 'CT', study_name: 'CT Earlier', price: 100, paid_amount: 40
+  });
+  const current = await registerVisit(env, admin, {
+    patient_id: patient.id, modality: 'CT', study_name: 'CT Current', price: 100, paid_amount: 40
+  });
+  await env.call(`/api/patients/${patient.id}/medical-record/notes`, {
+    cookie: admin, method: 'POST', expected: 201, body: { body: 'EARLIER VISIT NOTE', study_id: earlier.id }
+  });
+  await env.call(`/api/patients/${patient.id}/medical-record/notes`, {
+    cookie: admin, method: 'POST', expected: 201, body: { body: 'CURRENT VISIT NOTE', study_id: current.id }
+  });
+  await env.call(`/api/users/${doctorId}/record-permissions`, {
+    cookie: admin, method: 'PUT', expected: 200,
+    body: { permissions: { view_clinical_notes: true, view_previous_visits: false }, department: 'radiology' }
+  });
+
+  // With a study context, only the notes of THAT visit come back.
+  const scoped = await env.call(
+    `/api/patients/${patient.id}/medical-record/notes?study_id=${current.id}`, { cookie: doctor }
+  );
+  assert.equal(scoped.status, 200);
+  const bodies = scoped.data.notes.map((n) => n.body);
+  assert.equal(bodies.includes('CURRENT VISIT NOTE'), true, 'the authorized visit keeps its notes');
+  assert.equal(bodies.includes('EARLIER VISIT NOTE'), false, 'the earlier visit is withheld');
+  // The record projection must agree — same rule, both paths.
+  const record = (await env.call(
+    `/api/patients/${patient.id}/medical-record?study_id=${current.id}`, { cookie: doctor }
+  )).data.record;
+  assert.equal(record.notes.some((n) => n.body === 'EARLIER VISIT NOTE'), false,
+    'the projection withholds the same note');
+
+  // No study context means no authorized window at all: fail closed.
+  const contextless = await env.call(`/api/patients/${patient.id}/medical-record/notes`, { cookie: doctor });
+  assert.equal(contextless.status, 200);
+  assert.equal(contextless.data.notes.length, 0, 'no current visit resolves ⇒ no history is returned');
+
+  // A study id belonging to someone else grants no window either.
+  const otherPatient = (await env.call('/api/patients', {
+    cookie: admin, method: 'POST', expected: 201, body: { full_name: 'مريض آخر', age: 30, gender: 'ذكر' }
+  })).data;
+  const foreign = await registerVisit(env, admin, {
+    patient_id: otherPatient.id, modality: 'CT', study_name: 'CT Foreign', price: 100, paid_amount: 40
+  });
+  const foreignScope = await env.call(
+    `/api/patients/${patient.id}/medical-record/notes?study_id=${foreign.id}`, { cookie: doctor }
+  );
+  assert.equal(foreignScope.status, 200);
+  assert.equal(foreignScope.data.notes.length, 0, 'another patient\'s study id is not a window');
+
+  // With the permission restored, every note is visible again.
+  await env.call(`/api/users/${doctorId}/record-permissions`, {
+    cookie: admin, method: 'PUT', expected: 200,
+    body: { permissions: { view_clinical_notes: true, view_previous_visits: true }, department: 'radiology' }
+  });
+  const full = await env.call(`/api/patients/${patient.id}/medical-record/notes`, { cookie: doctor });
+  assert.equal(full.data.notes.some((n) => n.body === 'EARLIER VISIT NOTE'), true,
+    'the history returns once the permission is granted');
+});
+
+test('REGRESSION: a study-linked note is authorized by its owning study on every path', { timeout: 150000 }, async (t) => {
+  const f = await makePolyclinicFixture(t);
+  const { env, admin, radDoc, patient, labVisit } = f;
+
+  // A note written by LAB on a LAB study. Its stored label says "lab".
+  const labNote = (await env.call(`/api/patients/${patient.id}/medical-record/notes`, {
+    cookie: admin, method: 'POST', expected: 201, body: { body: 'lab-owned note', study_id: labVisit.id }
+  })).data.note;
+  assert.equal(labNote.department, 'lab', 'the note is stamped with its owning study department');
+
+  // ── (1) The Word Helper note route applies the same WRITE scope ─────────
+  // A doctor whose account department is RADIOLOGY is assigned as the report
+  // author of a LAB study. Report authorship passes (it is assignment-based),
+  // so this is exactly the case where only the department write scope can
+  // refuse: the browser route does, and the sidebar must not be a second door.
+  const crossDoc = await createStaff(env, admin, 'doctor', 'crossauthor');
+  const crossDocId = (await env.all("SELECT id FROM users WHERE username='crossauthor'"))[0].id;
+  await env.call(`/api/users/${crossDocId}/record-permissions`, {
+    cookie: admin, method: 'PUT', expected: 200,
+    body: { permissions: { add_clinical_notes: true }, department: 'radiology' }
+  });
+  await env.run('UPDATE studies SET assigned_doctor_id = ? WHERE id = ?', [crossDocId, labVisit.id]);
+
+  const launch = (await env.call(`/api/studies/${labVisit.id}/word-launch-token`, {
+    cookie: crossDoc, method: 'POST', expected: 201, body: { signature_name: 'د. أشعة' }
+  })).data;
+  const wordCross = await fetch(`${env.base}/api/word-addin/studies/${labVisit.id}/patient-record/notes`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', Authorization: `Bearer ${launch.token}` },
+    body: JSON.stringify({ body: 'cross-department write via word' })
+  });
+  const wordCrossBody = await wordCross.json();
+  assert.equal(wordCross.status, 403, 'the Word Helper cannot file a note on another department study');
+  assert.equal(wordCrossBody.code, 'RECORD_DEPARTMENT_DENIED');
+  const wordNotes = await env.all('SELECT COUNT(*) AS c FROM patient_clinical_notes WHERE body = ?',
+    ['cross-department write via word']);
+  assert.equal(Number(wordNotes[0].c), 0, 'no note row was written by the refused request');
+
+  // ── (2) Correcting/voiding a note follows its OWNING STUDY, not its label ─
+  // Force the stored label to claim radiology. If mutation authority were read
+  // from the label, a radiology editor could rewrite a lab-owned note.
+  await env.run("UPDATE patient_clinical_notes SET department = 'radiology' WHERE id = ?", [labNote.id]);
+  await env.call(`/api/users/${(await env.all("SELECT id FROM users WHERE username='raddoc'"))[0].id}/record-permissions`, {
+    cookie: admin, method: 'PUT', expected: 200,
+    body: { permissions: { edit_clinical_notes: true }, department: 'radiology' }
+  });
+  const staleCorrect = await fetch(`${env.base}/api/patients/${patient.id}/medical-record/notes/${labNote.id}/correct`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie: radDoc },
+    body: JSON.stringify({ body: 'hijacked via stale label', reason: 'x' })
+  });
+  await staleCorrect.text();
+  assert.equal(staleCorrect.status, 403, 'a stale label cannot authorize a correction');
+  const staleVoid = await fetch(`${env.base}/api/patients/${patient.id}/medical-record/notes/${labNote.id}`, {
+    method: 'DELETE', headers: { cookie: radDoc }
+  });
+  await staleVoid.text();
+  assert.equal(staleVoid.status, 403, 'a stale label cannot authorize a void');
+  const stillActive = (await env.all('SELECT status, body FROM patient_clinical_notes WHERE id = ?', [labNote.id]))[0];
+  assert.equal(stillActive.status, 'active', 'the lab-owned note was not touched');
+  assert.equal(stillActive.body, 'lab-owned note');
+
+  // ── (3) A linked note whose owning study cannot be resolved is withheld ──
+  // Dangle the authority for one note. The read must fail CLOSED: it must not
+  // reappear on the strength of its label alone.
+  const ghost = (await env.call(`/api/patients/${patient.id}/medical-record/notes`, {
+    cookie: admin, method: 'POST', expected: 201, body: { body: 'ghost-linked note', study_id: f.radVisit.id }
+  })).data.note;
+  await env.run('UPDATE patient_clinical_notes SET study_id = 999999 WHERE id = ?', [ghost.id]);
+  const notesAfter = await env.call(`/api/patients/${patient.id}/medical-record/notes`, { cookie: radDoc });
+  assert.equal(notesAfter.status, 200);
+  assert.equal(notesAfter.data.notes.some((n) => n.id === ghost.id), false,
+    'a note whose owning study does not resolve is not projected');
+});
+
 test('REGRESSION: view_cross_department grants reading but never writing', { timeout: 150000 }, async (t) => {
   const f = await makePolyclinicFixture(t);
   const { env, admin, radDoc, radId, patient, labVisit } = f;
@@ -1712,6 +1865,17 @@ test('REGRESSION: a selected visit older than the history page is still resolved
   // Then push it well past the 200-study page.
   await seedStudies(env, { patientId: patient.id, count: 240, price: 10, paidAmount: 5 });
 
+  // A NEWER visit carrying its own diagnosis. The exclusion assertion below is
+  // only meaningful if a competing diagnosis actually EXISTS: the bulk seeder
+  // writes no clinical data, so without this row "no other visit's diagnosis is
+  // visible" would hold trivially and could never fail. It is registered
+  // explicitly (rather than seeded) so its clinical_data is real.
+  await registerVisit(env, admin, {
+    patient_id: patient.id, modality: 'CT', study_name: 'CT Newer Visit',
+    price: 100, paid_amount: 20,
+    clinical_data: { diagnosis: 'DIAGNOSIS OF THE NEWER VISIT' }
+  });
+
   // Revert "previous visits" so the caller is scoped to ONE visit.
   await env.call(`/api/users/${doctorId}/record-permissions`, {
     cookie: admin, method: 'PUT', expected: 200, body: { permissions: { view_previous_visits: false } }
@@ -1729,6 +1893,15 @@ test('REGRESSION: a selected visit older than the history page is still resolved
   assert.equal(oldRecord.examinations[0].id, oldVisit.id, 'the selected study, not a page member');
   assert.equal(oldRecord.diagnoses.some((d) => d.text === 'DIAGNOSIS OF THE OLD VISIT'), true,
     'the selected visit\'s own content survives');
+  // The competing diagnosis is genuinely present in the database, so the
+  // narrowing below is a real exclusion rather than a vacuous one.
+  const newerSeeded = (await env.all(
+    "SELECT COUNT(*) AS c FROM studies WHERE patient_id = ? AND clinical_data_json LIKE '%DIAGNOSIS OF THE NEWER VISIT%'",
+    [patient.id]
+  ))[0];
+  assert.equal(Number(newerSeeded.c), 1, 'the fixture seeded a competing newer-visit diagnosis');
+  assert.equal(oldRecord.diagnoses.some((d) => d.text === 'DIAGNOSIS OF THE NEWER VISIT'), false,
+    'a newer visit\'s content stays hidden');
   assert.equal(oldRecord.diagnoses.some((d) => /^DIAGNOSIS \d+$/.test(String(d.text || ''))), false,
     'other visits stay hidden');
   assert.equal(oldRecord.notes.length, 1, 'the selected visit\'s note is included');

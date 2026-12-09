@@ -809,8 +809,33 @@ function createWordAddinRouter({
       if (body.length > 20000) {
         return res.status(400).json({ error: 'نص الملاحظة أطول من الحد المسموح.' });
       }
-      const requestedDept = cleanText(req.body?.department, 20).toLowerCase();
-      const primaryDept = recordPermissions.resolvePrimaryDepartment(ctx.facilityMode);
+      // A doctor may only file a note on a study whose department they can
+      // actually OPEN. Patient ownership alone is not write scope: without this
+      // the browser route's write check could be bypassed by writing the same
+      // study-linked note through the Word Helper. The study row is resolved
+      // here with the clinical data the scope needs to classify it.
+      const owning = await db.get(
+        `SELECT id, modality, clinical_data_json FROM studies WHERE id = ? AND patient_id = ?`,
+        [id, patientId]
+      );
+      if (!owning) return res.status(404).json({ error: 'الفحص غير موجود على ملف هذا المريض.' });
+      const writeScope = recordPermissions.createRecordScope({
+        facilityMode: ctx.facilityMode,
+        effectivePermissions: ctx.effective,
+        userDepartment: ctx.userDepartment
+      });
+      let owningClinical = {};
+      try { owningClinical = JSON.parse(owning.clinical_data_json || '{}'); } catch (_) { owningClinical = {}; }
+      const owningDescription = writeScope.describeStudy(owning, owningClinical);
+      // `view_cross_department` widens READS only, so the stricter write
+      // predicate decides here — exactly as on the browser notes route.
+      if (!writeScope.canWriteDepartment(owningDescription.department)) {
+        return res.status(403).json({
+          error: 'الفحص يخص قسماً آخر؛ لا تملك صلاحية إضافة ملاحظة عليه.',
+          code: 'RECORD_DEPARTMENT_DENIED',
+          department: owningDescription.department
+        });
+      }
       const note = await medicalRecord.createNote(db, {
         patientId,
         studyId: id,
@@ -819,9 +844,9 @@ function createWordAddinRouter({
         title: req.body?.title,
         body,
         specialtyFields: req.body?.specialty_fields,
-        department: recordPermissions.isDepartmentLicensed(ctx.facilityMode, requestedDept || primaryDept || 'radiology')
-          ? (requestedDept || primaryDept || '')
-          : (primaryDept || ''),
+        // Stamped with the OWNING study's department, never an arbitrary one:
+        // a note must never be labelled into a department its study is not in.
+        department: owningDescription.department,
         user: req.user
       });
       await medicalRecord.recordRecordAudit(db, {

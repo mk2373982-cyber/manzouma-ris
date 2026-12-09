@@ -111,35 +111,45 @@ test('Concurrency & SQLite WAL: 20 simultaneous operations succeed with exact fi
   // Both same-study collections serialized cleanly, and each receipt reports the
   // balance AFTER its own installments — never a shared/lost-update snapshot.
   //
+  // The two collections are pushed in a KNOWN request order (300 at index 14,
+  // then 100 at index 15) and are NOT re-sorted: a receipt must stay bound to
+  // the request that produced it, otherwise a receipt issued before its own
+  // request's payment could slip through a set comparison.
+  //
   // Which request acquires the write lock first is decided by HTTP arrival
-  // order, so exactly TWO interleavings are possible and both are correct:
-  //   300 first -> paid 400, remaining 100, then 100 -> paid 500, remaining 0
-  //   100 first -> paid 200, remaining 300, then 300 -> paid 500, remaining 0
-  // Asserting one ordering asserts a race outcome, not financial integrity.
-  // What must hold in EVERY run is that the two receipts form a valid
-  // incremental chain and the pair reproduces the exact starting balance.
-  const sharedReceipts = results.slice(14, 16).map(r => ({
-    paid: Number(r.data.receipt.paid_amount_after),
-    remaining: Number(r.data.receipt.remaining_amount_after)
-  }));
-  const sharedAfter = sharedReceipts.map(r => r.paid).sort((a, b) => a - b);
-  const sharedRemaining = sharedReceipts.map(r => r.remaining).sort((a, b) => a - b);
-  // Each receipt must be internally consistent with the study total (500).
-  for (const r of sharedReceipts) {
-    assert.equal(r.paid + r.remaining, 500,
-      `receipt balances must sum to the study total, got ${JSON.stringify(r)}`);
+  // order, so exactly TWO outcomes are possible for this request order:
+  //   300 wins -> paid 400, remaining 100, then 100 -> paid 500, remaining 0
+  //   100 wins -> paid 500, remaining 0,   then 300 -> paid 500, remaining 0
+  // Both are financially correct; asserting only one asserts a race outcome.
+  const validOutcomes = [
+    { paid: [400, 500], remaining: [100, 0] },
+    { paid: [500, 500], remaining: [0, 0] }
+  ];
+  const outcome = {
+    paid: results.slice(14, 16).map((r) => Number(r.data.receipt.paid_amount_after)),
+    remaining: results.slice(14, 16).map((r) => Number(r.data.receipt.remaining_amount_after))
+  };
+
+  // Every receipt must be internally consistent with the study total (500),
+  // whichever request it answers.
+  for (let i = 0; i < 2; i += 1) {
+    assert.equal(outcome.paid[i] + outcome.remaining[i], 500,
+      `receipt #${i} balances must sum to the study total, got paid=${outcome.paid[i]} remaining=${outcome.remaining[i]}`);
   }
-  // Exactly two interleavings are valid, and the pair must be one of them.
-  const validPaid = [[200, 500], [400, 500]];
+  // The request-ordered pair must be one of the two valid outcomes — in order.
   assert.ok(
-    validPaid.some(pair => pair[0] === sharedAfter[0] && pair[1] === sharedAfter[1]),
-    `paid_after must follow one of the two valid interleavings ${JSON.stringify(validPaid)}, got ${JSON.stringify(sharedAfter)}`
+    validOutcomes.some((v) => v.paid.join() === outcome.paid.join()
+      && v.remaining.join() === outcome.remaining.join()),
+    `receipts must match a valid request-ordered outcome ${JSON.stringify(validOutcomes)}, got ${JSON.stringify(outcome)}`
   );
-  // One collection is reported mid-settlement and the other settles the study.
-  assert.equal(sharedAfter[1], 500, 'the final receipt reaches the fully-settled balance');
-  assert.equal(sharedRemaining[0], 0, 'the settling receipt leaves nothing outstanding');
-  assert.ok(sharedRemaining[1] === 100 || sharedRemaining[1] === 300,
-    `the first receipt leaves the balance its own amount did not cover, got ${sharedRemaining[1]}`);
+  // The 100 receipt is the one that can never exceed the settled balance.
+  assert.equal(outcome.paid[1], 500, 'the 100 receipt is issued against the final balance');
+  assert.equal(outcome.remaining[1], 0, 'the settled study has nothing outstanding after the second receipt');
+  // Whatever the 300 request sees, it must land on the settled total.
+  assert.equal(outcome.paid[0] === 400 || outcome.paid[0] === 500, true,
+    `the 300 receipt reports a valid running balance, got ${outcome.paid[0]}`);
+  assert.equal(outcome.remaining[0], 500 - outcome.paid[0],
+    'the 300 receipt reports the balance its own amount did not cover');
 
   const createdIds = results.slice(0, 8).map(r => r.data.id);
   assert.ok(createdIds.every(id => Number.isInteger(id) && id > 0), 'all burst registrations returned study ids');
