@@ -658,6 +658,10 @@ async function runWordListenerSession(rawUrl, options = {}) {
     let lastFinalSyncResult = null;
     let closedViaBridge = false;
     let uploadChain = Promise.resolve();
+    // Resolves when the post-Save-and-Close grace has elapsed; session
+    // cleanup awaits it so the companion is never closed before the add-in
+    // had that grace to read and show the final result.
+    let companionCloseGrace = null;
 
     const enqueueSync = (targetStatus, signatureOverride = '', throwOnFailure = false, extraOpts = {}) => {
       const runTask = uploadChain.then(async () => {
@@ -747,13 +751,19 @@ async function runWordListenerSession(rawUrl, options = {}) {
             closedViaBridge = true;
             // Close the docked companion shortly after; the DOC itself is
             // confirmed closed by the ~$ lock-file watch below, never by this
-            // timer.
-            const closeTimer = setTimeout(() => {
-              if (companionHandle && typeof companionHandle.close === 'function') {
-                void companionHandle.close();
-              }
-            }, 120);
-            closeTimer.unref?.();
+            // timer. The grace gives the add-in time to receive and show the
+            // final result.
+            // The timer is deliberately NOT unref'd: session cleanup awaits
+            // this grace, and an unref'd timer would let the helper process
+            // exit before it elapses (leaving the companion window open).
+            companionCloseGrace = new Promise((resolve) => {
+              setTimeout(() => {
+                if (companionHandle && typeof companionHandle.close === 'function') {
+                  void companionHandle.close();
+                }
+                resolve();
+              }, 120);
+            });
           }
           return { syncResult: syncResponse };
         },
@@ -926,14 +936,31 @@ async function runWordListenerSession(rawUrl, options = {}) {
       beforePrintMonitor = null;
     }
 
-    // Automatically close the Docked Companion Window as soon as Word closes or Final completes
+    // Drain any in-flight Ctrl+S or bridge upload, then every accepted bridge
+    // request (an accepted Save-and-Close — including its final upload and
+    // server status verification, through to its response) BEFORE closing the
+    // companion window: the companion must stay available until the accepted
+    // final-save request settles so the add-in can receive the final result.
+    await uploadChain;
+    const activeBridgePort = bridge ? bridge.port : null;
+    if (bridge) {
+      const closeOutcome = await bridge.close();
+      bridge = null;
+      if (closeOutcome && Number(closeOutcome.abandoned) > 0) {
+        // The bridge had to be torn down with accepted operations still in
+        // flight — those operations (e.g. an accepted Save-and-Close) were
+        // never allowed to finish against a deleted DOCX. Keep the document.
+        await preserveSessionForRecovery(new Error('The local bridge was closed while report operations were still in flight.'));
+      }
+    }
+
+    // Close the Docked Companion Window once Word has closed, every accepted
+    // bridge request has settled, and the post-Save-and-Close grace elapsed.
+    if (companionCloseGrace) await companionCloseGrace;
     if (companionHandle && typeof companionHandle.close === 'function') {
       await companionHandle.close();
       companionHandle = null;
     }
-
-    // Drain any in-flight Ctrl+S or bridge upload
-    await uploadChain;
 
     let shouldFinalize = finalizedViaBridge;
     if (!finalizedViaBridge && !closedViaBridge) {
@@ -1013,31 +1040,6 @@ async function runWordListenerSession(rawUrl, options = {}) {
     }
 
     await uploadChain;
-    if (bridge) {
-      const activePort = bridge.port;
-      const closeOutcome = await bridge.close();
-      bridge = null;
-      if (closeOutcome && Number(closeOutcome.abandoned) > 0) {
-        // The bridge had to be torn down with accepted operations still in
-        // flight — those operations (e.g. an accepted Save-and-Close) were
-        // never allowed to finish against a deleted DOCX. Keep the document.
-        await preserveSessionForRecovery(new Error('The local bridge was closed while report operations were still in flight.'));
-      }
-      if (!preservedRecoveryPath) {
-        await fsp.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
-      }
-      cleanedUp = true;
-      return {
-        caseId: config.caseId,
-        sessionModified,
-        finalized: shouldFinalize || finalizedViaBridge,
-        bridgePort: activePort,
-        companionUrl,
-        syncCount: syncHistory.length,
-        syncHistory,
-        ...(preservedRecoveryPath ? { recoveryPath: preservedRecoveryPath } : {})
-      };
-    }
 
     if (!preservedRecoveryPath) {
       await fsp.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
@@ -1048,8 +1050,8 @@ async function runWordListenerSession(rawUrl, options = {}) {
       caseId: config.caseId,
       sessionModified,
       finalized: shouldFinalize || finalizedViaBridge,
-      bridgePort: null,
-      companionUrl: '',
+      bridgePort: activeBridgePort,
+      companionUrl,
       syncCount: syncHistory.length,
       syncHistory,
       ...(preservedRecoveryPath ? { recoveryPath: preservedRecoveryPath } : {})
@@ -1066,15 +1068,18 @@ async function runWordListenerSession(rawUrl, options = {}) {
     if (beforePrintMonitor && typeof beforePrintMonitor.stop === 'function') {
       await beforePrintMonitor.stop().catch(() => {});
     }
-    if (companionHandle && typeof companionHandle.close === 'function') {
-      await companionHandle.close().catch(() => {});
-    }
+    // Drain the bridge (which waits for accepted Save-and-Close requests to
+    // settle) BEFORE closing the companion, so the add-in can receive the
+    // final result even on the exception path.
     if (bridge) {
       const closeOutcome = await bridge.close().catch(() => null);
       bridge = null;
       if (closeOutcome && Number(closeOutcome.abandoned) > 0) {
         await preserveSessionForRecovery(new Error('The local bridge closed with report operations still in flight.'));
       }
+    }
+    if (companionHandle && typeof companionHandle.close === 'function') {
+      await companionHandle.close().catch(() => {});
     }
     if (!cleanedUp && options.keepTempOnError !== true && !preservedRecoveryPath) {
       // Error path: the clinician's possibly-unsynchronized edits must

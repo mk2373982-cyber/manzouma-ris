@@ -251,6 +251,15 @@ test('Inno Setup (setup.iss) round-4 contract: unsynchronized DOCX survive inher
   // Uninstall is ABORT-SAFE: InitializeUninstall (invoked by Inno BEFORE any
   // uninstall step) performs the required sessions backup and returns False —
   // aborting the whole uninstall — when any required copy fails.
+  // Install/upgrade is ABORT-SAFE too: InitializeSetup (invoked by Inno before
+  // the wizard touches anything — i.e. before the previous version's
+  // uninstaller can run its inherited legacy records) performs the required
+  // sessions backup and returns False — aborting the whole install — when any
+  // required copy fails.
+  assert.match(iss, /function InitializeSetup\(\): Boolean/, 'InitializeSetup guards the install before any destructive step');
+  const initSetup = iss.slice(iss.indexOf('function InitializeSetup'), iss.indexOf('function InitializeUninstall'));
+  assert.match(initSetup, /Result := BackupSessionsTree\('on-upgrade'\)/, 'install outcome derives from the required backup');
+  assert.match(initSetup, /if not Result then/, 'a failed required backup aborts the install before anything is touched');
   assert.match(iss, /function InitializeUninstall\(\): Boolean/, 'InitializeUninstall guards the uninstall before any destructive step');
   const initUninstall = iss.slice(iss.indexOf('function InitializeUninstall'), iss.indexOf('procedure CurInstallStepChanged'));
   assert.match(initUninstall, /Result := BackupSessionsTree\('on-uninstall'\)/, 'uninstall outcome derives from the required backup');
@@ -266,6 +275,13 @@ test('Inno Setup (setup.iss) round-4 contract: unsynchronized DOCX survive inher
   assert.doesNotMatch(codeNoComments, /FormatDateTime|Now\b/, 'unsupported FormatDateTime/Now must not appear');
   // Copy failures are counted and abort a required uninstall backup:
   assert.match(codeNoComments, /Failed := Failed \+ 1/, 'backup failures are counted, never silently swallowed');
+  // Preservation covers EVERY Windows user profile, not only the (elevated)
+  // account running the installer: each clinician's own %LOCALAPPDATA%\
+  // ManzoumaWordHelper\sessions is discovered from ProfileList, and a profile
+  // list that cannot be enumerated refuses to proceed at all.
+  assert.match(codeNoComments, /RegGetSubkeyNames\(HKLM, 'SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList'/, 'every registered Windows user profile is enumerated');
+  assert.match(codeNoComments, /AppData\\Local\\ManzoumaWordHelper\\sessions/, 'each profile\'s own sessions tree is preserved');
+  assert.match(codeNoComments, /if not CollectSessionsRoots\(Roots\) then/, 'an unenumerable profile list aborts instead of proceeding blindly');
   // The rescue code must never delete or rename anything:
   assert.doesNotMatch(codeNoComments, /DeleteFile|DelTree|RenameFile|RemoveDir\s*\(\s*SessionsRoot/i, 'the backup must never delete or move session files');
   // Settings and licensing never enter the sessions tree and are never touched:

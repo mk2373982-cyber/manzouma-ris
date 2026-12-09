@@ -413,6 +413,114 @@ test('a final Save-and-Close whose server does NOT persist the completed status 
   assert.equal(result.recoveryPath, path.dirname(capturedDocx));
 });
 
+test('the companion window stays available until an accepted final Save-and-Close has settled', { timeout: 60000 }, async (t) => {
+  const appDataDir = freshAppDataDir(t, 'companion-until-final-settles');
+  let capturedCompanionUrl = '';
+  let companionClosed = false;
+  const syncCalls = [];
+  let syncStarted;
+  const syncStartedPromise = new Promise((resolve) => { syncStarted = resolve; });
+  let releaseSync;
+  const syncGate = new Promise((resolve) => { releaseSync = resolve; });
+
+  const fetchImpl = async (url, opts = {}) => {
+    const method = opts.method || 'GET';
+    const u = String(url);
+    if (method === 'GET' && u.includes('/word-report')) {
+      return { ok: true, status: 200, headers: { get: () => null }, arrayBuffer: async () => FAKE_DOCX };
+    }
+    if (method === 'GET' && u.includes('/status')) {
+      return { ok: false, status: 503, json: async () => ({}) };
+    }
+    if (method === 'POST' && u.includes('/word-sync')) {
+      syncCalls.push(u);
+      syncStarted();
+      await syncGate; // the accepted final upload is still in flight
+      const payload = { ok: true, study: { id: 88, status: 'completed', report_stage: 'final' } };
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => payload,
+        arrayBuffer: async () => Buffer.from(JSON.stringify(payload))
+      };
+    }
+    throw new Error(`unexpected fetch ${method} ${u}`);
+  };
+
+  let resolveExit;
+  const exitPromise = new Promise((resolve) => { resolveExit = resolve; });
+  const sessionPromise = runWordListenerSession(
+    { caseId: 88, token: `wlt_${'c'.repeat(64)}`, serverOrigin: 'http://127.0.0.1:9', mode: 'draft' },
+    {
+      appDataDir,
+      silentConsole: true,
+      bridgePort: 0,
+      debounceMs: 10000,
+      lockPollMs: 20,
+      exitGraceMs: 30,
+      fetchImpl,
+      comDriverFactory: () => ({
+        saveAndClose: async () => ({ ok: true, saved: true, closed: true })
+      }),
+      launchEditor: () => ({ waitForExit: () => exitPromise }),
+      launchCompanion: async ({ companionUrl }) => {
+        capturedCompanionUrl = companionUrl;
+        return { pid: 0, close: async () => { companionClosed = true; } };
+      },
+      dockWindows: async () => true,
+      startBeforePrintMonitor: async () => ({ stop: async () => {} }),
+      promptFinalize: async () => false
+    }
+  );
+
+  await waitForCondition(() => Boolean(capturedCompanionUrl), 5000);
+  const params = new URLSearchParams(new URL(capturedCompanionUrl).search);
+  const bridgeToken = params.get('bridgeToken');
+  const bridgePort = Number(params.get('bridgePort'));
+  const saveResPromise = fetch(`http://127.0.0.1:${bridgePort}/save-and-close`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-manzouma-bridge-token': bridgeToken },
+    body: JSON.stringify({ status: 'final', close: true, signature_name: 'د. اختبار' })
+  });
+
+  await syncStartedPromise;
+  // Word closes while the accepted final save is still uploading and
+  // verifying its server status.
+  resolveExit();
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(companionClosed, false, 'the companion stays available while the accepted final save is still in flight');
+
+  releaseSync();
+  const saveRes = await saveResPromise;
+  assert.equal(saveRes.status, 200, 'the companion receives the final result');
+  const result = await sessionPromise;
+  assert.equal(result.finalized, true, 'the verified server final status is honoured');
+  assert.equal(result.recoveryPath, undefined, 'a verified finalization cleans the session directory');
+  assert.equal(syncCalls.length, 1, 'exactly one final upload ran');
+  assert.equal(companionClosed, true, 'the companion closes once the accepted final save has settled');
+});
+
+// ─── 5. Every COM operation targets ONLY the exact session document ─────────
+
+test('the COM resolver and before-print hook never fall back to a same-named or Word’s active document', () => {
+  const source = fs.readFileSync(path.join(ROOT_DIR, 'desktop-listener', 'com-bridge.js'), 'utf8');
+
+  const resolverStart = source.indexOf('const PS_RESOLVE_WORD_DOC');
+  const resolver = source.slice(resolverStart, source.indexOf('function cleanWordComText', resolverStart));
+  assert.ok(resolverStart > 0, 'the PowerShell document resolver must exist');
+  assert.match(resolver, /\$d\.FullName -ieq \$targetPath/, 'only the exact session path matches');
+  assert.doesNotMatch(resolver, /\$d\.Name -ieq/, 'a same-named document in another folder is never accepted');
+  assert.doesNotMatch(resolver, /ActiveDocument/, 'the bridge never falls back to Word’s active document');
+  assert.match(resolver, /if \(-not \$doc\) \{ throw "Session document is not open in Word\." \}/, 'a missing session document fails closed');
+
+  const monitorStart = source.indexOf('function defaultStartBeforePrintMonitor');
+  const monitor = source.slice(monitorStart, source.indexOf('function findWindowsCompanionBrowser', monitorStart));
+  assert.match(monitor, /\$matchesTarget = \$false/, 'an unidentified print event never matches by default');
+  assert.match(monitor, /\$matchesTarget = \(\$printedDoc\.FullName -ieq \$targetPath\)/, 'only the exact session document triggers the print hook');
+  assert.doesNotMatch(monitor, /\$printedDoc\.Name -ieq/, 'a same-named document never triggers the print hook');
+});
+
 // ─── 4. Manual stale-lock recovery prerequisites ────────────────────────────
 
 test('the stale-lock refusal requires BOTH helper termination AND closure of the specific Word document — the 3-second grace is never proof', () => {

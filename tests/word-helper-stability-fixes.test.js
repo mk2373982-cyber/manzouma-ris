@@ -41,6 +41,8 @@ const {
   acquireHelperLock,
   helperLockPath
 } = require('../desktop-listener/listener');
+const { makeDocx } = require('../report-documents');
+const { startTestServer } = require('./helpers/server');
 
 function manzoumaUrl(caseId = 424242) {
   return `manzouma://open?caseId=${caseId}&server=${encodeURIComponent('http://127.0.0.1:9')}&token=${'wlt_' + 'a'.repeat(64)}`;
@@ -209,7 +211,8 @@ function sessionFetchImpl(behavior) {
     if (method === 'POST' && String(url).includes('/word-sync')) {
       if (behavior.syncStatus === 200) {
         const isFinalSync = String(url).includes('status=final');
-        return { ok: true, status: 200, json: async () => ({ ok: true, study: { id: 1, status: isFinalSync ? 'completed' : 'in_progress' } }) };
+        const payload = { ok: true, study: { id: 1, status: isFinalSync ? 'completed' : 'in_progress' } };
+        return { ok: true, status: 200, headers: { get: () => null }, json: async () => payload, arrayBuffer: async () => Buffer.from(JSON.stringify(payload)) };
       }
       return { ok: false, status: 500, headers: { get: () => null }, json: async () => ({ error: 'server exploded' }), arrayBuffer: async () => Buffer.from(JSON.stringify({ error: 'server exploded' })) };
     }
@@ -302,6 +305,12 @@ test('post-close server context check is absolutely bounded (never pins finalize
     }
   );
   assert.equal(result.finalized, true, 'finalize proceeds normally when the context check times out');
+  assert.ok(Array.isArray(result.syncHistory), 'syncHistory must be reported');
+  assert.ok(
+    result.syncHistory.some((entry) => entry && entry.status === 'final' && entry.response && entry.response.study && entry.response.study.status === 'completed'),
+    'syncHistory must contain a successful final entry verified against the server response'
+  );
+  assert.equal(result.recoveryPath, undefined, 'a verified finalization must not preserve a recovery path');
 });
 
 // ─── 6. Helper health reporting resolves the dynamically assigned port ──────
@@ -317,4 +326,90 @@ test('notification path: the -EncodedCommand script is a fixed constant; title/m
   assert.ok(source.includes('MANZOUMA_NOTIFY_TITLE'), 'title must be passed via the environment');
   assert.equal(source.match(/defaultPromptFinalize[\s\S]*?\$\{Number\(caseId\)\}/), null, 'caseId must not be interpolated into the finalize script');
   assert.ok(source.includes('MANZOUMA_CASE_ID'), 'caseId must be passed via the environment');
+});
+
+// ─── 9. Final sync verified against the REAL server response ─────────────────
+test('final sync against a real server: the actual word-sync response is read and verified (study.status === "completed") before finalization', { timeout: 60000 }, async (t) => {
+  const { base, call, login } = await startTestServer(t, { RIS_SOFFICE_PATH: '/nonexistent/soffice' });
+  const admin = await login('admin', 'testadmin');
+  await call('/api/users', {
+    cookie: admin,
+    method: 'POST',
+    expected: 201,
+    body: { username: 'dr_finalsync', password: 'Password123!', full_name: 'د. سلمى محمود', role: 'doctor' }
+  });
+  const doctor = await login('dr_finalsync', 'Password123!');
+
+  const created = (await call('/api/studies', {
+    cookie: admin,
+    method: 'POST',
+    expected: 201,
+    body: {
+      full_name: 'خالد عبد العزيز',
+      age: 44,
+      gender: 'Male',
+      phone: '01012345678',
+      modality: 'CT',
+      study_name: 'CT Chest',
+      price: 400,
+      paid_amount: 400,
+      clinical_notes: 'Cough'
+    }
+  })).data;
+  const study = created.study || created;
+  const studyId = study.id;
+
+  const launch = (await call(`/api/studies/${studyId}/word-launch-token`, {
+    cookie: doctor,
+    method: 'POST',
+    expected: 201,
+    body: { mode: 'final' }
+  })).data;
+
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'manzouma-final-sync-'));
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const editedBytes = await makeDocx(
+    study,
+    { print_mode: 'preprinted_paper' },
+    '<p>CT Chest: No pulmonary nodule or consolidation.</p><p>IMPRESSION: Normal CT chest.</p>',
+    ''
+  );
+
+  const result = await runWordListenerSession(
+    `manzouma://open?caseId=${studyId}&token=${launch.token}&server=${encodeURIComponent(base)}&mode=final`,
+    {
+      fetchImpl: fetch,
+      tempDir: tempRoot,
+      bridgePort: false,
+      debounceMs: 40,
+      lockPollMs: 40,
+      logger: { log() {}, error() {} },
+      launchCompanion: async () => ({ pid: 0, close: async () => {} }),
+      dockWindows: async () => ({ docked: true }),
+      startBeforePrintMonitor: async () => ({ stop: async () => {} }),
+      promptFinalize: async () => true,
+      launchEditor: (docxFilePath) => ({
+        waitForExit: async () => {
+          // The clinician edits and saves the document in Word, then closes it.
+          fs.writeFileSync(docxFilePath, editedBytes);
+        }
+      })
+    }
+  );
+
+  assert.equal(result.finalized, true, 'the session finalizes once the server confirms the final status');
+  assert.equal(result.recoveryPath, undefined, 'a verified finalization never preserves a recovery path');
+
+  // The helper must have parsed the ACTUAL server response body (not a stub):
+  const finalEntry = result.syncHistory.find((entry) => entry && entry.status === 'final');
+  assert.ok(finalEntry, 'a final sync entry must be recorded in syncHistory');
+  assert.ok(finalEntry.response && finalEntry.response.study, 'the real word-sync response body must be parsed');
+  assert.equal(finalEntry.response.study.status, 'completed', 'the server response itself confirms the completed status');
+  assert.equal(finalEntry.response.report_stage, 'final');
+
+  // And the server really is in that state afterwards.
+  const serverStudy = (await call(`/api/studies/${studyId}`, { cookie: doctor, expected: 200 })).data;
+  const serverStudyBody = serverStudy.study || serverStudy;
+  assert.equal(serverStudyBody.status, 'completed');
 });

@@ -51,7 +51,10 @@ async function runPowerShellJson(psScript, envVars = {}, timeoutMs = 15000) {
 /**
  * PowerShell helper snippet that resolves the active Word.Application COM instance
  * via [Runtime.InteropServices.Marshal]::GetActiveObject("Word.Application")
- * and locates the target report document matching MANZOUMA_DOCX_PATH (or ActiveDocument).
+ * and locates ONLY the exact session report document matching MANZOUMA_DOCX_PATH
+ * by full path. It never falls back to a same-named file or to Word's
+ * ActiveDocument: when the exact session document is not open the operation
+ * fails closed instead of reading or modifying an unrelated open document.
  */
 const PS_RESOLVE_WORD_DOC = `
 $word = [System.Runtime.InteropServices.Marshal]::GetActiveObject("Word.Application")
@@ -59,18 +62,14 @@ if (-not $word) { throw "Microsoft Word is not currently active." }
 $targetPath = $env:MANZOUMA_DOCX_PATH
 $doc = $null
 if ($targetPath -and $word.Documents.Count -gt 0) {
-  $targetName = [System.IO.Path]::GetFileName($targetPath)
   foreach ($d in $word.Documents) {
-    if ($d.FullName -ieq $targetPath -or $d.Name -ieq $targetName) {
+    if ($d.FullName -ieq $targetPath) {
       $doc = $d
       break
     }
   }
 }
-if (-not $doc -and $word.Documents.Count -gt 0) {
-  $doc = $word.ActiveDocument
-}
-if (-not $doc) { throw "No open Word document found." }
+if (-not $doc) { throw "Session document is not open in Word." }
 `;
 
 function cleanWordComText(raw) {
@@ -587,7 +586,6 @@ function defaultStartBeforePrintMonitor({ docxPath, bridgeUrl, bridgeToken }) {
   const psWatcher = `
 $ErrorActionPreference = "SilentlyContinue"
 $targetPath = $env:MANZOUMA_DOCX_PATH
-$targetName = if ($targetPath) { [System.IO.Path]::GetFileName($targetPath) } else { "" }
 $bridgeEndpoint = "$($env:MANZOUMA_BRIDGE_URL)/word-before-print"
 
 $word = $null
@@ -617,9 +615,9 @@ try {
       } catch {}
       Remove-Event -EventIdentifier $ev.EventIdentifier -ErrorAction SilentlyContinue
 
-      $matchesTarget = $true
+      $matchesTarget = $false
       if ($printedDoc -and $targetPath) {
-        $matchesTarget = ($printedDoc.FullName -ieq $targetPath) -or ($printedDoc.Name -ieq $targetName)
+        $matchesTarget = ($printedDoc.FullName -ieq $targetPath)
       }
       if ($matchesTarget) {
         try {

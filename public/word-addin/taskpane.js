@@ -189,6 +189,13 @@
       throw err;
     }
     cancel();
+    if (response.status === 401) {
+      // The bridge never relaxes its session-token authentication. A 401 here
+      // means this add-in page did not present the session bridge token —
+      // almost always because the Word Helper was upgraded before the
+      // MedCore server that serves this page (server-first upgrade order).
+      throw new Error('رفض الجسر المحلي الطلب (401): رمز جلسة الجسر مفقود أو غير صالح. إذا كنت قد رقّيت مساعد Word قبل خادم MedCore فحدّث الخادم أولاً ثم أعد فتح التقرير.');
+    }
     if (!response.ok) {
       throw new Error((data && data.error) || `تعذر التواصل مع مستند Word المفتوح (${response.status}).`);
     }

@@ -115,13 +115,26 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#MyAppExeName} /T"; Flags: 
 // Backups are preserved on disk after uninstall; the center is responsible
 // for removing them once it confirms every report is safely synchronized.
 //
-// ON UNINSTALL THIS BACKUP IS REQUIRED, NOT OPTIONAL: if the sessions tree
-// holds any file and the copy does not fully succeed, InitializeUninstall
-// returns False and the uninstaller ABORTS before any destructive step runs
-// ([UninstallRun], inherited legacy uninstall records, or file deletion) —
-// the machine keeps the only copy of every unsynchronized clinical document.
-// On upgrade (ssPostInstall) the backup stays best-effort because the
-// install itself deletes nothing under sessions\.
+// EVERY WINDOWS USER PROFILE IS COVERED, NOT ONLY THE ACCOUNT RUNNING THE
+// INSTALLER: this installer requires administrator rights, so {localappdata}
+// is the elevating account's profile, while each clinician signs in with
+// their own account and their unsynchronized reports live in their own
+// %LOCALAPPDATA%\ManzoumaWordHelper\sessions. BackupSessionsTree therefore
+// also walks the ProfileList registry key (every user profile registered on
+// this machine) in addition to the current account's path.
+//
+// ON BOTH UNINSTALL AND INSTALL/UPGRADE THE BACKUP IS REQUIRED, NOT OPTIONAL:
+// if a sessions tree holds any file and its copy does not fully succeed — or
+// the profile list cannot be enumerated, so preservation cannot be proven —
+// the operation ABORTS before any destructive step runs (the previous
+// version's uninstaller with its inherited legacy records, [UninstallRun],
+// [InstallDelete], the [Run] taskkill, or file deletion). The machine keeps
+// the only copy of every unsynchronized clinical document.
+//   * Uninstall: InitializeUninstall runs before any uninstall step.
+//   * Install/upgrade: InitializeSetup runs before the wizard touches
+//     anything, i.e. before the previous version's uninstaller can run.
+// CurInstallStepChanged(ssPostInstall) keeps a final best-effort copy for
+// anything created while the installer was running.
 // ---------------------------------------------------------------------------
 procedure CopyDirectoryTree(const Src, Dst: string; var Copied: Integer; var Failed: Integer);
 var
@@ -168,61 +181,161 @@ begin
   end;
 end;
 
-// BackupSessionsTree — returns True when the caller may proceed (no backup
-// was required, or the required backup fully succeeded) and False when a
-// required backup FAILED and destructive work must not begin.
-function BackupSessionsTree(const Phase: string): Boolean;
+// Adds one sessions root to the list, ignoring case-insensitive duplicates.
+procedure AddSessionsRoot(var Roots: TArrayOfString; const Root: string);
 var
-  SessionsRoot, BackupRoot: string;
-  Copied: Integer;
-  Failed: Integer;
+  I, N: Integer;
 begin
-  Result := True;
-  SessionsRoot := ExpandConstant('{localappdata}\ManzoumaWordHelper\sessions');
-  if not DirExists(SessionsRoot) then
-  begin
-    Log('Manzouma Word Helper: no sessions directory at ' + SessionsRoot + ' — nothing to preserve.');
+  if Root = '' then
     Exit;
-  end;
-  BackupRoot := ExpandConstant('{localappdata}\ManzoumaWordHelper')
-    + '\preserved-' + Phase + '-' + GetDateTimeString('yyyymmdd-hhnnss', #0, #0);
-  Copied := 0;
-  Failed := 0;
-  try
-    if not ForceDirectories(BackupRoot) then
-    begin
-      Failed := Failed + 1;
-      Log('Manzouma Word Helper: could not create backup root ' + BackupRoot + '.');
-    end
-    else
-      CopyDirectoryTree(SessionsRoot, BackupRoot, Copied, Failed);
-  except
-    Failed := Failed + 1;
-    Log('Manzouma Word Helper: sessions backup step failed for ' + SessionsRoot + '.');
-  end;
-  if Copied = 0 then
+  for I := 0 to GetArrayLength(Roots) - 1 do
+    if CompareText(Roots[I], Root) = 0 then
+      Exit;
+  N := GetArrayLength(Roots);
+  SetArrayLength(Roots, N + 1);
+  Roots[N] := Root;
+end;
+
+// Resolves a ProfileList ProfileImagePath value (which may start with the
+// %SystemDrive% environment variable) to an absolute profile folder.
+function ResolveProfilePath(const Raw: string): string;
+var
+  SysDrive: string;
+  Marker: string;
+begin
+  Result := Raw;
+  Marker := '%SystemDrive%';
+  if CompareText(Copy(Result, 1, Length(Marker)), Marker) = 0 then
   begin
-    // Never leave an empty backup folder behind.
-    try
-      RemoveDir(BackupRoot);
-    except
-    end;
+    SysDrive := GetEnv('SystemDrive');
+    if SysDrive = '' then
+      SysDrive := 'C:';
+    Result := SysDrive + Copy(Result, Length(Marker) + 1, Length(Result));
   end;
-  if (Copied = 0) and (Failed = 0) then
+  if (Length(Result) > 0) and (Result[Length(Result)] = '\') then
+    Result := Copy(Result, 1, Length(Result) - 1);
+end;
+
+// Collects every sessions tree that must be preserved: the profile of the
+// account running this installer PLUS every user profile registered on this
+// machine. Returns False when the profile list cannot be enumerated — we
+// then cannot prove that no clinical work is at risk, so the caller must
+// abort rather than run any destructive step.
+function CollectSessionsRoots(var Roots: TArrayOfString): Boolean;
+var
+  Names: TArrayOfString;
+  I: Integer;
+  Key, ProfilePath: string;
+begin
+  SetArrayLength(Roots, 0);
+  AddSessionsRoot(Roots, ExpandConstant('{localappdata}\ManzoumaWordHelper\sessions'));
+  if not RegGetSubkeyNames(HKLM, 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList', Names) then
   begin
-    Log('Manzouma Word Helper: sessions directory held no files — nothing to preserve.');
-    Exit;
-  end;
-  if Failed > 0 then
-  begin
-    // Leave whatever was copied ON DISK (never delete a partial backup — it
-    // may hold clinical documents) and ask the caller to stop.
-    Log('Manzouma Word Helper: sessions backup INCOMPLETE (copied ' + IntToStr(Copied)
-      + ', failed ' + IntToStr(Failed) + ') — refusing to proceed.');
+    Log('Manzouma Word Helper: could not enumerate Windows user profiles — cannot guarantee preservation.');
     Result := False;
     Exit;
   end;
-  Log('Manzouma Word Helper: preserved ' + IntToStr(Copied) + ' session file(s) to ' + BackupRoot);
+  for I := 0 to GetArrayLength(Names) - 1 do
+  begin
+    Key := 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\' + Names[I];
+    if RegQueryStringValue(HKLM, Key, 'ProfileImagePath', ProfilePath) then
+      AddSessionsRoot(Roots, ResolveProfilePath(ProfilePath) + '\AppData\Local\ManzoumaWordHelper\sessions');
+  end;
+  Result := True;
+end;
+
+// BackupSessionsTree — returns True when the caller may proceed (no backup
+// was required, or every required backup fully succeeded) and False when a
+// required backup FAILED and destructive work must not begin.
+function BackupSessionsTree(const Phase: string): Boolean;
+var
+  Roots: TArrayOfString;
+  I: Integer;
+  SessionsRoot, BackupRoot, Stamp: string;
+  Copied, Failed, TotalCopied: Integer;
+begin
+  Result := True;
+  TotalCopied := 0;
+  if not CollectSessionsRoots(Roots) then
+  begin
+    Result := False;
+    Exit;
+  end;
+  Stamp := GetDateTimeString('yyyymmdd-hhnnss', #0, #0);
+  for I := 0 to GetArrayLength(Roots) - 1 do
+  begin
+    SessionsRoot := Roots[I];
+    if not DirExists(SessionsRoot) then
+    begin
+      Log('Manzouma Word Helper: no sessions directory at ' + SessionsRoot + ' — nothing to preserve.');
+      Continue;
+    end;
+    BackupRoot := ExtractFileDir(SessionsRoot) + '\preserved-' + Phase + '-' + Stamp;
+    Copied := 0;
+    Failed := 0;
+    try
+      if not ForceDirectories(BackupRoot) then
+      begin
+        Failed := Failed + 1;
+        Log('Manzouma Word Helper: could not create backup root ' + BackupRoot + '.');
+      end
+      else
+        CopyDirectoryTree(SessionsRoot, BackupRoot, Copied, Failed);
+    except
+      Failed := Failed + 1;
+      Log('Manzouma Word Helper: sessions backup step failed for ' + SessionsRoot + '.');
+    end;
+    if Copied = 0 then
+    begin
+      // Never leave an empty backup folder behind.
+      try
+        RemoveDir(BackupRoot);
+      except
+      end;
+    end;
+    if (Copied = 0) and (Failed = 0) then
+    begin
+      Log('Manzouma Word Helper: sessions directory at ' + SessionsRoot + ' held no files — nothing to preserve.');
+      Continue;
+    end;
+    if Failed > 0 then
+    begin
+      // Leave whatever was copied ON DISK (never delete a partial backup — it
+      // may hold clinical documents) and ask the caller to stop.
+      Log('Manzouma Word Helper: sessions backup INCOMPLETE for ' + SessionsRoot + ' (copied '
+        + IntToStr(Copied) + ', failed ' + IntToStr(Failed) + ') — refusing to proceed.');
+      Result := False;
+    end
+    else
+    begin
+      TotalCopied := TotalCopied + Copied;
+      Log('Manzouma Word Helper: preserved ' + IntToStr(Copied) + ' session file(s) from ' + SessionsRoot + ' to ' + BackupRoot);
+    end;
+  end;
+  if Result then
+    Log('Manzouma Word Helper: preserved ' + IntToStr(TotalCopied) + ' session file(s) across '
+      + IntToStr(GetArrayLength(Roots)) + ' Windows user profile(s) for ' + Phase + '.');
+end;
+
+// Runs BEFORE the installer touches anything (before the previous version's
+// uninstaller with its inherited legacy records, before [InstallDelete] and
+// before the [Run] taskkill). Returning False aborts the install completely.
+function InitializeSetup(): Boolean;
+var
+  SessionsRoot: string;
+begin
+  Result := BackupSessionsTree('on-upgrade');
+  if not Result then
+  begin
+    SessionsRoot := ExpandConstant('{localappdata}\ManzoumaWordHelper\sessions');
+    MsgBox('تم إيقاف التثبيت/التحديث: تعذر نسخ مجلدات مستندات Word العلاجية احتياطياً لكل حسابات المستخدمين على هذا الجهاز.' + #13#10
+      + 'هذه الملفات قد تكون النسخة الوحيدة من تقارير لم تُزامن مع الخادم.' + #13#10
+      + 'لم يتم حذف أو تعديل أي شيء. أغلق Word على كل الحسابات، وانسخ المجلد' + #13#10
+      + '%LOCALAPPDATA%\ManzoumaWordHelper\sessions' + #13#10
+      + 'لكل مستخدم (مثال: ' + SessionsRoot + ') يدوياً إلى مكان آمن،' + #13#10
+      + 'ثم أعد تشغيل المثبت. راجع سجلات المثبت أو مسؤول النظام للمساعدة.',
+      mbError, MB_OK);
+  end;
 end;
 
 // Runs BEFORE the uninstaller touches anything (before [UninstallRun],
@@ -236,10 +349,11 @@ begin
   if not Result then
   begin
     SessionsRoot := ExpandConstant('{localappdata}\ManzoumaWordHelper\sessions');
-    MsgBox('إلغاء التثبيت توقف: تعذر نسخ مجلد مستندات Word العلاجية احتياطياً إلى مجلد آمن.' + #13#10
+    MsgBox('إلغاء التثبيت توقف: تعذر نسخ مجلدات مستندات Word العلاجية احتياطياً لكل حسابات المستخدمين على هذا الجهاز.' + #13#10
       + 'هذه الملفات قد تكون النسخة الوحيدة من تقارير لم تُزامن مع الخادم.' + #13#10
-      + 'لم يتم حذف أو تعديل أي شيء. انسخ المجلد التالي يدوياً إلى مكان آمن' + #13#10
-      + SessionsRoot + #13#10
+      + 'لم يتم حذف أو تعديل أي شيء. أغلق Word على كل الحسابات، وانسخ المجلد' + #13#10
+      + '%LOCALAPPDATA%\ManzoumaWordHelper\sessions' + #13#10
+      + 'لكل مستخدم (مثال: ' + SessionsRoot + ') يدوياً إلى مكان آمن،' + #13#10
       + 'ثم أعد محاولة إلغاء التثبيت. راجع سجلات المثبت أو مسؤول النظام للمساعدة.',
       mbError, MB_OK);
   end;
@@ -248,8 +362,8 @@ end;
 procedure CurInstallStepChanged(CurInstallStep: TSetupStep);
 begin
   if CurInstallStep = ssPostInstall then
-    // Install-time backup stays best-effort: the install itself deletes
-    // nothing under sessions\, and aborting a half-finished upgrade would be
-    // worse than preserving with a loud log line.
+    // Final safety net for anything created while the installer was running;
+    // the required preservation already ran (and was verified) in
+    // InitializeSetup, so this copy is best-effort and never aborts.
     BackupSessionsTree('on-upgrade');
 end;
