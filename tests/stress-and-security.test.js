@@ -108,11 +108,38 @@ test('Concurrency & SQLite WAL: 20 simultaneous operations succeed with exact fi
   for (let i = 8; i < 16; i += 1) assert.equal(results[i].status, 201, `burst collection #${i - 7}`);
   for (let i = 16; i < 20; i += 1) assert.equal(results[i].status, 200, `burst approval #${i - 15}`);
 
-  // Both same-study collections serialized cleanly: paid_after = {400, 500}, remaining_after = {100, 0}
-  const sharedAfter = results.slice(14, 16).map(r => Number(r.data.receipt.paid_amount_after)).sort((a, b) => a - b);
-  const sharedRemaining = results.slice(14, 16).map(r => Number(r.data.receipt.remaining_amount_after)).sort((a, b) => a - b);
-  assert.deepEqual(sharedAfter, [400, 500]);
-  assert.deepEqual(sharedRemaining, [0, 100]);
+  // Both same-study collections serialized cleanly, and each receipt reports the
+  // balance AFTER its own installments — never a shared/lost-update snapshot.
+  //
+  // Which request acquires the write lock first is decided by HTTP arrival
+  // order, so exactly TWO interleavings are possible and both are correct:
+  //   300 first -> paid 400, remaining 100, then 100 -> paid 500, remaining 0
+  //   100 first -> paid 200, remaining 300, then 300 -> paid 500, remaining 0
+  // Asserting one ordering asserts a race outcome, not financial integrity.
+  // What must hold in EVERY run is that the two receipts form a valid
+  // incremental chain and the pair reproduces the exact starting balance.
+  const sharedReceipts = results.slice(14, 16).map(r => ({
+    paid: Number(r.data.receipt.paid_amount_after),
+    remaining: Number(r.data.receipt.remaining_amount_after)
+  }));
+  const sharedAfter = sharedReceipts.map(r => r.paid).sort((a, b) => a - b);
+  const sharedRemaining = sharedReceipts.map(r => r.remaining).sort((a, b) => a - b);
+  // Each receipt must be internally consistent with the study total (500).
+  for (const r of sharedReceipts) {
+    assert.equal(r.paid + r.remaining, 500,
+      `receipt balances must sum to the study total, got ${JSON.stringify(r)}`);
+  }
+  // Exactly two interleavings are valid, and the pair must be one of them.
+  const validPaid = [[200, 500], [400, 500]];
+  assert.ok(
+    validPaid.some(pair => pair[0] === sharedAfter[0] && pair[1] === sharedAfter[1]),
+    `paid_after must follow one of the two valid interleavings ${JSON.stringify(validPaid)}, got ${JSON.stringify(sharedAfter)}`
+  );
+  // One collection is reported mid-settlement and the other settles the study.
+  assert.equal(sharedAfter[1], 500, 'the final receipt reaches the fully-settled balance');
+  assert.equal(sharedRemaining[0], 0, 'the settling receipt leaves nothing outstanding');
+  assert.ok(sharedRemaining[1] === 100 || sharedRemaining[1] === 300,
+    `the first receipt leaves the balance its own amount did not cover, got ${sharedRemaining[1]}`);
 
   const createdIds = results.slice(0, 8).map(r => r.data.id);
   assert.ok(createdIds.every(id => Number.isInteger(id) && id > 0), 'all burst registrations returned study ids');
