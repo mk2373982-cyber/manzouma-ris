@@ -189,6 +189,7 @@ function createWordAddinRouter({
 
       const priorRows = await db.all(
         `SELECT s.id, s.accession_number, s.modality, s.study_name, s.status, s.report_stage,
+                s.clinical_data_json,
                 s.report_text, s.signed_by_name, s.signed_at, s.created_at
          FROM studies s
          WHERE s.patient_id = ? AND s.id != ? AND s.status != 'cancelled'
@@ -197,7 +198,25 @@ function createWordAddinRouter({
         [row.patient_id, id]
       );
 
-      const priorStudies = priorRows.map((p) => {
+      // The token and assignment checks authorize THIS study, not every report
+      // of its patient. Without this the Smart Helper is a way around both the
+      // department boundary and a revoked "view previous visits".
+      const priorCtx = await loadRecordContext(req);
+      const priorScope = recordPermissions.createRecordScope({
+        facilityMode: priorCtx.facilityMode,
+        effectivePermissions: priorCtx.effective,
+        userDepartment: priorCtx.userDepartment
+      });
+      const maySeeHistory = recordPermissions.hasPermission(priorCtx.effective, 'view_previous_visits');
+      const visiblePriorRows = maySeeHistory
+        ? priorRows.filter((p) => {
+          let clinical = {};
+          try { clinical = JSON.parse(p.clinical_data_json || '{}'); } catch (_) { clinical = {}; }
+          return priorScope.describeStudy(p, clinical).content_visible;
+        })
+        : [];
+
+      const priorStudies = visiblePriorRows.map((p) => {
         const safeHtml = sanitizeHtml(p.report_text || '');
         const plain = reportDocuments.plainText(safeHtml);
         return {
@@ -840,14 +859,32 @@ function createWordAddinRouter({
         return denyRecordPermission(res, ctx, 'view_previous_visits');
       }
 
+      // `clinical_data_json` and `modality` are what createRecordScope needs to
+      // classify the study; without them a restricted department's report text
+      // would be returned by this route alone.
       const prior = await db.get(
-        `SELECT s.id, s.study_name, s.modality, s.status, s.report_text, s.signed_by_name, s.signed_at, s.created_at, s.patient_id
+        `SELECT s.id, s.study_name, s.modality, s.clinical_data_json, s.status, s.report_text,
+                s.signed_by_name, s.signed_at, s.created_at, s.patient_id
          FROM studies s WHERE s.id = ? AND s.patient_id = ?`,
         [priorId, study.patient_id]
       );
       if (!prior) return res.status(404).json({ error: 'التقرير السابق غير موجود على ملف هذا المريض.' });
       const approved = prior.status === 'completed' || Boolean(prior.signed_at);
       if (!approved) return res.status(409).json({ error: 'التقرير السابق غير معتمد؛ لا يمكن استنساخ نصه.' });
+      // Department boundary applies to the TEXT, not just to the study list.
+      const priorScope = recordPermissions.createRecordScope({
+        facilityMode: ctx.facilityMode,
+        effectivePermissions: ctx.effective,
+        userDepartment: ctx.userDepartment
+      });
+      let priorClinical = {};
+      try { priorClinical = JSON.parse(prior.clinical_data_json || '{}'); } catch (_) { priorClinical = {}; }
+      if (!priorScope.describeStudy(prior, priorClinical).content_visible) {
+        return res.status(403).json({
+          error: 'هذا التقرير يخص قسماً آخر؛ لا تملك صلاحية الاطلاع عليه.',
+          code: 'RECORD_DEPARTMENT_DENIED'
+        });
+      }
 
       const safeHtml = sanitizeHtml(prior.report_text || '');
       const plain = reportDocuments.plainText(safeHtml);
@@ -928,7 +965,10 @@ function createWordAddinRouter({
         return denyRecordPermission(res, ctx, 'download_attachments');
       }
       if (row.study_id) {
-        const linked = await db.get('SELECT id, modality, clinical_data_json FROM studies WHERE id = ?', [Number(row.study_id)]);
+        const linked = await db.get(
+          'SELECT id, modality, clinical_data_json, visit_id FROM studies WHERE id = ?',
+          [Number(row.study_id)]
+        );
         if (linked) {
           let clinical = {};
           try { clinical = JSON.parse(linked.clinical_data_json || '{}'); } catch (_) { clinical = {}; }
@@ -937,6 +977,17 @@ function createWordAddinRouter({
               error: 'هذا المستند يخص قسماً آخر؛ لا تملك صلاحية الوصول إليه.',
               code: 'RECORD_DEPARTMENT_DENIED'
             });
+          }
+          // A revoked "view previous visits" must gate the BYTES too. Filtering
+          // the listing is not enough: this route hands over the document
+          // itself, so an attachment from an earlier visit is refused here as
+          // well. Documents linked to the current visit stay available.
+          if (!recordPermissions.hasPermission(ctx.effective, 'view_previous_visits')) {
+            const currentVisitKey = study.visit_id ? Number(study.visit_id) : Number(study.id);
+            const linkedVisitKey = linked.visit_id ? Number(linked.visit_id) : Number(linked.id);
+            if (linkedVisitKey !== currentVisitKey) {
+              return denyRecordPermission(res, ctx, 'view_previous_visits');
+            }
           }
         }
       }

@@ -1075,6 +1075,88 @@ test('REGRESSION: Word print, WhatsApp share and Office download bypasses are cl
   await ok.arrayBuffer();
 });
 
+test('REGRESSION: a revoked sharer cannot retrieve the outbox PDF or reach the official provider', { timeout: 150000 }, async (t) => {
+  const devKeys = makeEd25519KeyPair();
+  const env = await startTestServer(t, {
+    RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey, RIS_UPLOADS_DIR: makeUploadsDir(t),
+    // The provider is configured, so a request that reached it would attempt a
+    // real network call and fail differently. A 403 proves the permission check
+    // fired first.
+    RIS_WA_ACCESS_TOKEN: 'test-token',
+    RIS_WA_PHONE_NUMBER_ID: '1234567890'
+  });
+  const admin = await env.login('admin', 'testadmin');
+  await activateLicense(env, admin, devKeys, ['prior_studies_archive'], 'radiology');
+  const doctor = await createStaff(env, admin, 'doctor', 'sharer');
+  const doctorId = (await env.all("SELECT id FROM users WHERE username='sharer'"))[0].id;
+  const patient = (await env.call('/api/patients', {
+    cookie: admin, method: 'POST', expected: 201, body: { full_name: 'مريض المشاركة', age: 41, gender: 'أنثى' }
+  })).data;
+  const visit = await registerVisit(env, admin, {
+    patient_id: patient.id, modality: 'CT', study_name: 'CT Share',
+    price: 0, paid_amount: 0, performing_provider_id: doctorId
+  });
+  // A shareable attachment on the study, so the outbox has a real PDF.
+  const up = await uploadDocuments(env, admin, patient.id, [
+    ['share.pdf', 'application/pdf', MINIMAL_PDF]
+  ], { study_id: visit.id, category: 'radiology_report', title: 'مستند للمشاركة' });
+  assert.equal(up.status, 201, JSON.stringify(up.data));
+  const attachmentId = up.data.created[0].id;
+
+  // The outbox only releases an APPROVED report, so approve it first.
+  await env.call(`/api/studies/${visit.id}/report`, {
+    cookie: doctor, method: 'PUT', expected: 200,
+    body: { status: 'completed', report_text: '<p>IMPRESSION: shareable</p>', signature_name: 'د. م' }
+  });
+
+  // A draft may legitimately be prepared (it is part of the workflow)…
+  const draft = (await env.call('/api/whatsapp-outbox/from-study', {
+    cookie: doctor, method: 'POST', expected: 201,
+    body: { study_id: visit.id, phone: '201000000000', message: 'تقرير' }
+  })).data;
+  assert.ok(draft.id, 'the draft is prepared');
+
+  // …but once the permission is revoked, the PDF itself must not be released.
+  // This is the real handoff: the operator would otherwise pass this file to
+  // WhatsApp by hand and the /sent check would be pointless.
+  await env.call(`/api/users/${doctorId}/record-permissions`, {
+    cookie: admin, method: 'PUT', expected: 200, body: { permissions: { share_documents: false } }
+  });
+
+  const pdf = await fetch(`${env.base}/api/whatsapp-outbox/${draft.id}/attachment`, { headers: { cookie: doctor } });
+  assert.equal(pdf.status, 403, 'the draft PDF is not released without share_documents');
+  const pdfBody = await pdf.json();
+  assert.equal(pdfBody.permission, 'share_documents');
+  assert.equal(pdf.headers.get('content-type')?.includes('application/pdf'), false,
+    'no PDF body was served');
+
+  // The official provider must be refused BEFORE a dispatch is reserved, so an
+  // unauthorized caller cannot consume the rate limit or reach the network.
+  const before = (await env.all('SELECT COUNT(*) AS n FROM whatsapp_dispatches'))[0].n;
+  const cloud = await fetch(`${env.base}/api/studies/${visit.id}/whatsapp-dispatches`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie: doctor },
+    body: JSON.stringify({
+      phone: '201000000000', recipient: 'patient', revision: 'rev-1', consent: true,
+      message: 'تقرير', request_id: '11111111-1111-1111-1111-111111111111', window_confirmed: true
+    })
+  });
+  assert.equal(cloud.status, 403, 'official delivery requires share_documents');
+  await cloud.text();
+  const after = (await env.all('SELECT COUNT(*) AS n FROM whatsapp_dispatches'))[0].n;
+  assert.equal(after, before, 'no dispatch row was reserved for a denied share');
+
+  // Restoring the grant re-opens the release, proving the denial was the check.
+  await env.call(`/api/users/${doctorId}/record-permissions`, {
+    cookie: admin, method: 'PUT', expected: 200, body: { permissions: { share_documents: true } }
+  });
+  const allowed = await fetch(`${env.base}/api/whatsapp-outbox/${draft.id}/attachment`, { headers: { cookie: doctor } });
+  assert.equal(allowed.status, 200, 'an authorized sharer still receives the draft PDF');
+  await allowed.arrayBuffer();
+  // The attachment route itself is unaffected — this is a separate capability.
+  assert.ok(attachmentId);
+});
+
 test('REGRESSION: the Word record routes enforce study assignment, not just the launch token', { timeout: 120000 }, async (t) => {
   const devKeys = makeEd25519KeyPair();
   const env = await startTestServer(t, { RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey, RIS_UPLOADS_DIR: makeUploadsDir(t) });
@@ -1119,6 +1201,86 @@ test('REGRESSION: the Word record routes enforce study assignment, not just the 
   await ok.arrayBuffer();
 });
 
+test('REGRESSION: view_cross_department grants reading but never writing', { timeout: 150000 }, async (t) => {
+  const f = await makePolyclinicFixture(t);
+  const { env, admin, radDoc, radId, patient, labVisit } = f;
+
+  // Give the RADIOLOGY doctor the cross-department READ grant.
+  await env.call(`/api/users/${radId}/record-permissions`, {
+    cookie: admin, method: 'PUT', expected: 200,
+    body: { permissions: { view_cross_department: true }, department: 'radiology' }
+  });
+
+  const record = (await env.call(`/api/patients/${patient.id}/medical-record`, { cookie: radDoc })).data.record;
+  // READING across the boundary now works…
+  assert.equal(record.examinations.find((e) => e.id === labVisit.id).restricted_department, false,
+    'the cross-department READ grant widens reads');
+  assert.equal(record.examinations.find((e) => e.id === labVisit.id).structured.lab_rows?.length, 1,
+    'and reveals the linked clinical content of that study');
+
+  // …but WRITING into the lab department must still be refused.
+  const labNote = (await env.call(`/api/patients/${patient.id}/medical-record/notes`, {
+    cookie: admin, method: 'POST', expected: 201, body: { body: 'lab note', study_id: labVisit.id }
+  })).data.note;
+
+  // (a) A note linked to a lab study.
+  const linkedWrite = await fetch(`${env.base}/api/patients/${patient.id}/medical-record/notes`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie: radDoc },
+    body: JSON.stringify({ body: 'cross-department write', study_id: labVisit.id })
+  });
+  const linkedBody = await linkedWrite.json();
+  assert.equal(linkedWrite.status, 403, 'a cross-department reader cannot add a note on a lab study');
+  assert.equal(linkedBody.code, 'RECORD_DEPARTMENT_DENIED');
+
+  // (b) Correcting a lab note.
+  const correct = await fetch(`${env.base}/api/patients/${patient.id}/medical-record/notes/${labNote.id}/correct`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie: radDoc },
+    body: JSON.stringify({ body: 'hijacked', reason: 'x' })
+  });
+  await correct.text();
+  assert.equal(correct.status, 403, 'a cross-department reader cannot correct a lab note');
+
+  // (c) Voiding a lab note.
+  const voidIt = await fetch(`${env.base}/api/patients/${patient.id}/medical-record/notes/${labNote.id}`, {
+    method: 'DELETE', headers: { cookie: radDoc }
+  });
+  await voidIt.text();
+  assert.equal(voidIt.status, 403, 'a cross-department reader cannot void a lab note');
+
+  // (d) Uploading a document onto a lab study.
+  const upload = await uploadDocuments(env, radDoc, patient.id, [
+    ['x.pdf', 'application/pdf', MINIMAL_PDF]
+  ], { study_id: labVisit.id, category: 'radiology_report', title: 'cross write' });
+  assert.equal(upload.status, 403, 'a cross-department reader cannot file a document on a lab study');
+  assert.equal(upload.data.code, 'RECORD_DEPARTMENT_DENIED');
+
+  // (e) Renaming a lab document.
+  const labDoc = (await env.call('/api/patients/' + patient.id + '/attachments', { cookie: admin })).data.attachments
+    .find((a) => Number(a.study_id) === Number(labVisit.id));
+  if (labDoc) {
+    const rename = await fetch(`${env.base}/api/patients/${patient.id}/medical-record/attachments/${labDoc.id}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', cookie: radDoc },
+      body: JSON.stringify({ title: 'hijacked' })
+    });
+    await rename.text();
+    assert.equal(rename.status, 403, 'a cross-department reader cannot rename a lab document');
+  }
+
+  // Nothing was actually written.
+  const [labNotes] = await env.all(
+    'SELECT COUNT(*) AS n FROM patient_clinical_notes WHERE study_id = ?', [labVisit.id]
+  );
+  assert.equal(labNotes.n, 1, 'the lab study still has exactly its original note');
+  const [radNotes] = await env.all(
+    'SELECT COUNT(*) AS n FROM patient_clinical_notes WHERE patient_id = ? AND department = ?',
+    [patient.id, 'radiology']
+  );
+  assert.equal(radNotes.n, 0, 'no note was filed under radiology by the denied writes');
+});
+
 test('REGRESSION: visits and studies are ownership-checked before clinical content is attached', { timeout: 120000 }, async (t) => {
   const devKeys = makeEd25519KeyPair();
   const env = await startTestServer(t, { RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey, RIS_UPLOADS_DIR: makeUploadsDir(t) });
@@ -1159,6 +1321,43 @@ test('REGRESSION: visits and studies are ownership-checked before clinical conte
     cookie: admin, method: 'POST', expected: 201, body: { body: 'valid note', visit_id: ownVisit.visit_id }
   });
   assert.equal(ok.data.note.visit_id, ownVisit.visit_id);
+
+  // The grouping key is COALESCE(visit_id, id): an EXAMINATION id that belongs
+  // to a DIFFERENT visit must not be accepted as a visit id. Without that, a
+  // note could be filed under the wrong visit of the same patient.
+  const otherVisit = await registerVisit(env, admin, {
+    patient_id: mine.id, modality: 'CT', study_name: 'CT Other Visit', price: 0, paid_amount: 0
+  });
+  // Group a SECOND study under the FIRST visit, so that study's id differs from
+  // that visit's key — which is what makes the distinction observable.
+  const sameVisitStudy = await registerVisit(env, admin, {
+    patient_id: mine.id, modality: 'US', study_name: 'US Same Visit', price: 0, paid_amount: 0
+  });
+  await env.run('UPDATE studies SET visit_id = ? WHERE id = ?', [ownVisit.visit_id, sameVisitStudy.id]);
+  const [grouped] = await env.all('SELECT id, visit_id FROM studies WHERE id = ?', [sameVisitStudy.id]);
+  assert.notEqual(Number(grouped.id), Number(grouped.visit_id),
+    `the study id (${grouped.id}) must differ from its grouping key`);
+  const wrongGroup = await env.call(`/api/patients/${mine.id}/medical-record/notes`, {
+    cookie: admin, method: 'POST', expected: 400,
+    body: { body: 'wrong grouping', visit_id: sameVisitStudy.id }
+  });
+  assert.equal(wrongGroup.status, 400, 'an examination id is not a visit id');
+  // …while the real grouping key of that visit is accepted.
+  const rightGroup = await env.call(`/api/patients/${mine.id}/medical-record/notes`, {
+    cookie: admin, method: 'POST', expected: 201,
+    body: { body: 'right grouping', visit_id: ownVisit.visit_id }
+  });
+  assert.equal(rightGroup.data.note.visit_id, ownVisit.visit_id);
+  assert.notEqual(otherVisit.visit_id, ownVisit.visit_id, 'two distinct visits');
+  // A LEGACY study with no visit_id is its own visit, so its id IS the key.
+  const legacy = await registerVisit(env, admin, {
+    patient_id: mine.id, modality: 'CT', study_name: 'CT Legacy', price: 0, paid_amount: 0
+  });
+  await env.run('UPDATE studies SET visit_id = NULL WHERE id = ?', [legacy.id]);
+  const legacyNote = await env.call(`/api/patients/${mine.id}/medical-record/notes`, {
+    cookie: admin, method: 'POST', expected: 201, body: { body: 'legacy visit note', visit_id: legacy.id }
+  });
+  assert.equal(legacyNote.status, 201, 'a legacy ungrouped study stays addressable');
   // No note was ever written against the other patient's visit.
   const leaked = await env.all('SELECT COUNT(*) AS n FROM patient_clinical_notes WHERE patient_id = ?', [theirs.id]);
   assert.equal(leaked[0].n, 0);
@@ -1290,7 +1489,74 @@ test('REGRESSION: the administrator permission write is atomic and validates its
   assert.equal(cleared.data.department, '');
 });
 
-test('REGRESSION: lifetime totals are accurate past the page window and respect visibility', { timeout: 120000 }, async (t) => {
+test('REGRESSION: concurrent policy writes record their true prior state, not a stale read', { timeout: 120000 }, async (t) => {
+  const devKeys = makeEd25519KeyPair();
+  const env = await startTestServer(t, { RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey, RIS_UPLOADS_DIR: makeUploadsDir(t) });
+  const admin = await env.login('admin', 'testadmin');
+  await activateLicense(env, admin, devKeys, [], 'polyclinic');
+  await createStaff(env, admin, 'doctor', 'atomic');
+  const staffId = (await env.all("SELECT id FROM users WHERE username='atomic'"))[0].id;
+
+  // Establish a known baseline policy.
+  await env.call(`/api/users/${staffId}/record-permissions`, {
+    cookie: admin, method: 'PUT', expected: 200,
+    body: { permissions: { view_cross_department: false }, department: 'radiology' }
+  });
+
+  // Two administrators flip the SAME flag in opposite directions at once. The
+  // final stored policy must equal exactly one of the two, and the audit trail
+  // must contain the genuine transition — never a "before" that was read
+  // outside the transaction and is therefore detached from reality.
+  const results = await Promise.all([
+    fetch(`${env.base}/api/users/${staffId}/record-permissions`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', cookie: admin },
+      body: JSON.stringify({ permissions: { view_cross_department: true }, department: 'radiology' })
+    }).then(async (r) => ({ status: r.status, data: await r.json().catch(() => ({})) })),
+    fetch(`${env.base}/api/users/${staffId}/record-permissions`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', cookie: admin },
+      body: JSON.stringify({ permissions: { view_cross_department: false }, department: 'lab' })
+    }).then(async (r) => ({ status: r.status, data: await r.json().catch(() => ({})) }))
+  ]);
+
+  assert.deepEqual(results.map((r) => r.status).sort(), [200, 200], 'both writes succeed and serialise');
+
+  // The stored row is internally CONSISTENT: the department and the override
+  // come from the same write, never a mixture of both requests.
+  const stored = (await env.all('SELECT department, record_permissions_json FROM users WHERE id = ?', [staffId]))[0];
+  const storedOverrides = JSON.parse(stored.record_permissions_json || '{}');
+  const pairs = [
+    { department: 'radiology', cross: true },
+    { department: 'lab', cross: false }
+  ];
+  const matching = pairs.filter((p) => p.department === stored.department
+    && Boolean(storedOverrides.view_cross_department) === p.cross);
+  assert.equal(matching.length, 1, `stored policy must be one whole request, got ${stored.department}/${storedOverrides.view_cross_department}`);
+
+  // Every audit row for this user names the department that was in force at the
+  // time, and the LAST row's new_values agree with what is stored now.
+  const rows = await env.all(
+    `SELECT old_values, new_values FROM study_audit_logs
+     WHERE reason LIKE 'record_permissions_updated%' ORDER BY id ASC`
+  );
+  assert.ok(rows.length >= 3, 'each policy change is audited');
+  const last = JSON.parse(rows[rows.length - 1].new_values);
+  assert.equal(last.department, stored.department, 'the audit trail ends where the row is');
+  assert.equal(Boolean(last.view_cross_department), Boolean(storedOverrides.view_cross_department));
+  // Each row's old_values must equal the PREVIOUS row's new_values: a chain
+  // with no gaps is only possible if the prior state was read in-transaction.
+  for (let i = 1; i < rows.length; i += 1) {
+    const prevNew = JSON.parse(rows[i - 1].new_values);
+    const thisOld = JSON.parse(rows[i].old_values);
+    assert.equal(thisOld.department, prevNew.department,
+      `audit chain broken at row ${i}: prior department was not the committed one`);
+    assert.equal(Boolean(thisOld.view_cross_department), Boolean(prevNew.view_cross_department),
+      `audit chain broken at row ${i}: prior permission was not the committed one`);
+  }
+});
+
+test('REGRESSION: lifetime totals are accurate past the page window and respect visibility', { timeout: 180000 }, async (t) => {
   const devKeys = makeEd25519KeyPair();
   const env = await startTestServer(t, { RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey, RIS_UPLOADS_DIR: makeUploadsDir(t) });
   const admin = await env.login('admin', 'testadmin');
@@ -1299,32 +1565,233 @@ test('REGRESSION: lifetime totals are accurate past the page window and respect 
     cookie: admin, method: 'POST', expected: 201, body: { full_name: 'مريض طويل', age: 60, gender: 'ذكر' }
   })).data;
 
-  // More visits than the record page size (200) would have hidden the true
-  // totals. Use a smaller number here and assert against the DB.
-  const N = 6;
+  // 250 studies — deliberately MORE than the 200-study display page, which is
+  // the only way to prove the totals are not a sum of the page.
+  const N = 250;
+  const patientsStudies = [];
   for (let i = 0; i < N; i += 1) {
-    await registerVisit(env, admin, {
+    const visit = await registerVisit(env, admin, {
       patient_id: patient.id, modality: 'CT', study_name: `CT ${i}`,
       price: 100, paid_amount: 40
     });
+    patientsStudies.push(visit);
   }
+
   const record = (await env.call(`/api/patients/${patient.id}/medical-record`, { cookie: admin })).data.record;
-  assert.equal(record.summary.total_examinations, N);
+
+  // The page itself is capped…
+  assert.equal(record.examinations.length, 200, 'the display page is capped at 200');
+  // …but the totals describe the whole authorized history.
+  assert.equal(record.summary.total_examinations, N, 'lifetime count, not the page length');
   assert.equal(record.summary.total_visits, N);
-  assert.equal(record.summary.total_price, 600, 'lifetime price, not a page sum');
-  assert.equal(record.summary.total_paid, 240);
-  assert.equal(record.summary.total_remaining, 360);
+  assert.equal(record.summary.total_price, N * 100, 'lifetime price, not a page sum');
+  assert.equal(record.summary.total_paid, N * 40);
+  assert.equal(record.summary.total_remaining, N * 60);
+  assert.equal(record.summary.truncated, true, 'the page is honestly marked truncated');
+
+  // The totals agree with a direct SQL aggregate over the patient's own rows.
+  const agg = (await env.all(
+    'SELECT COUNT(*) AS n, SUM(price) AS p, SUM(paid_amount) AS pa FROM studies WHERE patient_id = ?', [patient.id]
+  ))[0];
+  assert.equal(record.summary.total_examinations, Number(agg.n));
+  assert.equal(record.summary.total_price, Number(agg.p));
+  assert.equal(record.summary.total_paid, Number(agg.pa));
+
   // first_visit_at is the true oldest study, not the last row of the page.
   const oldest = (await env.all('SELECT MIN(created_at) AS m FROM studies WHERE patient_id = ?', [patient.id]))[0];
   assert.equal(record.summary.first_visit_at, oldest.m);
-  assert.equal(record.summary.truncated, false);
+});
 
-  // The totals agree with a direct SQL aggregate.
-  const agg = (await env.all(
-    'SELECT SUM(price) AS p, SUM(paid_amount) AS pa FROM studies WHERE patient_id = ?', [patient.id]
+test('REGRESSION: lifetime totals exclude another department but still cover that department\'s own full history', { timeout: 180000 }, async (t) => {
+  const devKeys = makeEd25519KeyPair();
+  const env = await startTestServer(t, { RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey, RIS_UPLOADS_DIR: makeUploadsDir(t) });
+  const admin = await env.login('admin', 'testadmin');
+  await activateLicense(env, admin, devKeys, [], 'polyclinic');
+  const radDoc = await createStaff(env, admin, 'doctor', 'totrad');
+  const radId = (await env.all("SELECT id FROM users WHERE username='totrad'"))[0].id;
+  await env.call(`/api/users/${radId}/record-permissions`, {
+    cookie: admin, method: 'PUT', expected: 200,
+    body: { permissions: { view_previous_visits: true }, department: 'radiology' }
+  });
+  await env.call('/api/admin/feature-toggles', {
+    cookie: admin, method: 'PUT', body: { strict_provider_privacy: false }
+  });
+
+  const patient = (await env.call('/api/patients', {
+    cookie: admin, method: 'POST', expected: 201, body: { full_name: 'مريض مختلط', age: 44, gender: 'أنثى' }
+  })).data;
+
+  // 210 radiology studies (past the page) and 210 lab studies (another
+  // department). The doctor's totals must cover ALL 210 of their own and none
+  // of the other department's — while the page only shows 200 rows.
+  for (let i = 0; i < 210; i += 1) {
+    await registerVisit(env, admin, {
+      patient_id: patient.id, modality: 'CT', study_name: `CT ${i}`, price: 10, paid_amount: 4
+    });
+  }
+  for (let i = 0; i < 210; i += 1) {
+    await registerVisit(env, admin, {
+      patient_id: patient.id, modality: 'LAB', study_name: `LAB ${i}`, price: 7, paid_amount: 7,
+      clinical_data: { department: 'lab' }
+    });
+  }
+
+  const record = (await env.call(`/api/patients/${patient.id}/medical-record`, { cookie: radDoc })).data.record;
+  assert.equal(record.examinations.length, 200, 'page capped');
+  assert.equal(record.summary.total_examinations, 210, 'only the visible department, but ALL of it');
+  assert.equal(record.summary.total_price, 2100, 'radiology money only');
+  assert.equal(record.summary.total_paid, 840);
+  // The lifetime date bounds must also describe only authorized studies.
+  const radOldest = (await env.all(
+    "SELECT MIN(created_at) AS m FROM studies WHERE patient_id = ? AND modality = 'CT'", [patient.id]
   ))[0];
-  assert.equal(record.summary.total_price, Number(agg.p));
-  assert.equal(record.summary.total_paid, Number(agg.pa));
+  assert.equal(record.summary.first_visit_at, radOldest.m);
+});
+
+test('REGRESSION: a selected visit older than the history page is still resolved and scoped', { timeout: 180000 }, async (t) => {
+  const devKeys = makeEd25519KeyPair();
+  const env = await startTestServer(t, { RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey, RIS_UPLOADS_DIR: makeUploadsDir(t) });
+  const admin = await env.login('admin', 'testadmin');
+  await activateLicense(env, admin, devKeys, ['prior_studies_archive'], 'radiology');
+  const doctor = await createStaff(env, admin, 'doctor', 'pageguy');
+  const doctorId = (await env.all("SELECT id FROM users WHERE username='pageguy'"))[0].id;
+
+  const patient = (await env.call('/api/patients', {
+    cookie: admin, method: 'POST', expected: 201, body: { full_name: 'مريض قديم', age: 71, gender: 'ذكر' }
+  })).data;
+
+  // An OLD visit, written first, with content that must follow it.
+  const oldVisit = await registerVisit(env, admin, {
+    patient_id: patient.id, modality: 'CT', study_name: 'CT Old Visit',
+    price: 100, paid_amount: 20,
+    clinical_data: { diagnosis: 'DIAGNOSIS OF THE OLD VISIT' }
+  });
+  await env.call(`/api/patients/${patient.id}/medical-record/notes`, {
+    cookie: admin, method: 'POST', expected: 201,
+    body: { body: 'note on the old visit', study_id: oldVisit.id }
+  });
+  // Then push it well past the 200-study page.
+  for (let i = 0; i < 240; i += 1) {
+    await registerVisit(env, admin, {
+      patient_id: patient.id, modality: 'CT', study_name: `CT ${i}`, price: 10, paid_amount: 5,
+      clinical_data: { diagnosis: `DIAGNOSIS ${i}` }
+    });
+  }
+
+  // Revert "previous visits" so the caller is scoped to ONE visit.
+  await env.call(`/api/users/${doctorId}/record-permissions`, {
+    cookie: admin, method: 'PUT', expected: 200, body: { permissions: { view_previous_visits: false } }
+  });
+
+  // Selecting the OLD study — which is NOT in the 200-study page — must scope
+  // the record to THAT visit. If the selection were resolved from the page, the
+  // visit would be unresolvable and the caller would see an empty record.
+  const oldRecord = (await env.call(
+    `/api/patients/${patient.id}/medical-record?study_id=${oldVisit.id}`, { cookie: doctor }
+  )).data.record;
+
+  assert.equal(oldRecord.current_visit_id, oldVisit.visit_id, 'the selected visit resolves outside the page');
+  assert.equal(oldRecord.examinations.length, 1);
+  assert.equal(oldRecord.examinations[0].id, oldVisit.id, 'the selected study, not a page member');
+  assert.equal(oldRecord.diagnoses.some((d) => d.text === 'DIAGNOSIS OF THE OLD VISIT'), true,
+    'the selected visit\'s own content survives');
+  assert.equal(oldRecord.diagnoses.some((d) => /^DIAGNOSIS \d+$/.test(String(d.text || ''))), false,
+    'other visits stay hidden');
+  assert.equal(oldRecord.notes.length, 1, 'the selected visit\'s note is included');
+  // The summary describes only the selected visit, not the 241-study history.
+  assert.equal(oldRecord.summary.total_examinations, 1);
+  assert.equal(oldRecord.summary.total_price, 100);
+  assert.equal(oldRecord.summary.truncated, false);
+});
+
+test('REGRESSION: same-department historical visits stay hidden when previous-visit access is revoked', { timeout: 180000 }, async (t) => {
+  // Identical department, identical modality: the ONLY control is
+  // view_previous_visits. This is the case where department scoping cannot
+  // accidentally make the assertion pass.
+  const devKeys = makeEd25519KeyPair();
+  const env = await startTestServer(t, { RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey, RIS_UPLOADS_DIR: makeUploadsDir(t) });
+  const admin = await env.login('admin', 'testadmin');
+  await activateLicense(env, admin, devKeys, ['prior_studies_archive'], 'radiology');
+  const doctor = await createStaff(env, admin, 'doctor', 'samedept');
+  const doctorId = (await env.all("SELECT id FROM users WHERE username='samedept'"))[0].id;
+
+  const patient = (await env.call('/api/patients', {
+    cookie: admin, method: 'POST', expected: 201, body: { full_name: 'مريض نفس القسم', age: 33, gender: 'أنثى' }
+  })).data;
+
+  const earlier = await registerVisit(env, admin, {
+    patient_id: patient.id, modality: 'CT', study_name: 'CT Earlier',
+    price: 400, paid_amount: 100, clinical_data: { diagnosis: 'EARLIER VISIT DIAGNOSIS' }
+  });
+  await env.call(`/api/patients/${patient.id}/medical-record/notes`, {
+    cookie: admin, method: 'POST', expected: 201, body: { body: 'earlier visit note', study_id: earlier.id }
+  });
+  const current = await registerVisit(env, admin, {
+    patient_id: patient.id, modality: 'CT', study_name: 'CT Current',
+    price: 250, paid_amount: 250, clinical_data: { diagnosis: 'CURRENT VISIT DIAGNOSIS' }
+  });
+
+  await env.call(`/api/users/${doctorId}/record-permissions`, {
+    cookie: admin, method: 'PUT', expected: 200, body: { permissions: { view_previous_visits: false } }
+  });
+
+  const scoped = (await env.call(
+    `/api/patients/${patient.id}/medical-record?study_id=${current.id}`, { cookie: doctor }
+  )).data.record;
+
+  assert.equal(scoped.examinations.length, 1);
+  assert.equal(scoped.examinations[0].id, current.id);
+  assert.equal(scoped.diagnoses.some((d) => d.text === 'EARLIER VISIT DIAGNOSIS'), false,
+    'the earlier SAME-department visit is hidden');
+  assert.equal(scoped.diagnoses.some((d) => d.text === 'CURRENT VISIT DIAGNOSIS'), true);
+  assert.equal(scoped.notes.some((n) => n.study_id === earlier.id), false, 'its note is hidden too');
+  // Money and history bounds must describe the selected visit only.
+  // The withheld summary must not describe the full history either: no lifetime
+  // page metadata, and the counts describe only the allowed visit.
+  assert.equal(scoped.summary.page_size, undefined, 'no page metadata leaks the history size');
+  assert.equal(scoped.summary.total_price, 250, 'the earlier visit\'s money is not counted');
+  assert.equal(scoped.summary.total_paid, 250);
+  assert.equal(scoped.summary.total_examinations, 1);
+  assert.equal(scoped.summary.total_visits, 1);
+});
+
+test('REGRESSION: a study-linked note is scoped by its owning study, not its stored label', { timeout: 120000 }, async (t) => {
+  const f = await makePolyclinicFixture(t);
+  const { env, labDoc, patient, radVisit } = f;
+
+  // A note sitting on the RADIOLOGY study, but LABELLED "lab" — the kind of
+  // mismatch an account without a department (or a department change) leaves
+  // behind. Its stored label would let a lab doctor read it; its owning study
+  // says otherwise.
+  await env.run(
+    `INSERT INTO patient_clinical_notes
+       (patient_id, study_id, visit_id, note_type, title, body, specialty_fields_json, author_id, author_name, department, version, status)
+     VALUES (?, ?, ?, 'clinical_note', '', 'radiology note mislabelled as lab', '{}', NULL, 'admin', 'lab', 1, 'active')`,
+    [patient.id, radVisit.id, radVisit.visit_id]
+  );
+
+  const labNotes = (await env.call(`/api/patients/${patient.id}/medical-record/notes`, { cookie: labDoc })).data;
+  const labBodies = (labNotes.notes || []).map((n) => n.body);
+  assert.equal(labBodies.some((b) => String(b).includes('mislabelled as lab')), false,
+    'the stored label must not be trusted over the owning study');
+
+  // A genuinely unlabelled note with no study still follows the label rule.
+  await env.run(
+    `INSERT INTO patient_clinical_notes
+       (patient_id, study_id, visit_id, note_type, title, body, specialty_fields_json, author_id, author_name, department, version, status)
+     VALUES (?, NULL, NULL, 'clinical_note', '', 'standalone lab note', '{}', NULL, 'admin', 'lab', 1, 'active')`,
+    [patient.id]
+  );
+  const labNotes2 = (await env.call(`/api/patients/${patient.id}/medical-record/notes`, { cookie: labDoc })).data;
+  assert.equal((labNotes2.notes || []).some((n) => String(n.body).includes('standalone lab note')), true,
+    'an unlinked note in the caller\'s own department stays visible');
+
+  // And the radiology doctor sees the mislabelled note, because the STUDY is
+  // what authorizes it — proving we did not simply hide it from everyone.
+  const radDocCookie = f.radDoc;
+  const radNotes = (await env.call(`/api/patients/${patient.id}/medical-record/notes`, { cookie: radDocCookie })).data;
+  assert.equal((radNotes.notes || []).some((n) => String(n.body).includes('mislabelled as lab')), true,
+    'the owning department still sees its own note');
 });
 
 test('REGRESSION: the paid archive add-on gates attachment metadata while the rest of the record stays available', { timeout: 120000 }, async (t) => {

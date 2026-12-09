@@ -23,6 +23,14 @@ test('Phase 1: finalizing report saves server PDF as single source of truth, lin
     body: { username: 'doc_p1', role: 'doctor', full_name: 'د. أحمد سامي', password: 'docpassword123' }
   });
   const doc = await login('doc_p1', 'docpassword123');
+  // This test asserts byte fidelity of the outbox handoff, not authorization.
+  // Releasing a draft PDF is the share_documents capability, which doctors do
+  // NOT get by default, so grant it explicitly here.
+  const [docRow] = await all("SELECT id FROM users WHERE username = 'doc_p1'");
+  await call(`/api/users/${docRow.id}/record-permissions`, {
+    cookie: admin, method: 'PUT', expected: 200,
+    body: { permissions: { share_documents: true } }
+  });
 
   const created = (await call('/api/studies', {
     cookie: admin,

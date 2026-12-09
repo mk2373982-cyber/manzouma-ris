@@ -229,6 +229,21 @@
     return cardPane(record);
   }
 
+  // Replaces whatever is on screen with a neutral loading state. Used both when
+  // opening another patient and when a load fails, so no stale identifier stays
+  // visible next to a different patient's context.
+  function resetOverlayBody() {
+    if (!state.overlay) return;
+    const name = state.overlay.querySelector('[data-record-name]');
+    const code = state.overlay.querySelector('[data-record-code]');
+    if (name) name.textContent = '';
+    if (code) code.textContent = '';
+    const body = state.overlay.querySelector('[data-record-body]');
+    if (body) {
+      body.innerHTML = '<div class="text-center text-xs text-slate-400 py-10">جارٍ تحميل الملف الطبي…</div>';
+    }
+  }
+
   function render() {
     if (!state.overlay || !state.record) return;
     const record = state.record;
@@ -318,8 +333,13 @@
     const generation = ++state.generation;
     state.patientId = patientId;
     state.tab = 'card';
-    state.record = null;      // never show the previous patient while loading
+    state.record = null;
     state.loading = true;
+    // Clearing `state.record` only stops render() from repainting: the overlay
+    // still shows the PREVIOUS patient's name, code and document links until
+    // the new response lands. Wipe the visible content immediately so a switch
+    // can never display one patient's data under another patient's context.
+    resetOverlayBody();
     try {
       const params = studyId ? `?study_id=${encodeURIComponent(studyId)}` : '';
       const data = await fetchJson(`/api/patients/${encodeURIComponent(patientId)}/medical-record${params}`);

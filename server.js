@@ -626,6 +626,10 @@ async function resolveRecordScopeFor(user) {
 // `purpose` is 'read' (list/preview) or 'write' (rename/delete).
 async function assertAttachmentScope(row, user, { purpose = 'read' } = {}) {
   if (!row) throw financeError(404, 'المرفق غير موجود.');
+  // purpose === 'read'  → department boundary + licence (view_cross_department
+  //                       may widen it)
+  // purpose === 'write' → the stricter write predicate; the cross-department
+  //                       read grant never implies it
   const scope = await resolveRecordScopeFor(user);
   if (!row.study_id) {
     // Unlinked documents belong to the patient card itself, not to a
@@ -646,9 +650,12 @@ async function assertAttachmentScope(row, user, { purpose = 'read' } = {}) {
       { code: 'RECORD_DEPARTMENT_DENIED', department: description.department }
     );
   }
-  if (purpose === 'write' && !scope.isDepartmentLicensedHere(description.department)) {
+  // Rename/delete is a WRITE. `view_cross_department` widens reads only, so a
+  // cross-department reader must not be able to retitle or remove a document
+  // that belongs to a department they cannot write.
+  if (purpose === 'write' && !scope.canWriteDepartment(description.department)) {
     throw Object.assign(
-      financeError(403, 'لا يمكن تعديل مستند يخص قسماً غير مشمول بترخيص المنشأة.'),
+      financeError(403, 'لا تملك صلاحية تعديل مستند في قسم آخر.'),
       { code: 'RECORD_DEPARTMENT_DENIED', department: description.department }
     );
   }
@@ -1973,7 +1980,11 @@ app.put('/api/users/:id/record-permissions', requireRoles('admin'), async (req, 
       if (!recordPermissions.isRecordPermissionKey(key)) continue;
       if (typeof value === 'boolean') overrides[key] = value;
     }
-    const before = {
+    // The audit "before" image is re-read INSIDE the transaction below, so two
+    // concurrent administrators cannot each describe a stale prior policy (and
+    // the audit trail cannot claim a transition that never happened). This
+    // snapshot is only a placeholder for the pre-transaction response shape.
+    let before = {
       ...recordPermissions.resolveEffectivePermissions(target.role, target.record_permissions_json),
       department: target.department || ''
     };
@@ -2001,6 +2012,20 @@ app.put('/api/users/:id/record-permissions', requireRoles('admin'), async (req, 
     // together or not at all, so the account can never be left on a half-applied
     // policy that access checks would immediately honour.
     await db.withTransaction(async (tx) => {
+      // Authoritative prior state, read on the transaction connection.
+      const currentRow = await tx.get(
+        'SELECT role, record_permissions_json, department FROM users WHERE id = ?',
+        [id]
+      );
+      if (!currentRow) {
+        const gone = financeError(404, 'المستخدم غير موجود.');
+        gone.silent = true;
+        throw gone;
+      }
+      before = {
+        ...recordPermissions.resolveEffectivePermissions(currentRow.role, currentRow.record_permissions_json),
+        department: currentRow.department || ''
+      };
       if (departmentProvided) {
         await tx.run(
           'UPDATE users SET department = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
@@ -2031,6 +2056,10 @@ app.put('/api/users/:id/record-permissions', requireRoles('admin'), async (req, 
       department: nextDepartment
     });
   } catch (err) {
+    // A concurrent delete of the target is a 404, not a server error.
+    if (err && err.silent) {
+      return res.status(err.status || 404).json({ error: err.message });
+    }
     console.error('PUT /api/users/:id/record-permissions error:', err);
     res.status(500).json({ error: 'تعذر حفظ صلاحيات ملف المريض.' });
   }
@@ -3679,9 +3708,25 @@ app.post('/api/patients/:patientId/attachments',
       if (rawStudyId !== undefined && rawStudyId !== null && rawStudyId !== '') {
         studyId = parsePositiveId(rawStudyId);
         if (!studyId) throw financeError(400, 'معرّف الحالة المرتبط غير صالح.');
-        const study = await db.get('SELECT id, patient_id FROM studies WHERE id = ?', [studyId]);
+        const study = await db.get(
+          'SELECT id, patient_id, modality, clinical_data_json FROM studies WHERE id = ?',
+          [studyId]
+        );
         if (!study || Number(study.patient_id) !== Number(patientId)) {
           throw financeError(400, 'الحالة المحددة لا تنتمي لهذا المريض.');
+        }
+        // Patient ownership is not write scope: filing a document under another
+        // department's examination needs write access to that department, or a
+        // department-limited doctor could attach to a chart they cannot read.
+        let uploadClinical = {};
+        try { uploadClinical = JSON.parse(study.clinical_data_json || '{}'); } catch (_) { uploadClinical = {}; }
+        const uploadScope = await resolveRecordScopeFor(req.user);
+        const uploadDescription = uploadScope.describeStudy(study, uploadClinical);
+        if (!uploadScope.canWriteDepartment(uploadDescription.department)) {
+          throw Object.assign(
+            financeError(403, 'لا تملك صلاحية إضافة مستند إلى حالة في قسم آخر.'),
+            { code: 'RECORD_DEPARTMENT_DENIED', department: uploadDescription.department }
+          );
         }
       }
 
@@ -3762,13 +3807,32 @@ app.get('/api/patients/:patientId/attachments',
     );
     // Department-scoped: documents that belong to a department this caller may
     // not open are removed from the list, not merely hidden in the interface.
-    const visible = [];
-    for (const row of rows) {
-      try {
-        await assertAttachmentScope(row, req.user);
-        visible.push(row);
-      } catch (_) { /* out of department scope */ }
+    //
+    // The scope is resolved ONCE for the whole list and the linked studies are
+    // fetched in a single batch — resolving the facility and licence per row
+    // made the cost grow with the archive size. Only an explicit scope DENIAL
+    // drops a row; any other failure propagates, so a broken lookup cannot
+    // silently return a short list that looks complete.
+    const listScope = await resolveRecordScopeFor(req.user);
+    const linkedStudyIds = [...new Set(rows.filter((r) => r.study_id).map((r) => Number(r.study_id)))];
+    const linkedStudies = new Map();
+    if (linkedStudyIds.length) {
+      const studyRows = await db.all(
+        `SELECT id, modality, clinical_data_json FROM studies
+         WHERE id IN (${linkedStudyIds.map(() => '?').join(',')})`,
+        linkedStudyIds
+      );
+      for (const row of studyRows) linkedStudies.set(Number(row.id), row);
     }
+    const departmentOfAttachment = (row) => {
+      if (!row.study_id) return '';
+      const linked = linkedStudies.get(Number(row.study_id));
+      if (!linked) return '';
+      let clinical = {};
+      try { clinical = JSON.parse(linked.clinical_data_json || '{}'); } catch (_) { clinical = {}; }
+      return listScope.describeStudy(linked, clinical).department;
+    };
+    const visible = rows.filter((row) => listScope.canAccessDepartment(departmentOfAttachment(row)));
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
@@ -4074,24 +4138,19 @@ app.get(
       // lives in one shared helper so the Word Helper cannot diverge.
       let scoped = record;
       if (!canViewPrevious) {
+        // The helper rebuilds the summary from the allowed visit — do not
+        // re-add lifetime figures on top, they are exactly what must not leak.
         scoped = medicalRecord.restrictToCurrentVisit(scoped, {
           currentStudyId: parsePositiveId(req.query.study_id) || null
         });
-        // Totals must not describe history the caller may not browse.
-        scoped.summary = {
-          ...scoped.summary,
-          total_visits: scoped.visits.length,
-          total_examinations: scoped.examinations.length,
-          approved_examinations: scoped.examinations.filter((e) => e.approved).length,
-          pending_examinations: scoped.examinations.filter((e) => !e.approved && e.status !== 'cancelled').length,
-          total_notes: scoped.notes.length,
-          total_attachments: scoped.attachments.length,
-          truncated: false
-        };
       }
       if (!canViewAttachments) {
+        // Denied attachment access removes the metadata AND every count that
+        // would imply it: the record-level total, the per-visit examination
+        // counts and the document list itself.
         scoped.attachments = [];
         scoped.unlinked_attachments = [];
+        scoped.summary = { ...scoped.summary, total_attachments: 0 };
         scoped.examinations = scoped.examinations.map((e) => ({ ...e, attachments: [], attachment_count: 0 }));
       }
 
@@ -4128,7 +4187,24 @@ app.get(
         userDepartment: req.recordPermissions.department || '',
         includeNotes: canViewNotes
       });
-      res.json({ ok: true, patient: record.patient, summary: record.summary, visits: record.visits });
+      // Document counts are attachment metadata: they are withheld with the
+      // same grant as the documents themselves, so this route cannot imply how
+      // many files exist in an archive the caller may not open.
+      const visitsCanViewAttachments = recordPermissions.hasPermission(req.recordPermissions, 'view_attachments')
+        && await (async () => {
+          const licenseState = await db.getSystemLicenseState();
+          return Boolean(licenseState.is_active)
+            && licensing.hasLicensedFeature(licenseState.features, 'prior_studies_archive');
+        })();
+      const summary = visitsCanViewAttachments
+        ? record.summary
+        : { ...record.summary, total_attachments: 0 };
+      const visits = visitsCanViewAttachments ? record.visits : record.visits.map((visit) => ({
+        ...visit,
+        attachment_count: 0,
+        examinations: (visit.examinations || []).map((e) => ({ ...e, attachment_count: 0 }))
+      }));
+      res.json({ ok: true, patient: record.patient, summary, visits });
     } catch (err) {
       financeFail(res, err, 'تعذر تحميل زيارات المريض.');
     }
@@ -4146,10 +4222,29 @@ app.get(
       const patient = await loadPatientRecordAccess(req, res, patientId);
       if (!patient) return undefined;
       // Same department scope as the record projection — this route must not
-      // become an unfiltered second door onto the same notes.
+      // become an unfiltered second door onto the same notes. A study-linked
+      // note is authorized by its OWNING STUDY, exactly as in the projection;
+      // the stored label only decides for unlinked notes.
       const scope = await resolveRecordScopeFor(req.user);
-      const notes = (await medicalRecord.listNotes(db, patientId, { includeVoided: true }))
-        .filter((note) => scope.canAccessDepartment(note.department));
+      const rawNotes = await medicalRecord.listNotes(db, patientId, { includeVoided: true });
+      const linkedIds = [...new Set(rawNotes.filter((n) => n.study_id).map((n) => Number(n.study_id)))];
+      const studyById = new Map();
+      if (linkedIds.length) {
+        const rows = await db.all(
+          `SELECT id, modality, clinical_data_json FROM studies
+           WHERE patient_id = ? AND id IN (${linkedIds.map(() => '?').join(',')})`,
+          [patientId, ...linkedIds]
+        );
+        for (const row of rows) studyById.set(Number(row.id), row);
+      }
+      const notes = rawNotes.filter((note) => {
+        if (!note.study_id) return scope.canAccessDepartment(note.department);
+        const owning = studyById.get(Number(note.study_id));
+        if (!owning) return scope.canAccessDepartment(note.department);
+        let clinical = {};
+        try { clinical = JSON.parse(owning.clinical_data_json || '{}'); } catch (_) { clinical = {}; }
+        return scope.describeStudy(owning, clinical).content_visible;
+      });
       res.json({ ok: true, notes });
     } catch (err) {
       financeFail(res, err, 'تعذر تحميل الملاحظات السريرية.');
@@ -4192,7 +4287,9 @@ app.post(
         let studyClinical = {};
         try { studyClinical = JSON.parse(study.clinical_data_json || '{}'); } catch (_) { studyClinical = {}; }
         const studyDescription = writeScope.describeStudy(study, studyClinical);
-        if (!studyDescription.content_visible) {
+        // `view_cross_department` widens READS only; a note is a write, so the
+        // stricter write predicate decides here.
+        if (!writeScope.canWriteDepartment(studyDescription.department)) {
           return res.status(403).json({
             error: 'الفحص المحدد يخص قسماً آخر؛ لا تملك صلاحية إضافة ملاحظة عليه.',
             code: 'RECORD_DEPARTMENT_DENIED',
@@ -4211,10 +4308,14 @@ app.post(
         // carries it, so a note can never be filed under another patient's
         // visit (or a visit that does not exist). Notes with no visit link stay
         // valid, exactly as before.
+        // The grouping key is COALESCE(visit_id, id) — the same expression the
+        // record projection groups visits by — so a legacy ungrouped study is
+        // still addressable while a bare examination id that belongs to a
+        // DIFFERENT visit is rejected instead of being accepted as a visit.
         const ownedVisit = await db.get(
           `SELECT 1 AS ok FROM studies
-           WHERE patient_id = ? AND (visit_id = ? OR id = ?) LIMIT 1`,
-          [patientId, visitId, visitId]
+           WHERE patient_id = ? AND COALESCE(visit_id, id) = ? LIMIT 1`,
+          [patientId, visitId]
         );
         if (!ownedVisit) {
           return res.status(400).json({ error: 'الزيارة المحددة لا تنتمي لهذا المريض.' });
@@ -4228,13 +4329,22 @@ app.post(
       const primaryDept = recordPermissions.resolvePrimaryDepartment(req.recordFacility.facilityMode);
       // A note linked to a study inherits that study's department, so it can
       // never be filed under a different department than the content it is
-      // attached to. Otherwise the caller's own department applies, and the
-      // account's department is the fallback for a polyclinic.
+      // attached to. A standalone note may only be filed in a department the
+      // caller may actually WRITE: a licensed department the caller is
+      // restricted out of must not be selectable, otherwise the requested
+      // department would silently override the account's own boundary.
       const accountDept = recordPermissions.normalizeDepartment(req.recordPermissions.department || '');
+      const noteWriteScope = await resolveRecordScopeFor(req.user);
       const department = req.noteDepartmentOverride
-        || (requestedDept && recordPermissions.isDepartmentLicensed(req.recordFacility.facilityMode, requestedDept)
+        || (requestedDept && noteWriteScope.canWriteDepartment(requestedDept)
           ? requestedDept
           : (primaryDept || accountDept || ''));
+      if (!req.noteDepartmentOverride && !noteWriteScope.canWriteDepartment(department)) {
+        return res.status(403).json({
+          error: 'لا تملك صلاحية إضافة ملاحظة في هذا القسم.',
+          code: 'RECORD_DEPARTMENT_DENIED'
+        });
+      }
 
       const note = await medicalRecord.createNote(db, {
         patientId,
@@ -4289,7 +4399,7 @@ app.post(
       );
       if (existingNote) {
         const writeScope = await resolveRecordScopeFor(req.user);
-        if (!writeScope.canAccessDepartment(existingNote.department)) {
+        if (!writeScope.canWriteDepartment(existingNote.department)) {
           return res.status(403).json({
             error: 'هذه الملاحظة تخص قسماً آخر؛ لا تملك صلاحية تعديلها.',
             code: 'RECORD_DEPARTMENT_DENIED'
@@ -4331,7 +4441,7 @@ app.delete(
       );
       if (existingNote) {
         const writeScope = await resolveRecordScopeFor(req.user);
-        if (!writeScope.canAccessDepartment(existingNote.department)) {
+        if (!writeScope.canWriteDepartment(existingNote.department)) {
           return res.status(403).json({
             error: 'هذه الملاحظة تخص قسماً آخر؛ لا تملك صلاحية إلغائها.',
             code: 'RECORD_DEPARTMENT_DENIED'
@@ -7718,7 +7828,8 @@ whatsAppOutbox = registerWhatsAppOutbox(app, {
   resolveUserRecordPermissions
 });
 whatsappCloud.registerRoutes(app, { db, requireRoles, lock: studyMutationLock, reportStudy,
-  assertAuthor: assertReportAuthor, getPdf: getComprehensivePdfPath, financeFail, broadcastEvent });
+  assertAuthor: assertReportAuthor, getPdf: getComprehensivePdfPath, financeFail, broadcastEvent,
+  recordPermissions, resolveUserRecordPermissions });
 
 // This records an operator's initiation, not proof that WhatsApp transmitted or
 // delivered the file. WhatsApp's wa.me interface supplies no delivery receipt.

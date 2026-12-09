@@ -210,9 +210,15 @@ module.exports = function registerWhatsAppOutbox(app, { db, requireAuth, uploads
 
   app.get(`${route}/:id/attachment`, async (req, res, next) => {
     try {
+      // Ownership is resolved FIRST so a caller never learns whether a draft
+      // exists from the permission response.
       const draft = await db.get('SELECT id, pdf_name FROM whatsapp_outbox WHERE id = ? AND user_id = ?',
         [req.params.id, req.user.id]);
       if (!draft?.pdf_name) return res.status(404).json({ error: 'مرفق المسودة غير موجود.' });
+      // Releasing the file IS the handoff. Checking only the "sent" marker let a
+      // revoked user fetch the PDF here and pass it to WhatsApp themselves, so
+      // the permission is enforced before the bytes leave the server.
+      if (!(await assertMayDeliver(req, res))) return undefined;
       res.sendFile(pathFor(draft.id), {
         headers: { 'Content-Type': 'application/octet-stream' }
       }, error => {
@@ -224,9 +230,10 @@ module.exports = function registerWhatsAppOutbox(app, { db, requireAuth, uploads
   });
 
   // Handing an approved document to WhatsApp is the "share documents"
-  // capability. The draft itself may be prepared by the approval workflow, but
-  // MARKING IT SENT is what actually delivers the file, so the permission is
-  // enforced here — the one place every delivery path funnels through.
+  // capability. Preparing a draft is part of the approval workflow, but
+  // RELEASING THE FILE (attachment download) and MARKING IT SENT are both
+  // delivery, so both are gated here — the one place every outbox delivery
+  // path funnels through.
   async function assertMayDeliver(req, res) {
     if (!recordPermissions || !resolveUserRecordPermissions) return true;
     const effective = await resolveUserRecordPermissions(req.user);
