@@ -95,6 +95,42 @@ async function registerVisit(env, cookie, body) {
   return res.data;
 }
 
+/**
+ * Seeds `count` studies straight into the table, each its own visit.
+ *
+ * The pagination tests need hundreds of rows; driving that through
+ * POST /api/studies (which also runs transitions, audit rows and instance-UID
+ * generation) dominated the suite runtime without testing any more than
+ * buildPatientRecord's aggregation. The row shape mirrors what the endpoint
+ * writes, so the projection sees exactly what production would.
+ */
+async function seedStudies(env, { patientId, count, modality = 'CT', namePrefix = 'CT', price = 100, paidAmount = 40, department = null, createdOffsetSeconds = 0 }) {
+  const ids = [];
+  for (let i = 0; i < count; i += 1) {
+    const clinical = department ? JSON.stringify({ department }) : '{}';
+    await env.run(
+      `INSERT INTO studies (
+         accession_number, patient_id, modality, study_name, price, total_amount, original_price, discount_amount,
+         paid_amount, remaining_amount, debtor_type, payment_method, status, report_text, clinical_data_json,
+         technician_notes, collected_by, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'patient', 'Cash', 'waiting', '', ?, '', 1, datetime('now', ?))`,
+      [
+        `SEED-${patientId}-${modality}-${i}-${Math.floor(Math.random() * 1e6)}`,
+        patientId, modality, `${namePrefix} ${i}`,
+        price, price, price, paidAmount, Math.max(0, price - paidAmount),
+        clinical, createdOffsetSeconds ? `${createdOffsetSeconds} seconds` : '0 seconds'
+      ]
+    );
+    const [row] = await env.all('SELECT id FROM studies WHERE patient_id = ? ORDER BY id DESC LIMIT 1', [patientId]);
+    const id = Number(row.id);
+    // A study with no explicit visit_id is its own visit — set it explicitly so
+    // grouping matches what the registration endpoint does.
+    await env.run('UPDATE studies SET visit_id = id WHERE id = ?', [id]);
+    ids.push({ id, visit_id: id });
+  }
+  return ids;
+}
+
 async function uploadDocuments(env, cookie, patientId, files, extra = {}) {
   const form = new FormData();
   for (const [name, type, bytes] of files) form.append('files', new Blob([bytes], { type }), name);
@@ -1568,14 +1604,7 @@ test('REGRESSION: lifetime totals are accurate past the page window and respect 
   // 250 studies — deliberately MORE than the 200-study display page, which is
   // the only way to prove the totals are not a sum of the page.
   const N = 250;
-  const patientsStudies = [];
-  for (let i = 0; i < N; i += 1) {
-    const visit = await registerVisit(env, admin, {
-      patient_id: patient.id, modality: 'CT', study_name: `CT ${i}`,
-      price: 100, paid_amount: 40
-    });
-    patientsStudies.push(visit);
-  }
+  await seedStudies(env, { patientId: patient.id, count: N, price: 100, paidAmount: 40 });
 
   const record = (await env.call(`/api/patients/${patient.id}/medical-record`, { cookie: admin })).data.record;
 
@@ -1624,17 +1653,8 @@ test('REGRESSION: lifetime totals exclude another department but still cover tha
   // 210 radiology studies (past the page) and 210 lab studies (another
   // department). The doctor's totals must cover ALL 210 of their own and none
   // of the other department's — while the page only shows 200 rows.
-  for (let i = 0; i < 210; i += 1) {
-    await registerVisit(env, admin, {
-      patient_id: patient.id, modality: 'CT', study_name: `CT ${i}`, price: 10, paid_amount: 4
-    });
-  }
-  for (let i = 0; i < 210; i += 1) {
-    await registerVisit(env, admin, {
-      patient_id: patient.id, modality: 'LAB', study_name: `LAB ${i}`, price: 7, paid_amount: 7,
-      clinical_data: { department: 'lab' }
-    });
-  }
+  await seedStudies(env, { patientId: patient.id, count: 210, modality: 'CT', namePrefix: 'CT', price: 10, paidAmount: 4 });
+  await seedStudies(env, { patientId: patient.id, count: 210, modality: 'LAB', namePrefix: 'LAB', price: 7, paidAmount: 7, department: 'lab' });
 
   const record = (await env.call(`/api/patients/${patient.id}/medical-record`, { cookie: radDoc })).data.record;
   assert.equal(record.examinations.length, 200, 'page capped');
@@ -1671,12 +1691,7 @@ test('REGRESSION: a selected visit older than the history page is still resolved
     body: { body: 'note on the old visit', study_id: oldVisit.id }
   });
   // Then push it well past the 200-study page.
-  for (let i = 0; i < 240; i += 1) {
-    await registerVisit(env, admin, {
-      patient_id: patient.id, modality: 'CT', study_name: `CT ${i}`, price: 10, paid_amount: 5,
-      clinical_data: { diagnosis: `DIAGNOSIS ${i}` }
-    });
-  }
+  await seedStudies(env, { patientId: patient.id, count: 240, price: 10, paidAmount: 5 });
 
   // Revert "previous visits" so the caller is scoped to ONE visit.
   await env.call(`/api/users/${doctorId}/record-permissions`, {
