@@ -17,7 +17,11 @@
     record: null,
     tab: 'card',
     overlay: null,
-    loading: false
+    loading: false,
+    // Monotonic request generation. Every open()/close() invalidates the
+    // previous one so a slow response for patient A can never render into the
+    // modal that now shows patient B.
+    generation: 0
   };
 
   function esc(value) {
@@ -287,6 +291,8 @@
   }
 
   function close() {
+    // Invalidate any in-flight load so it cannot render after the modal closes.
+    state.generation += 1;
     if (state.overlay) {
       state.overlay.remove();
       state.overlay = null;
@@ -295,6 +301,7 @@
     state.record = null;
     state.patientId = null;
     state.tab = 'card';
+    state.loading = false;
   }
 
   async function open(patientId, studyId) {
@@ -308,23 +315,28 @@
       return;
     }
     ensureOverlay();
+    const generation = ++state.generation;
     state.patientId = patientId;
     state.tab = 'card';
+    state.record = null;      // never show the previous patient while loading
     state.loading = true;
     try {
       const params = studyId ? `?study_id=${encodeURIComponent(studyId)}` : '';
       const data = await fetchJson(`/api/patients/${encodeURIComponent(patientId)}/medical-record${params}`);
+      // A newer open()/close() happened while this was in flight: drop it.
+      if (generation !== state.generation) return;
       state.record = data.record || null;
       if (!state.record) throw new Error('لم يتم إرجاع ملف طبي.');
       render();
     } catch (err) {
+      if (generation !== state.generation) return;
       if (state.overlay) {
         state.overlay.querySelector('[data-record-body]').innerHTML =
           `<div class="text-center text-xs text-rose-600 py-8">${esc(err.message || 'تعذر تحميل الملف الطبي الدائم')}</div>`;
       }
       toast(err.message || 'تعذر تحميل الملف الطبي الدائم', 'error');
     } finally {
-      state.loading = false;
+      if (generation === state.generation) state.loading = false;
     }
   }
 

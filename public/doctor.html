@@ -248,13 +248,17 @@
           <span id="docPriorHistoryAlertText" class="truncate">يوجد فحوصات سابقة محفوظة لهذا المريض</span>
         </div>
         <div class="flex items-center gap-2 shrink-0">
-          <button type="button" id="docOpenRecordBtn" class="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-white text-[#0f3b68] border border-teal-300 hover:bg-teal-50 whitespace-nowrap">الملف الطبي الدائم</button>
           <button type="button" id="docOpenPriorTabBtn" class="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-teal-700 hover:bg-teal-800 text-white whitespace-nowrap">عرض الفحوصات السابقة</button>
           <button type="button" id="docMergeArchiveBtn" class="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-[#0f3b68] hover:bg-[#154e87] text-white whitespace-nowrap">دمج أرشيف المريض الشامل</button>
         </div>
       </div>
 
       <!-- Polyclinic Unified Department Switcher (visible when facility_mode === 'polyclinic') -->
+      <div id="docRecordToolbar" class="hidden px-4 py-1.5 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span class="text-slate-500 font-semibold">الملف الطبي الدائم للمريض</span>
+        <button type="button" id="docOpenRecordBtn" class="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-white text-[#0f3b68] border border-teal-300 hover:bg-teal-50 whitespace-nowrap">فتح الملف الطبي الدائم</button>
+      </div>
+
       <div id="polyclinicDeptTabs" class="hidden px-4 py-2 bg-[#0b1f3a] border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
         <div class="flex items-center gap-2 text-slate-300 font-bold">
           <span class="w-2 h-2 rounded-full bg-teal-400"></span>
@@ -2467,6 +2471,10 @@
         // delayed response can never overwrite a newer selection.
         visitNavSeq += 1;
         state.selectedStudyId = study.id;
+        // The permanent record entry point is tied to the SELECTED STUDY, not
+        // to whether prior studies exist, so it stays reachable on a patient's
+        // very first visit.
+        document.getElementById('docRecordToolbar')?.classList.remove('hidden');
         renderVisitTabs(study);
         hydrateVisitTabs(study);
         state.selectedStudyImages = [];

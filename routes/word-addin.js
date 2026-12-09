@@ -448,6 +448,10 @@ function createWordAddinRouter({
       const enriched = attachStudyFolderMeta(result.study);
       let whatsappOutboxResult;
       const whatsAppOutbox = typeof whatsAppOutboxGetter === 'function' ? whatsAppOutboxGetter() : null;
+      // Creating the WhatsApp draft is the share operation itself, so the
+      // Enqueuing builds a DRAFT that a clinician still has to hand off; the
+      // delivery itself is gated on the outbox routes (share_documents), which
+      // is where every send path — automatic, manual and browser — converges.
       if (rawAction === 'final' && req.body?.auto_queue_whatsapp === true && whatsAppOutbox) {
         try {
           const queued = await whatsAppOutbox.enqueueApprovedStudyPdf({
@@ -521,7 +525,14 @@ function createWordAddinRouter({
       if (!study) return res.status(404).json({ error: 'الفحص غير موجود.' });
       assertReportAuthor(study, req.user);
 
+      // Delivering the approved document out of the system is the "print
+      // authorized documents" capability — the Word route must honour it too,
+      // otherwise revoking it only closes the browser path.
       if (study.status === 'completed') {
+        const printCtx = await loadRecordContext(req);
+        if (!recordPermissions.hasPermission(printCtx.effective, 'print_documents')) {
+          return denyRecordPermission(res, printCtx, 'print_documents');
+        }
         const finalFile = getComprehensivePdfPath(study);
         if (!finalFile || !fs.existsSync(finalFile)) {
           return res.status(404).json({ error: 'ملف PDF النهائي غير متاح بعد.' });
@@ -658,8 +669,12 @@ function createWordAddinRouter({
   }
 
   async function recordPatientForStudy(studyId) {
+    // `assigned_doctor_id` is REQUIRED here: assertReportAuthor() only rejects a
+    // different doctor when the projection carries the assignment, so omitting
+    // it silently disabled the guard on every record route below.
     return db.get(
       `SELECT s.id, s.patient_id, s.visit_id, s.modality, s.study_name, s.status, s.signed_at,
+              s.assigned_doctor_id, s.performing_provider_id,
               p.patient_code, p.full_name
        FROM studies s INNER JOIN patients p ON p.id = s.patient_id
        WHERE s.id = ?`,
@@ -696,13 +711,27 @@ function createWordAddinRouter({
         includeNotes: canViewNotes
       });
 
+      // Same narrowing helper as the browser route: revoking "view previous
+      // visits" must remove reports, derived clinical arrays, notes and
+      // attachments too — not only the visit list.
+      let scoped = record;
       if (!canViewPrevious) {
-        record.visits = record.visits.filter((v) => v.visit_id === record.current_visit_id);
+        scoped = medicalRecord.restrictToCurrentVisit(scoped, { currentStudyId: id });
+        scoped.summary = {
+          ...scoped.summary,
+          total_visits: scoped.visits.length,
+          total_examinations: scoped.examinations.length,
+          approved_examinations: scoped.examinations.filter((e) => e.approved).length,
+          pending_examinations: scoped.examinations.filter((e) => !e.approved && e.status !== 'cancelled').length,
+          total_notes: scoped.notes.length,
+          total_attachments: scoped.attachments.length,
+          truncated: false
+        };
       }
       if (!canViewAttachments) {
-        record.attachments = [];
-        record.unlinked_attachments = [];
-        record.examinations = record.examinations.map((e) => ({ ...e, attachments: [], attachment_count: 0 }));
+        scoped.attachments = [];
+        scoped.unlinked_attachments = [];
+        scoped.examinations = scoped.examinations.map((e) => ({ ...e, attachments: [], attachment_count: 0 }));
       }
 
       await medicalRecord.recordRecordAudit(db, {
@@ -732,7 +761,7 @@ function createWordAddinRouter({
         licensed_features: {
           prior_studies_archive: ctx.hasFeature('prior_studies_archive')
         },
-        record
+        record: scoped
       });
     } catch (err) {
       financeFail(res, err, 'تعذر تحميل الملف الطبي الدائم داخل المساعد الذكي.');
@@ -884,6 +913,32 @@ function createWordAddinRouter({
       const row = await db.get('SELECT * FROM patient_attachments WHERE id = ?', [attachmentId]);
       if (!row || Number(row.patient_id) !== Number(study.patient_id)) {
         return res.status(404).json({ error: 'المستند غير موجود على ملف هذا المريض.' });
+      }
+
+      // Same department scope as the browser route: the relay must not become
+      // a way around the restriction.
+      const scope = recordPermissions.createRecordScope({
+        facilityMode: ctx.facilityMode,
+        effectivePermissions: ctx.effective,
+        userDepartment: ctx.userDepartment
+      });
+      const attachmentType = medicalRecord.attachmentTypeOf(row);
+      const opaqueOffice = attachmentType === 'word' || attachmentType === 'excel';
+      if (opaqueOffice && !recordPermissions.hasPermission(ctx.effective, 'download_attachments')) {
+        return denyRecordPermission(res, ctx, 'download_attachments');
+      }
+      if (row.study_id) {
+        const linked = await db.get('SELECT id, modality, clinical_data_json FROM studies WHERE id = ?', [Number(row.study_id)]);
+        if (linked) {
+          let clinical = {};
+          try { clinical = JSON.parse(linked.clinical_data_json || '{}'); } catch (_) { clinical = {}; }
+          if (!scope.describeStudy(linked, clinical).content_visible) {
+            return res.status(403).json({
+              error: 'هذا المستند يخص قسماً آخر؛ لا تملك صلاحية الوصول إليه.',
+              code: 'RECORD_DEPARTMENT_DENIED'
+            });
+          }
+        }
       }
 
       const resolvedRoot = path.resolve(uploadsDir);
