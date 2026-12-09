@@ -248,6 +248,7 @@
           <span id="docPriorHistoryAlertText" class="truncate">يوجد فحوصات سابقة محفوظة لهذا المريض</span>
         </div>
         <div class="flex items-center gap-2 shrink-0">
+          <button type="button" id="docOpenRecordBtn" class="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-white text-[#0f3b68] border border-teal-300 hover:bg-teal-50 whitespace-nowrap">الملف الطبي الدائم</button>
           <button type="button" id="docOpenPriorTabBtn" class="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-teal-700 hover:bg-teal-800 text-white whitespace-nowrap">عرض الفحوصات السابقة</button>
           <button type="button" id="docMergeArchiveBtn" class="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-[#0f3b68] hover:bg-[#154e87] text-white whitespace-nowrap">دمج أرشيف المريض الشامل</button>
         </div>
@@ -999,6 +1000,7 @@
   <script src="print-engine.js"></script>
   <script src="print-ui.js"></script>
   <script src="doctor-workflow.js"></script>
+  <script src="patient-record-ui.js"></script>
 
   <script>
     (function () {
@@ -1826,6 +1828,19 @@
 
       els.docOpenPriorTabBtn?.addEventListener('click', () => {
         setActiveSideTab('history');
+      });
+
+      // Permanent patient medical record (read-only mirror of the Smart Helper
+      // record API). Notes are authored in the Word Smart Helper so there is a
+      // single clinical editing surface.
+      document.getElementById('docOpenRecordBtn')?.addEventListener('click', () => {
+        const study = state.studiesMap.get(String(state.selectedStudyId));
+        const patientId = study ? study.patient_id : null;
+        if (!patientId) {
+          RIS.showToast('اختر حالة المريض أولاً لعرض الملف الطبي الدائم.', 'warning');
+          return;
+        }
+        if (window.RISPatientRecord) window.RISPatientRecord.open(patientId, study ? study.id : null);
       });
 
       els.docMergeArchiveBtn?.addEventListener('click', async () => {

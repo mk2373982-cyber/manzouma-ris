@@ -344,6 +344,7 @@ async function createSchemaTables() {
       password_hash TEXT NOT NULL,
       full_name TEXT NOT NULL,
       role TEXT NOT NULL CHECK(role IN ('admin', 'reception', 'doctor')),
+      department TEXT NOT NULL DEFAULT '',
       is_active INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0, 1)),
       must_change_password INTEGER NOT NULL DEFAULT 0 CHECK(must_change_password IN (0, 1)),
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -427,6 +428,7 @@ async function createExtensionTablesIfNeeded() {
       study_id INTEGER DEFAULT NULL REFERENCES studies(id) ON DELETE SET NULL,
       title TEXT NOT NULL,
       category TEXT NOT NULL DEFAULT 'prior_studies',
+      notes TEXT NOT NULL DEFAULT '',
       file_path TEXT NOT NULL,
       mime_type TEXT NOT NULL,
       file_size INTEGER NOT NULL DEFAULT 0,
@@ -434,7 +436,18 @@ async function createExtensionTablesIfNeeded() {
       created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
     )
   `);
+  // Optional descriptive note attached to every uploaded document. Guarded so an
+  // existing patient_attachments table (with live rows) upgrades in place.
+  const attachmentCols = new Set((await all(`PRAGMA table_info(patient_attachments)`)).map((c) => c.name));
+  if (!attachmentCols.has('notes')) {
+    console.log('Migrating patient_attachments table to add notes...');
+    await run(`ALTER TABLE patient_attachments ADD COLUMN notes TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!attachmentCols.has('updated_at')) {
+    await run(`ALTER TABLE patient_attachments ADD COLUMN updated_at DATETIME DEFAULT NULL`);
+  }
   await run('CREATE INDEX IF NOT EXISTS idx_patient_attachments_patient ON patient_attachments(patient_id, created_at)');
+  await run('CREATE INDEX IF NOT EXISTS idx_patient_attachments_study ON patient_attachments(study_id)');
   await run(`
     CREATE TABLE IF NOT EXISTS referring_doctor_contacts (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -486,6 +499,78 @@ async function createExtensionTablesIfNeeded() {
     provider_id TEXT PRIMARY KEY, status TEXT NOT NULL,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
   )`);
+
+  // ─── Permanent patient medical record (additive, backward compatible) ──────
+  // A patient already owns ONE permanent record: the `patients` row with its
+  // stable, unique patient_code. Visits are not a second source of truth — they
+  // are derived from the existing studies.visit_id grouping, so the record can
+  // never fork into a duplicate patient or a duplicated clinical row. Only the
+  // genuinely new clinical content is stored, in these two tables:
+  //
+  //   patient_record_audit — append-only trail of sensitive record operations
+  //                          (notes, corrections, prints, shares, downloads).
+  //   patient_clinical_notes — optional, non-finalized clinical notes that are
+  //                          never part of an approved (immutable) report.
+  //
+  // Existing rows are untouched; no column is rewritten or dropped.
+  await run(`
+    CREATE TABLE IF NOT EXISTS patient_clinical_notes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      patient_id INTEGER NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+      study_id INTEGER DEFAULT NULL REFERENCES studies(id) ON DELETE SET NULL,
+      visit_id INTEGER DEFAULT NULL,
+      note_type TEXT NOT NULL DEFAULT 'clinical_note',
+      title TEXT NOT NULL DEFAULT '',
+      body TEXT NOT NULL DEFAULT '',
+      specialty_fields_json TEXT NOT NULL DEFAULT '{}',
+      author_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      author_name TEXT NOT NULL DEFAULT '',
+      department TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'active',
+      version INTEGER NOT NULL DEFAULT 1,
+      superseded_by INTEGER DEFAULT NULL REFERENCES patient_clinical_notes(id) ON DELETE SET NULL,
+      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  await run('CREATE INDEX IF NOT EXISTS idx_patient_notes_patient ON patient_clinical_notes(patient_id, created_at)');
+  await run('CREATE INDEX IF NOT EXISTS idx_patient_notes_study ON patient_clinical_notes(study_id)');
+  await run('CREATE INDEX IF NOT EXISTS idx_patient_notes_visit ON patient_clinical_notes(visit_id)');
+
+  await run(`
+    CREATE TABLE IF NOT EXISTS patient_record_audit (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      patient_id INTEGER NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+      study_id INTEGER DEFAULT NULL,
+      visit_id INTEGER DEFAULT NULL,
+      entity_type TEXT NOT NULL,
+      entity_id INTEGER DEFAULT NULL,
+      action TEXT NOT NULL,
+      permission TEXT NOT NULL DEFAULT '',
+      user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      user_name TEXT NOT NULL DEFAULT '',
+      details_json TEXT NOT NULL DEFAULT '{}',
+      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  await run('CREATE INDEX IF NOT EXISTS idx_patient_record_audit_patient ON patient_record_audit(patient_id, created_at)');
+  await run('CREATE INDEX IF NOT EXISTS idx_patient_record_audit_action ON patient_record_audit(action, created_at)');
+
+  // Granular per-user patient-record permissions (JSON map of permission key →
+  // boolean). Existing users keep an empty map, which resolves to the built-in
+  // role defaults, so nothing changes for accounts created before this upgrade.
+  const userColsForPermissions = new Set((await all(`PRAGMA table_info(users)`)).map((c) => c.name));
+  if (!userColsForPermissions.has('record_permissions_json')) {
+    console.log('Migrating users table to add record_permissions_json...');
+    await run(`ALTER TABLE users ADD COLUMN record_permissions_json TEXT NOT NULL DEFAULT '{}'`);
+  }
+  // Optional clinical department for polyclinic accounts: only used to decide
+  // which OTHER departments' records need the explicit cross-department
+  // permission. Empty means "not restricted", which is the previous behaviour.
+  if (!userColsForPermissions.has('department')) {
+    console.log('Migrating users table to add department...');
+    await run(`ALTER TABLE users ADD COLUMN department TEXT NOT NULL DEFAULT ''`);
+  }
 
   const studyCols = new Set((await all(`PRAGMA table_info(studies)`)).map((c) => c.name));
   if (!studyCols.has('signed_by_name')) {
@@ -924,6 +1009,9 @@ async function createIndexes() {
   await run(`CREATE INDEX IF NOT EXISTS idx_studies_assigned_doctor ON studies(assigned_doctor_id)`);
   await run(`CREATE INDEX IF NOT EXISTS idx_studies_modality ON studies(modality)`);
   await run(`CREATE INDEX IF NOT EXISTS idx_studies_created ON studies(created_at)`);
+  // Longitudinal patient-record queries group a patient's studies by visit,
+  // newest first; this composite index keeps that read cheap on large archives.
+  await run(`CREATE INDEX IF NOT EXISTS idx_studies_patient_visit ON studies(patient_id, visit_id)`);
   await run(`CREATE INDEX IF NOT EXISTS idx_expenses_created ON expenses(created_at)`);
   await run(`CREATE INDEX IF NOT EXISTS idx_exam_presets_modality ON exam_presets(modality)`);
   await run(`CREATE INDEX IF NOT EXISTS idx_users_username ON users(username)`);
@@ -1757,6 +1845,36 @@ async function setManagerPin(pin) {
   await run(`UPDATE center_settings SET manager_pin = ?, updated_at = CURRENT_TIMESTAMP WHERE id = 1`, [hashManagerPin(pin)]);
 }
 
+// Granular patient-record permissions live on the user row. The raw JSON is
+// returned as-is; lib/patient-record-permissions.js is the only place that
+// interprets it, so no route has to parse or re-validate the blob.
+async function getUserRecordPermissions(userId) {
+  const row = await get(`SELECT id, role, department, record_permissions_json FROM users WHERE id = ?`, [userId]);
+  if (!row) return null;
+  return {
+    id: row.id,
+    role: row.role,
+    department: row.department || '',
+    record_permissions_json: row.record_permissions_json || '{}'
+  };
+}
+
+async function setUserDepartment(userId, department) {
+  const result = await run(
+    `UPDATE users SET department = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+    [department || '', userId]
+  );
+  return result.changes > 0;
+}
+
+async function setUserRecordPermissions(userId, jsonBlob) {
+  const result = await run(
+    `UPDATE users SET record_permissions_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+    [jsonBlob || '{}', userId]
+  );
+  return result.changes > 0;
+}
+
 // Upgrade installations (and restored backups) that still hold a plain-text PIN.
 async function migrateManagerPinHashIfNeeded() {
   const row = await get(`SELECT manager_pin FROM center_settings WHERE id = 1`);
@@ -1830,6 +1948,9 @@ module.exports = {
   isManagerPinSet,
   verifyManagerPin,
   setManagerPin,
+  getUserRecordPermissions,
+  setUserRecordPermissions,
+  setUserDepartment,
   createExpense,
   listExpenses,
   getDailyExpensesTotal,

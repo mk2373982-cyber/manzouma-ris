@@ -74,7 +74,11 @@ function createWordAddinRouter({
   financeError,
   financeFail,
   getEffectiveFeatureToggles,
-  whatsAppOutboxGetter
+  whatsAppOutboxGetter,
+  medicalRecord,
+  recordPermissions,
+  uploadsDir,
+  patientHistoryDir
 }) {
   const router = express.Router();
 
@@ -608,6 +612,307 @@ function createWordAddinRouter({
   </script>
 </body>
 </html>`);
+  });
+
+
+  // ─── Permanent patient medical record inside the Smart Helper ───────────────
+  // The Word sidebar must reach the patient card, history, previous visits,
+  // reports and attachments WITHOUT leaving the clinical workflow, so these
+  // routes are study-scoped: the launch token already proves which study (and
+  // therefore which patient) the doctor is legitimately working on.
+  //
+  // Two independent gates apply to every route below:
+  //   1. authenticateWordLaunchOrSession / authenticateWordAddinRead — the
+  //      existing Word Helper authentication architecture (unchanged).
+  //   2. The granular patient-record permission, resolved server-side from the
+  //      user row. Interface state is never trusted.
+  // A record permission can never bypass facility licensing: the license is
+  // still resolved separately for the facility-specific sections.
+
+  async function loadRecordContext(req) {
+    const user = req.user;
+    const stored = await db.get('SELECT record_permissions_json, department FROM users WHERE id = ?', [user.id]);
+    const effective = recordPermissions.resolveEffectivePermissions(
+      user.role,
+      stored ? stored.record_permissions_json : '{}'
+    );
+    const settings = await db.getCenterSettings();
+    const licenseState = await db.getSystemLicenseState();
+    const facilityMode = settings.facility_mode || settings.facility_type || 'radiology';
+    return {
+      effective,
+      userDepartment: stored ? recordPermissions.normalizeDepartment(stored.department) : '',
+      facilityMode,
+      licenseState,
+      hasFeature: (key) => Boolean(licenseState.is_active) && licensing.hasLicensedFeature(licenseState.features, key)
+    };
+  }
+
+  function denyRecordPermission(res, ctx, permissionKey) {
+    const meta = recordPermissions.RECORD_PERMISSIONS[permissionKey];
+    return res.status(403).json({
+      error: `ليس لديك صلاحية «${meta ? meta.label_ar : permissionKey}» على ملف المريض.`,
+      code: 'RECORD_PERMISSION_DENIED',
+      permission: permissionKey
+    });
+  }
+
+  async function recordPatientForStudy(studyId) {
+    return db.get(
+      `SELECT s.id, s.patient_id, s.visit_id, s.modality, s.study_name, s.status, s.signed_at,
+              p.patient_code, p.full_name
+       FROM studies s INNER JOIN patients p ON p.id = s.patient_id
+       WHERE s.id = ?`,
+      [studyId]
+    );
+  }
+
+  // Patient Card + History + Previous Visits + Reports + Attachments, all in a
+  // single response so the sidebar renders in one round trip.
+  router.get('/studies/:id/patient-record', authenticateWordAddinRead, async (req, res) => {
+    try {
+      const id = parsePositiveId(req.params.id);
+      if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
+      const study = await recordPatientForStudy(id);
+      if (!study) return res.status(404).json({ error: 'الفحص غير موجود.' });
+      assertReportAuthor(study, req.user);
+
+      const ctx = await loadRecordContext(req);
+      if (!recordPermissions.hasPermission(ctx.effective, 'view_patient_record')) {
+        return denyRecordPermission(res, ctx, 'view_patient_record');
+      }
+
+      const canViewNotes = recordPermissions.hasPermission(ctx.effective, 'view_clinical_notes');
+      const canViewPrevious = recordPermissions.hasPermission(ctx.effective, 'view_previous_visits');
+      const canViewAttachments = recordPermissions.hasPermission(ctx.effective, 'view_attachments')
+        && ctx.hasFeature('prior_studies_archive');
+
+      const record = await medicalRecord.buildPatientRecord(db, {
+        patientId: Number(study.patient_id),
+        facilityMode: ctx.facilityMode,
+        effectivePermissions: ctx.effective,
+        userDepartment: ctx.userDepartment,
+        currentStudyId: id,
+        includeNotes: canViewNotes
+      });
+
+      if (!canViewPrevious) {
+        record.visits = record.visits.filter((v) => v.visit_id === record.current_visit_id);
+      }
+      if (!canViewAttachments) {
+        record.attachments = [];
+        record.unlinked_attachments = [];
+        record.examinations = record.examinations.map((e) => ({ ...e, attachments: [], attachment_count: 0 }));
+      }
+
+      await medicalRecord.recordRecordAudit(db, {
+        patientId: Number(study.patient_id),
+        studyId: id,
+        visitId: study.visit_id || study.id,
+        entityType: 'record',
+        entityId: Number(study.patient_id),
+        action: 'record_viewed_smart_helper',
+        permission: 'view_patient_record',
+        user: req.user,
+        details: { facility_mode: ctx.facilityMode }
+      });
+
+      res.json({
+        ok: true,
+        study: {
+          id: Number(study.id),
+          visit_id: study.visit_id ? Number(study.visit_id) : Number(study.id),
+          modality: study.modality,
+          study_name: study.study_name,
+          status: study.status,
+          approved: study.status === 'completed' || Boolean(study.signed_at)
+        },
+        permissions: ctx.effective,
+        facility_mode: ctx.facilityMode,
+        licensed_features: {
+          prior_studies_archive: ctx.hasFeature('prior_studies_archive')
+        },
+        record
+      });
+    } catch (err) {
+      financeFail(res, err, 'تعذر تحميل الملف الطبي الدائم داخل المساعد الذكي.');
+    }
+  });
+
+  // Optional clinical note added from the sidebar — no template required.
+  router.post('/studies/:id/patient-record/notes', authenticateWordLaunchOrSession, studyMutationLock, async (req, res) => {
+    try {
+      const id = parsePositiveId(req.params.id);
+      if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
+      const study = await recordPatientForStudy(id);
+      if (!study) return res.status(404).json({ error: 'الفحص غير موجود.' });
+      assertReportAuthor(study, req.user);
+
+      const ctx = await loadRecordContext(req);
+      if (!recordPermissions.hasPermission(ctx.effective, 'add_clinical_notes')) {
+        return denyRecordPermission(res, ctx, 'add_clinical_notes');
+      }
+      if (study.status === 'completed' || study.signed_at) {
+        return res.status(409).json({ error: 'التقرير معتمد ومقفل؛ لا يمكن إضافة ملاحظة مرتبطة به.' });
+      }
+
+      const patientId = Number(study.patient_id);
+      const body = String(req.body?.body || req.body?.note_body || '');
+      if (body.length > 20000) {
+        return res.status(400).json({ error: 'نص الملاحظة أطول من الحد المسموح.' });
+      }
+      const requestedDept = cleanText(req.body?.department, 20).toLowerCase();
+      const primaryDept = recordPermissions.resolvePrimaryDepartment(ctx.facilityMode);
+      const note = await medicalRecord.createNote(db, {
+        patientId,
+        studyId: id,
+        visitId: study.visit_id ? Number(study.visit_id) : Number(study.id),
+        noteType: req.body?.note_type,
+        title: req.body?.title,
+        body,
+        specialtyFields: req.body?.specialty_fields,
+        department: recordPermissions.isDepartmentLicensed(ctx.facilityMode, requestedDept || primaryDept || 'radiology')
+          ? (requestedDept || primaryDept || '')
+          : (primaryDept || ''),
+        user: req.user
+      });
+      await medicalRecord.recordRecordAudit(db, {
+        patientId,
+        studyId: id,
+        visitId: study.visit_id || study.id,
+        entityType: 'note',
+        entityId: note.id,
+        action: 'note_added_smart_helper',
+        permission: 'add_clinical_notes',
+        user: req.user,
+        details: { note_type: note.note_type }
+      });
+      broadcastEvent('patient:record_updated', { patient_id: patientId });
+      res.status(201).json({ ok: true, note, message: 'تمت إضافة الملاحظة إلى الملف الطبي الدائم.' });
+    } catch (err) {
+      await logRejectedTransition(req.user, err);
+      financeFail(res, err, 'تعذر حفظ الملاحظة من المساعد الذكي.');
+    }
+  });
+
+  // One-click copy source: the plain text of an APPROVED prior report. The
+  // text is served read-only and never re-opens the prior study for editing.
+  router.get('/studies/:id/patient-record/prior-report/:priorId', authenticateWordAddinRead, async (req, res) => {
+    try {
+      const id = parsePositiveId(req.params.id);
+      const priorId = parsePositiveId(req.params.priorId);
+      if (!id || !priorId) return res.status(400).json({ error: 'معرّف غير صالح.' });
+      const study = await recordPatientForStudy(id);
+      if (!study) return res.status(404).json({ error: 'الفحص غير موجود.' });
+      assertReportAuthor(study, req.user);
+
+      const ctx = await loadRecordContext(req);
+      if (!recordPermissions.hasPermission(ctx.effective, 'view_previous_visits')) {
+        return denyRecordPermission(res, ctx, 'view_previous_visits');
+      }
+
+      const prior = await db.get(
+        `SELECT s.id, s.study_name, s.modality, s.status, s.report_text, s.signed_by_name, s.signed_at, s.created_at, s.patient_id
+         FROM studies s WHERE s.id = ? AND s.patient_id = ?`,
+        [priorId, study.patient_id]
+      );
+      if (!prior) return res.status(404).json({ error: 'التقرير السابق غير موجود على ملف هذا المريض.' });
+      const approved = prior.status === 'completed' || Boolean(prior.signed_at);
+      if (!approved) return res.status(409).json({ error: 'التقرير السابق غير معتمد؛ لا يمكن استنساخ نصه.' });
+
+      const safeHtml = sanitizeHtml(prior.report_text || '');
+      const plain = reportDocuments.plainText(safeHtml);
+      await medicalRecord.recordRecordAudit(db, {
+        patientId: Number(study.patient_id),
+        studyId: id,
+        entityType: 'report',
+        entityId: priorId,
+        action: 'prior_report_read',
+        permission: 'view_previous_visits',
+        user: req.user
+      });
+      res.json({
+        ok: true,
+        prior: {
+          id: Number(prior.id),
+          study_name: prior.study_name,
+          modality: prior.modality,
+          signed_by_name: prior.signed_by_name || '',
+          signed_at: prior.signed_at || null,
+          created_at: prior.created_at,
+          immutable: true,
+          report_plain_text: plain,
+          summary: extractSmartSummary(plain)
+        }
+      });
+    } catch (err) {
+      financeFail(res, err, 'تعذر تحميل التقرير السابق.');
+    }
+  });
+
+
+  // Token-authenticated document relay for the Smart Helper. The taskpane has no
+  // session cookie, so the file is streamed through THIS route using the same
+  // launch-token authentication as every other helper call. The bytes come from
+  // the existing secure attachment storage (patient-history/<patient_id>/) and
+  // are only served when the attachment actually belongs to the study's patient.
+  router.get('/studies/:id/patient-documents/:attachmentId', authenticateWordAddinRead, async (req, res) => {
+    try {
+      const id = parsePositiveId(req.params.id);
+      const attachmentId = parsePositiveId(req.params.attachmentId);
+      if (!id || !attachmentId) return res.status(400).json({ error: 'معرّف غير صالح.' });
+      const study = await recordPatientForStudy(id);
+      if (!study) return res.status(404).json({ error: 'الفحص غير موجود.' });
+      assertReportAuthor(study, req.user);
+
+      const ctx = await loadRecordContext(req);
+      if (!recordPermissions.hasPermission(ctx.effective, 'view_attachments')) {
+        return denyRecordPermission(res, ctx, 'view_attachments');
+      }
+      const wantsDownload = req.query.download === '1' || req.query.download === 'true';
+      if (wantsDownload && !recordPermissions.hasPermission(ctx.effective, 'download_attachments')) {
+        return denyRecordPermission(res, ctx, 'download_attachments');
+      }
+      if (!ctx.hasFeature('prior_studies_archive')) {
+        return res.status(403).json({
+          error: 'أرشيف مستندات المريض غير مفعّل في ترخيص المنشأة الحالي (إضافة مدفوعة).',
+          code: 'FEATURE_NOT_LICENSED',
+          feature: 'prior_studies_archive'
+        });
+      }
+
+      const row = await db.get('SELECT * FROM patient_attachments WHERE id = ?', [attachmentId]);
+      if (!row || Number(row.patient_id) !== Number(study.patient_id)) {
+        return res.status(404).json({ error: 'المستند غير موجود على ملف هذا المريض.' });
+      }
+
+      const resolvedRoot = path.resolve(uploadsDir);
+      const historyRoot = path.resolve(patientHistoryDir);
+      const filePath = path.resolve(resolvedRoot, String(row.file_path || ''));
+      if (!filePath.startsWith(historyRoot + path.sep) || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+        return res.status(404).json({ error: 'ملف المستند غير موجود على القرص.' });
+      }
+
+      await medicalRecord.recordRecordAudit(db, {
+        patientId: Number(study.patient_id),
+        studyId: id,
+        entityType: 'attachment',
+        entityId: attachmentId,
+        action: wantsDownload ? 'attachment_download' : 'attachment_preview',
+        permission: wantsDownload ? 'download_attachments' : 'view_attachments',
+        user: req.user,
+        details: { source: 'smart_helper' }
+      });
+
+      const safeName = String(row.title || 'attachment').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').slice(0, 120) || 'attachment';
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Type', String(row.mime_type || 'application/octet-stream'));
+      res.setHeader('Content-Disposition', `${wantsDownload ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(safeName)}`);
+      return res.sendFile(filePath);
+    } catch (err) {
+      financeFail(res, err, 'تعذر فتح المستند من المساعد الذكي.');
+    }
   });
 
   // Study-scoped real-time SSE stream for the Word Add-in Case Card

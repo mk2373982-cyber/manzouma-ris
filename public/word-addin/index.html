@@ -80,6 +80,9 @@
       <button type="button" class="tab-btn" data-addin-tab="priors" id="tabBtnPriors" role="tab">
         السابقة (<span id="priorsTotalCount">0</span>)
       </button>
+      <button type="button" class="tab-btn" data-addin-tab="record" id="tabBtnRecord" role="tab">
+        بطاقة المريض
+      </button>
     </nav>
 
     <!-- Tab Panel 1: Personal & Center Templates -->
@@ -146,6 +149,55 @@
         سجل الفحوصات والتقارير السابقة للمريض:
       </div>
       <div id="priorsListContainer" class="list-stack"></div>
+    </section>
+
+    <!-- Tab Panel 4: Permanent Patient Record (card / history / visits / documents) -->
+    <section class="card tab-panel" id="panelRecord" role="tabpanel" hidden>
+      <div class="record-head">
+        <div class="record-head-main">
+          <span class="record-code" id="recordPatientCode" dir="ltr">—</span>
+          <span class="record-name" id="recordPatientName">بطاقة المريض</span>
+        </div>
+        <span class="meta-chip" id="recordVisitCount">0 زيارة</span>
+      </div>
+      <p class="record-hint" id="recordHint">
+        الملف الطبي الدائم مرتبط برقم ملف المريض؛ كل زيارة جديدة تُضاف إليه ولا تستبدله.
+      </p>
+
+      <div class="record-subtabs" role="tablist" aria-label="أقسام الملف الطبي">
+        <button type="button" class="record-subtab is-active" data-record-tab="card" role="tab">البطاقة</button>
+        <button type="button" class="record-subtab" data-record-tab="history" role="tab">التاريخ المرضي</button>
+        <button type="button" class="record-subtab" data-record-tab="visits" role="tab">الزيارات</button>
+        <button type="button" class="record-subtab" data-record-tab="documents" role="tab">المستندات</button>
+      </div>
+
+      <div class="record-body" id="recordCardPane" data-record-pane="card">
+        <div id="recordCardContent" class="record-stack"></div>
+        <div class="record-note-form" id="recordNoteForm" hidden>
+          <label class="record-label" for="recordNoteType">نوع الملاحظة (اختياري)</label>
+          <select id="recordNoteType" class="input-sm">
+            <option value="clinical_note">ملاحظة سريرية</option>
+            <option value="medical_history">تاريخ مرضي</option>
+            <option value="diagnosis">تشخيص</option>
+            <option value="treatment_plan">خطة علاج</option>
+            <option value="follow_up">متابعة</option>
+          </select>
+          <label class="record-label" for="recordNoteTitle">عنوان مختصر (اختياري)</label>
+          <input id="recordNoteTitle" type="text" class="input-sm" maxlength="200" placeholder="مثال: متابعة ضغط الدم">
+          <label class="record-label" for="recordNoteBody">نص الملاحظة</label>
+          <textarea id="recordNoteBody" class="input-sm record-textarea" rows="4" maxlength="20000" placeholder="اكتب الملاحظة السريرية كما في الكرت الطبي الورقي..."></textarea>
+          <button type="button" id="recordSaveNoteBtn" class="btn btn-draft" style="width:100%;">حفظ الملاحظة في الملف الدائم</button>
+        </div>
+      </div>
+      <div class="record-body" id="recordHistoryPane" data-record-pane="history" hidden>
+        <div id="recordHistoryContent" class="record-stack"></div>
+      </div>
+      <div class="record-body" id="recordVisitsPane" data-record-pane="visits" hidden>
+        <div id="recordVisitsContent" class="record-stack"></div>
+      </div>
+      <div class="record-body" id="recordDocumentsPane" data-record-pane="documents" hidden>
+        <div id="recordDocumentsContent" class="record-stack"></div>
+      </div>
     </section>
   </main>
 

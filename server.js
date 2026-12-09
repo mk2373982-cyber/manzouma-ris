@@ -28,6 +28,8 @@ const { resolveRuntimePaths, ensureRuntimeDirectories } = require('./lib/runtime
 const licensing = require('./lib/licensing');
 const { createRotatingErrorLogger } = require('./lib/error-logger');
 const { spawn: spawnChildProcess } = require('child_process');
+const recordPermissions = require('./lib/patient-record-permissions');
+const medicalRecord = require('./lib/medical-record');
 
 const pacsService = createOrthancPacsService();
 const runtimePaths = ensureRuntimeDirectories(resolveRuntimePaths());
@@ -543,6 +545,102 @@ function requireRoles(...allowedRoles) {
       return res.status(500).json({ error: 'تعذر التحقق من صلاحيات المستخدم.' });
     }
   };
+}
+
+// ─── Granular patient-record permissions (server-side enforcement) ─────────
+// Resolves the caller's effective map from the role defaults plus the
+// administrator-set overrides stored on the user row. Cached per request only.
+// NOTE: the resolved map is cached in a WeakMap keyed by the request's user
+// object — never on the object itself, which /api/me serializes verbatim.
+const recordPermissionCache = new WeakMap();
+async function resolveUserRecordPermissions(user) {
+  if (!user || !user.id) return recordPermissions.resolveEffectivePermissions('reception', '{}');
+  const cached = recordPermissionCache.get(user);
+  if (cached) return cached;
+  const row = await db.getUserRecordPermissions(user.id);
+  const effective = recordPermissions.resolveEffectivePermissions(
+    (row && row.role) || user.role,
+    row ? row.record_permissions_json : '{}'
+  );
+  // The account's own clinical department (polyclinic boundary). Kept next to
+  // the permissions because both are needed to decide what a doctor may read.
+  Object.defineProperty(effective, 'department', {
+    value: row ? recordPermissions.normalizeDepartment(row.department) : '',
+    enumerable: false
+  });
+  recordPermissionCache.set(user, effective);
+  return effective;
+}
+
+async function getRecordContext() {
+  const settings = await db.getCenterSettings();
+  const facilityMode = settings.facility_mode || settings.facility_type || 'radiology';
+  return { settings, facilityMode };
+}
+
+// Builds a guard that answers 403 (Arabic, explicit code) when the caller lacks
+// a record permission. Runs AFTER requireAuth so req.user is resolved.
+function requireRecordPermission(permissionKey) {
+  return async (req, res, next) => {
+    try {
+      const user = await resolveSessionUser(req);
+      if (!user) {
+        return res.status(401).json({ error: 'يرجى تسجيل الدخول للمتابعة.', code: 'UNAUTHENTICATED' });
+      }
+      const effective = await resolveUserRecordPermissions(user);
+      if (!recordPermissions.hasPermission(effective, permissionKey)) {
+        const meta = recordPermissions.RECORD_PERMISSIONS[permissionKey];
+        return res.status(403).json({
+          error: `ليس لديك صلاحية «${meta ? meta.label_ar : permissionKey}» على ملف المريض. راجع مدير النظام.`,
+          code: 'RECORD_PERMISSION_DENIED',
+          permission: permissionKey
+        });
+      }
+      return next();
+    } catch (err) {
+      console.error('requireRecordPermission error:', err);
+      return res.status(500).json({ error: 'تعذر التحقق من صلاحيات ملف المريض.' });
+    }
+  };
+}
+
+// Cheap inline check for routes that already resolved the caller with
+// requireAuth. Used where a *delivery* action (print / share) needs the
+// granular permission but the record permission middleware chain is too broad.
+async function requireRecordPermissionInline(req, res, permissionKey) {
+  const user = await resolveSessionUser(req);
+  if (!user) {
+    res.status(401).json({ error: 'يرجى تسجيل الدخول للمتابعة.', code: 'UNAUTHENTICATED' });
+    return null;
+  }
+  const effective = await resolveUserRecordPermissions(user);
+  if (!recordPermissions.hasPermission(effective, permissionKey)) {
+    const meta = recordPermissions.RECORD_PERMISSIONS[permissionKey];
+    res.status(403).json({
+      error: `ليس لديك صلاحية «${meta ? meta.label_ar : permissionKey}». راجع مدير النظام.`,
+      code: 'RECORD_PERMISSION_DENIED',
+      permission: permissionKey
+    });
+    return null;
+  }
+  return effective;
+}
+
+// Resolves the caller's permissions AND the license-derived facility mode once
+// per request, and stashes them for the handler.
+async function loadRecordAccess(req, res, next) {
+  try {
+    const user = await resolveSessionUser(req);
+    if (!user) {
+      return res.status(401).json({ error: 'يرجى تسجيل الدخول للمتابعة.', code: 'UNAUTHENTICATED' });
+    }
+    req.recordPermissions = await resolveUserRecordPermissions(user);
+    req.recordFacility = await getRecordContext();
+    return next();
+  } catch (err) {
+    console.error('loadRecordAccess error:', err);
+    return res.status(500).json({ error: 'تعذر تجهيز صلاحيات ملف المريض.' });
+  }
 }
 
 // Paid add-on gate: the feature key must be baked into the currently-active
@@ -1730,10 +1828,15 @@ app.get('/api/me', async (req, res) => {
       return res.status(401).json({ authenticated: false, error: 'غير مسجل الدخول.' });
     }
     res.setHeader('Cache-Control', 'no-store');
+    // The interface mirrors the SERVER-verified permissions so it never offers
+    // an action the API would refuse. The API remains the only control.
+    const effectivePermissions = await resolveUserRecordPermissions(user);
     return res.json({
       authenticated: true,
       csrf_token: sessionCsrfToken(extractRawSessionToken(req)),
       user,
+      record_permissions: effectivePermissions,
+      record_department: effectivePermissions.department || '',
       home_url: getHomeRouteForRole(user.role)
     });
   } catch (err) {
@@ -1771,16 +1874,95 @@ app.get('/api/doctors', requireAuth, async (_req, res) => {
 app.get('/api/users', requireRoles('admin'), async (_req, res) => {
   try {
     const rows = await db.all(
-      `SELECT id, username, full_name, role, is_active, commission_type, commission_value, created_at, updated_at
+      `SELECT id, username, full_name, role, department, is_active, commission_type, commission_value,
+              record_permissions_json, created_at, updated_at
        FROM users
        ORDER BY
          CASE role WHEN 'admin' THEN 0 WHEN 'doctor' THEN 1 ELSE 2 END,
          id ASC`
     );
-    res.json(rows);
+    res.json(rows.map((row) => {
+      const { record_permissions_json, ...rest } = row;
+      return {
+        ...rest,
+        record_permissions: recordPermissions.resolveEffectivePermissions(row.role, record_permissions_json),
+        record_permission_overrides: recordPermissions.normalizePermissionOverrides(record_permissions_json)
+      };
+    }));
   } catch (err) {
     console.error('GET /api/users error:', err);
     res.status(500).json({ error: 'تعذر جلب قائمة المستخدمين.' });
+  }
+});
+
+// Permission catalog for the admin screen: labels, descriptions and the
+// built-in default for a role. Read-only; enforcement stays on the server.
+app.get('/api/admin/record-permissions', requireRoles('admin'), (req, res) => {
+  const role = ALLOWED_ROLES.includes(req.query.role) ? req.query.role : 'doctor';
+  res.json({
+    permissions: recordPermissions.describePermissions(role),
+    role,
+    roles: ALLOWED_ROLES
+  });
+});
+
+app.put('/api/users/:id/record-permissions', requireRoles('admin'), async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف المستخدم غير صالح.' });
+    const target = await db.get('SELECT id, username, full_name, role, department, record_permissions_json FROM users WHERE id = ?', [id]);
+    if (!target) return res.status(404).json({ error: 'المستخدم غير موجود.' });
+
+    const incoming = req.body && (req.body.permissions || req.body.record_permissions || req.body);
+    if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+      return res.status(400).json({ error: 'بيانات الصلاحيات غير صالحة.' });
+    }
+    const overrides = {};
+    for (const [key, value] of Object.entries(incoming)) {
+      if (!recordPermissions.isRecordPermissionKey(key)) continue;
+      if (typeof value === 'boolean') overrides[key] = value;
+    }
+    const before = {
+      ...recordPermissions.resolveEffectivePermissions(target.role, target.record_permissions_json),
+      department: target.department || ''
+    };
+    // Optional department assignment (polyclinic boundaries). An explicit
+    // `department` key is validated against the licensed departments; an
+    // unknown value is rejected instead of silently widening access.
+    let nextDepartment = target.department || '';
+    if (Object.hasOwn(req.body || {}, 'department')) {
+      const raw = typeof req.body.department === 'string' ? req.body.department.trim().toLowerCase() : '';
+      if (raw && !recordPermissions.ALL_DEPARTMENTS.includes(raw)) {
+        return res.status(400).json({ error: 'القسم غير صالح.' });
+      }
+      nextDepartment = raw;
+      await db.setUserDepartment(id, nextDepartment);
+    }
+    await db.setUserRecordPermissions(id, JSON.stringify(overrides));
+    const after = {
+      ...recordPermissions.resolveEffectivePermissions(target.role, JSON.stringify(overrides)),
+      department: nextDepartment
+    };
+    await db.createAuditLog({
+      study_id: null,
+      action_type: 'edit',
+      old_values: JSON.stringify(before),
+      new_values: JSON.stringify(after),
+      reason: `record_permissions_updated:user=${id}`,
+      changed_by: req.user.id,
+      approved_by: req.user.id
+    });
+    res.json({
+      message: `تم تحديث صلاحيات ملف المريض للموظف «${target.full_name}».`,
+      user_id: id,
+      role: target.role,
+      record_permissions: after,
+      record_permission_overrides: overrides,
+      department: nextDepartment
+    });
+  } catch (err) {
+    console.error('PUT /api/users/:id/record-permissions error:', err);
+    res.status(500).json({ error: 'تعذر حفظ صلاحيات ملف المريض.' });
   }
 });
 
@@ -3203,12 +3385,28 @@ app.get('/api/patients/:id/history', requireAuth, async (req, res) => {
 // Files live under uploads/patient-history/<patient_id>/ — fully excluded from
 // smart image-only pruning and captured by full backup/restore.
 
-const PATIENT_ATTACHMENT_EXTS = new Set(['.pdf', '.jpg', '.jpeg', '.png', '.webp']);
-const PATIENT_ATTACHMENT_MIMES = new Set(['application/pdf', 'image/jpeg', 'image/png', 'image/webp']);
+// Uploadable document families for the permanent patient record.
+// Word (.docx) and Excel (.xlsx) are accepted as OPAQUE documents: they are
+// validated by magic bytes, stored under a server-generated name and are NEVER
+// rendered in the interface — only offered for download. This preserves the
+// existing PDF/image safety model and adds no new active content path.
+const PATIENT_ATTACHMENT_EXTS = new Set(['.pdf', '.jpg', '.jpeg', '.png', '.webp', '.docx', '.xlsx']);
+const PATIENT_ATTACHMENT_MIMES = new Set([
+  'application/pdf', 'image/jpeg', 'image/png', 'image/webp',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/octet-stream', 'application/zip'
+]);
 const PATIENT_ATTACHMENT_MIME_BY_EXT = Object.freeze({
-  '.pdf': 'application/pdf', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp'
+  '.pdf': 'application/pdf', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 });
-const PATIENT_ATTACHMENT_CATEGORIES = Object.freeze(['prior_studies', 'lab_report', 'radiology_report', 'prescription', 'other']);
+const PATIENT_ATTACHMENT_OPAQUE_EXTS = new Set(['.docx', '.xlsx']);
+const PATIENT_ATTACHMENT_CATEGORIES = Object.freeze([
+  'prior_studies', 'lab_report', 'radiology_report', 'prescription', 'other',
+  'clinical_note', 'discharge_summary', 'referral', 'consent'
+]);
 const PATIENT_ATTACHMENT_MAX_BYTES = 15 * 1024 * 1024;
 const PATIENT_ATTACHMENT_MAX_FILES = 10;
 const MOBILE_SCAN_TOKEN_TTL_MS = 30 * 60 * 1000;
@@ -3221,7 +3419,7 @@ const uploadPatientAttachments = multer({
     const ext = path.extname(file.originalname || '').toLowerCase();
     const mime = (file.mimetype || '').toLowerCase();
     if (PATIENT_ATTACHMENT_EXTS.has(ext) && PATIENT_ATTACHMENT_MIMES.has(mime)) return cb(null, true);
-    return cb(new Error('يُسمح فقط بملفات PDF أو صور JPG / PNG / WebP لأرشيف الفحوصات السابقة.'));
+    return cb(new Error('يُسمح فقط بملفات PDF أو صور JPG / PNG / WebP أو مستندات Word (.docx) و Excel (.xlsx). لا تُقبل الملفات التنفيذية أو المضغوطة.'));
   }
 });
 
@@ -3246,12 +3444,16 @@ function withPatientAttachmentUploadErrors(multerMiddleware) {
 
 // True content sniffing: the extension and declared mimetype are never trusted
 // on their own; the magic bytes must match one of the allowed formats.
-function detectPatientAttachmentMime(buffer) {
+function detectPatientAttachmentMime(buffer, declaredExt = '') {
   if (!Buffer.isBuffer(buffer) || buffer.length < 12) return null;
   if (buffer.subarray(0, 5).toString('latin1') === '%PDF-') return 'application/pdf';
   if (buffer[0] === 0xFF && buffer[1] === 0xD8 && buffer[2] === 0xFF) return 'image/jpeg';
   if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4E && buffer[3] === 0x47) return 'image/png';
   if (buffer.subarray(0, 4).toString('latin1') === 'RIFF' && buffer.subarray(8, 12).toString('latin1') === 'WEBP') return 'image/webp';
+  // OOXML (Word/Excel) files are ZIP containers. The archive is treated as an
+  // opaque blob; the declared extension only selects the stored MIME label.
+  const isZip = buffer[0] === 0x50 && buffer[1] === 0x4B && (buffer[2] === 0x03 || buffer[2] === 0x05 || buffer[2] === 0x07);
+  if (isZip && PATIENT_ATTACHMENT_OPAQUE_EXTS.has(declaredExt)) return PATIENT_ATTACHMENT_MIME_BY_EXT[declaredExt];
   return null;
 }
 
@@ -3265,9 +3467,10 @@ function getPatientHistoryDir(patientId) {
 }
 
 function savePatientAttachmentFile(file, patientDir) {
-  const realMime = detectPatientAttachmentMime(file.buffer);
+  const declaredExt = path.extname(file.originalname || '').toLowerCase();
+  const realMime = detectPatientAttachmentMime(file.buffer, declaredExt);
   if (!realMime) {
-    throw financeError(400, `محتوى الملف «${path.basename(file.originalname || 'ملف')}» لا يطابق صيغة PDF أو صورة JPG / PNG / WebP صالحة.`);
+    throw financeError(400, `محتوى الملف «${path.basename(file.originalname || 'ملف')}» لا يطابق صيغة PDF أو صورة JPG / PNG / WebP أو مستند Word / Excel صالح.`);
   }
   const ext = Object.entries(PATIENT_ATTACHMENT_MIME_BY_EXT).find(([, mime]) => mime === realMime)?.[0] || '.bin';
   const stem = path.basename(file.originalname || 'attachment', path.extname(file.originalname || ''))
@@ -3377,8 +3580,12 @@ function resolveMobileScanUploadOrigin(req) {
   }
 }
 
+// A doctor may also attach documents to the permanent record (e.g. an external
+// lab report during a consultation) when the administrator granted the granular
+// upload permission. The paid add-on still gates the archive itself.
 app.post('/api/patients/:patientId/attachments',
-  requireRoles('reception', 'admin'),
+  requireRoles('reception', 'doctor', 'admin'),
+  requireRecordPermission('upload_attachments'),
   requireLicensedFeature('prior_studies_archive'),
   withPatientAttachmentUploadErrors(uploadPatientAttachments.array('files', PATIENT_ATTACHMENT_MAX_FILES)),
   async (req, res) => {
@@ -3389,6 +3596,7 @@ app.post('/api/patients/:patientId/attachments',
       if (!patient) throw financeError(404, 'المريض غير موجود.');
 
       const category = PATIENT_ATTACHMENT_CATEGORIES.includes(req.body?.category) ? req.body.category : 'prior_studies';
+      const notes = cleanText(req.body?.notes, 500);
       const files = Array.isArray(req.files) ? req.files : [];
       if (!files.length) throw financeError(400, 'لم يتم إرفاق أي ملفات للرفع.');
 
@@ -3411,9 +3619,9 @@ app.post('/api/patients/:patientId/attachments',
           || path.basename(file.originalname || 'مرفق', path.extname(file.originalname || '')).slice(0, 150)
           || 'مرفق ملف المريض';
         const insert = await db.run(
-          `INSERT INTO patient_attachments (patient_id, study_id, title, category, file_path, mime_type, file_size, uploaded_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          [patientId, studyId, title, category, saved.relative_path, saved.mime_type, saved.file_size, req.user.id]
+          `INSERT INTO patient_attachments (patient_id, study_id, title, category, notes, file_path, mime_type, file_size, uploaded_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [patientId, studyId, title, category, notes, saved.relative_path, saved.mime_type, saved.file_size, req.user.id]
         );
         created.push({
           id: Number(insert.lastID),
@@ -3457,7 +3665,11 @@ app.post('/api/patients/:patientId/attachments',
     }
   });
 
-app.get('/api/patients/:patientId/attachments', requireAuth, requireLicensedFeature('prior_studies_archive'), async (req, res) => {
+app.get('/api/patients/:patientId/attachments',
+  requireAuth,
+  requireRecordPermission('view_attachments'),
+  requireLicensedFeature('prior_studies_archive'),
+  async (req, res) => {
   try {
     const patientId = parsePositiveId(req.params.patientId);
     if (!patientId) return res.status(400).json({ error: 'معرّف المريض غير صالح.' });
@@ -3487,12 +3699,28 @@ app.get('/api/patients/:patientId/attachments', requireAuth, requireLicensedFeat
   }
 });
 
-app.get('/api/patient-attachments/:id/file', requireAuth, requireLicensedFeature('prior_studies_archive'), async (req, res) => {
+app.get('/api/patient-attachments/:id/file',
+  requireAuth,
+  requireRecordPermission('view_attachments'),
+  requireLicensedFeature('prior_studies_archive'),
+  async (req, res) => {
   try {
     const id = parsePositiveId(req.params.id);
     if (!id) return res.status(400).json({ error: 'معرّف المرفق غير صالح.' });
     const row = await db.get('SELECT * FROM patient_attachments WHERE id = ?', [id]);
     if (!row) return res.status(404).json({ error: 'المرفق غير موجود.' });
+
+    const wantsDownload = req.query.download === '1' || req.query.download === 'true';
+    if (wantsDownload) {
+      const effective = await resolveUserRecordPermissions(req.user);
+      if (!recordPermissions.hasPermission(effective, 'download_attachments')) {
+        return res.status(403).json({
+          error: 'ليس لديك صلاحية «تنزيل المرفقات».',
+          code: 'RECORD_PERMISSION_DENIED',
+          permission: 'download_attachments'
+        });
+      }
+    }
 
     await assertPatientVisibleToDoctor(Number(row.patient_id), req.user);
 
@@ -3665,6 +3893,395 @@ app.post('/api/mobile-scan/:token/attachments',
       res.status(500).json({ error: 'تعذر رفع صور التصوير بالموبايل.' });
     }
   });
+
+
+// ─── Permanent Patient Medical Record API ──────────────────────────────────
+// Every route here is permission-gated SERVER-SIDE. The permission map is
+// resolved from the role defaults plus the administrator overrides and is never
+// trusted from the client. Licensing is checked BEFORE permissions: an inactive
+// license or a missing paid add-on can never be bypassed by granting a user a
+// record permission.
+
+const MEDICAL_RECORD_MAX_NOTE_BODY = 20000;
+
+async function loadPatientRecordAccess(req, res, patientId) {
+  const patient = await db.get(`SELECT * FROM patients WHERE id = ?`, [patientId]);
+  if (!patient) {
+    res.status(404).json({ error: 'ملف المريض غير موجود.' });
+    return null;
+  }
+  // Doctor-side provider privacy toggle (existing safeguard) still applies.
+  try {
+    await assertPatientVisibleToDoctor(patientId, req.user);
+  } catch (err) {
+    financeFail(res, err, 'تعذر التحقق من صلاحية الوصول لملف المريض.');
+    return null;
+  }
+  return patient;
+}
+
+async function auditRecordAccess(req, patientId, { studyId = null, visitId = null, entityType, entityId = null, action, permission, details = {} }) {
+  try {
+    await medicalRecord.recordRecordAudit(db, {
+      patientId,
+      studyId,
+      visitId,
+      entityType,
+      entityId,
+      action,
+      permission,
+      user: req.user,
+      details: { ...details, ip: req.ip || '' }
+    });
+  } catch (err) {
+    // Audit failures must never silently drop the clinical operation, but they
+    // must be loud in the server log.
+    console.error('patient record audit error:', err);
+  }
+}
+
+// The complete permanent record: demographics, visits, examinations, structured
+// clinical data, reports, laboratory results, physiotherapy sessions, documents,
+// and (only when permitted) clinical notes.
+app.get(
+  '/api/patients/:id/medical-record',
+  loadRecordAccess,
+  requireRecordPermission('view_patient_record'),
+  async (req, res) => {
+    try {
+      const patientId = parsePositiveId(req.params.id);
+      if (!patientId) return res.status(400).json({ error: 'معرّف المريض غير صالح.' });
+      const patient = await loadPatientRecordAccess(req, res, patientId);
+      if (!patient) return undefined;
+
+      const canViewNotes = recordPermissions.hasPermission(req.recordPermissions, 'view_clinical_notes');
+      const canViewPrevious = recordPermissions.hasPermission(req.recordPermissions, 'view_previous_visits');
+      const canViewAttachments = recordPermissions.hasPermission(req.recordPermissions, 'view_attachments');
+
+      const record = await medicalRecord.buildPatientRecord(db, {
+        patientId,
+        facilityMode: req.recordFacility.facilityMode,
+        effectivePermissions: req.recordPermissions,
+        userDepartment: req.recordPermissions.department || '',
+        currentStudyId: parsePositiveId(req.query.study_id) || null,
+        includeNotes: canViewNotes
+      });
+
+      if (!canViewPrevious) {
+        // Without "view previous visits" the caller still sees the patient card
+        // and summary, but no historical visit list.
+        record.visits = record.visits.slice(0, record.current_visit_id ? 1 : 0);
+        record.examinations = record.examinations.filter((e) => e.visit_id === record.current_visit_id);
+      }
+      if (!canViewAttachments) {
+        record.attachments = [];
+        record.unlinked_attachments = [];
+        record.examinations = record.examinations.map((e) => ({ ...e, attachments: [], attachment_count: 0 }));
+      }
+
+      await auditRecordAccess(req, patientId, {
+        action: 'record_viewed',
+        entityType: 'record',
+        entityId: patientId,
+        permission: 'view_patient_record',
+        details: { facility_mode: req.recordFacility.facilityMode }
+      });
+      res.json({ ok: true, record });
+    } catch (err) {
+      financeFail(res, err, 'تعذر تجهيز الملف الطبي الدائم للمريض.');
+    }
+  }
+);
+
+// Chronological visit list only (cheap refresh for the sidebar).
+app.get(
+  '/api/patients/:id/medical-record/visits',
+  loadRecordAccess,
+  requireRecordPermission('view_previous_visits'),
+  async (req, res) => {
+    try {
+      const patientId = parsePositiveId(req.params.id);
+      if (!patientId) return res.status(400).json({ error: 'معرّف المريض غير صالح.' });
+      const patient = await loadPatientRecordAccess(req, res, patientId);
+      if (!patient) return undefined;
+      const canViewNotes = recordPermissions.hasPermission(req.recordPermissions, 'view_clinical_notes');
+      const record = await medicalRecord.buildPatientRecord(db, {
+        patientId,
+        facilityMode: req.recordFacility.facilityMode,
+        effectivePermissions: req.recordPermissions,
+        userDepartment: req.recordPermissions.department || '',
+        includeNotes: canViewNotes
+      });
+      res.json({ ok: true, patient: record.patient, summary: record.summary, visits: record.visits });
+    } catch (err) {
+      financeFail(res, err, 'تعذر تحميل زيارات المريض.');
+    }
+  }
+);
+
+app.get(
+  '/api/patients/:id/medical-record/notes',
+  loadRecordAccess,
+  requireRecordPermission('view_clinical_notes'),
+  async (req, res) => {
+    try {
+      const patientId = parsePositiveId(req.params.id);
+      if (!patientId) return res.status(400).json({ error: 'معرّف المريض غير صالح.' });
+      const patient = await loadPatientRecordAccess(req, res, patientId);
+      if (!patient) return undefined;
+      const notes = await medicalRecord.listNotes(db, patientId, { includeVoided: true });
+      res.json({ ok: true, notes });
+    } catch (err) {
+      financeFail(res, err, 'تعذر تحميل الملاحظات السريرية.');
+    }
+  }
+);
+
+// Adding a note is always an OPTIONAL clinical action — no specialty template
+// is required. A free-text body is enough (traditional paper-card behaviour).
+app.post(
+  '/api/patients/:id/medical-record/notes',
+  loadRecordAccess,
+  requireRecordPermission('add_clinical_notes'),
+  async (req, res) => {
+    try {
+      const patientId = parsePositiveId(req.params.id);
+      if (!patientId) return res.status(400).json({ error: 'معرّف المريض غير صالح.' });
+      const patient = await loadPatientRecordAccess(req, res, patientId);
+      if (!patient) return undefined;
+
+      const body = String(req.body.body || req.body.note_body || '');
+      if (body.length > MEDICAL_RECORD_MAX_NOTE_BODY) {
+        return res.status(400).json({ error: 'نص الملاحظة أطول من الحد المسموح (٢٠٠٠٠ حرف).' });
+      }
+      let studyId = null;
+      let visitId = null;
+      if (req.body.study_id !== undefined && req.body.study_id !== null && req.body.study_id !== '') {
+        studyId = parsePositiveId(req.body.study_id);
+        if (!studyId) return res.status(400).json({ error: 'معرّف الفحص المرتبط غير صالح.' });
+        const study = await db.get(`SELECT id, patient_id, visit_id FROM studies WHERE id = ?`, [studyId]);
+        if (!study || Number(study.patient_id) !== patientId) {
+          return res.status(400).json({ error: 'الفحص المحدد لا ينتمي لهذا المريض.' });
+        }
+        visitId = study.visit_id ? Number(study.visit_id) : Number(study.id);
+      }
+      if (!studyId && req.body.visit_id !== undefined && req.body.visit_id !== '') {
+        visitId = parsePositiveId(req.body.visit_id) || null;
+      }
+
+      // A single-specialty license stamps the facility's own department; a
+      // polyclinic honors the department the doctor is writing in, but only when
+      // that department is actually licensed.
+      const requestedDept = cleanText(req.body.department, 20).toLowerCase();
+      const primaryDept = recordPermissions.resolvePrimaryDepartment(req.recordFacility.facilityMode);
+      const department = recordPermissions.isDepartmentLicensed(
+        req.recordFacility.facilityMode,
+        requestedDept || primaryDept || 'radiology'
+      )
+        ? (requestedDept || primaryDept || '')
+        : (primaryDept || '');
+
+      const note = await medicalRecord.createNote(db, {
+        patientId,
+        studyId,
+        visitId,
+        noteType: req.body.note_type,
+        title: req.body.title,
+        body,
+        specialtyFields: req.body.specialty_fields,
+        department,
+        user: req.user
+      });
+      await auditRecordAccess(req, patientId, {
+        studyId,
+        visitId,
+        action: 'note_added',
+        entityType: 'note',
+        entityId: note.id,
+        permission: 'add_clinical_notes',
+        details: { note_type: note.note_type }
+      });
+      broadcastEvent('patient:record_updated', { patient_id: patientId });
+      res.status(201).json({ ok: true, note, message: 'تمت إضافة الملاحظة إلى الملف الطبي الدائم.' });
+    } catch (err) {
+      financeFail(res, err, 'تعذر حفظ الملاحظة السريرية.');
+    }
+  }
+);
+
+// Corrections create a NEW version and keep the previous one; nothing is
+// overwritten in place.
+app.post(
+  '/api/patients/:id/medical-record/notes/:noteId/correct',
+  loadRecordAccess,
+  requireRecordPermission('edit_clinical_notes'),
+  async (req, res) => {
+    try {
+      const patientId = parsePositiveId(req.params.id);
+      const noteId = parsePositiveId(req.params.noteId);
+      if (!patientId || !noteId) return res.status(400).json({ error: 'معرّف غير صالح.' });
+      const patient = await loadPatientRecordAccess(req, res, patientId);
+      if (!patient) return undefined;
+      const body = req.body.body === undefined ? undefined : String(req.body.body);
+      if (body !== undefined && body.length > MEDICAL_RECORD_MAX_NOTE_BODY) {
+        return res.status(400).json({ error: 'نص الملاحظة أطول من الحد المسموح.' });
+      }
+      const note = await medicalRecord.correctNote(db, {
+        noteId,
+        patientId,
+        title: req.body.title,
+        body,
+        specialtyFields: req.body.specialty_fields,
+        reason: req.body.reason,
+        user: req.user
+      });
+      // correctNote writes its own audit row inside the same transaction.
+      res.status(201).json({ ok: true, note, message: 'تم حفظ تصحيح الملاحظة كنسخة جديدة مع الاحتفاظ بالأصل.' });
+    } catch (err) {
+      financeFail(res, err, 'تعذر تصحيح الملاحظة.');
+    }
+  }
+);
+
+app.delete(
+  '/api/patients/:id/medical-record/notes/:noteId',
+  loadRecordAccess,
+  requireRecordPermission('edit_clinical_notes'),
+  async (req, res) => {
+    try {
+      const patientId = parsePositiveId(req.params.id);
+      const noteId = parsePositiveId(req.params.noteId);
+      if (!patientId || !noteId) return res.status(400).json({ error: 'معرّف غير صالح.' });
+      const patient = await loadPatientRecordAccess(req, res, patientId);
+      if (!patient) return undefined;
+      // voidNote writes its own audit row inside the same transaction.
+      const result = await medicalRecord.voidNote(db, {
+        noteId, patientId, reason: req.body?.reason, user: req.user
+      });
+      res.json({ ok: true, ...result, message: 'تم إلغاء الملاحظة مع الاحتفاظ بها في السجل.' });
+    } catch (err) {
+      financeFail(res, err, 'تعذر إلغاء الملاحظة.');
+    }
+  }
+);
+
+// Rename / recategorize / describe an uploaded document. The file itself never
+// moves and never changes bytes.
+app.put(
+  '/api/patients/:id/medical-record/attachments/:attachmentId',
+  loadRecordAccess,
+  requireRecordPermission('upload_attachments'),
+  async (req, res) => {
+    try {
+      const patientId = parsePositiveId(req.params.id);
+      const attachmentId = parsePositiveId(req.params.attachmentId);
+      if (!patientId || !attachmentId) return res.status(400).json({ error: 'معرّف غير صالح.' });
+      const patient = await loadPatientRecordAccess(req, res, patientId);
+      if (!patient) return undefined;
+      const row = await db.get(`SELECT * FROM patient_attachments WHERE id = ? AND patient_id = ?`, [attachmentId, patientId]);
+      if (!row) return res.status(404).json({ error: 'المرفق غير موجود على ملف هذا المريض.' });
+
+      const title = req.body.title !== undefined ? cleanText(req.body.title, 150) : row.title;
+      if (!title) return res.status(400).json({ error: 'اسم المستند مطلوب.' });
+      const category = req.body.category !== undefined
+        ? (PATIENT_ATTACHMENT_CATEGORIES.includes(req.body.category) ? req.body.category : row.category)
+        : row.category;
+      const notes = req.body.notes !== undefined ? cleanText(req.body.notes, 500) : (row.notes || '');
+
+      await db.run(
+        `UPDATE patient_attachments SET title = ?, category = ?, notes = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+        [title, category, notes, attachmentId]
+      );
+      await auditRecordAccess(req, patientId, {
+        studyId: row.study_id,
+        action: 'attachment_updated',
+        entityType: 'attachment',
+        entityId: attachmentId,
+        permission: 'upload_attachments',
+        details: { title, category }
+      });
+      const updated = await db.get(`SELECT * FROM patient_attachments WHERE id = ?`, [attachmentId]);
+      res.json({ ok: true, attachment: medicalRecord.sanitizeAttachment(updated), message: 'تم تحديث بيانات المستند.' });
+    } catch (err) {
+      financeFail(res, err, 'تعذر تحديث بيانات المستند.');
+    }
+  }
+);
+
+// Explicit audit of a document download / print / share action. Bytes are only
+// served through the existing secure attachment route; this records intent.
+app.post(
+  '/api/patients/:id/medical-record/attachments/:attachmentId/:action(download|print|share)',
+  loadRecordAccess,
+  async (req, res) => {
+    try {
+      const patientId = parsePositiveId(req.params.id);
+      const attachmentId = parsePositiveId(req.params.attachmentId);
+      const action = String(req.params.action || '');
+      if (!patientId || !attachmentId || !['download', 'print', 'share'].includes(action)) {
+        return res.status(400).json({ error: 'طلب غير صالح.' });
+      }
+      const needed = action === 'download' ? 'download_attachments' : action === 'print' ? 'print_documents' : 'share_documents';
+      if (!recordPermissions.hasPermission(req.recordPermissions, needed)) {
+        const meta = recordPermissions.RECORD_PERMISSIONS[needed];
+        return res.status(403).json({ error: `ليس لديك صلاحية «${meta.label_ar}».`, code: 'RECORD_PERMISSION_DENIED', permission: needed });
+      }
+      const patient = await loadPatientRecordAccess(req, res, patientId);
+      if (!patient) return undefined;
+      const row = await db.get(`SELECT id, study_id FROM patient_attachments WHERE id = ? AND patient_id = ?`, [attachmentId, patientId]);
+      if (!row) return res.status(404).json({ error: 'المرفق غير موجود على ملف هذا المريض.' });
+      await auditRecordAccess(req, patientId, {
+        studyId: row.study_id,
+        action: `attachment_${action}`,
+        entityType: 'attachment',
+        entityId: attachmentId,
+        permission: needed
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      financeFail(res, err, 'تعذر تسجيل عملية المستند.');
+    }
+  }
+);
+
+// Sensitive-access audit trail for administrators (who viewed/printed/shared).
+app.get(
+  '/api/patients/:id/medical-record/audit',
+  loadRecordAccess,
+  requireRecordPermission('view_patient_record'),
+  async (req, res) => {
+    try {
+      const patientId = parsePositiveId(req.params.id);
+      if (!patientId) return res.status(400).json({ error: 'معرّف المريض غير صالح.' });
+      if (!['admin', 'doctor'].includes(req.user.role)) {
+        return res.status(403).json({ error: 'سجل التدقيق الطبي متاح للأطباء ومدير النظام فقط.' });
+      }
+      const rows = await db.all(
+        `SELECT * FROM patient_record_audit WHERE patient_id = ?
+         ORDER BY datetime(created_at) DESC, id DESC LIMIT 200`,
+        [patientId]
+      );
+      res.json({
+        ok: true,
+        entries: rows.map((row) => ({
+          id: Number(row.id),
+          patient_id: Number(row.patient_id),
+          study_id: row.study_id ? Number(row.study_id) : null,
+          entity_type: row.entity_type,
+          entity_id: row.entity_id ? Number(row.entity_id) : null,
+          action: row.action,
+          permission: row.permission,
+          user_id: row.user_id ? Number(row.user_id) : null,
+          user_name: row.user_name,
+          details: (() => { try { return JSON.parse(row.details_json || '{}'); } catch (_) { return {}; } })(),
+          created_at: row.created_at
+        }))
+      });
+    } catch (err) {
+      financeFail(res, err, 'تعذر تحميل سجل تدقيق الملف الطبي.');
+    }
+  }
+);
 
 // ─── Quick Registration Exam Presets (Admin-Configurable Ready Forms) ───────
 
@@ -6497,6 +7114,20 @@ async function assertUnpaidDeliveryAllowed(study, user, preloadedToggles = null)
 
 app.get('/api/studies/:id/approved-pdf', requireAuth, resolveStudyMiddleware, async (req, res) => {
   try {
+    // Delivering the approved document out of the system is the "print
+    // authorized documents" capability; it is gated server-side, never by a
+    // hidden button. Refusals are audited with the patient they belong to.
+    const perms = await requireRecordPermissionInline(req, res, 'print_documents');
+    if (!perms) {
+      await auditRecordAccess(req, req.studyRecord.patient_id, {
+        studyId: req.studyRecord.id,
+        action: 'document_print_denied',
+        entityType: 'study',
+        entityId: req.studyRecord.id,
+        permission: 'print_documents'
+      });
+      return undefined;
+    }
     const study = req.studyRecord;
     await assertUnpaidDeliveryAllowed(study, req.user);
     const file = getApprovedPdfPath(study);
@@ -6521,6 +7152,17 @@ app.post('/api/studies/:id/comprehensive-pdf', requireAuth, (_req, res) => {
 
 app.get('/api/studies/:id/comprehensive-pdf', requireAuth, resolveStudyMiddleware, async (req, res) => {
   try {
+    const perms = await requireRecordPermissionInline(req, res, 'print_documents');
+    if (!perms) {
+      await auditRecordAccess(req, req.studyRecord.patient_id, {
+        studyId: req.studyRecord.id,
+        action: 'document_print_denied',
+        entityType: 'study',
+        entityId: req.studyRecord.id,
+        permission: 'print_documents'
+      });
+      return undefined;
+    }
     const study = req.studyRecord;
     await assertUnpaidDeliveryAllowed(study, req.user);
     const file = getComprehensivePdfPath(study);
@@ -6905,6 +7547,19 @@ app.post('/api/studies/:id/deliveries', requireRoles('reception', 'admin'), stud
 // ─── Mark a study as sent via WhatsApp (whatsapp_sent_at) ───────────────────
 app.post('/api/studies/:id/whatsapp-sent', requireAuth, resolveStudyMiddleware, async (req, res) => {
   try {
+    // Sharing a report through the existing WhatsApp mechanism is the "share
+    // via existing mechanisms" capability — enforced server-side.
+    const perms = await requireRecordPermissionInline(req, res, 'share_documents');
+    if (!perms) {
+      await auditRecordAccess(req, req.studyRecord.patient_id, {
+        studyId: req.studyRecord.id,
+        action: 'document_share_denied',
+        entityType: 'study',
+        entityId: req.studyRecord.id,
+        permission: 'share_documents'
+      });
+      return undefined;
+    }
     const study = req.studyRecord;
     const target = new Date().toISOString();
     await db.run(`UPDATE studies SET whatsapp_sent_at = ? WHERE id = ?`, [target, study.id]);
@@ -9647,7 +10302,11 @@ app.use(
     financeError,
     financeFail,
     getEffectiveFeatureToggles,
-    whatsAppOutboxGetter: () => whatsAppOutbox
+    whatsAppOutboxGetter: () => whatsAppOutbox,
+    medicalRecord,
+    recordPermissions,
+    uploadsDir: UPLOADS_DIR,
+    patientHistoryDir: PATIENT_HISTORY_DIR
   })
 );
 
