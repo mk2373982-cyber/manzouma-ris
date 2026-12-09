@@ -1423,10 +1423,16 @@ test('REGRESSION: concurrent note corrections cannot create two active replaceme
     await response.json().catch(() => ({}));
     return { status: response.status };
   }));
-  const accepted = results.filter((r) => r.status === 201).length;
-  const rejected = results.filter((r) => r.status === 409).length;
-  assert.equal(accepted, 1, 'exactly one correction is accepted');
-  assert.equal(rejected, 1, 'the loser sees a conflict, not a silent double-write');
+  // Schedule-dependent assertions are avoided on purpose: under a different
+  // event loop (or a SQLITE_BUSY retry) the loser may report 409 either way
+  // round. What must NEVER vary is the invariant below, plus the absence of a
+  // server error — a 5xx here would mean a lost update rather than a conflict.
+  assert.equal(results.filter((r) => r.status >= 500).length, 0,
+    `no request may fail with a server error (got ${results.map((r) => r.status).join(',')})`);
+  assert.equal(results.filter((r) => r.status === 201).length, 1,
+    'exactly one correction is accepted');
+  assert.equal(results.filter((r) => r.status === 409).length, 1,
+    'the loser sees a conflict, not a silent double-write');
 
   // Exactly ONE active replacement exists, and the original points at it.
   const active = await env.all(
@@ -1437,6 +1443,17 @@ test('REGRESSION: concurrent note corrections cannot create two active replaceme
   const original = (await env.all('SELECT status, superseded_by FROM patient_clinical_notes WHERE id = ?', [note.id]))[0];
   assert.equal(original.status, 'corrected');
   assert.equal(Number(original.superseded_by), Number(active[0].id), 'original points at the surviving version');
+
+  // Deterministic form of the same rule, with no scheduling involved: once the
+  // original has been superseded, another correction of it can never succeed.
+  const again = await env.call(`/api/patients/${patient.id}/medical-record/notes/${note.id}/correct`, {
+    cookie: admin, method: 'POST', expected: 409, body: { body: 'third', reason: 'again' }
+  });
+  assert.equal(again.status, 409);
+  const stillOne = await env.all(
+    "SELECT id FROM patient_clinical_notes WHERE patient_id = ? AND status = 'active'", [patient.id]
+  );
+  assert.equal(stillOne.length, 1, 'still exactly one active version after the retry');
 });
 
 test('REGRESSION: a queued note mutation cannot commit after the report is approved', { timeout: 120000 }, async (t) => {
@@ -1556,6 +1573,8 @@ test('REGRESSION: concurrent policy writes record their true prior state, not a 
     }).then(async (r) => ({ status: r.status, data: await r.json().catch(() => ({})) }))
   ]);
 
+  assert.equal(results.filter((r) => r.status >= 500).length, 0,
+    `no policy write may fail with a server error (got ${results.map((r) => r.status).join(',')})`);
   assert.deepEqual(results.map((r) => r.status).sort(), [200, 200], 'both writes succeed and serialise');
 
   // The stored row is internally CONSISTENT: the department and the override

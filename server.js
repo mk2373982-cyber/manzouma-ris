@@ -665,22 +665,50 @@ async function assertAttachmentScope(row, user, { purpose = 'read' } = {}) {
 // Cheap inline check for routes that already resolved the caller with
 // requireAuth. Used where a *delivery* action (print / share) needs the
 // granular permission but the record permission middleware chain is too broad.
+// Some routes record WHY a request was refused (document_print_denied,
+// document_share_denied, ...) AFTER this helper returns null. Writing the
+// response here would commit the 403 to the client before that audit row
+// exists, so a caller that reads the audit log immediately after the 403 sees
+// nothing. The refusal payload is therefore stashed on req and emitted by
+// denyRecordPermissionInline() once the handler's audit write has finished.
+function buildRecordPermissionDenial(req, permissionKey) {
+  const user = req.user || null;
+  if (!user) {
+    return { status: 401, body: { error: 'يرجى تسجيل الدخول للمتابعة.', code: 'UNAUTHENTICATED' } };
+  }
+  const meta = recordPermissions.RECORD_PERMISSIONS[permissionKey];
+  return {
+    status: 403,
+    body: {
+      error: `ليس لديك صلاحية «${meta ? meta.label_ar : permissionKey}». راجع مدير النظام.`,
+      code: 'RECORD_PERMISSION_DENIED',
+      permission: permissionKey
+    }
+  };
+}
+
+/** Emits a stashed refusal, or 403s if the caller forgot to resolve it. */
+function denyRecordPermissionInline(req, res, permissionKey) {
+  const denial = req.recordPermissionDenial || buildRecordPermissionDenial(req, permissionKey);
+  req.recordPermissionDenial = null;
+  if (!res.headersSent) res.status(denial.status).json(denial.body);
+  return undefined;
+}
+
 async function requireRecordPermissionInline(req, res, permissionKey) {
   const user = await resolveSessionUser(req);
   if (!user) {
-    res.status(401).json({ error: 'يرجى تسجيل الدخول للمتابعة.', code: 'UNAUTHENTICATED' });
+    req.recordPermissionDenial = buildRecordPermissionDenial(req, permissionKey);
     return null;
   }
   const effective = await resolveUserRecordPermissions(user);
   if (!recordPermissions.hasPermission(effective, permissionKey)) {
-    const meta = recordPermissions.RECORD_PERMISSIONS[permissionKey];
-    res.status(403).json({
-      error: `ليس لديك صلاحية «${meta ? meta.label_ar : permissionKey}». راجع مدير النظام.`,
-      code: 'RECORD_PERMISSION_DENIED',
-      permission: permissionKey
-    });
+    // NB: not written to the response yet — see the comment above.
+    req.recordPermissionDenial = buildRecordPermissionDenial(req, permissionKey);
     return null;
   }
+  // A granted request must never inherit a refusal from an earlier attempt.
+  req.recordPermissionDenial = null;
   return effective;
 }
 
@@ -7447,7 +7475,9 @@ app.get('/api/studies/:id/approved-pdf', requireAuth, resolveStudyMiddleware, as
         entityId: req.studyRecord.id,
         permission: 'print_documents'
       });
-      return undefined;
+        // Respond only AFTER the refusal is recorded, so the audit
+        // row exists by the time the caller sees the 403.
+        return denyRecordPermissionInline(req, res, 'print_documents');
     }
     const study = req.studyRecord;
     await assertUnpaidDeliveryAllowed(study, req.user);
@@ -7482,7 +7512,9 @@ app.get('/api/studies/:id/comprehensive-pdf', requireAuth, resolveStudyMiddlewar
         entityId: req.studyRecord.id,
         permission: 'print_documents'
       });
-      return undefined;
+        // Respond only AFTER the refusal is recorded, so the audit
+        // row exists by the time the caller sees the 403.
+        return denyRecordPermissionInline(req, res, 'print_documents');
     }
     const study = req.studyRecord;
     await assertUnpaidDeliveryAllowed(study, req.user);
@@ -7882,7 +7914,9 @@ app.post('/api/studies/:id/whatsapp-sent', requireAuth, resolveStudyMiddleware, 
         entityId: req.studyRecord.id,
         permission: 'share_documents'
       });
-      return undefined;
+        // Respond only AFTER the refusal is recorded, so the audit
+        // row exists by the time the caller sees the 403.
+        return denyRecordPermissionInline(req, res, 'share_documents');
     }
     const study = req.studyRecord;
     const target = new Date().toISOString();
