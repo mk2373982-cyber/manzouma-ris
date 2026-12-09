@@ -590,6 +590,10 @@ async function runWordListenerSession(rawUrl, options = {}) {
   let companionHandle = null;
   let cleanedUp = false;
   let preservedRecoveryPath = null;
+  // Resolves only when THIS document is confirmed closed (see below). Kept at
+  // function scope so the finally-path can never release the exclusive lock
+  // while Word may still hold the document.
+  let waitForWordClose = null;
   const syncHistory = [];
 
   // Preserve unsynchronized work instead of deleting it: the session
@@ -601,6 +605,20 @@ async function runWordListenerSession(rawUrl, options = {}) {
   const preserveSessionForRecovery = async (reason, userNotice = '') => {
     if (preservedRecoveryPath) return preservedRecoveryPath;
     const reasonText = reason && reason.message ? reason.message : String(reason || '');
+    // Never advertise a recovery file that does not exist: if the session
+    // failed BEFORE the document was downloaded (or the write failed), there
+    // is nothing to preserve — a message naming a nonexistent path would send
+    // the clinician hunting for a file that is not there. Log honestly and
+    // stay silent here; the caller-facing failure dialog carries the real
+    // reason (e.g. the download error). The clinician's own edits can never
+    // be lost at this stage because no document was ever opened locally.
+    const docxExists = await fsp.access(docxPath).then(() => true).catch(() => false);
+    if (!docxExists) {
+      logger.error(`[Manzouma Word Helper] Nothing to preserve for case #${config.caseId} — no local document exists (the session ended before the DOCX was downloaded${reasonText ? `; reason: ${reasonText.slice(0, 160)}` : ''}).`);
+      // Remove the empty session directory WE created — it holds nothing.
+      await fsp.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+      return null;
+    }
     preservedRecoveryPath = sessionDir;
     logger.error(`[Manzouma Word Helper] Unsynchronized work for case #${config.caseId} preserved in place at ${docxPath}${reasonText ? ` (reason: ${reasonText.slice(0, 160)})` : ''}.`);
     showWindowsMessageBox(
@@ -628,10 +646,6 @@ async function runWordListenerSession(rawUrl, options = {}) {
     let finalizedViaBridge = false;
     let lastFinalSyncResult = null;
     let closedViaBridge = false;
-    let resolveBridgeClose = null;
-    const bridgeClosedPromise = new Promise((resolve) => {
-      resolveBridgeClose = resolve;
-    });
     let uploadChain = Promise.resolve();
 
     const enqueueSync = (targetStatus, signatureOverride = '', throwOnFailure = false, extraOpts = {}) => {
@@ -704,11 +718,13 @@ async function runWordListenerSession(rawUrl, options = {}) {
           }
           if (close) {
             closedViaBridge = true;
+            // Close the docked companion shortly after; the DOC itself is
+            // confirmed closed by the ~$ lock-file watch below, never by this
+            // timer.
             const closeTimer = setTimeout(() => {
               if (companionHandle && typeof companionHandle.close === 'function') {
                 void companionHandle.close();
               }
-              if (resolveBridgeClose) resolveBridgeClose();
             }, 120);
             closeTimer.unref?.();
           }
@@ -767,6 +783,70 @@ async function runWordListenerSession(rawUrl, options = {}) {
       bridgePort: bridge ? bridge.port : null
     }));
 
+    // Confirm THIS document is actually closed before the session may end.
+    // The helper/editor process exiting proves nothing on its own — Word may
+    // already be running on this machine (then the `start /WAIT` child exits
+    // as soon as the document is handed to the existing Word instance, long
+    // before the clinician is done). The only reliable close signal for THIS
+    // DOCX is its ~$ lock file disappearing. Phase 1 waits for the document
+    // to open (~$ lock appears); if the editor process has exited and no
+    // lock appeared within a bounded grace window, nothing was opened and
+    // closure is trivially confirmed (launch failure). Phase 2 waits
+    // unboundedly for the lock to disappear. There is deliberately no
+    // closedViaBridge escape and no overall deadline: if closure cannot be
+    // confirmed, the helper waits and the exclusive lock is never released —
+    // fail-safe by design, never a forced close of Word, never discarded
+    // unsaved edits.
+    // Best-effort hand-off window: after the editor process exits, give the
+    // (already running) Word instance this long to create the ~$ lock file —
+    // warm Word instances create it in well under a second; this covers cold
+    // starts with add-ins while never releasing the lock on unverified
+    // evidence once the ~$ file has been seen (phase 2 has no deadline).
+    // Production proof of closure is the ~$ lock file, and anything missed
+    // inside this window is a documented, bounded limitation (see docs).
+    const exitGraceMs = options.exitGraceMs !== undefined
+      ? Math.max(0, Number(options.exitGraceMs) || 0)
+      : 3000;
+    const processDoneFlag = { done: false };
+    try {
+      const exitPromise = editorHandle && typeof editorHandle.waitForExit === 'function'
+        ? editorHandle.waitForExit()
+        : null;
+      if (exitPromise && typeof exitPromise.then === 'function') {
+        exitPromise.then(
+          () => { processDoneFlag.done = true; },
+          () => { processDoneFlag.done = true; }
+        );
+      } else {
+        // No trustworthy exit signal at all — fall back to the historic
+        // behavior: there is nothing to wait on but the ~$ lock file. Every
+        // real launcher provides waitForExit, so this only affects degenerate
+        // launcher doubles.
+        processDoneFlag.done = true;
+      }
+    } catch {
+      processDoneFlag.done = false;
+    }
+    waitForWordClose = (async () => {
+      let openConfirmed = sawWordLock || await hasActiveWordLockFile(sessionDir);
+      let exitObservedAt = null;
+      while (!openConfirmed) {
+        if (processDoneFlag.done && exitObservedAt === null) exitObservedAt = Date.now();
+        if (exitObservedAt !== null && Date.now() - exitObservedAt >= exitGraceMs) {
+          // The editor process is done and no ~$ lock appeared within the
+          // grace window: the document was never opened (launch failure) —
+          // trivially confirmed closed.
+          return;
+        }
+        await sleep(lockPollMs);
+        openConfirmed = sawWordLock || await hasActiveWordLockFile(sessionDir);
+      }
+      for (;;) {
+        if (!(await hasActiveWordLockFile(sessionDir))) return;
+        await sleep(lockPollMs);
+      }
+    })();
+
     if (bridge) {
       beforePrintMonitor = startBeforePrintMonitor({
         docxPath,
@@ -775,34 +855,34 @@ async function runWordListenerSession(rawUrl, options = {}) {
     }
 
     if (bridge && companionUrl) {
-      companionHandle = await Promise.resolve(launchCompanion({
-        companionUrl,
-        sessionDir,
-        sidebarWidth,
-        config,
-        bridgePort: bridge.port
-      }));
-      void dockWindows({
-        companionPid: companionHandle && companionHandle.pid ? companionHandle.pid : 0,
-        docxPath,
-        sidebarWidth
-      });
+      try {
+        companionHandle = await Promise.resolve(launchCompanion({
+          companionUrl,
+          sessionDir,
+          sidebarWidth,
+          config,
+          bridgePort: bridge.port
+        }));
+        void Promise.resolve(dockWindows({
+          companionPid: companionHandle && companionHandle.pid ? companionHandle.pid : 0,
+          docxPath,
+          sidebarWidth
+        })).catch((dockErr) => {
+          // Docking is cosmetic; never let it end (or crash) the session.
+          logger.error(`[Manzouma Word Helper] Docking the Companion Window failed for case #${config.caseId} (continuing): ${dockErr && dockErr.message ? dockErr.message : dockErr}`);
+        });
+      } catch (companionErr) {
+        // The companion sidebar is a convenience, Word is already open with
+        // the clinician's document — NEVER abort the session over it (the
+        // patient's edits live in that DOCX). Log clearly and keep the
+        // session alive; the exclusive lock stays held until the document is
+        // confirmed closed, exactly like a normal session.
+        logger.error(`[Manzouma Word Helper] Companion initialization failed for case #${config.caseId} — continuing WITHOUT the companion; Word stays open and the session keeps the exclusive lock until the document is confirmed closed (${companionErr && companionErr.message ? companionErr.message : companionErr})`);
+        companionHandle = null;
+      }
     }
 
-    const waitForWordClose = (async () => {
-      const processDonePromise = editorHandle && typeof editorHandle.waitForExit === 'function'
-        ? editorHandle.waitForExit()
-        : Promise.resolve();
-      await processDonePromise;
-      if (!closedViaBridge && (sawWordLock || await hasActiveWordLockFile(sessionDir))) {
-        sawWordLock = true;
-        while (!closedViaBridge && await hasActiveWordLockFile(sessionDir)) {
-          await sleep(lockPollMs);
-        }
-      }
-    })();
-
-    await Promise.race([waitForWordClose, bridgeClosedPromise]);
+    await waitForWordClose;
 
     if (debounceTimer) {
       clearTimeout(debounceTimer);
@@ -940,6 +1020,12 @@ async function runWordListenerSession(rawUrl, options = {}) {
       ...(preservedRecoveryPath ? { recoveryPath: preservedRecoveryPath } : {})
     };
   } finally {
+    if (waitForWordClose) {
+      // Belt-and-braces: an early exception must never end the session (and
+      // release the exclusive lock) while Word may still hold the document —
+      // we wait for confirmation, indefinitely if needed.
+      await waitForWordClose.catch(() => {});
+    }
     if (debounceTimer) clearTimeout(debounceTimer);
     if (watcher) watcher.close();
     if (beforePrintMonitor && typeof beforePrintMonitor.stop === 'function') {
@@ -1004,6 +1090,17 @@ function showWindowsMessageBox(title, message) {
 }
 
 const WORD_NOTIFY_TITLE = 'MedCore — Word Helper';
+// Constructs the full stale-lock refusal notice, including the COMPLETE
+// absolute lock-file path — never truncated. The message is assembled solely
+// from self-constructed text plus the resolved lock path (no server data), so
+// it may bypass the 240-char slice used for untrusted server messages. The
+// PowerShell MessageBox itself caps the payload at 1800 chars, far above
+// this message's length for any real LOCALAPPDATA path.
+function buildStaleLockNotice(lockPath) {
+  const fullPath = String(lockPath || '').trim();
+  return `تعذر التأكد من جلسة سابقة للمساعد (ملف قيد تشغيل من عملية متوقفة). لا يتم حذف ملف القيد تلقائياً حفاظاً على مستنداتك. إن تأكدت أن لا توجد جلسة وورد مفتوحة من المساعد، احذف الملف ثم أعد المحاولة:\n${fullPath}\n(لا يحتوي الملف على أي بيانات طبية).`;
+}
+
 function wordFailureNotice(err) {
   // Server-provided Arabic messages are passed through; anything else becomes a safe generic. Never leaks tokens/stacks.
   const raw = err && typeof err.message === 'string' ? err.message.trim() : '';
@@ -1052,14 +1149,14 @@ async function runCli(argv = process.argv.slice(2)) {
   // session is ever started.
   const inlineLock = acquireHelperLock(appPaths.appDataDir, { mode: 'inline' });
   if (!inlineLock.acquired) {
-    let msg;
-    if (inlineLock.reason === 'stale') {
-      msg = `تعذر التأكد من جلسة سابقة للمساعد (ملف قيد تشغيل من عملية متوقفة). لا يتم حذف ملف القيد تلقائياً حفاظاً على مستنداتك. إن تأكدت أن لا توجد جلسة وورد مفتوحة من المساعد، احذف الملف ثم أعد المحاولة:\n${inlineLock.lockPath}\n(لا يحتوي الملف على أي بيانات طبية).`;
-    } else {
-      msg = 'جلسة مساعد Word أخرى قيد التشغيل أو قيد البدء على هذا المستخدم. انتظر إغلاقها ثم أعد المحاولة.';
-    }
+    // These messages are entirely self-constructed (no server data), so they
+    // bypass wordFailureNotice's truncation and are shown with the complete
+    // lock-file path — the clinician must be able to act on them.
+    const msg = inlineLock.reason === 'stale'
+      ? buildStaleLockNotice(inlineLock.lockPath || helperLockPath(appPaths.appDataDir))
+      : 'جلسة مساعد Word أخرى قيد التشغيل أو قيد البدء على هذا المستخدم. انتظر إغلاقها ثم أعد المحاولة.';
     logger.error(`[Manzouma Word Helper] Refused to start a helper session (lock: ${inlineLock.reason || 'held'})${inlineLock.lockPath ? ` — ${inlineLock.lockPath}` : ''}`);
-    showWindowsMessageBox(WORD_NOTIFY_TITLE, wordFailureNotice(new Error(msg)));
+    showWindowsMessageBox(WORD_NOTIFY_TITLE, msg);
     throw new Error(msg);
   }
   logger.log('[Manzouma Word Helper] Running the Word session inline.');
@@ -1100,6 +1197,7 @@ module.exports = {
   uploadStudyDocx,
   runWordListenerSession,
   runCli,
+  buildStaleLockNotice,
   DOCX_DOWNLOAD_DEADLINE_MS,
   UPLOAD_DEADLINE_MS,
   DOCX_MAX_BYTES

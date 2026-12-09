@@ -215,9 +215,22 @@ test('Zero-Code Word Helper: pkg bundler config, build:word-helper script & Inno
   assert.match(iss, /Subkey: "Software\\Classes\\manzouma\\shell\\open\\command"/);
   assert.match(iss, /wscript\.exe"" \/\/B \/\/Nologo ""\{app\}\\\{#MySilentLauncher\}"" ""%1""/);
 
-  // 3. NO background service: no Startup/Run registration, no auto-start on install
-  assert.doesNotMatch(iss, /CurrentVersion\\Run/);
-  assert.doesNotMatch(iss, /ValueName: "ManzoumaWordHelper"/);
+  // 3. NO background service: no Startup registration is EVER created. The ONLY
+  //    CurrentVersion\Run lines anywhere in the script are the upgrade-time
+  //    deletions of the OBSOLETE 'ManzoumaWordHelper' startup value written by
+  //    legacy builds — value-only (ValueType: none + deletevalue), HKLM and
+  //    HKCU, never the Run key, never any other value, never carrying data.
+  const runKeyLines = iss.split('\n').filter((line) => /CurrentVersion\\Run/.test(line));
+  assert.ok(runKeyLines.length >= 2, 'the obsolete legacy Run value is removed on upgrades (HKLM and HKCU)');
+  for (const line of runKeyLines) {
+    assert.match(line, /Subkey: "Software\\Microsoft\\Windows\\CurrentVersion\\Run"/);
+    assert.match(line, /ValueName: "ManzoumaWordHelper"/);
+    assert.match(line, /ValueType: none/);
+    assert.match(line, /Flags: deletevalue/);
+    assert.doesNotMatch(line, /ValueData/);
+    assert.doesNotMatch(line, /uninsdeletekey|uninsdeletevalue/i);
+  }
+  assert.doesNotMatch(iss, /ValueName: "ManzoumaWordHelper"; ValueData/);
   assert.doesNotMatch(iss, /nowait runhidden/);
   // The manzouma:// protocol command is what launches the helper on demand.
   assert.match(iss, /wscript\.exe"" \/\/B \/\/Nologo ""\{app\}\\\{#MySilentLauncher\}"" ""%1""/);
@@ -227,6 +240,30 @@ test('Zero-Code Word Helper: pkg bundler config, build:word-helper script & Inno
   assert.match(iss, /UninstallDisplayName=/);
   assert.match(iss, /\[UninstallRun\]/);
   assert.match(iss, /\{uninstallexe\}/);
+});
+
+test('Inno Setup (setup.iss) round-4 contract: unsynchronized DOCX survive inherited legacy uninstall records during upgrades and uninstall', () => {
+  const iss = fs.readFileSync(path.join(ROOT_DIR, 'desktop-listener', 'installer', 'setup.iss'), 'utf8');
+  // The sessions tree is defensively COPIED (never moved/renamed/deleted) into
+  // timestamped sibling folders next to sessions\ — destinations no
+  // sessions-scoped uninstall rule (current or inherited legacy) can reach.
+  assert.match(iss, /CurInstallStepChanged/, 'upgrade step mirrors sessions away from inherited uninstall records');
+  assert.match(iss, /CurUninstallStepChanged/, 'uninstall step mirrors sessions before any removal runs');
+  assert.match(iss, /usUninstall/);
+  assert.match(iss, /preserved-/);
+  assert.match(iss, /FileCopy/, 'originals are copied, not moved');
+  const code = iss.slice(iss.indexOf('[Code]'));
+  // Strip Pascal single-line comments before scanning so prose mentioning
+  // deletes/licenses cannot trip the checks:
+  const codeNoComments = code.split('\n').filter((line) => !/^\s*\/\//.test(line)).join('\n');
+  // The rescue code must never delete or rename anything:
+  assert.doesNotMatch(codeNoComments, /DeleteFile|DelTree|RenameFile|RemoveDir\s*\(\s*SessionsRoot/i, 'the backup must never delete or move session files');
+  // Settings and licensing never enter the sessions tree and are never touched:
+  assert.doesNotMatch(codeNoComments, /license|licens/i, 'no licensing artifact is read, copied or written by the backup');
+  // [UninstallDelete] remains free of any effective deletion at all:
+  const section = /\[UninstallDelete\]([\s\S]*?)(?=\n\[|$)/i.exec(iss)[1];
+  const effective = section.split('\n').filter((line) => !/^\s*;/.test(line)).join('\n');
+  assert.equal(effective.trim(), '', '[UninstallDelete] must stay empty (comments only)');
 });
 
 test('Adaptive facility_mode: Word Helper available in all five modes, PACS stays imaging-only, Admin toggle & browser-only radiology mode still work', { timeout: 60000 }, async (t) => {
