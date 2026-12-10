@@ -104,12 +104,16 @@ test('system-admin.js renders server, storage, backup and service state', async 
     formatDateTime: (value) => 'DT:' + value,
     showToast: () => {},
     showConfirmModal: async () => true,
+    // Real RIS.apiFetch contract: resolves with the parsed payload and throws an
+    // Arabic Error (with .status) on any non-2xx response.
     apiFetch: async (url) => {
       calls.push(url);
-      if (url === '/api/admin/system/overview') return { ok: true, status: 200, json: async () => overviewPayload() };
-      if (url === '/api/admin/system/backup') return { ok: true, status: 200, json: async () => backupPayload('medcore-full-2026-12-09_020000.zip') };
-      if (url === '/api/admin/system/diagnostics') return { ok: true, status: 200, json: async () => ({ logs: { system: 'line1\nline2' } }) };
-      return { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
+      if (url === '/api/admin/system/overview') return overviewPayload();
+      if (url === '/api/admin/system/backup') return backupPayload('medcore-full-2026-12-09_020000.zip');
+      if (url === '/api/admin/system/diagnostics') return { logs: { system: 'line1\nline2' } };
+      const error = new Error('طلب غير موجود');
+      error.status = 404;
+      throw error;
     }
   };
   window.eval(read('public', 'system-admin.js'));
@@ -145,7 +149,7 @@ test('system-admin.js blocks restart/stop and storage migration without explicit
     showConfirmModal: async () => true,
     apiFetch: async (url, options) => {
       requests.push({ url, options });
-      return { ok: true, status: 200, json: async () => ({ ok: true, message: 'ok', status: backupPayload('x.zip') }) };
+      return { ok: true, message: 'ok', status: backupPayload('x.zip') };
     }
   };
   window.eval(read('public', 'system-admin.js'));

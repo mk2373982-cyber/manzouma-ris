@@ -32,6 +32,12 @@ if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
     Write-Host "[MedCore] Scheduled task '$TaskName' was not registered."
 }
 
+$launcher = Join-Path $PSScriptRoot "medcore-autostart.cmd"
+if (Test-Path $launcher) {
+    Remove-Item $launcher -Force
+    Write-Host "[MedCore] Autostart launcher removed."
+}
+
 $ruleName = "MedCore Medical System (TCP $Port)"
 Remove-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
 Write-Host "[MedCore] Firewall rule for TCP $Port removed."

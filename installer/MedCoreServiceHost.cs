@@ -95,9 +95,14 @@ namespace MedCoreServiceWrapper
             // Windows 7 / 8.1: skip Node's unsupported-OS refusal inside the
             // background service; harmless on Windows 10/11.
             psi.EnvironmentVariables["NODE_SKIP_PLATFORM_CHECK"] = "1";
-            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("PORT")))
+            // The service environment has no PORT; honour an explicit override
+            // (set MEDCORE_PORT as a machine variable) and otherwise let the
+            // server use its own default so it can never disagree with the
+            // firewall rule by accident.
+            string configuredPort = Environment.GetEnvironmentVariable("MEDCORE_PORT");
+            if (!string.IsNullOrEmpty(configuredPort))
             {
-                psi.EnvironmentVariables["PORT"] = "3000";
+                psi.EnvironmentVariables["PORT"] = configuredPort;
             }
             return psi;
         }
@@ -152,7 +157,12 @@ namespace MedCoreServiceWrapper
             _logFile = Path.Combine(logsDir, "service-host.log");
             Log("Service starting. Base directory: " + _baseDir);
 
-            StartServerProcess();
+            if (StartServerProcess() != 0)
+            {
+                // The supervisor retries with backoff; never leave the service
+                // running without a server process.
+                Log("WARN: the initial server launch failed; the supervisor will retry.");
+            }
             _supervisor = new Thread(Supervise);
             _supervisor.IsBackground = true;
             _supervisor.Name = "MedCoreSupervisor";
@@ -167,7 +177,23 @@ namespace MedCoreServiceWrapper
                 Thread.Sleep(1500);
                 if (_stopping) break;
                 Process process = _serverProcess;
-                if (process == null) continue;
+                if (process == null)
+                {
+                    // A failed launch (missing exe/node, locked file) must not
+                    // leave the service idle forever: retry with the same backoff.
+                    Log("No server process is running. Retrying in " + delay + " ms.");
+                    Thread.Sleep(delay);
+                    if (_stopping) break;
+                    if (StartServerProcess() == 0)
+                    {
+                        delay = RestartDelayMs;
+                    }
+                    else
+                    {
+                        delay = Math.Min(MaxRestartDelayMs, delay * 2);
+                    }
+                    continue;
+                }
                 try
                 {
                     if (!process.HasExited)

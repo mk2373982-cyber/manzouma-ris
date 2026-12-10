@@ -1304,10 +1304,27 @@ app.use((req, res, next) => {
   // database snapshot (e.g. /api/admin/backups/<file>.db).
   if (req.path.startsWith('/api/')) return next();
   const requestPath = decodeURIComponent(String(req.path || ''));
-  if (PRIVATE_FILE_RE.test(requestPath) || /(?:^|\/)backups(?:\/|$)/i.test(requestPath)) {
+  if (PRIVATE_FILE_RE.test(requestPath) || /(?:^|\/)backups(?:\/|$)/i.test(requestPath) ||
+      /(?:^|\/)medcore-(?:full|db)-\d{4}-\d{2}-\d{2}_/i.test(requestPath)) {
     return res.status(404).type('text/plain; charset=utf-8').send('Not found');
   }
   next();
+});
+
+// A completed migration only takes effect after a restart, so the running server
+// keeps the OLD database open. Any record written now would silently disappear
+// when the migrated copy is activated — block writes until the restart.
+let storageActivationPending = false;
+const STORAGE_ACTIVATION_MESSAGE = 'تم نقل بيانات المرضى إلى مسار جديد. أعد تشغيل الخادم (خدمة MedCoreService أو من لوحة الإدارة) لتفعيل المسار الجديد قبل تسجيل أي عملية.';
+
+app.use((req, res, next) => {
+  if (!storageActivationPending) return next();
+  if (!String(req.path || '').startsWith('/api/')) return next();
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next();
+  const allowed = ['/api/login', '/api/logout', '/api/me', '/api/ping'];
+  if (allowed.includes(req.path) || req.path.startsWith('/api/admin/system/')) return next();
+  res.setHeader('Cache-Control', 'no-store');
+  return res.status(409).json({ error: STORAGE_ACTIVATION_MESSAGE, code: 'STORAGE_RESTART_REQUIRED' });
 });
 
 app.use(express.static(PUBLIC_DIR, { index: false }));
@@ -11605,9 +11622,14 @@ app.post('/api/admin/system/storage/migrate', requireRoles('admin'), async (req,
       bytes_copied: report.bytes_copied
     });
     systemLog.log('info', 'storage.migrate.completed', { by: req.user.username, target: report.target });
+    storageActivationPending = true;
     endMaintenance();
     locked = false;
-    res.json(report);
+    res.json({
+      ...report,
+      writes_blocked: true,
+      message: 'تم نقل البيانات بنجاح. أعد تشغيل الخادم الآن لتفعيل المسار الجديد؛ تم إيقاف تسجيل البيانات مؤقتاً حتى إعادة التشغيل.'
+    });
   } catch (err) {
     console.error('POST /api/admin/system/storage/migrate error:', err);
     if (locked) { endMaintenance(); locked = false; }
@@ -11629,10 +11651,25 @@ app.get('/api/admin/system/backup', requireRoles('admin'), async (_req, res) => 
   }
 });
 
+// A backup destination must never live in a folder the web server publishes.
+const FORBIDDEN_BACKUP_ROOTS = [PUBLIC_DIR, BRANDING_DIR, UPLOADS_DIR];
+function backupDestinationProblem(target) {
+  const resolved = path.resolve(target);
+  for (const root of FORBIDDEN_BACKUP_ROOTS) {
+    const resolvedRoot = path.resolve(root);
+    if (resolved === resolvedRoot || resolved.startsWith(resolvedRoot + path.sep)) {
+      return `لا يمكن استخدام مجلد يخدمه الخادم عبر الويب كوجهة للنسخ الاحتياطية (${resolvedRoot}). اختر مجلداً خارج ملفات التطبيق والمرفقات.`;
+    }
+  }
+  return '';
+}
+
 app.put('/api/admin/system/backup/config', requireRoles('admin'), async (req, res) => {
   try {
     const body = req.body || {};
     if (body.destination !== undefined && String(body.destination).trim()) {
+      const forbidden = backupDestinationProblem(String(body.destination).trim());
+      if (forbidden) return res.status(400).json({ error: forbidden });
       const probe = backupManager.destinationStatus(path.resolve(String(body.destination).trim()));
       if (!probe.drive_ok) return res.status(400).json({ error: probe.error || 'وجهة النسخ الاحتياطية غير متاحة.' });
       try {
@@ -11657,6 +11694,8 @@ app.post('/api/admin/system/backup/validate-destination', requireRoles('admin'),
     const raw = String((req.body && req.body.path) || '').trim();
     if (!raw) return res.status(400).json({ ok: false, error: 'أدخل مسار وجهة النسخ الاحتياطية.' });
     const target = path.resolve(raw);
+    const forbidden = backupDestinationProblem(target);
+    if (forbidden) return res.status(400).json({ ok: false, ok_to_use: false, error: forbidden, errors: [forbidden] });
     const status = backupManager.destinationStatus(target);
     res.status(status.ok ? 200 : 400).json({ ...status, ok: status.ok });
   } catch (err) {
@@ -12263,12 +12302,37 @@ async function startServer() {
         });
         process.once('exit', () => serverLock.release());
       } catch (lockErr) {
-        errorLogger.logServerError('singleInstanceLock', lockErr);
-        console.error(lockErr.message);
-        systemLog.log('error', 'server.lock.denied', { message: lockErr.message });
-        openSystemBrowser(`http://localhost:${PORT}/`);
-        process.exit(0);
-        return;
+        if (lockErr.code === 'INSTANCE_RUNNING') {
+          // The recorded PID may have been recycled by an unrelated process
+          // after a crash or reboot. Only refuse when a MedCore server really
+          // answers; otherwise take the stale lock over (and mark it).
+          const recordedPort = lockErr.existing && lockErr.existing.port ? lockErr.existing.port : PORT;
+          const live = await probeRunningServerInstance(recordedPort);
+          if (!live.running) {
+            try {
+              serverLock = acquireServerLock({
+                lockPath: path.join(LOGS_DIR, 'medcore-server.lock'),
+                port: PORT,
+                host: BIND_HOST,
+                logger: systemLog,
+                assumeStale: true
+              });
+              process.once('exit', () => serverLock.release());
+              systemLog.log('warn', 'server.lock.recycled-pid', { pid: lockErr.existing && lockErr.existing.pid });
+              lockErr = null;
+            } catch (retryErr) {
+              lockErr = retryErr;
+            }
+          }
+        }
+        if (lockErr) {
+          errorLogger.logServerError('singleInstanceLock', lockErr);
+          console.error(lockErr.message);
+          systemLog.log('error', 'server.lock.denied', { message: lockErr.message });
+          openSystemBrowser(`http://localhost:${PORT}/`);
+          process.exit(0);
+          return;
+        }
       }
     }
 
@@ -12276,11 +12340,18 @@ async function startServer() {
     // interrupted attempt before anything opens the database.
     await storageManager.recover().catch((err) => systemLog.log('warn', 'storage.recovery.error', { message: err.message }));
 
+    // An interrupted restore leaves the database moved aside with a recovery
+    // journal; finish that first so the guard below does not mistake it for a
+    // lost data root.
+    fullRestore.recover([db.DB_PATH, UPLOADS_DIR, BRANDING_DIR]);
+
     // Never silently create an empty database when the configured location once
     // held live data (disconnected drive, wrong path, failed migration).
-    storageConfig.assertExistingDataAvailable({ dataRoot: runtimePaths.dataRoot, dbPath: db.DB_PATH });
-
-    fullRestore.recover([db.DB_PATH, UPLOADS_DIR, BRANDING_DIR]);
+    storageConfig.assertExistingDataAvailable({
+      dataRoot: runtimePaths.dataRoot,
+      dbPath: db.DB_PATH,
+      configPath: storageConfig.resolveStorageConfigPath(process.env, Boolean(process.pkg))
+    });
     await db.initDatabase();
     const schemaRow = await db.get('PRAGMA user_version').catch(() => null);
     storageConfig.markDataRootInitialized(runtimePaths.dataRoot, {

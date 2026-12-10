@@ -48,20 +48,13 @@
     return parsed.toLocaleString('ar-EG');
   }
 
+  // RIS.apiFetch already parses JSON, attaches X-CSRF-Token and throws an Arabic
+  // Error (with `.status`) for any non-2xx response, so its payload is returned
+  // as-is. Never treat it as a Response object.
   async function request(url, options) {
     const api = ris();
     if (!api || typeof api.apiFetch !== 'function') throw new Error('لم يتم تحميل واجهة النظام بعد. أعد تحميل الصفحة.');
-    const response = await api.apiFetch(url, options || {});
-    let data = null;
-    try { data = await response.json(); } catch (_) { data = null; }
-    if (!response.ok) {
-      const message = data && (data.error || data.message) ? (data.error || data.message) : 'تعذر تنفيذ الطلب (' + response.status + ').';
-      const error = new Error(message);
-      error.status = response.status;
-      error.data = data;
-      throw error;
-    }
-    return data;
+    return api.apiFetch(url, options || {});
   }
 
   function setText(id, value) {

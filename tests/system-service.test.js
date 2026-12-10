@@ -71,16 +71,34 @@ test('a scheduled task is reported when no service is installed', async () => {
   assert.equal(status.autostart.configured, true);
 });
 
-test('restart stops and starts the service; stop is idempotent', async () => {
+test('restart runs stop+start in a detached shell that outlives this process', async () => {
   const mock = mockedWindows();
-  const service = createSystemService({ platform: 'win32', serviceName: 'MedCoreService', execFileImpl: mock.execFileImpl });
+  const spawns = [];
+  const service = createSystemService({
+    platform: 'win32',
+    serviceName: 'MedCoreService',
+    execFileImpl: mock.execFileImpl,
+    spawnImpl: (file, args, options) => {
+      spawns.push({ file, args, options });
+      return { unref: () => {} };
+    }
+  });
   const restarted = await service.control('restart');
   assert.equal(restarted.ok, true);
-  const verbs = mock.calls.filter((call) => call[0] === 'sc.exe').map((call) => call[1]);
-  assert.deepEqual(verbs, ['stop', 'start']);
+  assert.equal(restarted.queued, true);
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].file, 'cmd.exe');
+  const script = spawns[0].args.join(' ');
+  assert.match(script, /sc stop MedCoreService/);
+  assert.match(script, /sc start MedCoreService/);
+  assert.equal(spawns[0].options.detached, true);
+
+  // A restart must not issue a bare sc stop from this process.
+  assert.equal(mock.calls.filter((call) => call[0] === 'sc.exe').length, 0);
 
   const stopped = await service.control('stop');
   assert.equal(stopped.ok, true);
+  assert.ok(mock.calls.some((call) => call[0] === 'sc.exe' && call[1] === 'stop'));
 });
 
 test('service names from the environment are validated before being passed to sc.exe', async () => {

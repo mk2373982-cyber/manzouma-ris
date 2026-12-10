@@ -233,3 +233,73 @@ test('a corrupted storage pointer is reported instead of crashing the server', (
   fs.writeFileSync(configPath, JSON.stringify({ data_dir: '' }));
   assert.match(storageConfig.readStorageConfig(configPath).error, /مسار بيانات صالح/);
 });
+
+test('a deleted data root is still refused when the saved pointer names it', (t) => {
+  const root = sandbox(t);
+  const configDir = path.join(root, 'config');
+  const configPath = path.join(configDir, 'storage-config.json');
+  const dataRoot = path.join(root, 'D', 'MK-MedCore-Data');
+  const dbPath = path.join(dataRoot, 'data', 'radiology.db');
+
+  // No marker at all: the administrator's saved choice is the only evidence,
+  // and it must still block an empty database (a deleted folder takes its
+  // marker with it).
+  storageConfig.writeStorageConfig(configPath, { dataDir: dataRoot, previousDataDir: path.join(root, 'old') });
+  assert.throws(
+    () => storageConfig.assertExistingDataAvailable({ dataRoot, dbPath, env: {}, configPath }),
+    (err) => err.code === 'EXISTING_DATA_UNAVAILABLE'
+  );
+
+  // A pointer for a different root (custom RIS_DB_PATH deployment) does not
+  // block anything.
+  assert.equal(storageConfig.assertExistingDataAvailable({ dataRoot, dbPath, env: {}, configPath: path.join(root, 'other.json') }).ok, true);
+  const allowed = storageConfig.assertExistingDataAvailable({ dataRoot, dbPath, env: { MEDCORE_ALLOW_EMPTY_DATABASE: '1' }, configPath });
+  assert.equal(allowed.ok, true);
+});
+
+test('an interrupted migration whose pointer already names the target is treated as committed', async (t) => {
+  const root = sandbox(t);
+  const configDir = path.join(root, 'config');
+  const configPath = path.join(configDir, 'storage-config.json');
+  const source = path.join(root, 'source');
+  const target = path.join(root, 'target');
+  fs.mkdirSync(path.join(target, 'data'), { recursive: true });
+  fs.mkdirSync(path.join(source, 'data'), { recursive: true });
+  fs.writeFileSync(path.join(target, 'data', 'radiology.db'), 'db');
+  fs.writeFileSync(path.join(target, '.medcore-data-root.json'), JSON.stringify({ db_relative_path: 'data/radiology.db' }));
+  const journalPath = path.join(configDir, 'storage-migration.json');
+  fs.mkdirSync(configDir, { recursive: true });
+  fs.writeFileSync(journalPath, JSON.stringify({
+    id: 'id-1', phase: 'moving', source, target, moved: ['data'], started_at: new Date().toISOString()
+  }));
+  storageConfig.writeStorageConfig(configPath, { dataDir: target, previousDataDir: source });
+
+  const manager = createStorageManager({
+    currentPaths: { ...makePaths(root), dataRoot: source, dbPath: path.join(source, 'data', 'radiology.db') },
+    configPath,
+    logger: { log: () => {} }
+  });
+  const result = await manager.recover();
+  assert.equal(result.recovered, true);
+  assert.equal(result.action, 'committed');
+  assert.equal(fs.existsSync(path.join(target, 'data', 'radiology.db')), true, 'committed data is never deleted');
+  assert.equal(fs.existsSync(journalPath), false);
+});
+
+test('a legacy previous data root (radiology.db at the top level) is used as fallback', (t) => {
+  const root = sandbox(t);
+  const configDir = path.join(root, 'config');
+  const configPath = path.join(configDir, 'storage-config.json');
+  const legacy = path.join(root, 'legacy-app');
+  const target = path.join(root, 'new-location');
+  fs.mkdirSync(legacy, { recursive: true });
+  fs.writeFileSync(path.join(legacy, 'radiology.db'), 'legacy-db');
+  fs.mkdirSync(path.join(target, 'data'), { recursive: true });
+  storageConfig.markDataRootInitialized(target, { dbRelativePath: 'data/radiology.db' });
+  storageConfig.writeStorageConfig(configPath, { dataDir: target, previousDataDir: legacy });
+
+  const env = { MEDCORE_CONFIG_DIR: configDir };
+  const resolved = resolveRuntimePaths({ env, isPackaged: false, platform: 'linux' });
+  assert.equal(path.resolve(resolved.dataRoot), path.resolve(legacy));
+  assert.equal(path.resolve(resolved.dbPath), path.resolve(legacy, 'radiology.db'));
+});

@@ -38,7 +38,7 @@ _آخر تحديث: 2026-12-10_
 * **Mutex عام** باسم `Global\MedCoreServiceHost`: لا يعمل مضيفان معاً، حتى لو حاول شخص تشغيل الخدمة مرتين.
 * **خيط مشرف (supervisor)** يشغّل `MedCore-Server.exe` (أو `node server.js` للنسخ المصدرية) في مجلد التطبيق، ويستمع لخروجه.
 * **إعادة تشغيل تلقائية** بتباعد تصاعدي: 5 ثوانٍ ← 10 ← 20 ← 40 ← 60 ثانية كحد أقصى، بلا حد للمحاولات، ويتوقف فقط عند إيقاف الخدمة.
-* **بيئة التشغيل**: يضبط `MEDCORE_SERVICE_MODE=1` و`MEDCORE_RESTART_SUPERVISED=1` و`RIS_NO_AUTO_BROWSER=1` و`NODE_SKIP_PLATFORM_CHECK=1`. **لا يفرض** `MEDCORE_DATA_DIR` — مكان البيانات يُحدد من لوحة الإدارة أو من إعدادات التثبيت، حتى لا يُفقد مسار البيانات عند الترقية.
+* **بيئة التشغيل**: يضبط `MEDCORE_SERVICE_MODE=1` و`MEDCORE_RESTART_SUPERVISED=1` و`RIS_NO_AUTO_BROWSER=1` و`NODE_SKIP_PLATFORM_CHECK=1`، ويحترم `MEDCORE_PORT` إن ضُبط كمتغير نظام (وإلا فالافتراضي 3000). **لا يفرض** `MEDCORE_DATA_DIR` — مكان البيانات يُحدد من لوحة الإدارة أو من إعدادات التثبيت، حتى لا يُفقد مسار البيانات عند الترقية.
 * **سجل تشخيصي**: `%PROGRAMDATA%\MedCore\logs\service-host.log` بصيغة `[YYYY-MM-DD HH:MM:SS] رسالة`، مع تدوير عند 5 ميجابايت (`service-host.log.1`). إذا تعذر الكتابة في ProgramData يعود إلى مجلد التطبيق.
 * **C# 5 فقط**، بلا أي مكتبة خارجية، ليعمل على Windows 7 SP1 فأحدث بنفس ملف المصدر.
 
@@ -69,6 +69,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File installer\install-autostart.
 ما تفعله:
 
 * تبحث عن `MedCore-Server.exe` داخل المجلد، وإلا عن `node.exe` في PATH مع `server.js` (نسخة مصدرية).
+* ترفض المجلد القابل للكتابة من المستخدمين العاديين (المهمة تعمل كـ SYSTEM): إما انقل البرنامج إلى مجلد للمسؤولين فقط، أو مرّر `-AllowNonAdminWritable` لقبول المخاطرة بعد فهمها.
+* تكتب `medcore-autostart.cmd` في مجلد التثبيت يحمل `PORT` و`MEDCORE_SERVICE_MODE=1` و`RIS_NO_AUTO_BROWSER=1` و`NODE_SKIP_PLATFORM_CHECK=1`، وتشغّل المهمة هذا الملف — لذلك المنفذ المطلوب هو نفسه الذي يستمع عليه الخادم ويُفتح في الجدار الناري.
 * تنشئ مهمة `MedCoreServer` بمشغّل `AtStartup`، وحساب `SYSTEM`، وأعلى الصلاحيات، وإعدادات:
   `AllowStartIfOnBatteries`, `DontStopIfGoingOnBatteries`, `StartWhenAvailable`, `RestartCount 999`, `RestartInterval 1 minute`, `ExecutionTimeLimit 0` (بلا حد), `MultipleInstances IgnoreNew`.
 * تستبدل المهمة السابقة إن وُجدت (آمنة التكرار).
@@ -81,7 +83,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File installer\install-autostart.
 installer\uninstall-autostart.cmd
 ```
 
-يحذف المهمة وقاعدة الجدار الناري التي أنشأها، ولا يمس أي بيانات أو إعدادات.
+يحذف المهمة وقاعدة الجدار الناري التي أنشأها **وملف التشغيل `medcore-autostart.cmd`**، ولا يمس أي بيانات أو إعدادات.
 
 ---
 

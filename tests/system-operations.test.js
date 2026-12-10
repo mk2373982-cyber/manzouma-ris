@@ -290,6 +290,21 @@ test('backup lifecycle: manual full and database backups, integrity verification
   });
   assert.equal(invalidDestination.data.ok, false);
 
+  // A web-served folder can never hold medical backups: anything under public/
+  // (including the branding folder) is refused before it is created.
+  const publicDestination = path.join(ROOT_DIR, 'public', 'uploads', 'branding', 'backups');
+  const rejectedPublic = await env.call('/api/admin/system/backup/config', {
+    cookie: admin, method: 'PUT', body: { destination: publicDestination }, expected: 400
+  });
+  assert.match(rejectedPublic.data.error, /يخدمه الخادم عبر الويب/);
+  await env.call('/api/admin/system/backup/validate-destination', {
+    cookie: admin, method: 'POST', body: { path: publicDestination }, expected: 400
+  });
+  assert.equal(fs.existsSync(publicDestination), false, 'no folder is created in a published directory');
+  await env.call('/api/admin/system/backup/config', {
+    cookie: admin, method: 'PUT', body: { destination }
+  });
+
   // Restore the good destination once the placeholder is removed.
   fs.rmSync(removable, { force: true });
   await env.call('/api/admin/system/backup/config', { cookie: admin, method: 'PUT', body: { destination } });
@@ -396,6 +411,19 @@ test('storage relocation validates destinations, copies data and requires a rest
   await env.call('/api/admin/system/storage/migrate', {
     cookie: admin, method: 'POST', body: { path: target, confirm: 'MIGRATE' }, expected: 400
   });
+
+  // Until the restart activates the new root, clinical writes would land in the
+  // old database and vanish on activation: they are refused with a clear code.
+  const blockedWrite = await env.call('/api/patients', {
+    cookie: admin, method: 'POST', body: { full_name: 'مريض بعد النقل' }, expected: 409
+  });
+  assert.equal(blockedWrite.data.code, 'STORAGE_RESTART_REQUIRED');
+  assert.match(blockedWrite.data.error, /أعد تشغيل الخادم/);
+  // Reads and administration keep working.
+  await env.call('/api/admin/system/storage', { cookie: admin });
+  const patientsRead = await fetch(env.base + '/api/patients', { headers: { cookie: admin } });
+  assert.ok([200, 304].includes(patientsRead.status));
+
   // ...and the running server keeps serving the original database.
   const overview = (await env.call('/api/admin/system/overview', { cookie: admin })).data;
   assert.equal(overview.health.database_ok, true);
