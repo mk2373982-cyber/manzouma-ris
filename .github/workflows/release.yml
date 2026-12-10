@@ -25,7 +25,7 @@ jobs:
       # Windows 7/8.1 support was retired; package a maintained Node 24 runtime
       # and refuse installs below the Windows 10 x64 floor.
       - name: Setup Node.js 24 (maintained release toolchain)
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: npm

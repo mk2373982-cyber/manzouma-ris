@@ -54,7 +54,7 @@ jobs:
       # was retired rather than continuing to ship EOL Node 18 executables; the
       # supported installer floor is Windows 10 x64.
       - name: Setup Node.js 24 (maintained release toolchain)
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: npm
