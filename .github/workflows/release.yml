@@ -47,13 +47,18 @@ jobs:
       - name: Install Inno Setup 6
         run: choco install innosetup -y
 
-      - name: Compile MedCore-Setup.exe (main server installer)
+      # Two standalone installers ship on every release:
+      #   MK-MedCore-Server-Setup.exe  — central server (packaged Node runtime,
+      #     auto-start Windows service, central storage + backup management)
+      #   MK-MedCore-Client-Setup.exe  — workstation client (Smart Helper,
+      #     Microsoft Word integration, first-run server connection wizard)
+      - name: Compile MK-MedCore-Server-Setup.exe (central server installer)
         shell: pwsh
         run: |
           npm run build:medcore
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "installer\medcore-setup.iss"
 
-      - name: Compile Manzouma-Word-Setup.exe (Word helper installer)
+      - name: Compile MK-MedCore-Client-Setup.exe (client + Smart Helper installer)
         shell: pwsh
         run: |
           # node18-win-x64: last pkg base binaries that load on Windows 7 SP1
@@ -64,12 +69,15 @@ jobs:
             Write-Host "Building Manzouma-Word-Helper.exe directly via pkg..."
             npx --prefix desktop-listener pkg desktop-listener --targets node18-win-x64 --output "desktop-listener\dist\Manzouma-Word-Helper.exe"
           }
+          # The client installer bundles the Smart Helper binary + connection
+          # wizard; the helper's own setup.iss remains the legacy artifact.
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "installer\medcore-client-setup.iss"
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "desktop-listener\installer\setup.iss"
 
       - name: Verify installer artifacts exist and are non-trivial
         shell: pwsh
         run: |
-          $artifacts = @("dist\installer\MedCore-Setup.exe", "desktop-listener\dist\Manzouma-Word-Setup.exe")
+          $artifacts = @("dist\installer\MK-MedCore-Server-Setup.exe", "dist\installer\MK-MedCore-Client-Setup.exe", "desktop-listener\dist\Manzouma-Word-Setup.exe")
           foreach ($artifact in $artifacts) {
             if (-not (Test-Path $artifact)) { throw "Missing installer artifact: $artifact" }
             $sizeMb = [math]::Round((Get-Item $artifact).Length / 1MB, 1)
@@ -85,12 +93,14 @@ jobs:
           $exists = gh release view "$env:GITHUB_REF_NAME" 2>$null
           if ($LASTEXITCODE -eq 0) {
             gh release upload "$env:GITHUB_REF_NAME" --clobber `
-              "dist/installer/MedCore-Setup.exe#MedCore-Setup.exe (MedCore Server Installer)" `
-              "desktop-listener/dist/Manzouma-Word-Setup.exe#Manzouma-Word-Setup.exe (Word Helper Installer)"
+              "dist/installer/MK-MedCore-Server-Setup.exe#MK-MedCore-Server-Setup.exe (Central Server Installer)" `
+              "dist/installer/MK-MedCore-Client-Setup.exe#MK-MedCore-Client-Setup.exe (Client + Smart Helper Installer)" `
+              "desktop-listener/dist/Manzouma-Word-Setup.exe#Manzouma-Word-Setup.exe (Word Helper Installer, legacy)"
           } else {
             gh release create "$env:GITHUB_REF_NAME" `
               --title "MedCore $env:GITHUB_REF_NAME" `
               --generate-notes `
-              "dist/installer/MedCore-Setup.exe#MedCore-Setup.exe (MedCore Server Installer)" `
-              "desktop-listener/dist/Manzouma-Word-Setup.exe#Manzouma-Word-Setup.exe (Word Helper Installer)"
+              "dist/installer/MK-MedCore-Server-Setup.exe#MK-MedCore-Server-Setup.exe (Central Server Installer)" `
+              "dist/installer/MK-MedCore-Client-Setup.exe#MK-MedCore-Client-Setup.exe (Client + Smart Helper Installer)" `
+              "desktop-listener/dist/Manzouma-Word-Setup.exe#Manzouma-Word-Setup.exe (Word Helper Installer, legacy)"
           }

@@ -23,8 +23,10 @@ const DIST_ROOT = path.join(ROOT_DIR, 'dist');
 const STAGE_DIR = path.join(DIST_ROOT, 'medcore-stage');
 const RELEASE_DIR = path.join(DIST_ROOT, 'medcore-release');
 const INNO_SCRIPT_PATH = path.join(ROOT_DIR, 'installer', 'medcore-setup.iss');
+const CLIENT_INNO_SCRIPT_PATH = path.join(ROOT_DIR, 'installer', 'medcore-client-setup.iss');
 const SERVICE_CS_PATH = path.join(ROOT_DIR, 'installer', 'MedCoreServiceHost.cs');
 const LAUNCHER_VBS_PATH = path.join(ROOT_DIR, 'installer', 'Open-MedCore.vbs');
+const CONNECT_WIZARD_VBS_PATH = path.join(ROOT_DIR, 'installer', 'MedCore-Connect.vbs');
 // Node 18 is the newest pkg base binary that still loads on Windows 7 SP1 x64:
 // Node 20.3+ runtimes import GetSystemTimePreciseAsFileTime (Windows 8+) from
 // KERNEL32.dll and fail at load time on Windows 7, before any code runs.
@@ -114,7 +116,7 @@ function stageCleanClientBundle(options = {}) {
   const stageDir = options.stageDir || STAGE_DIR;
   const releaseDir = options.releaseDir || RELEASE_DIR;
 
-  for (const requiredFile of [INNO_SCRIPT_PATH, SERVICE_CS_PATH, LAUNCHER_VBS_PATH]) {
+  for (const requiredFile of [INNO_SCRIPT_PATH, CLIENT_INNO_SCRIPT_PATH, SERVICE_CS_PATH, LAUNCHER_VBS_PATH, CONNECT_WIZARD_VBS_PATH]) {
     if (!fs.existsSync(requiredFile)) {
       throw new Error(`Missing required MedCore installer file: ${requiredFile}`);
     }
@@ -191,6 +193,7 @@ function stageCleanClientBundle(options = {}) {
   // Copy installer helper scripts alongside release output
   fs.copyFileSync(SERVICE_CS_PATH, path.join(releaseDir, 'MedCoreServiceHost.cs'));
   fs.copyFileSync(LAUNCHER_VBS_PATH, path.join(releaseDir, 'Open-MedCore.vbs'));
+  fs.copyFileSync(CONNECT_WIZARD_VBS_PATH, path.join(releaseDir, 'MedCore-Connect.vbs'));
 
   const audit = auditStagedClientTree(stageDir);
   const manifest = {
@@ -203,6 +206,7 @@ function stageCleanClientBundle(options = {}) {
     excluded_paths: ['vendor-portal/**', 'tests/**', '*.pem (private keys)', 'customers.json', 'client branding logos (client-*/alamal-* images)'],
     audited_files: audit.auditedFiles,
     inno_setup_script: 'installer/medcore-setup.iss',
+    client_inno_setup_script: 'installer/medcore-client-setup.iss',
     built_at: new Date().toISOString()
   };
   fs.writeFileSync(path.join(releaseDir, 'build-manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
@@ -280,7 +284,8 @@ async function main() {
     }));
   } else {
     console.log(`[MedCore Build] Ready: ${result.outputExe}`);
-    console.log(`[MedCore Build] Build Windows Installer via Inno Setup: iscc "${result.innoScriptPath}" -> dist/installer/MedCore-Setup.exe`);
+    console.log(`[MedCore Build] Build Windows installers via Inno Setup: iscc "${result.innoScriptPath}" -> dist/installer/MK-MedCore-Server-Setup.exe`);
+    console.log(`[MedCore Build] and: iscc "installer/medcore-client-setup.iss" -> dist/installer/MK-MedCore-Client-Setup.exe`);
   }
 }
 

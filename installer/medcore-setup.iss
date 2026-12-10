@@ -1,14 +1,25 @@
 ; ============================================================================
-; MedCore Commercial Windows Installer (Inno Setup 6+)
+; MK MedCore Server — Central Windows Installer (Inno Setup 6+)
 ; Powered by MK — Closed-Source Medical Facility Management System
+; Produces: dist\installer\MK-MedCore-Server-Setup.exe
 ;
-; Automates:
-;   1. Closed binary deployment to C:\Program Files\MedCore (zero source / vendor-portal)
-;   2. Writable data, SQLite WAL DB, logs & backups in C:\ProgramData\MedCore
-;   3. Silent Windows Service registration (MedCoreService) + Auto-Recovery on failure
-;   4. Automatic Windows Defender Firewall inbound rule on TCP port 3000 (LAN access)
-;   5. Desktop & Start Menu "MedCore" shortcuts opening http://localhost:3000/
-;   6. Clean Uninstaller removing service & firewall rule while preserving medical data
+; Automates (no Node.js installation, no terminal commands):
+;   1. Closed binary deployment to C:\Program Files\MedCore — includes the
+;      complete packaged Node.js runtime inside MedCore-Server.exe
+;   2. Central storage defaults in C:\ProgramData\MedCore (relocatable at
+;      runtime from الإدارة ← الخادم والنظام, e.g. D:\MK-MedCore-Data)
+;   3. Silent Windows Service registration (MedCoreService) with auto-start
+;      at boot + Auto-Recovery after crashes/power loss
+;   4. Backup management defaults (daily auto-backup + history) under
+;      %PROGRAMDATA%\MedCore\backups (relocatable to external drives)
+;   5. Automatic Windows Defender Firewall inbound rule on TCP 3000 (LAN only)
+;   6. Desktop & Start Menu shortcuts + first-run connection wizard for
+;      workstation addresses; upgrades preserve data, settings & licensing
+;   7. Clean Uninstaller removing service & firewall rule while preserving
+;      all medical data
+; Tested on Windows 10/11 x64; Windows 7 SP1 x64 remains the declared floor
+; (see docs/legacy-windows-compatibility.md — legacy rows are not physically
+; verified).
 ; ============================================================================
 
 #define MyAppName "MedCore"
@@ -33,7 +44,7 @@ PrivilegesRequired=admin
 ; through Windows 11, and this guards the floor against future Inno defaults.
 MinVersion=6.1sp1
 OutputDir=..\dist\installer
-OutputBaseFilename=MedCore-Setup
+OutputBaseFilename=MK-MedCore-Server-Setup
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
@@ -54,10 +65,12 @@ Name: "{commonappdata}\MedCore\logs"; Permissions: admins-full system-full users
 Source: "..\dist\medcore-release\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "MedCoreServiceHost.cs"; DestDir: "{app}"; Flags: ignoreversion
 Source: "Open-MedCore.vbs"; DestDir: "{app}"; Flags: ignoreversion
+Source: "MedCore-Connect.vbs"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{commondesktop}\{#MyAppName}"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\Open-MedCore.vbs"""; WorkingDir: "{app}"; Comment: "فتح منظومة MedCore لإدارة المنشآت الطبية (Powered by MK)"
 Name: "{group}\{#MyAppName}"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\Open-MedCore.vbs"""; WorkingDir: "{app}"; Comment: "فتح منظومة MedCore"
+Name: "{group}\إعداد عنوان جهاز آخر (Connection Wizard)"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\MedCore-Connect.vbs"" --configure"; WorkingDir: "{app}"; Comment: "حفظ عنوان IP والمنفذ لجهاز آخر على الشبكة"
 Name: "{group}\إلغاء تثبيت {#MyAppName}"; Filename: "{uninstallexe}"
 
 [Run]
