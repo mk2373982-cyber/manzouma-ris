@@ -3,6 +3,10 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const licensing = require('./lib/licensing');
+const {
+  isDevelopmentLicenseModeEnabled,
+  createDevelopmentLicenseState
+} = require('./lib/development-license-mode');
 const { resolveRuntimePaths } = require('./lib/runtime-paths');
 
 const DB_PATH = resolveRuntimePaths().dbPath;
@@ -1221,7 +1225,7 @@ async function getSystemLicenseState(options = null) {
     ? options.lastActivityMs
     : observedMaxMs;
 
-  const state = licensing.resolveLicenseState({
+  const resolvedState = licensing.resolveLicenseState({
     licenseKey: licRow ? licRow.license_key : '',
     trialStartedAt: licRow ? licRow.trial_started_at : null,
     studyCount: countRow ? Number(countRow.count) || 0 : 0,
@@ -1229,9 +1233,12 @@ async function getSystemLicenseState(options = null) {
     lastActivityMs,
     ...(options || {})
   });
+  const state = isDevelopmentLicenseModeEnabled({ isPackaged: Boolean(process.pkg) })
+    ? createDevelopmentLicenseState(resolvedState)
+    : resolvedState;
   return {
     ...state,
-    activated_at: licRow && licRow.activated_at ? licRow.activated_at : null,
+    activated_at: state.development_mode ? null : (licRow && licRow.activated_at ? licRow.activated_at : null),
     license_type: state.plan_type || null
   };
 }
