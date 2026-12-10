@@ -162,6 +162,47 @@
     return csrfLoading;
   }
 
+  // Arabic connectivity banner with recovery instructions. Shown when a request
+  // fails at the network layer (server down, wrong server IP/port, LAN cable),
+  // hidden automatically on the next successful response. No timers — the
+  // banner only appears as a consequence of real failures.
+  let serverOfflineBanner = null;
+  function showServerOfflineBanner() {
+    if (typeof document === 'undefined' || !document.body) return;
+    if (serverOfflineBanner && serverOfflineBanner.isConnected) {
+      serverOfflineBanner.classList.remove('hidden');
+      return;
+    }
+    const banner = document.createElement('div');
+    banner.id = 'risServerOfflineBanner';
+    banner.setAttribute('dir', 'rtl');
+    banner.className = 'fixed bottom-0 inset-x-0 z-[70] bg-rose-800 text-white px-4 py-3 shadow-2xl border-t-4 border-rose-400';
+    banner.innerHTML = `
+      <div class="max-w-4xl mx-auto flex flex-wrap items-start gap-3 justify-between">
+        <div class="text-xs leading-relaxed font-bold min-w-0">
+          تعذّر الوصول إلى خادم منظومة MedCore. تأكد من:
+          <span class="font-normal">١) تشغيل الخادم المركزي، ٢) صحة عنوان IP والمنفذ المحفوظ في هذا الجهاز، ٣) توصيل كابل/واي فاي الشبكة، ٤) إعادة تشغيل خدمة MedCoreService من لوحة الإدارة على الخادم.</span>
+        </div>
+        <button type="button" id="risServerOfflineRetry" class="shrink-0 px-3.5 py-2 text-xs font-bold bg-white text-rose-800 rounded-lg hover:bg-rose-50">إعادة المحاولة</button>
+      </div>`;
+    document.body.appendChild(banner);
+    serverOfflineBanner = banner;
+    banner.querySelector('#risServerOfflineRetry')?.addEventListener('click', async () => {
+      try {
+        const probe = await fetch('/api/health?fast=1', { cache: 'no-store' });
+        if (probe.ok) {
+          hideServerOfflineBanner();
+          showToast('عاد الاتصال بالخادم بنجاح.', 'success');
+          return;
+        }
+      } catch (_) { /* still offline */ }
+      showToast('ما زال الخادم غير متاح؛ تحقق من العنوان والشبكة ثم أعد المحاولة.', 'error');
+    });
+  }
+  function hideServerOfflineBanner() {
+    if (serverOfflineBanner && serverOfflineBanner.isConnected) serverOfflineBanner.classList.add('hidden');
+  }
+
   async function apiFetch(url, options = {}) {
     const { skipAuthRedirect = false, csrfRetried = false, responseType = '', ...restOptions } = options || {};
     const config = {
@@ -203,9 +244,11 @@
           await new Promise((resolve) => setTimeout(resolve, 350));
           continue;
         }
-        throw new Error('تعذر الاتصال بالخادم المحلي. تأكد من تشغيل السيرفر والاتصال بشبكة الواي فاي.');
+        showServerOfflineBanner();
+        throw new Error('تعذر الاتصال بالخادم المحلي. تحقق من عنوان الخادم والمنفذ (IP:Port) وسُلامة كابل الشبكة، ثم أعد المحاولة؛ وإن استمرت المشكلة أعد تشغيل خدمة MedCoreService على الخادم.');
       }
     }
+    hideServerOfflineBanner();
 
     const contentType = response.headers.get('content-type') || '';
     const isJson = contentType.includes('application/json');

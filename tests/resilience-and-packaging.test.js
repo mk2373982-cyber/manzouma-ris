@@ -657,17 +657,48 @@ test('MedCore commercial packaging stages clean bundle, enforces %PROGRAMDATA%\\
     const leakedPem = path.join(stageDir, 'lib', 'ed25519-private.pem');
     fs.writeFileSync(leakedPem, '-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----', 'utf8');
     assert.throws(() => auditStagedClientTree(stageDir), /Security Audit Failed/);
+
+    // The staged release bundle must ship the first-run connection wizard.
+    assert.ok(fs.existsSync(path.join(releaseDir, 'MedCore-Connect.vbs')), 'staged release bundle must contain the wizard');
   } finally {
     fs.rmSync(tmpDist, { recursive: true, force: true });
   }
 
   // 3. Validate Inno Setup installer (`installer/medcore-setup.iss`) requirements
   const issContent = fs.readFileSync(path.join(ROOT_DIR, 'installer', 'medcore-setup.iss'), 'utf8');
-  assert.match(issContent, /OutputBaseFilename=MedCore-Setup/);
+  assert.match(issContent, /OutputBaseFilename=MK-MedCore-Server-Setup/);
   assert.match(issContent, /\{commonappdata\}\\MedCore/);
   assert.match(issContent, /sc\.exe.*create \{#MyServiceName\}.*start= auto/);
   assert.match(issContent, /sc\.exe.*failure \{#MyServiceName\}.*restart\/5000/);
   assert.match(issContent, /netsh\.exe.*advfirewall firewall add rule.*localport=\{#MyAppPort\}/);
   assert.match(issContent, /\{commondesktop\}\\\{#MyAppName\}/);
   assert.match(issContent, /\[UninstallRun\]/);
+  assert.match(issContent, /MedCore-Connect\.vbs/, 'server installer ships the connection wizard');
+
+  // 4. Standalone client installer (Smart Helper + Word + connection wizard)
+  const clientIss = fs.readFileSync(path.join(ROOT_DIR, 'installer', 'medcore-client-setup.iss'), 'utf8');
+  assert.match(clientIss, /OutputBaseFilename=MK-MedCore-Client-Setup/);
+  assert.match(clientIss, /desktop-listener\\dist\\\{#MyHelperExe\}/);
+  assert.match(clientIss, /\{#MyConnectVbs\}/);
+  assert.match(clientIss, /install-addin\.bat/);
+  assert.match(clientIss, /Software\\Classes\\manzouma/);
+  assert.match(clientIss, /CreateInputQueryPage/, 'client installer offers the server address page');
+  assert.match(clientIss, /client-config\.json/);
+  assert.match(clientIss, /MinVersion=6\.1sp1/);
+
+  // 5. First-run connection wizard: saves IP+port, probes health, Arabic recovery
+  const wizard = fs.readFileSync(path.join(ROOT_DIR, 'installer', 'MedCore-Connect.vbs'), 'utf8');
+  assert.equal(wizard.charCodeAt(0), 0xfeff, 'VBS wizard must carry a UTF-8 BOM so Arabic MsgBox strings render');
+  assert.match(wizard, /client-config\.json/);
+  assert.match(wizard, /api\/health\?fast=1/);
+  assert.match(wizard, /--configure/);
+  assert.match(wizard, /خطوات الاسترداد/, 'Arabic recovery instructions required');
+  assert.match(wizard, /server_ip/);
+  assert.match(wizard, /server_port/);
+
+  // 6. GitHub Actions publishes both standalone installers by their new names
+  const workflow = fs.readFileSync(path.join(ROOT_DIR, '.github', 'workflows', 'release.yml'), 'utf8');
+  assert.match(workflow, /MK-MedCore-Server-Setup\.exe/);
+  assert.match(workflow, /MK-MedCore-Client-Setup\.exe/);
+  assert.match(workflow, /installer\\medcore-client-setup\.iss/);
 });

@@ -75,6 +75,7 @@
 <button type="button" role="tab" aria-selected="false" data-admin-tab="approvals" aria-controls="adminTabChanges" class="admin-tab-btn px-4 py-2.5 text-sm rounded-xl">الموافقات والرقابة</button>
 <button type="button" role="tab" aria-selected="false" data-admin-tab="studies" aria-controls="adminTabPresets" class="admin-tab-btn px-4 py-2.5 text-sm rounded-xl">الفحوصات والأسعار</button>
 <button type="button" role="tab" aria-selected="false" data-admin-tab="settings" aria-controls="adminTabBranding" class="admin-tab-btn px-4 py-2.5 text-sm rounded-xl">الإعدادات والأمان</button>
+<button type="button" role="tab" aria-selected="false" data-admin-tab="system" aria-controls="adminTabSystem" class="admin-tab-btn px-4 py-2.5 text-sm rounded-xl">الخادم والنظام</button>
       </div>
     </div>
 
@@ -475,6 +476,135 @@
       </div>
     </section>
     </div>
+
+    <!-- TAB: Server & System administration (Arabic RTL system management) -->
+    <section id="adminTabSystem" class="hidden space-y-6" role="tabpanel" aria-label="إدارة الخادم والنظام">
+      <!-- Server status overview -->
+      <div class="atelier-card p-6 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3 pb-4 mb-1 border-b border-slate-200/80">
+          <div>
+            <h2 class="font-display text-lg font-bold text-[#0B1F3A]">حالة الخادم المركز (Server Status)</h2>
+            <p class="text-xs text-slate-500 mt-0.5">لوحة تشغيل الخادم المركزي — متاحة للمدير المصرح له فقط</p>
+          </div>
+          <button type="button" id="refreshSystemBtn" class="btn-atelier-primary px-4 py-2.5 text-xs font-bold">تحديث الحالة</button>
+        </div>
+        <div id="systemStatusGrid" class="grid grid-cols-2 md:grid-cols-4 gap-3">
+          <div class="p-3 rounded-xl bg-slate-50 border border-slate-200"><div class="text-[11px] text-slate-500 font-bold">إصدار التطبيق</div><div id="sysVersion" class="text-sm font-extrabold text-[#0B1F3A] font-mono" dir="ltr">—</div></div>
+          <div class="p-3 rounded-xl bg-slate-50 border border-slate-200"><div class="text-[11px] text-slate-500 font-bold">حالة الخادم</div><div id="sysUptime" class="text-sm font-extrabold text-teal-700">—</div></div>
+          <div class="p-3 rounded-xl bg-slate-50 border border-slate-200"><div class="text-[11px] text-slate-500 font-bold">المنفذ (Port)</div><div id="sysPort" class="text-sm font-extrabold text-[#0B1F3A] font-mono" dir="ltr">—</div></div>
+          <div class="p-3 rounded-xl bg-slate-50 border border-slate-200"><div class="text-[11px] text-slate-500 font-bold">الجلسات النشطة</div><div id="sysSessions" class="text-sm font-extrabold text-[#0B1F3A] font-mono" dir="ltr">—</div></div>
+          <div class="p-3 rounded-xl bg-slate-50 border border-slate-200"><div class="text-[11px] text-slate-500 font-bold">حجم قاعدة البيانات</div><div id="sysDbSize" class="text-sm font-extrabold text-[#0B1F3A] font-mono" dir="ltr">—</div></div>
+          <div class="p-3 rounded-xl bg-slate-50 border border-slate-200"><div class="text-[11px] text-slate-500 font-bold">المساحة الحرة</div><div id="sysFreeDisk" class="text-sm font-extrabold text-[#0B1F3A] font-mono" dir="ltr">—</div></div>
+          <div class="p-3 rounded-xl bg-slate-50 border border-slate-200"><div class="text-[11px] text-slate-500 font-bold">آخر نسخة ناجحة</div><div id="sysLastBackup" class="text-sm font-extrabold text-teal-700">—</div></div>
+          <div class="p-3 rounded-xl bg-slate-50 border border-slate-200"><div class="text-[11px] text-slate-500 font-bold">النسخة القادمة (فحص)</div><div id="sysNextBackup" class="text-sm font-extrabold text-[#0B1F3A] font-mono" dir="ltr">—</div></div>
+        </div>
+        <div id="systemStatusError" class="hidden px-4 py-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-800"></div>
+      </div>
+
+      <!-- LAN addresses for workstations + Smart Helper -->
+      <div class="atelier-card p-6 space-y-4">
+        <h3 class="font-display text-sm font-bold text-[#0B1F3A]">عناوين الاتصال بأجهزة العمل (Workstations)</h3>
+        <p class="text-xs text-slate-600 leading-relaxed">
+          افتح هذه العناوين من متصفح أي جهاز على شبكة المركز. على جهاز جديد ثبّت
+          <span class="font-mono font-semibold">MK-MedCore-Client-Setup.exe</span> ثم شغّل معالج الاتصال الأول
+          (Connection Wizard) لحفظ <strong>عنوان IP والمنفذ</strong> — بدون تثبيت Node.js وأوامر سطر.
+        </p>
+        <div id="systemNetworkList" class="text-xs text-slate-600 space-y-2 font-mono" dir="ltr">جاري فحص عناوين الشبكة...</div>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <!-- Windows service controls -->
+        <div class="atelier-card p-6 space-y-4">
+          <h3 class="font-display text-sm font-bold text-[#0B1F3A]">خدمة ويندوز (تشغيل تلقائي عند بدء النظام)</h3>
+          <div id="systemServiceState" class="px-3 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs font-bold text-slate-700">جاري فحص حالة الخدمة...</div>
+          <p class="text-[11px] text-slate-500 leading-relaxed">تبدأ خدمة MedCoreService تلقائياً مع تشغيل ويندوز وتتعافى بعد الأعطال. التحكم للمدير المصرح له فقط.</p>
+          <div class="flex flex-wrap gap-2">
+            <button type="button" id="svcStartBtn" class="inline-flex items-center px-3.5 py-2 text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-xl transition-colors">تشغيل الخدمة</button>
+            <button type="button" id="svcStopBtn" class="inline-flex items-center px-3.5 py-2 text-xs font-bold text-white bg-rose-700 hover:bg-rose-800 rounded-xl transition-colors">إيقاف الخدمة</button>
+            <button type="button" id="svcRestartBtn" class="inline-flex items-center px-3.5 py-2 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors">إعادة التشغيل</button>
+          </div>
+        </div>
+
+        <!-- Data storage location -->
+        <div class="atelier-card p-6 space-y-4">
+          <h3 class="font-display text-sm font-bold text-[#0B1F3A]">موقع تخزين البيانات الطبية</h3>
+          <div class="space-y-1.5 text-xs">
+            <div class="flex justify-between gap-2"><span class="text-slate-500 font-bold">المجلد الحالي</span><span id="sysDataRoot" class="font-mono font-semibold text-[#0B1F3A] truncate" dir="ltr">—</span></div>
+            <div class="flex justify-between gap-2"><span class="text-slate-500 font-bold">مصدر الإعداد</span><span id="sysStorageSource" class="font-semibold text-[#0B1F3A]">—</span></div>
+            <div class="flex justify-between gap-2"><span class="text-slate-500 font-bold">حجم المرفقات</span><span id="sysUploadsSize" class="font-mono font-semibold text-[#0B1F3A]" dir="ltr">—</span></div>
+          </div>
+          <div class="pt-3 border-t border-slate-200/80 space-y-2">
+            <label for="storagePathInput" class="block text-xs font-bold text-slate-700">نقل البيانات إلى موقع تخزين جديد (مثال: D:\MK-MedCore-Data)</label>
+            <div class="flex flex-col sm:flex-row gap-2">
+              <input type="text" id="storagePathInput" dir="ltr" placeholder="D:\MK-MedCore-Data" class="atelier-input font-mono text-xs flex-1">
+              <button type="button" id="storageValidateBtn" class="px-3.5 py-2 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl">فحص الوجهة</button>
+              <button type="button" id="storageMigrateBtn" class="btn-atelier-sapphire px-3.5 py-2 text-xs font-bold" disabled>نقل البيانات الآن</button>
+            </div>
+            <ul id="storageChecksList" class="space-y-1 text-[11px]"></ul>
+            <p class="text-[11px] text-slate-500 leading-relaxed">النقل يتحقق من المساحة والصلاحيات، ينسخ قاعدة البيانات بصورة متسقة، ويحفظ الموقع الأصلية كاحتياط. يتطلب إعادة تشغيل الخادم بعد النقل.</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Backup & restore management -->
+      <div class="atelier-card p-6 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200/80">
+          <h3 class="font-display text-sm font-bold text-[#0B1F3A]">إدارة النسخ الاحتياطي والاستعادة</h3>
+          <span id="systemBackupBadge" class="px-3 py-1.5 rounded-xl bg-teal-50 border border-teal-200 text-[11px] font-bold text-teal-800">جاري الفحص...</span>
+        </div>
+        <div id="systemBackupWarning" class="hidden px-4 py-3 rounded-xl bg-amber-50 border border-amber-300 text-xs font-bold text-amber-900"></div>
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div class="space-y-1.5 text-xs">
+            <div class="flex justify-between gap-2"><span class="text-slate-500 font-bold">وجهة النسخ</span><span id="sysBackupDest" class="font-mono font-semibold text-[#0B1F3A] truncate" dir="ltr">—</span></div>
+            <div class="flex justify-between gap-2"><span class="text-slate-500 font-bold">مدة الاحتفاظ</span><span id="sysBackupRetention" class="font-semibold text-[#0B1F3A]">—</span></div>
+            <div class="flex justify-between gap-2"><span class="text-slate-500 font-bold">نسخة اليوم</span><span id="sysBackupToday" class="font-semibold text-[#0B1F3A]">—</span></div>
+            <div class="flex justify-between gap-2"><span class="text-slate-500 font-bold">آخر نجاح / آخر فشل</span><span id="sysBackupLast" class="font-semibold text-[#0B1F3A]">—</span></div>
+          </div>
+          <div class="space-y-2">
+            <label for="backupDestinationInput" class="block text-xs font-bold text-slate-700">وجهة النسخ الاحتياطي (قرص خارجي مثال: E:\MedCore-Backups)</label>
+            <input type="text" id="backupDestinationInput" dir="ltr" placeholder="اتركها فارغة للموقع الافتراضي" class="atelier-input font-mono text-xs">
+            <label for="backupRetentionInput" class="block text-xs font-bold text-slate-700">مدة الاحتفاظ (يوم)</label>
+            <input type="number" id="backupRetentionInput" min="1" max="365" step="1" class="atelier-input text-xs">
+            <button type="button" id="saveBackupConfigBtn" class="btn-atelier-primary px-4 py-2 text-xs font-bold w-full">حفظ إعدادات النسخ</button>
+          </div>
+          <div class="flex flex-col gap-2">
+            <button type="button" id="systemBackupRunBtn" class="px-4 py-2.5 text-xs font-bold bg-teal-700 hover:bg-teal-800 text-white rounded-xl transition-colors">إنشاء نسخة الآن (مع التحقق)</button>
+            <button type="button" id="systemBackupVerifyBtn" class="px-4 py-2.5 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors">التحقق من آخر نسخة</button>
+            <a href="/api/backup/full" class="px-4 py-2.5 text-xs font-bold text-center text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors">تحميل نسخة شاملة (ZIP)</a>
+          </div>
+        </div>
+
+        <div class="pt-3 border-t border-slate-200/80 space-y-2">
+          <h4 class="text-xs font-bold text-[#0B1F3A]">سجل النسخ الأخيرة</h4>
+          <div class="overflow-x-auto">
+            <table class="w-full text-xs">
+              <thead><tr class="text-slate-500 font-bold border-b border-slate-200"><th class="py-2 px-2 text-right">الملف</th><th class="py-2 px-2 text-right">النوع</th><th class="py-2 px-2 text-right">الحجم</th><th class="py-2 px-2 text-right">التاريخ</th><th class="py-2 px-2 text-right">التحقق</th></tr></thead>
+              <tbody id="systemBackupHistoryBody"><tr><td colspan="5" class="py-3 px-2 text-slate-400">لا توجد سجلات بعد.</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="pt-3 border-t border-slate-200/80 grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div class="space-y-2">
+            <h4 class="text-xs font-bold text-rose-800">استعادة نسخة شاملة (يتطلب تأكيداً)</h4>
+            <form id="systemRestoreForm" class="space-y-2">
+              <input type="file" id="systemRestoreFileInput" accept=".zip" required class="block w-full text-xs text-slate-600 file:ml-3 file:py-2 file:px-3.5 file:rounded-lg file:border file:border-slate-300 file:text-xs file:font-bold file:bg-slate-50 file:text-slate-700 hover:file:bg-slate-100">
+              <button type="submit" id="systemRestoreBtn" class="px-4 py-2.5 text-xs font-bold bg-rose-700 hover:bg-rose-800 text-white rounded-xl transition-colors">استعادة النسخة المحددة</button>
+            </form>
+            <p class="text-[11px] text-slate-500 leading-relaxed">قبل الاستعادة يتحقق النظام من سلامة الأرشيف، وينشئ نسخة أمان شاملة، ويمنع الكتابة المتناقضة أثناء الاستبدال. عند الفشل يعود تلقائياً للحالة السابقة.</p>
+          </div>
+          <div class="space-y-2">
+            <h4 class="text-xs font-bold text-[#0B1F3A]">معلومات النظام</h4>
+            <div class="space-y-1 text-xs">
+              <div class="flex justify-between gap-2"><span class="text-slate-500 font-bold">منصة التشغيل</span><span id="sysPlatform" class="font-mono font-semibold text-[#0B1F3A]" dir="ltr">—</span></div>
+              <div class="flex justify-between gap-2"><span class="text-slate-500 font-bold">إصدار Node</span><span id="sysNode" class="font-mono font-semibold text-[#0B1F3A]" dir="ltr">—</span></div>
+              <div class="flex justify-between gap-2"><span class="text-slate-500 font-bold">وضع التخزين</span><span id="sysStorageMode" class="font-semibold text-[#0B1F3A]">—</span></div>
+              <div class="flex justify-between gap-2"><span class="text-slate-500 font-bold">معرّف العملية (PID)</span><span id="sysPid" class="font-mono font-semibold text-[#0B1F3A]" dir="ltr">—</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
 
     <section id="adminTabChanges" class="hidden space-y-6" role="tabpanel">
       <!-- Pending Approvals -->
@@ -2086,8 +2216,8 @@
       };
 
       function switchAdminTab(tabName) {
-        brandingState.activeTab = ['daily', 'debts', 'commissions', 'approvals', 'studies', 'settings'].includes(tabName) ? tabName : 'daily';
-        for (const [key, id] of Object.entries({daily:'adminTabDashboard', debts:'adminTabDebts', commissions:'adminTabCommissions', approvals:'adminTabChanges', studies:'adminTabPresets', settings:'adminTabBranding'})) {
+        brandingState.activeTab = ['daily', 'debts', 'commissions', 'approvals', 'studies', 'settings', 'system'].includes(tabName) ? tabName : 'daily';
+        for (const [key, id] of Object.entries({daily:'adminTabDashboard', debts:'adminTabDebts', commissions:'adminTabCommissions', approvals:'adminTabChanges', studies:'adminTabPresets', settings:'adminTabBranding', system:'adminTabSystem'})) {
           document.getElementById(id)?.classList.toggle('hidden', key !== brandingState.activeTab);
         }
         document.querySelectorAll('.admin-tab-btn').forEach((btn) => {
@@ -4477,6 +4607,344 @@
       }
 
       bootAdminPage();
+    })();
+  </script>
+
+  <script>
+    // ─── Server & System dashboard tab (admin-only, backed by /api/admin/system/*) ──
+    (function () {
+      'use strict';
+      const byId = (id) => document.getElementById(id);
+      const esc = RIS.escapeHtml;
+      let validatedDestination = null;
+      let verifyingFilename = null;
+
+      function fmtBytes(bytes) {
+        const value = Number(bytes) || 0;
+        if (value >= 1024 ** 3) return `${(value / (1024 ** 3)).toFixed(2)} GB`;
+        if (value >= 1024 ** 2) return `${(value / (1024 ** 2)).toFixed(1)} MB`;
+        if (value >= 1024) return `${(value / 1024).toFixed(1)} KB`;
+        return `${value} B`;
+      }
+
+      function fmtUptime(seconds) {
+        const total = Number(seconds) || 0;
+        const days = Math.floor(total / 86400);
+        const hours = Math.floor((total % 86400) / 3600);
+        const minutes = Math.floor((total % 3600) / 60);
+        if (days > 0) return `${days} يوم ${hours} ساعة`;
+        if (hours > 0) return `${hours} ساعة ${minutes} دقيقة`;
+        return `${minutes} دقيقة`;
+      }
+
+      function fmtDate(iso) {
+        if (!iso) return '—';
+        try { return new Date(iso).toLocaleString('ar-EG', { dateStyle: 'medium', timeStyle: 'short' }); } catch (_) { return String(iso); }
+      }
+
+      const sourceLabels = {
+        env_override: 'مثبّت عبر إعدادات النظام (MEDCORE_DATA_DIR)',
+        administrator_config: 'مختار من لوحة الإدارة (storage-config.json)',
+        packaged_default: 'الموقع الافتراضي للحزمة (%PROGRAMDATA%\\MedCore)',
+        application_root: 'مجلد التطبيق (وضع التطوير)'
+      };
+
+      function renderStatus(st) {
+        byId('sysVersion').textContent = st.version || '—';
+        byId('sysUptime').textContent = `يعمل منذ ${fmtUptime(st.uptime_sec)}`;
+        byId('sysPort').textContent = String(st.port || '—');
+        byId('sysSessions').textContent = `${st.sessions?.active_logins ?? 0} دخول / ${st.sessions?.live_streams ?? 0} بث`;
+        byId('sysDbSize').textContent = fmtBytes(st.database?.size_bytes);
+        byId('sysFreeDisk').textContent = `${st.storage?.disk?.free_gb ?? 0} GB / ${st.storage?.disk?.total_gb ?? 0} GB`;
+        byId('sysLastBackup').textContent = st.backup?.last_success ? fmtDate(st.backup.last_success.created_at) : 'لا توجد بعد';
+        byId('sysNextBackup').textContent = st.backup?.next_check_at ? fmtDate(st.backup.next_check_at) : (st.backup?.auto_backup_enabled ? '—' : 'معطّل');
+        byId('sysDataRoot').textContent = st.storage?.data_root || '—';
+        byId('sysStorageSource').textContent = sourceLabels[st.storage?.source] || st.storage?.source || '—';
+        byId('sysPlatform').textContent = `${st.platform || '—'} (${st.arch || '—'})`;
+        byId('sysNode').textContent = st.node_version || '—';
+        byId('sysStorageMode').textContent = st.storage?.source === 'application_root' ? 'مجلد التطبيق' : 'تخزين مركزي منفصل عن ملفات البرنامج';
+        byId('sysPid').textContent = String(st.pid || '—');
+
+        // Network addresses
+        const netList = byId('systemNetworkList');
+        const addresses = st.network?.lan_addresses || [];
+        if (netList) {
+          netList.innerHTML = addresses.length === 0
+            ? `<div class="text-slate-400">لا توجد واجهة شبكة خارجية مكتشفة حالياً — تحقق من توصيل كابل الشبكة.</div>`
+            : addresses.map((net) => `
+              <div class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-50 border border-slate-200">
+                <div class="min-w-0">
+                  <div class="text-[#0B1F3A] font-bold truncate">${esc(net.reception_url)}</div>
+                  <div class="text-[10px] text-slate-500 truncate">${esc(net.interface)} · طبيب: ${esc(net.doctor_url)} · إدارة: ${esc(net.admin_url)}</div>
+                </div>
+                <button type="button" data-copy-system-url="${esc(net.reception_url)}" class="px-2.5 py-1 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg text-teal-700 font-sans font-bold text-[11px] shrink-0">نسخ</button>
+              </div>`).join('');
+        }
+
+        // Service state
+        const svc = st.service || {};
+        const svcBox = byId('systemServiceState');
+        if (svcBox) {
+          if (!svc.supported) {
+            svcBox.textContent = 'أتمتة الخدمة متاحة على ويندوز فقط؛ على هذا النظام يُشغَّل الخادم عبر مدير الخدمات المعتاد.';
+            svcBox.className = 'px-3 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs font-bold text-slate-600';
+          } else if (!svc.installed) {
+            svcBox.textContent = 'خدمة MedCoreService غير مثبتة — ثبّت MK-MedCore-Server-Setup.exe لتفعيل التشغيل التلقائي.';
+            svcBox.className = 'px-3 py-2.5 rounded-xl bg-amber-50 border border-amber-200 text-xs font-bold text-amber-800';
+          } else if (svc.state === 'running') {
+            svcBox.textContent = 'الخدمة تعمل — يبدأ تلقائياً مع ويندوز ويتعافى بعد الأعطال.';
+            svcBox.className = 'px-3 py-2.5 rounded-xl bg-teal-50 border border-teal-200 text-xs font-bold text-teal-800';
+          } else {
+            svcBox.textContent = `حالة الخدمة: ${svc.state}`;
+            svcBox.className = 'px-3 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-800';
+          }
+        }
+        const svcSupported = Boolean(svc.supported && svc.installed);
+        for (const id of ['svcStartBtn', 'svcStopBtn', 'svcRestartBtn']) {
+          const btn = byId(id);
+          if (btn) btn.disabled = !svcSupported;
+        }
+
+        // Storage sizes
+        byId('sysUploadsSize').textContent = fmtBytes(st.storage?.uploads_size_bytes || 0);
+
+        renderBackup(st.backup);
+      }
+
+      function renderBackup(backup) {
+        if (!backup) return;
+        const badge = byId('systemBackupBadge');
+        if (badge) {
+          badge.textContent = backup.auto_backup_enabled
+            ? (backup.has_today_backup ? `نسخة اليوم محفوظة — الاحتفاظ ${backup.retention_days} يوماً` : `النسخ التلقائي مفعل — الاحتفاظ ${backup.retention_days} يوماً`)
+            : 'النسخ التلقائي اليومي متوقف من ميزات التشغيل';
+        }
+        const warning = byId('systemBackupWarning');
+        if (warning) {
+          if (backup.warning) { warning.textContent = backup.warning; warning.classList.remove('hidden'); }
+          else warning.classList.add('hidden');
+        }
+        byId('sysBackupDest').textContent = backup.destination || '—';
+        byId('sysBackupRetention').textContent = `${backup.retention_days} يوم`;
+        byId('sysBackupToday').textContent = backup.has_today_backup ? 'محفوظة ✓' : 'لم تُنشأ بعد';
+        const parts = [];
+        parts.push(`آخر نجاح: ${backup.last_success ? fmtDate(backup.last_success.created_at) : 'لا يوجد'}`);
+        if (backup.last_failure) parts.push(`آخر فشل: ${fmtDate(backup.last_failure.created_at)}${backup.last_failure.error ? ` (${backup.last_failure.error.slice(0, 60)})` : ''}`);
+        byId('sysBackupLast').textContent = parts.join(' — ');
+        const destInput = byId('backupDestinationInput');
+        if (destInput && document.activeElement !== destInput) destInput.value = backup.destination_configured ? backup.destination : '';
+        const retInput = byId('backupRetentionInput');
+        if (retInput && document.activeElement !== retInput) retInput.value = String(backup.retention_days);
+
+        const body = byId('systemBackupHistoryBody');
+        if (body) {
+          const rows = (backup.history || []).slice(0, 8);
+          body.innerHTML = rows.length === 0
+            ? '<tr><td colspan="5" class="py-3 px-2 text-slate-400">لا توجد سجلات بعد.</td></tr>'
+            : rows.map((entry) => `
+              <tr class="border-b border-slate-100">
+                <td class="py-2 px-2 font-mono text-[11px] truncate max-w-[180px]" dir="ltr">${esc(entry.filename || '—')}</td>
+                <td class="py-2 px-2">${entry.kind === 'manual' ? 'يدوية' : entry.kind === 'failed' ? 'فشلت' : 'تلقائية'}</td>
+                <td class="py-2 px-2 font-mono" dir="ltr">${fmtBytes(entry.size_bytes)}</td>
+                <td class="py-2 px-2 whitespace-nowrap">${fmtDate(entry.created_at)}</td>
+                <td class="py-2 px-2 ${entry.status === 'ok' && entry.verified ? 'text-teal-700 font-bold' : 'text-rose-700 font-bold'}">${entry.status === 'ok' ? (entry.verified ? 'سليمة ✓' : 'محفوظة') : 'فشلت ✗'}</td>
+              </tr>`).join('');
+          const firstOk = (backup.history || []).find((e) => e.status === 'ok' && e.filename);
+          verifyingFilename = firstOk ? firstOk.filename : null;
+        }
+      }
+
+      async function loadSystemDashboard() {
+        const errorBox = byId('systemStatusError');
+        try {
+          const st = await RIS.apiFetch('/api/admin/system/status');
+          renderStatus(st);
+          if (errorBox) errorBox.classList.add('hidden');
+        } catch (err) {
+          if (errorBox) {
+            errorBox.textContent = `${err.message} — تحقق من تشغيل الخادم ومن صحة الاتصال بالشبكة ثم اضغط "تحديث الحالة".`;
+            errorBox.classList.remove('hidden');
+          }
+        }
+      }
+
+      async function serviceAction(action, label) {
+        const btn = byId(action === 'start' ? 'svcStartBtn' : action === 'stop' ? 'svcStopBtn' : 'svcRestartBtn');
+        if (btn) btn.disabled = true;
+        try {
+          const result = await RIS.apiFetch('/api/admin/system/service', { method: 'POST', body: { action } });
+          RIS.showToast(result.message || `تم ${label}`, 'success');
+        } catch (err) {
+          RIS.showToast(err.message, 'error');
+        } finally {
+          await loadSystemDashboard();
+        }
+      }
+
+      function wireSystemTab() {
+        byId('refreshSystemBtn')?.addEventListener('click', loadSystemDashboard);
+        byId('svcStartBtn')?.addEventListener('click', () => serviceAction('start', 'تشغيل الخدمة'));
+        byId('svcStopBtn')?.addEventListener('click', async () => {
+          const ok = await RIS.showConfirmModal({
+            title: 'إيقاف خدمة الخادم',
+            message: 'سيتوقف الخادم عن استقبال أجهزة الشبكة حتى إعادة تشغيل الخدمة. هل تريد المتابعة؟',
+            confirmLabel: 'نعم، إيقاف الخدمة',
+            dangerous: true
+          });
+          if (ok) serviceAction('stop', 'إيقاف الخدمة');
+        });
+        byId('svcRestartBtn')?.addEventListener('click', async () => {
+          const ok = await RIS.showConfirmModal({
+            title: 'إعادة تشغيل خدمة الخادم',
+            message: 'سيُقطع الاتصال بالأجهزة لحظياً ثم يعود تلقائياً. هل تريد المتابعة؟',
+            confirmLabel: 'نعم، إعادة التشغيل',
+            dangerous: true
+          });
+          if (ok) serviceAction('restart', 'إعادة تشغيل الخدمة');
+        });
+
+        byId('storageValidateBtn')?.addEventListener('click', async () => {
+          const pathValue = byId('storagePathInput').value.trim();
+          const list = byId('storageChecksList');
+          validatedDestination = null;
+          byId('storageMigrateBtn').disabled = true;
+          if (!pathValue) { RIS.showToast('أدخل مسار الوجهة أولاً.', 'warning'); return; }
+          try {
+            const report = await RIS.apiFetch('/api/admin/system/storage/validate', { method: 'POST', body: { path: pathValue } });
+            list.innerHTML = (report.checks || []).map((check) => `
+              <li class="${check.ok ? 'text-teal-700' : 'text-rose-700'} font-bold">${check.ok ? '✓' : '✗'} ${esc(check.label_ar)}: ${esc(check.detail)}</li>`).join('') +
+              (report.warnings || []).map((w) => `<li class="text-amber-700 font-bold">⚠ ${esc(w)}</li>`).join('');
+            if (report.ok) {
+              validatedDestination = report.destination;
+              byId('storageMigrateBtn').disabled = false;
+              RIS.showToast('الوجهة صالحة — يمكنك بدء النقل.', 'success');
+            } else {
+              RIS.showToast(report.message || 'الوجهة غير صالحة.', 'error');
+            }
+          } catch (err) {
+            RIS.showToast(err.message, 'error');
+          }
+        });
+
+        byId('storageMigrateBtn')?.addEventListener('click', async () => {
+          const pathValue = byId('storagePathInput').value.trim();
+          if (!validatedDestination) { RIS.showToast('افحص الوجهة أولاً.', 'warning'); return; }
+          const ok = await RIS.showConfirmModal({
+            title: 'نقل البيانات الطبية إلى موقع جديد',
+            message: `سيتم نسخ قاعدة البيانات والمرفقات والهوية إلى "${validatedDestination}" بصورة متسقة. لن تُحذف البيانات الأصلية، ويتطلب النقل إعادة تشغيل الخادم بعد اكتماله. هل تريد المتابعة؟`,
+            confirmLabel: 'نعم، ابدأ النقل',
+            dangerous: true
+          });
+          if (!ok) return;
+          const btn = byId('storageMigrateBtn');
+          btn.disabled = true;
+          btn.textContent = 'جاري النقل...';
+          try {
+            const result = await RIS.apiFetch('/api/admin/system/storage/migrate', { method: 'POST', body: { path: pathValue } });
+            RIS.showToast(result.message || 'تم النقل.', 'success', 8000);
+            validatedDestination = null;
+            await loadSystemDashboard();
+          } catch (err) {
+            RIS.showToast(err.message, 'error', 8000);
+          } finally {
+            btn.textContent = 'نقل البيانات الآن';
+            btn.disabled = !validatedDestination;
+          }
+        });
+
+        byId('saveBackupConfigBtn')?.addEventListener('click', async () => {
+          const destination = byId('backupDestinationInput').value.trim();
+          const retention = Number(byId('backupRetentionInput').value);
+          try {
+            const result = await RIS.apiFetch('/api/admin/system/backup/config', {
+              method: 'PUT',
+              body: { destination, retention_days: retention }
+            });
+            RIS.showToast(result.message || 'تم حفظ إعدادات النسخ الاحتياطي.', 'success');
+            renderBackup(result);
+          } catch (err) {
+            RIS.showToast(err.message, 'error');
+          }
+        });
+
+        byId('systemBackupRunBtn')?.addEventListener('click', async () => {
+          const btn = byId('systemBackupRunBtn');
+          btn.disabled = true;
+          try {
+            const result = await RIS.apiFetch('/api/admin/backups/run-now', { method: 'POST', body: {} });
+            RIS.showToast(result.message || 'تم إنشاء النسخة الاحتياطية والتحقق منها.', 'success');
+            await loadSystemDashboard();
+          } catch (err) {
+            RIS.showToast(err.message, 'error', 7000);
+            await loadSystemDashboard();
+          } finally {
+            btn.disabled = false;
+          }
+        });
+
+        byId('systemBackupVerifyBtn')?.addEventListener('click', async () => {
+          if (!verifyingFilename) { RIS.showToast('لا توجد نسخة محفوظة للتحقق منها بعد.', 'warning'); return; }
+          const btn = byId('systemBackupVerifyBtn');
+          btn.disabled = true;
+          try {
+            const result = await RIS.apiFetch('/api/admin/system/backup/verify', { method: 'POST', body: { filename: verifyingFilename } });
+            RIS.showToast(result.message || 'النسخة سليمة.', 'success');
+          } catch (err) {
+            RIS.showToast(err.message, 'error', 7000);
+          } finally {
+            btn.disabled = false;
+          }
+        });
+
+        byId('systemRestoreForm')?.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const input = byId('systemRestoreFileInput');
+          const file = input.files && input.files[0];
+          if (!file) { RIS.showToast('اختر نسخة شاملة (.zip) أولاً.', 'warning'); return; }
+          if (!/\.zip$/i.test(file.name)) { RIS.showToast('تقبل الاستعادة النسخ الشاملة بصيغة ZIP فقط.', 'warning'); return; }
+          const ok = await RIS.showConfirmModal({
+            title: 'تأكيد الاستعادة الشاملة',
+            message: `سيتم استبدال قاعدة البيانات والمرفقات وهوية المركز بالنسخة "${file.name}"، وستُغلق الجلسات. احتفظ بأي عمل غير محفوظ أولاً — يُنشأ نسخة أمان شاملة تلقائياً قبل الاستبدال. هل تريد المتابعة؟`,
+            confirmLabel: 'نعم، استعادة الآن',
+            dangerous: true
+          });
+          if (!ok) return;
+          const btn = byId('systemRestoreBtn');
+          btn.disabled = true;
+          btn.textContent = 'جاري الاستعادة...';
+          try {
+            const formData = new FormData();
+            formData.append('backup', file);
+            const result = await RIS.apiFetch('/api/restore/full', { method: 'POST', body: formData });
+            input.form.reset();
+            RIS.showToast(result.message || 'تمت الاستعادة بنجاح.', 'success');
+            window.location.reload();
+          } catch (err) {
+            RIS.showToast(err.message, 'error', 8000);
+          } finally {
+            btn.disabled = false;
+            btn.textContent = 'استعادة النسخة المحددة';
+          }
+        });
+
+        byId('systemNetworkList')?.addEventListener('click', async (e) => {
+          const btn = e.target.closest('[data-copy-system-url]');
+          if (!btn) return;
+          try {
+            await navigator.clipboard.writeText(btn.dataset.copySystemUrl);
+            RIS.showToast('تم نسخ عنوان الخادم.', 'success', 2000);
+          } catch (_) {
+            RIS.showToast(btn.dataset.copySystemUrl, 'info', 4000);
+          }
+        });
+
+        document.querySelector('[data-admin-tab="system"]')?.addEventListener('click', loadSystemDashboard);
+        window.addEventListener('hashchange', () => { if (location.hash === '#system') loadSystemDashboard(); });
+        if (location.hash === '#system') loadSystemDashboard();
+      }
+
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', wireSystemTab);
+      else wireSystemTab();
     })();
   </script>
 </body>

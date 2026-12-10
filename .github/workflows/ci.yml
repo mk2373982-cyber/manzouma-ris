@@ -75,7 +75,24 @@ jobs:
           node-version: ${{ matrix.node-version }}
           cache: npm
       - run: npm ci
-      - run: node --test tests/tar-install-compat.test.js
+      - name: Run tar install compatibility tests
+        shell: pwsh
+        run: |
+          node --test tests/tar-install-compat.test.js 2>&1 | Tee-Object -FilePath tar-test-output.txt
+          if ($LASTEXITCODE -ne 0) {
+            $lines = Get-Content tar-test-output.txt
+            $blocks = @()
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -match '^not ok') {
+                $end = [Math]::Min($i + 22, $lines.Count - 1)
+                $blocks += ($lines[$i..$end] -join [char]10)
+              }
+            }
+            $blocks += (($lines | Select-String '^# (tests|pass|fail)').Line -join [char]10)
+            $msg = ($blocks -join [char]10) -replace '%','%25' -replace "`n",'%0A' -replace "`r",''
+            Write-Host "::error title=tar-install-compat failures::$msg"
+            exit $LASTEXITCODE
+          }
       - name: Verify SQLite native binding
         run: node -e "const db = new (require('sqlite3').Database)(':memory:'); db.get('SELECT 1 AS ok', (err, row) => { if (err || row.ok !== 1) process.exitCode = 1; db.close(); });"
       - name: Exercise native source-build fallback

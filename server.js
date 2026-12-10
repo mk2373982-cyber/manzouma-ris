@@ -25,6 +25,10 @@ const { studyInstanceUidFor, isValidDicomUid } = require('./lib/worklist-format'
 const { createOrthancPacsService } = require('./lib/orthanc-pacs');
 const whatsappCloud = require('./lib/whatsapp-cloud');
 const { resolveRuntimePaths, ensureRuntimeDirectories } = require('./lib/runtime-paths');
+const storageConfigLib = require('./lib/storage-config');
+const backupHistoryLib = require('./lib/backup-history');
+const windowsService = require('./lib/windows-service');
+const storageMigration = require('./lib/storage-migration');
 const licensing = require('./lib/licensing');
 const { createRotatingErrorLogger } = require('./lib/error-logger');
 const { spawn: spawnChildProcess } = require('child_process');
@@ -32,8 +36,22 @@ const recordPermissions = require('./lib/patient-record-permissions');
 const medicalRecord = require('./lib/medical-record');
 
 const pacsService = createOrthancPacsService();
-const runtimePaths = ensureRuntimeDirectories(resolveRuntimePaths());
+let runtimePaths;
+try {
+  runtimePaths = ensureRuntimeDirectories(resolveRuntimePaths());
+} catch (err) {
+  // A storage drive that is missing/unwritable must fail loudly, never fall
+  // back to a fresh empty database in the application directory.
+  throw new Error(
+    `تعذر تجهيز مجلدات التخزين الطبية: ${err.message} ` +
+    'تحقق من توصيل وحدة التخزين وصلاحيات الكتابة في مسار التخزين المُهيّأ، ثم أعد تشغيل الخادم.'
+  );
+}
 const errorLogger = createRotatingErrorLogger({ logsDir: runtimePaths.logsDir });
+let APP_VERSION = '1.0.0';
+try {
+  APP_VERSION = String(JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version || '').trim() || '1.0.0';
+} catch (_) { /* packaged runtime without a readable manifest keeps the default */ }
 
 const app = express();
 // Direct LAN connections must not trust client-supplied forwarding headers.
@@ -10934,11 +10952,61 @@ async function createBackupSnapshot() {
   }
 }
 
+// Backup destination & retention come from backup-config.json (administrator
+// controlled, stable anchor directory); defaults preserve the historical
+// behaviour: <data>/backups/auto with a 14-day retention window.
 const AUTO_BACKUP_RETENTION_DAYS = 14;
 let autoBackupTimer = null;
 
+function getBackupSettings() {
+  let cfg = null;
+  try {
+    cfg = storageConfigLib.readBackupConfig();
+  } catch (err) {
+    console.warn('إعدادات النسخ الاحتياطي غير قابلة للقراءة؛ سيتم استخدام الإعدادات الافتراضية:', err.message);
+  }
+  const destination = cfg && cfg.destination ? cfg.destination : runtimePaths.backupsDir;
+  return {
+    destination,
+    retentionDays: cfg && cfg.retention_days ? cfg.retention_days : AUTO_BACKUP_RETENTION_DAYS,
+    configured: Boolean(cfg && cfg.destination)
+  };
+}
+
+function getBackupHistoryFile() {
+  return backupHistoryLib.historyFileFor(runtimePaths.backupsDir);
+}
+
+function probeBackupDestination() {
+  const settings = getBackupSettings();
+  try {
+    fs.mkdirSync(settings.destination, { recursive: true });
+    const probe = path.join(settings.destination, `.medcore-write-probe-${process.pid}`);
+    fs.writeFileSync(probe, 'ok');
+    fs.rmSync(probe, { force: true });
+    const disk = getDiskSpaceMetrics(settings.destination);
+    return {
+      destination: settings.destination,
+      configured: settings.configured,
+      available: true,
+      free_gb: disk.free_gb,
+      total_gb: disk.total_gb,
+      error: null
+    };
+  } catch (err) {
+    return {
+      destination: settings.destination,
+      configured: settings.configured,
+      available: false,
+      free_gb: 0,
+      total_gb: 0,
+      error: err.message
+    };
+  }
+}
+
 function getAutoBackupDir() {
-  const dir = path.join(runtimePaths.backupsDir, 'auto');
+  const dir = path.join(getBackupSettings().destination, 'auto');
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
@@ -10961,10 +11029,19 @@ function listStoredAutoBackups() {
     .sort((a, b) => b.created_at.localeCompare(a.created_at));
 }
 
+function safeListStoredAutoBackups() {
+  try {
+    return listStoredAutoBackups();
+  } catch (_) {
+    return [];
+  }
+}
+
 function pruneOldAutoBackups() {
   try {
     const dir = getAutoBackupDir();
-    const cutoffMs = Date.now() - AUTO_BACKUP_RETENTION_DAYS * 86400 * 1000;
+    const retentionDays = getBackupSettings().retentionDays;
+    const cutoffMs = Date.now() - retentionDays * 86400 * 1000;
     for (const item of listStoredAutoBackups()) {
       if (Date.parse(item.created_at) < cutoffMs) {
         fs.rmSync(path.join(dir, item.filename), { force: true });
@@ -10975,11 +11052,91 @@ function pruneOldAutoBackups() {
   }
 }
 
+// Full SQLite integrity verification of a finished backup file (quick_check +
+// schema version), reported in the backup history and the admin dashboard.
+function verifyBackupSnapshotFile(filePath) {
+  return new Promise((resolve, reject) => {
+    const testDb = new sqlite3.Database(filePath, sqlite3.OPEN_READONLY, (openErr) => {
+      if (openErr) return reject(new Error('تعذر فتح ملف النسخة الاحتياطية للتحقق.'));
+      testDb.get('PRAGMA quick_check', [], (checkErr, row) => {
+        if (checkErr || !row || row.quick_check !== 'ok') {
+          testDb.close(() => reject(new Error('النسخة الاحتياطية غير سليمة (فشل فحص السلامة).')));
+          return;
+        }
+        testDb.get('PRAGMA user_version', [], (verErr, verRow) => {
+          testDb.close(() => {
+            if (verErr) return reject(new Error('تعذر قراءة إصدار مخطط النسخة الاحتياطية.'));
+            resolve({ integrity: 'ok', schema_version: verRow ? Number(verRow.user_version) : null });
+          });
+        });
+      });
+    });
+  });
+}
+
+function nextScheduledBackupCheck() {
+  const sixHours = 6 * 60 * 60 * 1000;
+  return new Date(Math.ceil(Date.now() / sixHours) * sixHours).toISOString();
+}
+
+async function buildBackupStatus() {
+  const settings = getBackupSettings();
+  const destinationState = probeBackupDestination();
+  const history = backupHistoryLib.readHistory(getBackupHistoryFile());
+  const backups = safeListStoredAutoBackups();
+  const today = getTodayDateString();
+  const hasTodayAuto = backups.some((b) => b.filename === `radiology-auto-${today}.db` || b.filename.startsWith(`radiology-manual-${today}`));
+  const toggles = await getEffectiveFeatureToggles().catch(() => ({}));
+  const enabled = Boolean(toggles.enable_daily_auto_backup);
+  const lastSuccess = backupHistoryLib.lastSuccessful(history);
+  const lastFailure = backupHistoryLib.lastFailure(history);
+  return {
+    auto_backup_enabled: enabled,
+    destination: destinationState.destination,
+    destination_configured: destinationState.configured,
+    destination_available: destinationState.available,
+    destination_error: destinationState.error,
+    destination_free_gb: destinationState.free_gb,
+    retention_days: settings.retentionDays,
+    today,
+    has_today_backup: hasTodayAuto,
+    next_check_at: enabled ? nextScheduledBackupCheck() : null,
+    last_success: lastSuccess,
+    last_failure: lastFailure && (!lastSuccess || lastFailure.created_at > lastSuccess.created_at) ? lastFailure : null,
+    warning: destinationState.available
+      ? null
+      : `وجهة النسخ الاحتياطي "${destinationState.destination}" غير متاحة حالياً (${destinationState.error || 'خطأ غير معروف'}). وصّل القرص الخارجي أو صحّح المسار من إعدادات النسخ الاحتياطي.`,
+    files: backups.slice(0, 10),
+    file_count: backups.length,
+    history: history.slice(-10).reverse()
+  };
+}
+
 let autoBackupInFlight = null;
 
 async function ensureDailyAutoBackup({ force = false } = {}) {
   if (autoBackupInFlight) return autoBackupInFlight;
+  // Storage migration/restore holds the maintenance barrier; never write into
+  // the (soon to be replaced) destination while it drains.
+  if (maintenanceInProgress) return { created: false, skipped: true, filename: '', size_bytes: 0, created_at: new Date().toISOString() };
   autoBackupInFlight = (async () => {
+    const startedAt = Date.now();
+    const settings = getBackupSettings();
+    const destinationState = probeBackupDestination();
+    if (!destinationState.available) {
+      const failure = backupHistoryLib.recordEntry(getBackupHistoryFile(), {
+        kind: 'failed',
+        filename: '',
+        status: 'failed',
+        destination: settings.destination,
+        error: destinationState.error || 'وجهة النسخ الاحتياطي غير متاحة',
+        created_at: new Date().toISOString()
+      });
+      throw Object.assign(
+        new Error(`وجهة النسخ الاحتياطي "${settings.destination}" غير متاحة؛ لم يتم إنشاء نسخة. وصّل القرص الخارجي ثم أعد المحاولة.`),
+        { code: 'BACKUP_DESTINATION_UNAVAILABLE', historyEntry: failure }
+      );
+    }
     const dir = getAutoBackupDir();
     const today = getTodayDateString();
     const now = new Date();
@@ -10995,13 +11152,37 @@ async function ensureDailyAutoBackup({ force = false } = {}) {
     const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
     try {
       await db.createSnapshot(tmpPath);
+      // Verify BEFORE publishing the file: a backup that never verified is
+      // recorded as failed and never appears as today's completed backup.
+      const verified = await verifyBackupSnapshotFile(tmpPath);
       fs.renameSync(tmpPath, targetPath);
+      const stat = fs.statSync(targetPath);
+      backupHistoryLib.recordEntry(getBackupHistoryFile(), {
+        kind: force ? 'manual' : 'auto',
+        filename,
+        size_bytes: stat.size,
+        duration_ms: Date.now() - startedAt,
+        verified: true,
+        status: 'ok',
+        destination: settings.destination,
+        created_at: new Date().toISOString()
+      });
+      pruneOldAutoBackups();
+      return { created: true, filename, size_bytes: stat.size, created_at: stat.mtime.toISOString(), verified: true, schema_version: verified.schema_version };
+    } catch (err) {
+      backupHistoryLib.recordEntry(getBackupHistoryFile(), {
+        kind: 'failed',
+        filename,
+        status: 'failed',
+        destination: settings.destination,
+        duration_ms: Date.now() - startedAt,
+        error: err.message,
+        created_at: new Date().toISOString()
+      });
+      throw err;
     } finally {
       if (fs.existsSync(tmpPath)) fs.rmSync(tmpPath, { force: true });
     }
-    pruneOldAutoBackups();
-    const stat = fs.statSync(targetPath);
-    return { created: true, filename, size_bytes: stat.size, created_at: stat.mtime.toISOString() };
   })();
   try {
     return await autoBackupInFlight;
@@ -11017,12 +11198,19 @@ app.get('/api/admin/backups', requireRoles('admin'), async (_req, res) => {
       await ensureDailyAutoBackup({ force: false }).catch((err) => console.warn('Lazy daily auto-backup warning:', err.message));
     }
     const today = getTodayDateString();
-    const backups = listStoredAutoBackups();
+    const destinationState = probeBackupDestination();
+    const backups = destinationState.available ? listStoredAutoBackups() : [];
     const hasTodayAuto = backups.some((b) => b.filename === `radiology-auto-${today}.db` || b.filename.startsWith(`radiology-manual-${today}`));
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       auto_backup_enabled: Boolean(toggles.enable_daily_auto_backup),
-      retention_days: AUTO_BACKUP_RETENTION_DAYS,
+      retention_days: getBackupSettings().retentionDays,
+      destination: destinationState.destination,
+      destination_available: destinationState.available,
+      destination_error: destinationState.error,
+      destination_warning: destinationState.available
+        ? null
+        : `وجهة النسخ "${destinationState.destination}" غير متاحة (${destinationState.error || 'خطأ'}); وصّل القرص الخارجي أو صحّح الإعدادات.`,
       today,
       has_today_backup: hasTodayAuto,
       backups
@@ -11052,7 +11240,10 @@ app.post('/api/admin/backups/run-now', requireRoles('admin'), async (req, res) =
     });
   } catch (err) {
     console.error('POST /api/admin/backups/run-now error:', err);
-    res.status(500).json({ error: 'تعذر إنشاء النسخة الاحتياطية الفورية.' });
+    res.status(err.status || 500).json({
+      error: err.message || 'تعذر إنشاء النسخة الاحتياطية الفورية.',
+      code: err.code || 'BACKUP_FAILED'
+    });
   }
 });
 
@@ -11230,6 +11421,568 @@ app.post('/api/restore/full', requireRoles('admin'), (req, res, next) => {
 // Database-only restore cannot coordinate uploads, branding, or session revocation.
 app.post('/api/restore', requireRoles('admin'), (_req, res) => {
   res.status(410).json({ error: 'استعادة قاعدة البيانات وحدها معطلة؛ استخدم الاستعادة الشاملة بصيغة ZIP.' });
+});
+
+// ─── System Management: server status, service control, storage, backup ─────
+// All endpoints are restricted to administrators. They back the Arabic RTL
+// "الخادم والنظام" dashboard tab (server status, LAN addresses, sessions,
+// storage location, disk/database size, backup history and controls, and the
+// Windows service Start/Stop/Restart/Status buttons).
+
+function fileSizeSafe(filePath) {
+  try { return fs.statSync(filePath).size; } catch (_) { return 0; }
+}
+
+function measureTreeSize(rootDir, entryLimit = 150000) {
+  let bytes = 0;
+  let entries = 0;
+  let truncated = false;
+  const stack = [rootDir];
+  while (stack.length) {
+    const current = stack.pop();
+    let listing;
+    try { listing = fs.readdirSync(current, { withFileTypes: true }); } catch (_) { continue; }
+    for (const entry of listing) {
+      if (++entries > entryLimit) { truncated = true; stack.length = 0; break; }
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) stack.push(full);
+      else if (entry.isFile()) bytes += fileSizeSafe(full);
+    }
+  }
+  return { bytes, truncated };
+}
+
+function nearestExistingDir(targetDir) {
+  let current = path.resolve(targetDir);
+  for (let i = 0; i < 40; i++) {
+    try { if (fs.statSync(current).isDirectory()) return current; } catch (_) {}
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return null;
+}
+
+function isProtectedSystemPath(targetPath) {
+  if (process.platform === 'win32') {
+    return /^(C:\\Windows|C:\\Program Files|C:\\Program Files \(x86\))(\\|$)/i.test(targetPath);
+  }
+  return /^(\/etc|\/usr|\/bin|\/sbin|\/boot|\/var)(\/|$)/.test(targetPath);
+}
+
+// Full validation of an administrator-chosen medical data storage location:
+// path shape, protection of system directories, no overlap with the current
+// tree, no pre-existing patient data at the destination, writable permissions
+// and sufficient free space for a 1.1x copy of the current data.
+function validateStorageDestination(raw) {
+  const checks = [];
+  const errors = [];
+  const warnings = [];
+  const add = (key, labelArabic, ok, detail, level = 'error') => {
+    checks.push({ key, label_ar: labelArabic, ok: Boolean(ok), detail: String(detail || '') });
+    if (!ok) (level === 'warning' ? warnings : errors).push(`${labelArabic}: ${detail}`);
+  };
+
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed || trimmed.includes('\0')) {
+    add('path', 'المسار المُدخل', false, 'أدخل مساراً كاملاً صالحاً مثل D:\\MK-MedCore-Data');
+    return { ok: false, checks, errors, warnings, destination: null };
+  }
+  add('absolute', 'أن يكون مساراً كاملاً (Absolute)', path.isAbsolute(trimmed), trimmed || '—');
+
+  const destination = path.resolve(trimmed);
+  add('system', 'خارج مجلدات نظام التشغيل', !isProtectedSystemPath(destination), destination);
+
+  const root = path.resolve(runtimePaths.dataRoot);
+  const uploads = path.resolve(UPLOADS_DIR);
+  const branding = path.resolve(BRANDING_DIR);
+  const dbDir = path.resolve(path.dirname(db.DB_PATH));
+  const isInside = (parent, child) => child === parent || child.startsWith(parent + path.sep);
+  const overlapsRoot = isInside(root, destination) || isInside(destination, root);
+  add('overlap', 'خارج شجرة التخزين الحالية', !overlapsRoot, overlapsRoot ? `الوجهة تتداخل مع "${root}"` : destination);
+  const nestsManaged = isInside(uploads, destination) || isInside(branding, destination) || destination === dbDir;
+  add('nested', 'خارج مجلدات المرفقات والهوية وقاعدة البيانات', !nestsManaged, nestsManaged ? 'الوجهة داخل مجلدات بيانات محمية' : destination);
+
+  let destinationExisted = false;
+  let requiredBytes = 0;
+  if (errors.length === 0) {
+    try {
+      const stat = fs.statSync(destination);
+      if (!stat.isDirectory()) {
+        add('type', 'الوجهة مجلد فارغ', false, 'المسار موجود كملف وليس مجلداً');
+      } else {
+        destinationExisted = true;
+        const hasMedicalData = fs.existsSync(path.join(destination, 'data', 'radiology.db')) ||
+          fs.existsSync(path.join(destination, 'radiology.db'));
+        add('empty', 'خالٍ من بيانات طبية سابقة', !hasMedicalData,
+          hasMedicalData ? 'الوجهة تحتوي على قاعدة بيانات موجودة؛ اختر مجلداً آخر لحماية البيانات.' : destination);
+      }
+    } catch (err) {
+      if (err.code !== 'ENOENT') add('type', 'الوجهة مجلد', false, err.message);
+    }
+  }
+
+  let createdForProbe = false;
+  if (errors.length === 0) {
+    try {
+      if (!destinationExisted) { fs.mkdirSync(destination, { recursive: true }); createdForProbe = true; }
+      const probe = path.join(destination, `.medcore-storage-probe-${process.pid}`);
+      fs.writeFileSync(probe, 'ok');
+      fs.rmSync(probe, { force: true });
+      add('writable', 'صلاحيات الكتابة على الوجهة', true, 'تم اختبار الكتابة بنجاح');
+    } catch (err) {
+      add('writable', 'صلاحيات الكتابة على الوجهة', false, err.message);
+    } finally {
+      if (createdForProbe) {
+        try { if (fs.readdirSync(destination).length === 0) fs.rmdirSync(destination); } catch (_) {}
+      }
+    }
+  }
+
+  if (errors.length === 0) {
+    const dbBytes = fileSizeSafe(db.DB_PATH) + fileSizeSafe(`${db.DB_PATH}-wal`) + fileSizeSafe(`${db.DB_PATH}-shm`);
+    const uploadsSize = measureTreeSize(UPLOADS_DIR);
+    const brandingSize = measureTreeSize(BRANDING_DIR);
+    const backupsSize = measureTreeSize(getBackupSettings().destination);
+    requiredBytes = Math.ceil((dbBytes + uploadsSize.bytes + brandingSize.bytes + backupsSize.bytes) * 1.1) + 512 * 1024 ** 2;
+    const disk = getDiskSpaceMetrics(nearestExistingDir(destination) || path.dirname(destination) || destination);
+    if (disk.total_bytes > 0 && disk.free_bytes < requiredBytes) {
+      add('space', 'المساحة الحرة الكافية', false,
+        `المساحة الحرة ${disk.free_gb} جيجابايت والمطلوب نحو ${Math.ceil(requiredBytes / (1024 ** 3))} جيجابايت (بيانات + احتياط). اختر قرصاً أكبر أو نظّف المساحة.`);
+    } else if (disk.total_bytes === 0) {
+      add('space', 'المساحة الحرة الكافية', true, 'تعذر قراءة المساحة الحرة على هذا النظام؛ تحقق يدوياً قبل المتابعة.', 'warning');
+    } else {
+      add('space', 'المساحة الحرة الكافية', true, `المساحة الحرة ${disk.free_gb} جيجابايت (المطلوب نحو ${Math.ceil(requiredBytes / (1024 ** 3))} جيجابايت).`);
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    checks,
+    errors,
+    warnings,
+    destination,
+    destination_existed: destinationExisted,
+    required_bytes: requiredBytes
+  };
+}
+
+// Backup destinations are validated with lighter rules: they may live next to
+// (or outside) the data tree, but never inside managed medical folders.
+function validateBackupDestination(raw) {
+  const errors = [];
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed || trimmed.includes('\0')) return { ok: false, errors: ['أدخل مساراً كاملاً صالحاً لوجهة النسخ الاحتياطي.'], destination: null };
+  if (!path.isAbsolute(trimmed)) errors.push('وجهة النسخ الاحتياطي يجب أن تكون مساراً كاملاً مثل E:\\MedCore-Backups.');
+  const destination = path.resolve(trimmed);
+  if (isProtectedSystemPath(destination)) errors.push('لا يمكن استخدام مجلدات نظام التشغيل كوجهة للنسخ الاحتياطي.');
+  const uploads = path.resolve(UPLOADS_DIR);
+  const branding = path.resolve(BRANDING_DIR);
+  const dbDir = path.resolve(path.dirname(db.DB_PATH));
+  const isInside = (parent, child) => child === parent || child.startsWith(parent + path.sep);
+  if (isInside(uploads, destination) || isInside(branding, destination)) {
+    errors.push('لا يمكن أن تكون وجهة النسخ داخل مجلدات المرفقات أو الهوية.');
+  }
+  if (destination === dbDir) errors.push('اختر مجلداً مختلفاً عن مجلد قاعدة البيانات مباشرة.');
+  if (errors.length === 0) {
+    try {
+      const stat = fs.statSync(destination);
+      if (!stat.isDirectory()) errors.push('المسار موجود كملف وليس مجلداً.');
+    } catch (err) {
+      if (err.code !== 'ENOENT') errors.push(`تعذر فتح الوجهة: ${err.message}`);
+    }
+  }
+  if (errors.length === 0) {
+    try {
+      fs.mkdirSync(destination, { recursive: true });
+      const probe = path.join(destination, `.medcore-backup-probe-${process.pid}`);
+      fs.writeFileSync(probe, 'ok');
+      fs.rmSync(probe, { force: true });
+    } catch (err) {
+      errors.push(`تعذر الكتابة على الوجهة: ${err.message}`);
+    }
+  }
+  return { ok: errors.length === 0, errors, destination };
+}
+
+async function countActiveDbSessions() {
+  try {
+    const row = await db.get('SELECT COUNT(*) AS c FROM user_sessions WHERE expires_at > datetime(\'now\')');
+    return row ? Number(row.c) || 0 : 0;
+  } catch (_) {
+    return 0;
+  }
+}
+
+function resolveStorageSource() {
+  if (String(process.env.MEDCORE_DATA_DIR || '').trim()) return 'env_override';
+  if (runtimePaths.configuredDataRoot) return 'administrator_config';
+  if (runtimePaths.useManagedDataRoot) return 'packaged_default';
+  return 'application_root';
+}
+
+async function buildSystemStatus() {
+  const storedConfig = storageConfigLib.readStorageConfig();
+  const dbBytes = fileSizeSafe(db.DB_PATH) + fileSizeSafe(`${db.DB_PATH}-wal`) + fileSizeSafe(`${db.DB_PATH}-shm`);
+  let schemaVersion = null;
+  try { schemaVersion = Number((await db.get('PRAGMA user_version')).user_version); } catch (_) {}
+  const ips = getLocalNetworkIPs();
+  let journalMode = null;
+  try { journalMode = String(Object.values(await db.get('PRAGMA journal_mode'))[0] || '').toLowerCase() || null; } catch (_) {}
+  const [activeLogins, backup, service] = await Promise.all([
+    countActiveDbSessions(),
+    buildBackupStatus(),
+    windowsService.getStatus().catch((err) => ({ supported: false, state: 'unknown', message: err.message }))
+  ]);
+  return {
+    app: 'MedCore',
+    powered_by: 'Powered by MK',
+    version: APP_VERSION,
+    node_version: process.version,
+    platform: process.platform,
+    arch: process.arch,
+    pid: process.pid,
+    uptime_sec: Math.round(process.uptime()),
+    port: PORT,
+    maintenance: maintenanceInProgress,
+    network: {
+      localhost: `http://localhost:${PORT}`,
+      lan_addresses: ips.map((item) => ({
+        interface: item.interface,
+        ip: item.address,
+        reception_url: `http://${item.address}:${PORT}/`,
+        doctor_url: `http://${item.address}:${PORT}/doctor.html`,
+        admin_url: `http://${item.address}:${PORT}/admin.html`
+      }))
+    },
+    sessions: {
+      active_logins: activeLogins,
+      live_streams: sseClients.size
+    },
+    storage: {
+      source: resolveStorageSource(),
+      data_root: runtimePaths.dataRoot,
+      db_path: db.DB_PATH,
+      uploads_dir: UPLOADS_DIR,
+      branding_dir: BRANDING_DIR,
+      backups_dir: runtimePaths.backupsDir,
+      logs_dir: LOGS_DIR,
+      storage_config_file: runtimePaths.storageConfigFile,
+      configured_data_root: storedConfig ? storedConfig.data_root : null,
+      env_override: String(process.env.MEDCORE_DATA_DIR || '').trim() || null,
+      disk: getDiskSpaceMetrics(runtimePaths.dataRoot),
+      pending_migration: storageMigration.readMarker(path.dirname(runtimePaths.storageConfigFile))
+    },
+    database: {
+      size_bytes: dbBytes,
+      size_gb: Math.round((dbBytes / (1024 ** 3)) * 1000) / 1000,
+      schema_version: schemaVersion,
+      journal_mode: journalMode
+    },
+    backup,
+    service
+  };
+}
+
+app.get('/api/admin/system/status', requireRoles('admin'), async (_req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await buildSystemStatus());
+  } catch (err) {
+    errorLogger.logServerError('systemStatus', err);
+    console.error('GET /api/admin/system/status error:', err);
+    res.status(500).json({ error: 'تعذر قراءة حالة الخادم المركزية.' });
+  }
+});
+
+app.get('/api/admin/system/backup', requireRoles('admin'), async (_req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await buildBackupStatus());
+  } catch (err) {
+    errorLogger.logServerError('systemBackupStatus', err);
+    console.error('GET /api/admin/system/backup error:', err);
+    res.status(500).json({ error: 'تعذر قراءة حالة النسخ الاحتياطي.' });
+  }
+});
+
+app.put('/api/admin/system/backup/config', requireRoles('admin'), async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const current = getBackupSettings();
+    let destination = current.destination;
+    let destinationWasProvided = false;
+    if (body.destination !== undefined) {
+      destinationWasProvided = true;
+      const raw = typeof body.destination === 'string' ? body.destination.trim() : '';
+      if (raw === '') {
+        destination = runtimePaths.backupsDir;
+      } else {
+        const report = validateBackupDestination(raw);
+        if (!report.ok) return res.status(400).json({ error: report.errors.join(' '), code: 'BACKUP_DESTINATION_INVALID' });
+        destination = report.destination;
+      }
+    }
+    let retentionDays = current.retentionDays;
+    if (body.retention_days !== undefined) {
+      retentionDays = Number(body.retention_days);
+      if (!Number.isInteger(retentionDays) || retentionDays < storageConfigLib.MIN_RETENTION_DAYS || retentionDays > storageConfigLib.MAX_RETENTION_DAYS) {
+        return res.status(400).json({
+          error: `مدة الاحتفاظ بالنسخ يجب أن تكون عدداً صحيحاً بين ${storageConfigLib.MIN_RETENTION_DAYS} و ${storageConfigLib.MAX_RETENTION_DAYS} يوماً.`,
+          code: 'BACKUP_RETENTION_INVALID'
+        });
+      }
+    }
+    const saved = storageConfigLib.writeBackupConfig({
+      destination: destinationWasProvided && destination === runtimePaths.backupsDir ? '' : destination,
+      retention_days: retentionDays
+    });
+    await db.createAuditLog({
+      study_id: null,
+      action_type: 'edit',
+      old_values: JSON.stringify({ destination: current.destination, retention_days: current.retentionDays }),
+      new_values: JSON.stringify({ destination: saved.destination || runtimePaths.backupsDir, retention_days: saved.retention_days }),
+      reason: 'backup_config_updated',
+      changed_by: req.user.id,
+      approved_by: req.user.id
+    });
+    res.json({
+      message: 'تم حفظ إعدادات النسخ الاحتياطي بنجاح.',
+      ...(await buildBackupStatus())
+    });
+  } catch (err) {
+    console.error('PUT /api/admin/system/backup/config error:', err);
+    res.status(500).json({ error: 'تعذر حفظ إعدادات النسخ الاحتياطي.' });
+  }
+});
+
+app.post('/api/admin/system/backup/verify', requireRoles('admin'), async (req, res) => {
+  try {
+    const safeName = path.basename(String(req.body?.filename || ''));
+    if (!/^radiology-(?:auto|manual)-\d{4}-\d{2}-\d{2}(?:-\d{6})?\.db$/.test(safeName)) {
+      return res.status(400).json({ error: 'اسم ملف النسخة الاحتياطية غير صالح.' });
+    }
+    const fullPath = path.join(getAutoBackupDir(), safeName);
+    if (!fs.existsSync(fullPath)) {
+      return res.status(404).json({ error: 'ملف النسخة الاحتياطية غير موجود على الوجهة الحالية.' });
+    }
+    const result = await verifyBackupSnapshotFile(fullPath);
+    res.json({
+      ok: true,
+      filename: safeName,
+      size_bytes: fileSizeSafe(fullPath),
+      integrity: result.integrity,
+      schema_version: result.schema_version,
+      verified_at: new Date().toISOString(),
+      message: 'النسخة الاحتياطية سليمة وصالحة للاستعادة.'
+    });
+  } catch (err) {
+    console.error('POST /api/admin/system/backup/verify error:', err);
+    res.status(400).json({ error: err.message || 'فشل التحقق من النسخة الاحتياطية.' });
+  }
+});
+
+app.post('/api/admin/system/service', requireRoles('admin'), async (req, res) => {
+  const action = typeof req.body?.action === 'string' ? req.body.action : '';
+  try {
+    const result = await windowsService.control(action);
+    await db.createAuditLog({
+      study_id: null,
+      action_type: 'edit',
+      old_values: '{}',
+      new_values: JSON.stringify({ action, state: result.status && result.status.state }),
+      reason: `system_service_${action}`,
+      changed_by: req.user.id,
+      approved_by: req.user.id
+    });
+    res.json(result);
+  } catch (err) {
+    if (err.code || err.status) {
+      return res.status(err.status || 500).json({ error: err.message, code: err.code || 'SERVICE_CONTROL_FAILED' });
+    }
+    errorLogger.logServerError('systemServiceControl', err, { action });
+    console.error('POST /api/admin/system/service error:', err);
+    res.status(500).json({ error: 'تعذر تنفيذ إجراء خدمة الخادم؛ راجع سجلات الأخطاء.' });
+  }
+});
+
+app.get('/api/admin/system/storage', requireRoles('admin'), async (_req, res) => {
+  try {
+    const storedConfig = storageConfigLib.readStorageConfig();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      source: resolveStorageSource(),
+      data_root: runtimePaths.dataRoot,
+      db_path: db.DB_PATH,
+      uploads_dir: UPLOADS_DIR,
+      branding_dir: BRANDING_DIR,
+      backups_dir: runtimePaths.backupsDir,
+      storage_config_file: runtimePaths.storageConfigFile,
+      backup_config_file: runtimePaths.backupConfigFile,
+      configured_data_root: storedConfig ? storedConfig.data_root : null,
+      env_override: String(process.env.MEDCORE_DATA_DIR || '').trim() || null,
+      db_size_bytes: fileSizeSafe(db.DB_PATH) + fileSizeSafe(`${db.DB_PATH}-wal`) + fileSizeSafe(`${db.DB_PATH}-shm`),
+      uploads_size_bytes: measureTreeSize(UPLOADS_DIR).bytes,
+      disk: getDiskSpaceMetrics(runtimePaths.dataRoot),
+      pending_migration: storageMigration.readMarker(path.dirname(runtimePaths.storageConfigFile)),
+      migration_supported: true
+    });
+  } catch (err) {
+    errorLogger.logServerError('systemStorageStatus', err);
+    console.error('GET /api/admin/system/storage error:', err);
+    res.status(500).json({ error: 'تعذر قراءة إعدادات موقع التخزين.' });
+  }
+});
+
+app.post('/api/admin/system/storage/validate', requireRoles('admin'), (req, res) => {
+  try {
+    const report = validateStorageDestination(req.body?.path);
+    res.json({
+      ok: report.ok,
+      destination: report.destination,
+      checks: report.checks,
+      errors: report.errors,
+      warnings: report.warnings,
+      required_bytes: report.required_bytes,
+      message: report.ok
+        ? 'الوجهة صالحة لنقل البيانات الطبية إليها.'
+        : report.errors.join(' ')
+    });
+  } catch (err) {
+    console.error('POST /api/admin/system/storage/validate error:', err);
+    res.status(500).json({ error: 'تعذر فحص وجهة التخزين.' });
+  }
+});
+
+app.post('/api/admin/system/storage/migrate', requireRoles('admin'), async (req, res) => {
+  let locked = false;
+  const configDir = path.dirname(runtimePaths.storageConfigFile);
+  try {
+    const report = validateStorageDestination(req.body?.path);
+    if (!report.ok) {
+      return res.status(400).json({ error: report.errors.join(' '), code: 'STORAGE_VALIDATION_FAILED', checks: report.checks, warnings: report.warnings });
+    }
+    const destination = report.destination;
+    const envOverride = String(process.env.MEDCORE_DATA_DIR || '').trim();
+    let storedBefore = null;
+    try {
+      storedBefore = storageConfigLib.readStorageConfig();
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
+    if (envOverride && (!storedBefore || path.resolve(envOverride) !== path.resolve(storedBefore.data_root))) {
+      return res.status(409).json({
+        error: 'الخادم يعمل حالياً عبر تجاوز يدوي MEDCORE_DATA_DIR. أزله من إعدادات تشغيل الخدمة حتى يُعتمد مسار التخزين الجديد بعد إعادة التشغيل.',
+        code: 'STORAGE_ENV_OVERRIDE'
+      });
+    }
+    if (storageMigration.readMarker(configDir)) {
+      return res.status(409).json({
+        error: 'توجد عملية نقل تخزين سابقة غير مكتملة؛ أعد تشغيل الخادم أولاً لمعالجتها (تراجع أو إكمال) ثم أعد المحاولة.',
+        code: 'MIGRATION_PENDING'
+      });
+    }
+    if (path.resolve(runtimePaths.dataRoot) === destination) {
+      return res.status(400).json({ error: 'الوجهة هي نفس موقع التخزين الحالي.', code: 'STORAGE_SAME_LOCATION' });
+    }
+
+    await beginMaintenance(req);
+    locked = true;
+    const startedAt = Date.now();
+    const id = crypto.randomBytes(16).toString('hex');
+    const sourceRoot = path.resolve(runtimePaths.dataRoot);
+    const marker = {
+      id,
+      state: 'copying',
+      destination,
+      source: sourceRoot,
+      destination_created: !report.destination_existed,
+      copied: ['data', 'uploads', 'branding', 'backups'],
+      created_at: new Date().toISOString()
+    };
+    storageMigration.writeMarker(configDir, marker);
+    let committed = false;
+    try {
+      fs.mkdirSync(destination, { recursive: true });
+      storageMigration.writeJournal(destination, { id, state: 'copying', source: sourceRoot });
+
+      // 1) SQLite-consistent snapshot (VACUUM INTO) — never a blind file copy.
+      const targetDataDir = path.join(destination, 'data');
+      fs.mkdirSync(targetDataDir, { recursive: true });
+      const tmpDb = path.join(targetDataDir, `radiology.db.${id}.tmp`);
+      await db.createSnapshot(tmpDb);
+      await verifyBackupSnapshotFile(tmpDb);
+      const srcVersion = Number((await db.get('PRAGMA user_version')).user_version);
+      const destVersion = await readSchemaVersion(tmpDb);
+      if (destVersion !== srcVersion) throw new Error('إصدار مخطط قاعدة البيانات في الوجهة لا يطابق المصدر.');
+      fs.renameSync(tmpDb, path.join(targetDataDir, 'radiology.db'));
+
+      // 2) Managed file trees (attachments, branding, backup history).
+      await fullBackup.copyTree(UPLOADS_DIR, path.join(destination, 'uploads'));
+      await fullBackup.copyTree(BRANDING_DIR, path.join(destination, 'branding'));
+      if (fs.existsSync(runtimePaths.backupsDir)) {
+        try {
+          await fullBackup.copyTree(runtimePaths.backupsDir, path.join(destination, 'backups'));
+        } catch (err) {
+          console.warn('نسخ مجلد النسخ الاحتياطي أثناء نقل التخزين:', err.message);
+        }
+      }
+
+      // 3) Staged marker, then the durable config write is the commit point.
+      storageMigration.writeJournal(destination, { id, state: 'staged', source: sourceRoot });
+      storageMigration.writeMarker(configDir, { ...marker, state: 'staged' });
+      storageConfigLib.writeStorageConfig(destination);
+      committed = true;
+      storageMigration.clearJournal(destination);
+      storageMigration.clearMarker(configDir);
+
+      const sizeInfo = measureTreeSize(destination);
+      await db.createAuditLog({
+        study_id: null,
+        action_type: 'edit',
+        old_values: JSON.stringify({ data_root: sourceRoot }),
+        new_values: JSON.stringify({ data_root: destination, size_bytes: sizeInfo.bytes }),
+        reason: 'storage_migration',
+        changed_by: req.user.id,
+        approved_by: req.user.id
+      }).catch((err) => console.warn('Storage migration audit log warning:', err.message));
+
+      res.json({
+        message: `تم نقل بيانات الطبية بنجاح إلى "${destination}". أعد تشغيل الخادم (أو أعد تشغيل خدمة MedCoreService) لتفعيل الموقع الجديد. البيانات الأصلية محفوظة في "${sourceRoot}" ويمكن حذفها يدوياً بعد التأكد من سلامة النقل.`,
+        restart_required: true,
+        new_data_root: destination,
+        source_preserved: sourceRoot,
+        size_bytes: sizeInfo.bytes,
+        duration_ms: Date.now() - startedAt
+      });
+    } catch (err) {
+      console.error('Storage migration failed:', err);
+      if (committed) {
+        // The config write is durable; the data copy already completed. Report
+        // success rather than rolling back a committed migration.
+        return res.json({
+          message: `تم نقل البيانات إلى "${destination}" (تعذر تسجيل تفصيل إضافي فقط). أعد تشغيل الخادم لتفعيل الموقع الجديد.`,
+          restart_required: true,
+          new_data_root: destination,
+          source_preserved: sourceRoot,
+          duration_ms: Date.now() - startedAt
+        });
+      }
+      try {
+        storageMigration.recoverPendingMigration({ configDir, currentDataRoot: storedBefore ? storedBefore.data_root : null });
+      } catch (recoverErr) {
+        console.error('Storage migration rollback error:', recoverErr);
+      }
+      throw Object.assign(new Error(`فشل نقل التخزين ولم يتم تغيير الموقع الحالي: ${err.message}`), { status: 500, code: 'STORAGE_MIGRATION_FAILED' });
+    }
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message, code: err.code || 'STORAGE_MIGRATION_FAILED' });
+    errorLogger.logServerError('storageMigration', err);
+    console.error('POST /api/admin/system/storage/migrate error:', err);
+    res.status(500).json({ error: 'تعذر نقل موقع التخزين؛ الموقع الحالي لم يتغيّر والبيانات الأصلية محفوظة.' });
+  } finally {
+    if (locked) endMaintenance();
+  }
 });
 
 // ─── Health Monitoring, External Timeout Isolation & Smart Image-Only Pruning ─
@@ -11657,6 +12410,41 @@ app.use((err, req, res, _next) => {
 let httpServer = null;
 let shuttingDown = false;
 
+// Never silently initialize an empty database when configured medical data is
+// missing: a disconnected storage drive or a deleted database must stop
+// startup with actionable Arabic instructions instead of creating a fresh
+// patient file. Fresh installs (no data yet, no administrator configuration)
+// still initialize normally.
+function assertManagedDatabasePresence() {
+  if (process.env.MEDCORE_ALLOW_EMPTY_DB === '1') return;
+  // An explicit RIS_DB_PATH is an operator-controlled location (dev/test or a
+  // hand-configured install); the managed-root guarantees do not apply to it.
+  if (process.env.RIS_DB_PATH) return;
+  const dbFile = db.DB_PATH;
+  if (fs.existsSync(dbFile)) return;
+  const stored = storageConfigLib.readStorageConfig();
+  if (stored) {
+    throw new Error(
+      `قاعدة البيانات الطبية غير موجودة في موقع التخزين المُهيّأ "${stored.data_root}" (المسار المتوقع: ${dbFile}). ` +
+      'قد تكون وحدة التخزين/القرص غير متصل أو حُذف المجلد. لم يتم إنشاء قاعدة بيانات فارغة عمداً. ' +
+      'أعد توصيل الوحدة أو صحّح مسار التخزين من لوحة الإدارة ثم أعد تشغيل الخادم؛ ' +
+      'وللتثبيت الجديد تماماً فقط عيّن MEDCORE_ALLOW_EMPTY_DB=1.'
+    );
+  }
+  if (runtimePaths.useManagedDataRoot) {
+    const dataDir = path.dirname(dbFile);
+    let foreignEntries = [];
+    try { foreignEntries = fs.readdirSync(dataDir).filter((name) => name !== 'backups'); } catch (_) {}
+    if (foreignEntries.length > 0) {
+      throw new Error(
+        `مجلد البيانات "${dataDir}" يحتوي على ملفات (${foreignEntries.slice(0, 3).join('، ')}) ` +
+        `لكن قاعدة البيانات "${path.basename(dbFile)}" مفقودة. ` +
+        'أوقف الخادم لتجنب تهيئة قاعدة بيانات فارغة بالخطأ، واستعد الملف من أقرب نسخة احتياطية عبر الاستعادة الشاملة (ZIP).'
+      );
+    }
+  }
+}
+
 async function probeRunningServerInstance(port = PORT) {
   try {
     const res = await fetch(`http://127.0.0.1:${port}/api/health?fast=1`, {
@@ -11718,7 +12506,22 @@ async function startServer() {
       }
     }
 
+    // Crash recovery for a storage migration: commit when the configuration
+    // rewrite survived, otherwise remove only what the interrupted copy wrote.
+    // The source data tree is never touched by this recovery.
+    const storedForRecovery = storageConfigLib.readStorageConfig();
+    const migrationRecovery = storageMigration.recoverPendingMigration({
+      configDir: path.dirname(runtimePaths.storageConfigFile),
+      currentDataRoot: storedForRecovery ? storedForRecovery.data_root : null
+    });
+    if (migrationRecovery.action === 'committed') {
+      console.log(`اكتمل نقل التخزين الطبي إلى ${migrationRecovery.destination} وتم اعتماد الإعداد.`);
+    } else if (migrationRecovery.action === 'rolled_back') {
+      console.log(`تم التراجع عن عملية نقل تخزين غير مكتملة إلى ${migrationRecovery.destination}؛ البيانات الأصلية لم تتأثر.`);
+    }
+
     fullRestore.recover([db.DB_PATH, UPLOADS_DIR, BRANDING_DIR]);
+    assertManagedDatabasePresence();
     await db.initDatabase();
     const initialToggles = await getEffectiveFeatureToggles().catch(() => ({}));
     if (initialToggles.enable_daily_auto_backup) {
@@ -11754,6 +12557,12 @@ async function startServer() {
         }
       } else {
         console.log('\n  ملاحظة: لم يتم اكتشاف واجهة شبكة خارجية حالياً.');
+      }
+      console.log(`  موقع البيانات الطبية : ${runtimePaths.dataRoot}`);
+      console.log(`  إعدادات التخزين     : ${runtimePaths.storageConfigFile}`);
+      console.log(`  وجهة النسخ الاحتياطي: ${getBackupSettings().destination} (الاحتفاظ ${getBackupSettings().retentionDays} يوماً)`);
+      if (process.platform === 'win32') {
+        console.log('  خدمة ويندوز         : MedCoreService (تشغيل تلقائي عند بدء النظام)');
       }
       console.log('============================================================\n');
     });
