@@ -100,6 +100,20 @@ function resolveModeKey(rawMode) {
   return licensing.normalizeFacilityMode(rawMode) || 'radiology';
 }
 
+function canonicalPublicKeyDer(publicKeyPem) {
+  try {
+    return crypto.createPublicKey(String(publicKeyPem || '').replace(/\\n/g, '\n')).export({ type: 'spki', format: 'der' });
+  } catch (_) {
+    return null;
+  }
+}
+
+function publicKeysMatch(leftPem, rightPem) {
+  const left = canonicalPublicKeyDer(leftPem);
+  const right = canonicalPublicKeyDer(rightPem);
+  return Boolean(left && right && left.equals(right));
+}
+
 function getClientEmbeddedPublicKeyPem(overridePem = null) {
   return String(overridePem || process.env.RIS_LICENSE_PUBLIC_KEY_PEM || licensing.DEFAULT_PUBLIC_KEY_PEM || '').trim();
 }
@@ -163,7 +177,7 @@ function resolveOrInitVendorKeyPair({ privateKeyPem = null, keysDir = DEFAULT_KE
       privateKeyPem,
       publicKeyPem: pubPem,
       source: 'options',
-      matchesClientPublicKey: pubPem.trim() === clientPubPem
+      matchesClientPublicKey: publicKeysMatch(pubPem, clientPubPem)
     };
   }
 
@@ -176,7 +190,7 @@ function resolveOrInitVendorKeyPair({ privateKeyPem = null, keysDir = DEFAULT_KE
       privateKeyPem: normalized,
       publicKeyPem: pubPem,
       source: 'env',
-      matchesClientPublicKey: pubPem.trim() === clientPubPem
+      matchesClientPublicKey: publicKeysMatch(pubPem, clientPubPem)
     };
   }
 
@@ -189,7 +203,7 @@ function resolveOrInitVendorKeyPair({ privateKeyPem = null, keysDir = DEFAULT_KE
       privateKeyPem: filePem,
       publicKeyPem: pubPem,
       source: envKeyPath,
-      matchesClientPublicKey: pubPem.trim() === clientPubPem
+      matchesClientPublicKey: publicKeysMatch(pubPem, clientPubPem)
     };
   }
 
@@ -217,7 +231,7 @@ function resolveOrInitVendorKeyPair({ privateKeyPem = null, keysDir = DEFAULT_KE
     privateKeyPem: loadedPriv,
     publicKeyPem: pubPem,
     source: privFile,
-    matchesClientPublicKey: pubPem.trim() === clientPubPem
+    matchesClientPublicKey: publicKeysMatch(pubPem, clientPubPem)
   };
 }
 
@@ -225,6 +239,7 @@ function createVendorPortalApp(options = {}) {
   const customersPath = options.customersFilePath || DEFAULT_CUSTOMERS_PATH;
   const keysDir = options.keysDir || DEFAULT_KEYS_DIR;
   const getNowMs = typeof options.getNowMs === 'function' ? options.getNowMs : () => Date.now();
+  let synchronizedClientPublicKeyPem = null;
 
   const app = express();
   app.disable('x-powered-by');
@@ -240,7 +255,7 @@ function createVendorPortalApp(options = {}) {
     return resolveOrInitVendorKeyPair({
       privateKeyPem: options.privateKeyPem || null,
       keysDir,
-      clientPublicKeyPem: options.clientPublicKeyPem || null
+      clientPublicKeyPem: synchronizedClientPublicKeyPem || options.clientPublicKeyPem || null
     });
   }
 
@@ -566,7 +581,7 @@ function createVendorPortalApp(options = {}) {
   app.post('/api/keypair/sync-public-key', (_req, res) => {
     try {
       const signing = getSigningMaterial();
-      const licensingFile = path.resolve(__dirname, '..', 'lib', 'licensing.js');
+      const licensingFile = options.licensingFilePath || path.resolve(__dirname, '..', 'lib', 'licensing.js');
       const content = fs.readFileSync(licensingFile, 'utf8');
       const keyLines = signing.publicKeyPem
         .trim()
@@ -579,10 +594,14 @@ function createVendorPortalApp(options = {}) {
         return res.status(400).json({ error: 'تعذر العثور على موضع المفتاح العام داخل lib/licensing.js.' });
       }
       fs.writeFileSync(licensingFile, content.replace(regex, replacement), 'utf8');
+      // Keep this Dashboard process's compatibility check aligned with the
+      // public key just written. This never changes the private signing key;
+      // MedCore must still be rebuilt/restarted to trust this public key.
+      synchronizedClientPublicKeyPem = signing.publicKeyPem;
       res.json({
         ok: true,
         public_key_pem: signing.publicKeyPem,
-        message: 'تمت مزامنة المفتاح العام مع ملف العميل (lib/licensing.js) — جميع المفاتيح الصادرة الآن ستعمل مباشرة في MedCore-Setup.exe!'
+        message: 'تمت مزامنة المفتاح العام في مصدر MedCore فقط. لم يتغير مفتاح التوقيع الخاص؛ أعد بناء/تشغيل MedCore قبل استخدام المفاتيح الجديدة.'
       });
     } catch (err) {
       res.status(500).json({ error: err.message || 'فشلت مزامنة المفتاح العام.' });

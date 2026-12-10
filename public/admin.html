@@ -2225,6 +2225,7 @@
         activeTab: ({users:'settings', licenseSystemCard:'settings'}[location.hash.slice(1)] || (['daily','debts','commissions','approvals','studies','settings'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'daily')),
         previewType: 'a4',
         saved: RIS.getCenterSettings(),
+        authoritativeLicense: null,
         logoFile: null,
         logoObjectUrl: '',
         removeLogo: false,
@@ -2319,7 +2320,12 @@
       }
 
       function renderLicensePanel(licenseOrSettings) {
-        const src = licenseOrSettings || RIS.getCenterSettings();
+        const displaySource = licenseOrSettings || RIS.getCenterSettings();
+        // Branding/settings payloads are not authoritative for signed plan and
+        // add-on metadata. Keep the last dedicated status/activation response.
+        const src = brandingState.authoritativeLicense
+          ? { ...displaySource, ...brandingState.authoritativeLicense }
+          : displaySource;
         const rawMode = String(src.facility_mode || src.facility_type || '').trim().toLowerCase();
         const mode = ['radiology', 'lab', 'clinic', 'physio', 'polyclinic'].includes(rawMode) ? rawMode : null;
         const modeCfg = mode && RIS.facilityMode ? RIS.facilityMode.getModeConfig(mode) : { labelAr: 'غير محدد', modalities: [] };
@@ -2383,6 +2389,7 @@
             facility_mode: mode,
             facility_type: mode,
             hardware_id: hwId,
+            licensed_features: Array.isArray(src.features) ? src.features : RIS.getCenterSettings().licensed_features,
             license_active: isActive,
             license_expires_at: expiresAt,
             license_days_remaining: src.days_remaining !== undefined ? src.days_remaining : src.license_days_remaining,
@@ -2398,6 +2405,7 @@
       async function refreshLicenseStatus() {
         try {
           const lic = await RIS.apiFetch('/api/license/status');
+          brandingState.authoritativeLicense = lic;
           renderLicensePanel(lic);
         } catch (_) {
           renderLicensePanel(RIS.getCenterSettings());
@@ -2483,6 +2491,7 @@
               populateBrandingForm(resp.settings);
             }
             if (resp.license) {
+              brandingState.authoritativeLicense = resp.license;
               renderLicensePanel(resp.license);
             }
             if (brandingEls.licenseKeyInput) brandingEls.licenseKeyInput.value = '';
@@ -2847,7 +2856,10 @@
         if (ev && ev.detail) renderLicensePanel(ev.detail);
       });
       window.addEventListener('ris:license-updated', (ev) => {
-        if (ev && ev.detail) renderLicensePanel(ev.detail);
+        if (ev && ev.detail) {
+          brandingState.authoritativeLicense = ev.detail;
+          renderLicensePanel(ev.detail);
+        }
       });
 
       // Sync Pre-printed Letterhead controls & Smart Image-Only Pruning UI

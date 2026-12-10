@@ -198,6 +198,56 @@ test('fresh installs are locked; all existing plans and facility modes verify of
   assert.equal(licensing.hasLicensedFeature([], 'prior_studies_archive'), false);
 });
 
+test('activation screen logout uses the authenticated CSRF-protected logout endpoint', { timeout: 30000 }, async (t) => {
+  const devKeys = makeEd25519KeyPair();
+  const env = await startTestServer(t, { RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey, disableTestLicense: true });
+  const admin = await env.login('admin', 'testadmin');
+  const me = (await env.call('/api/me', { cookie: admin })).data;
+  const activationPage = await fetch(`${env.base}/activation.html`, { headers: { cookie: admin } });
+  const html = await activationPage.text();
+  assert.match(html, /fetch\('\/api\/logout'/);
+  assert.match(html, /X-CSRF-Token/);
+
+  await env.call('/api/logout', { cookie: admin, method: 'POST', expected: 403, headers: { origin: env.base, 'X-CSRF-Token': '' } });
+  await env.call('/api/logout', {
+    cookie: admin, method: 'POST', headers: { origin: env.base, 'X-CSRF-Token': me.csrf_token }
+  });
+  await env.call('/api/me', { cookie: admin, expected: 401 });
+});
+
+test('locked recovery permits administrator full restore only and leaves clinical writes locked', { timeout: 60000 }, async (t) => {
+  const devKeys = makeEd25519KeyPair();
+  const env = await startTestServer(t, { RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey, disableTestLicense: true });
+  let admin = await env.login('admin', 'testadmin');
+  const before = (await env.call('/api/license/status', { cookie: admin })).data;
+  const backupResponse = await fetch(`${env.base}/api/backup/full`, { headers: { cookie: admin } });
+  assert.equal(backupResponse.status, 200);
+  const archive = Buffer.from(await backupResponse.arrayBuffer());
+  const csrf = (await env.call('/api/me', { cookie: admin })).data.csrf_token;
+
+  await env.closeDatabase();
+  const form = new FormData();
+  form.append('backup', new Blob([archive], { type: 'application/zip' }), 'locked-recovery.zip');
+  const restoreResponse = await fetch(`${env.base}/api/restore/full`, {
+    method: 'POST', headers: { cookie: admin, 'X-CSRF-Token': csrf }, body: form
+  });
+  const restoreText = await restoreResponse.text();
+  assert.equal(restoreResponse.status, 200, restoreText);
+  assert.match(JSON.parse(restoreText).message, /تمت الاستعادة الشاملة/);
+
+  // Restore revokes every previous session; re-authenticate and confirm no
+  // activation was silently granted and patient/financial writes remain locked.
+  admin = await env.login('admin', 'testadmin');
+  const after = (await env.call('/api/license/status', { cookie: admin })).data;
+  assert.equal(after.status, 'missing');
+  assert.equal(after.hardware_id, before.hardware_id);
+  const blocked = await env.call('/api/studies', {
+    cookie: admin, method: 'POST', expected: 423,
+    body: { full_name: 'يجب أن تبقى محظورة', modality: 'X-Ray', study_name: 'X-Ray', price: 1, paid_amount: 0 }
+  });
+  assert.equal(blocked.data.code, 'LICENSE_REQUIRED');
+});
+
 test('fresh installs require activation; signed licenses unlock APIs and cannot change facility mode', { timeout: 60000 }, async (t) => {
   const devKeys = makeEd25519KeyPair();
   const attackerKeys = makeEd25519KeyPair();
@@ -209,7 +259,15 @@ test('fresh installs require activation; signed licenses unlock APIs and cannot 
   assert.equal(initial.facility_mode, null, 'fresh installs must not silently choose radiology');
   const activationPage = await fetch(`${env.base}/admin.html`, { headers: { cookie: admin } });
   assert.equal(activationPage.status, 200);
-  assert.match(await activationPage.text(), /تفعيل المنظومة/);
+  const activationHtml = await activationPage.text();
+  assert.match(activationHtml, /تفعيل المنظومة/);
+  assert.match(activationHtml, /استعادة نسخة كاملة/);
+  const csrfToken = (await env.call('/api/me', { cookie: admin })).data.csrf_token;
+  const restoreHeaders = { cookie: admin, origin: env.base, 'X-CSRF-Token': csrfToken };
+  const restoreWithoutArchive = await fetch(`${env.base}/api/restore/full`, { method: 'POST', headers: restoreHeaders });
+  assert.equal(restoreWithoutArchive.status, 400, 'admin restore remains reachable while locked and validates uploaded archive');
+  const unauthenticatedRestore = await fetch(`${env.base}/api/restore/full`, { method: 'POST', headers: { origin: env.base } });
+  assert.equal(unauthenticatedRestore.status, 401, 'locked recovery still requires an administrator session');
 
   const deniedWrite = await env.call('/api/studies', {
     cookie: admin, method: 'POST', expected: 423,
@@ -225,7 +283,7 @@ test('fresh installs require activation; signed licenses unlock APIs and cannot 
     hardware_id: initial.hardware_id,
     facility_name: 'مركز الاختبار',
     facility_mode: 'radiology',
-    issued_at: '2026-12-10T00:00:00.000Z',
+    issued_at: new Date().toISOString(),
     duration_days: 14,
     plan_type: '14d'
   }, devKeys.privateKey);
@@ -304,7 +362,7 @@ test('valid license activation dynamically switches Lab, Clinic (Rx PDF), and Po
       hardware_id: hwid,
       facility_name: 'معمل الشفاء للتحاليل الطبية',
       facility_mode: 'lab',
-      expires_at: '2029-12-31'
+      expires_at: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10)
     },
     devKeys.privateKey
   );

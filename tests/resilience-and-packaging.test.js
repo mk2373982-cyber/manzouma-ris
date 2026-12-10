@@ -468,7 +468,7 @@ test('MK License Dashboard (vendor-portal) manages customers, Renewal Radar, Wha
     customersFilePath: path.join(tmpStudioDir, 'customers.json'),
     keysDir: path.join(tmpStudioDir, 'keys'),
     privateKeyPem: devKeys.privateKey,
-    clientPublicKeyPem: devKeys.publicKey,
+    clientPublicKeyPem: devKeys.publicKey.replace(/\n/g, '\r\n'),
     getNowMs: () => fixedNowMs
   });
 
@@ -502,6 +502,7 @@ test('MK License Dashboard (vendor-portal) manages customers, Renewal Radar, Wha
   assert.equal(createRes.status, 201);
   const created = await createRes.json();
   assert.equal(created.ok, true);
+  assert.equal(created.customer.features.length, 0);
   assert.match(created.license_key, /^MRIS1\./);
   const dashboardPayload = JSON.parse(Buffer.from(created.license_key.split('.')[1], 'base64url').toString('utf8'));
   assert.equal(dashboardPayload.plan_type, '30d');
@@ -555,10 +556,15 @@ test('MK License Dashboard (vendor-portal) manages customers, Renewal Radar, Wha
 
   // A Dashboard signing key that does not match MedCore's trusted public key
   // must fail closed rather than issue a token that clients will reject.
+  const otherKeys = makeEd25519KeyPair();
+  const syncedLicensingFile = path.join(tmpStudioDir, 'synced-licensing.js');
+  fs.copyFileSync(path.join(ROOT_DIR, 'lib/licensing.js'), syncedLicensingFile);
   const mismatchApp = createVendorPortalApp({
     customersFilePath: path.join(tmpStudioDir, 'mismatch-customers.json'),
     keysDir: path.join(tmpStudioDir, 'mismatch-keys'),
+    licensingFilePath: syncedLicensingFile,
     privateKeyPem: devKeys.privateKey,
+    clientPublicKeyPem: otherKeys.publicKey,
     getNowMs: () => fixedNowMs
   });
   const mismatchServer = mismatchApp.listen(0, '127.0.0.1');
@@ -572,6 +578,25 @@ test('MK License Dashboard (vendor-portal) manages customers, Renewal Radar, Wha
   });
   assert.equal(refusedIssue.status, 503);
   assert.equal((await refusedIssue.json()).code, 'LICENSE_SIGNING_KEY_MISMATCH');
+
+  const synced = await fetch(`http://127.0.0.1:${mismatchServer.address().port}/api/keypair/sync-public-key`, { method: 'POST' });
+  assert.equal(synced.status, 200);
+  const syncResult = await synced.json();
+  assert.match(syncResult.message, /لم يتغير مفتاح التوقيع الخاص/);
+  assert.equal((await (await fetch(`http://127.0.0.1:${mismatchServer.address().port}/api/studio/summary`)).json()).keypair.matches_client_public_key, true,
+    'sync refreshes the in-process comparison key immediately');
+  const afterSync = await fetch(`http://127.0.0.1:${mismatchServer.address().port}/api/customers`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ facility_name: 'مركز بعد المزامنة', hardware_id: clientHwId, facility_mode: 'lab', plan_type: '30d' })
+  });
+  assert.equal(afterSync.status, 201);
+  const afterSyncBody = await afterSync.json();
+  assert.equal(licensing.verifyLicenseKey(afterSyncBody.license_key, {
+    expectedHardwareId: clientHwId, publicKeyPem: devKeys.publicKey, nowMs: fixedNowMs
+  }).valid, true, 'sync updates the public-key trust anchor but does not replace the signing private key');
+  assert.equal(licensing.verifyLicenseKey(afterSyncBody.license_key, {
+    expectedHardwareId: clientHwId, publicKeyPem: otherKeys.publicKey, nowMs: fixedNowMs
+  }).valid, false);
 });
 
 test('Pre-printed Letterhead hides header/footer and applies exact custom millimeter margins in HTML & PDF', async () => {

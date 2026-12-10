@@ -30,7 +30,7 @@
         <h1 class="text-3xl sm:text-4xl font-extrabold mt-2">تفعيل المنظومة</h1>
         <p class="text-slate-600 mt-2">يلزم ترخيص صالح قبل بدء العمليات السريرية أو المالية. تبقى بيانات المنشأة محفوظة ولا يتم حذفها عند انتهاء الترخيص.</p>
       </div>
-      <a class="btn secondary whitespace-nowrap" href="/login.html">تسجيل الخروج</a>
+      <button id="logout-button" class="btn secondary whitespace-nowrap" type="button">تسجيل الخروج</button>
     </header>
 
     <section class="card p-5 sm:p-8 space-y-6">
@@ -73,6 +73,12 @@
           <a class="btn secondary" href="/api/backup">تنزيل نسخة قاعدة البيانات</a>
           <a class="btn secondary" href="/api/admin/system/diagnostics">تشخيص الخادم</a>
         </div>
+        <form id="restore-form" class="space-y-3" hidden>
+          <h2 class="font-extrabold">استعادة نسخة كاملة</h2>
+          <p class="text-sm">متاحة لمسؤول النظام فقط. اختر ملف ZIP موثوقاً؛ ستُحفظ نسخة أمان من البيانات الحالية قبل الاستبدال.</p>
+          <input id="restore-file" class="field" type="file" accept=".zip,application/zip" required>
+          <button id="restore-submit" class="btn danger" type="submit">استعادة النسخة الكاملة</button>
+        </form>
       </aside>
     </section>
     <footer class="text-center text-xs text-slate-500 mt-5">MK MedCore · ترخيص الخادم يخدم جميع محطات العمل المصرح بها داخل المنشأة</footer>
@@ -100,6 +106,7 @@
           $('role-note').textContent = isAdmin ? '' : 'التفعيل متاح لمسؤول النظام فقط.';
           $('submit-license').disabled = !isAdmin;
           $('recovery-actions').hidden = !isAdmin;
+          $('restore-form').hidden = !isAdmin;
           if (lic.is_active) feedback('الترخيص صالح. جارٍ فتح المنظومة…', true), setTimeout(() => { location.href = isAdmin ? '/admin.html' : '/'; }, 900);
         } catch (err) {
           $('status').textContent = err.message;
@@ -107,6 +114,39 @@
           $('submit-license').disabled = true;
         }
       }
+      $('logout-button').addEventListener('click', async () => {
+        try {
+          const response = await fetch('/api/logout', {
+            method: 'POST',
+            headers: { 'X-CSRF-Token': csrfToken }
+          });
+          if (!response.ok) throw new Error('تعذر تسجيل الخروج بأمان. حدّث الصفحة ثم أعد المحاولة.');
+        } catch (err) {
+          feedback(err.message || 'تعذر تسجيل الخروج.');
+          return;
+        }
+        location.href = '/login.html';
+      });
+      $('restore-form').addEventListener('submit', async (event) => {
+        event.preventDefault();
+        if (!isAdmin) return;
+        const file = $('restore-file').files?.[0];
+        if (!file) return feedback('اختر نسخة ZIP كاملة أولاً.');
+        if (!confirm('سيتم استبدال بيانات النظام بالنسخة المختارة بعد حفظ نسخة أمان. هل تريد المتابعة؟')) return;
+        const button = $('restore-submit');
+        button.disabled = true;
+        const form = new FormData(); form.append('backup', file);
+        try {
+          const response = await fetch('/api/restore/full', {
+            method: 'POST', headers: { 'X-CSRF-Token': csrfToken }, body: form
+          });
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.error || 'تعذرت استعادة النسخة.');
+          feedback(result.message || 'تمت الاستعادة. سجّل الدخول مجدداً.', true);
+          setTimeout(() => { location.href = '/login.html'; }, 1200);
+        } catch (err) { feedback(err.message || 'تعذرت استعادة النسخة.'); }
+        finally { button.disabled = !isAdmin; }
+      });
       $('copy-hwid').addEventListener('click', async () => {
         try { await navigator.clipboard.writeText($('hwid').textContent); feedback('تم نسخ بصمة الخادم.', true); }
         catch (_) { feedback('تعذر النسخ تلقائياً. حدّد البصمة وانسخها يدوياً.'); }
