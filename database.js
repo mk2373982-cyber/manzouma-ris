@@ -1221,7 +1221,7 @@ async function getSystemLicenseState(options = null) {
     ? options.lastActivityMs
     : observedMaxMs;
 
-  return licensing.resolveLicenseState({
+  const state = licensing.resolveLicenseState({
     licenseKey: licRow ? licRow.license_key : '',
     trialStartedAt: licRow ? licRow.trial_started_at : null,
     studyCount: countRow ? Number(countRow.count) || 0 : 0,
@@ -1229,6 +1229,11 @@ async function getSystemLicenseState(options = null) {
     lastActivityMs,
     ...(options || {})
   });
+  return {
+    ...state,
+    activated_at: licRow && licRow.activated_at ? licRow.activated_at : null,
+    license_type: state.plan_type || null
+  };
 }
 
 async function activateLicenseKey(rawKey, options = null) {

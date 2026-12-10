@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+const { createTestLicenseKeys, activateTestLicense } = require('./helpers/license-fixture');
 const root = path.resolve(__dirname, '..');
 
 test('image attachments retain exact originals, serve labelled derivatives and survive backups', { timeout: 60000 }, async () => {
@@ -12,7 +13,8 @@ test('image attachments retain exact originals, serve labelled derivatives and s
   const { unzipSync, strFromU8 } = require('fflate');
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-images-'));
   const port = 32000 + Math.floor(Math.random() * 20000);
-  const env = { ...process.env, PORT: String(port), RIS_DB_PATH: path.join(temp, 'db.sqlite'),
+  const licenseKeys = createTestLicenseKeys();
+  const env = { ...process.env, PORT: String(port), RIS_LICENSE_PUBLIC_KEY: licenseKeys.publicKey, RIS_DB_PATH: path.join(temp, 'db.sqlite'),
     RIS_UPLOADS_DIR: path.join(temp, 'uploads'), RIS_BRANDING_DIR: path.join(temp, 'branding'), DEFAULT_ADMIN_PASSWORD: 'testadmin' };
   const child = spawn(process.execPath, ['server.js'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const closed = new Promise(resolve => child.once('close', resolve));
@@ -35,6 +37,7 @@ test('image attachments retain exact originals, serve labelled derivatives and s
       return { data, cookie: r.headers.get('set-cookie')?.split(';')[0] };
     }
     const admin = (await json('/api/login', { method: 'POST', body: { username: 'admin', password: 'testadmin' } })).cookie;
+    await activateTestLicense(fetch, base, admin, licenseKeys);
     const study = (await json('/api/studies', { cookie: admin, method: 'POST', expected: 201,
       body: { full_name: 'Images test', modality: 'CT', study_name: 'CT', price: 0, paid_amount: 0 } })).data;
     const endpoint = `/api/studies/${study.id}/images`;
@@ -175,7 +178,8 @@ test('full backup and restore roll back database, originals, previews and brandi
   const { unzipSync, zipSync, strFromU8, strToU8 } = require('fflate');
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-full-roundtrip-'));
   const port = 32000 + Math.floor(Math.random() * 20000);
-  const env = { ...process.env, PORT: String(port), RIS_DB_PATH: path.join(temp, 'db.sqlite'),
+  const licenseKeys = createTestLicenseKeys();
+  const env = { ...process.env, PORT: String(port), RIS_LICENSE_PUBLIC_KEY: licenseKeys.publicKey, RIS_DB_PATH: path.join(temp, 'db.sqlite'),
     RIS_UPLOADS_DIR: path.join(temp, 'uploads'), RIS_BRANDING_DIR: path.join(temp, 'branding'), DEFAULT_ADMIN_PASSWORD: 'testadmin' };
   const child = spawn(process.execPath, ['server.js'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const closed = new Promise(resolve => child.once('close', resolve));
@@ -197,6 +201,7 @@ test('full backup and restore roll back database, originals, previews and brandi
       return { data, cookie: r.headers.get('set-cookie')?.split(';')[0] };
     }
     let admin = (await json('/api/login', { method: 'POST', body: { username: 'admin', password: 'testadmin' } })).cookie;
+    await activateTestLicense(fetch, base, admin, licenseKeys);
     assert.notEqual((await fetch(base + '/api/backup/full')).status, 200);
     assert.notEqual((await fetch(base + '/api/restore/full', { method: 'POST' })).status, 200);
     const createStudy = async name => (await json('/api/studies', { cookie: admin, method: 'POST', expected: 201,

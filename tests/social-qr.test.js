@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { runPageScripts } = require('./helpers/page');
+const licensing = require('../lib/licensing');
 const root = path.resolve(__dirname, '..');
 
 test('admin contact QR settings, legacy verification retirement and full backup round trip', { timeout: 60000 }, async () => {
@@ -16,8 +17,12 @@ test('admin contact QR settings, legacy verification retirement and full backup 
   const { unzipSync } = require('fflate');
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-social-qr-'));
   const port = 32000 + Math.floor(Math.random() * 20000);
+  const testKeys = crypto.generateKeyPairSync('ed25519', {
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
+  });
   const env = { ...process.env, PORT: String(port), RIS_DB_PATH: path.join(temp, 'db.sqlite'),
-    RIS_UPLOADS_DIR: path.join(temp, 'uploads'), RIS_BRANDING_DIR: path.join(temp, 'branding'), DEFAULT_ADMIN_PASSWORD: 'testadmin' };
+    RIS_UPLOADS_DIR: path.join(temp, 'uploads'), RIS_BRANDING_DIR: path.join(temp, 'branding'), DEFAULT_ADMIN_PASSWORD: 'testadmin', RIS_LICENSE_PUBLIC_KEY: testKeys.publicKey };
   const child = spawn(process.execPath, ['server.js'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const closed = new Promise(resolve => child.once('close', resolve));
   let output = ''; child.stdout.on('data', b => output += b); child.stderr.on('data', b => output += b);
@@ -37,6 +42,12 @@ test('admin contact QR settings, legacy verification retirement and full backup 
       return { data, cookie: res.headers.get('set-cookie')?.split(';')[0] };
     }
     let admin = (await call('/api/login', { method: 'POST', body: { username: 'admin', password: 'testadmin' } })).cookie;
+    const licenseStatus = (await call('/api/license/status', { cookie: admin })).data;
+    const testLicense = licensing.signLicensePayload({
+      hardware_id: licenseStatus.hardware_id, facility_name: 'QR Test Center', facility_mode: 'radiology',
+      expires_at: 'lifetime', plan_type: 'lifetime'
+    }, testKeys.privateKey);
+    await call('/api/license/activate', { cookie: admin, method: 'POST', body: { license_key: testLicense } });
     for (const role of ['doctor', 'reception']) await call('/api/users', { cookie: admin, method: 'POST', expected: 201,
       body: { username: role, full_name: role, role, password: 'testpass' } });
     const doctor = (await call('/api/login', { method: 'POST', body: { username: 'doctor', password: 'testpass' } })).cookie;

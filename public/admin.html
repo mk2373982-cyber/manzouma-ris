@@ -859,7 +859,7 @@
               لصق المفتاح
             </button>
             <button type="submit" id="activateLicenseBtn" class="btn-atelier-primary px-6 py-2.5 text-xs sm:text-sm font-extrabold whitespace-nowrap">
-              تفعيل
+              تفعيل / تجديد / ترقية
             </button>
           </div>
           <p id="licenseFeedbackMsg" class="hidden text-xs font-semibold pt-1"></p>
@@ -2225,6 +2225,7 @@
         activeTab: ({users:'settings', licenseSystemCard:'settings'}[location.hash.slice(1)] || (['daily','debts','commissions','approvals','studies','settings'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'daily')),
         previewType: 'a4',
         saved: RIS.getCenterSettings(),
+        authoritativeLicense: null,
         logoFile: null,
         logoObjectUrl: '',
         removeLogo: false,
@@ -2319,11 +2320,17 @@
       }
 
       function renderLicensePanel(licenseOrSettings) {
-        const src = licenseOrSettings || RIS.getCenterSettings();
-        const mode = (RIS.facilityMode && RIS.facilityMode.normalizeMode(src.facility_mode || src.facility_type)) || 'radiology';
-        const modeCfg = RIS.facilityMode ? RIS.facilityMode.getModeConfig(mode) : { labelAr: mode, modalities: [] };
+        const displaySource = licenseOrSettings || RIS.getCenterSettings();
+        // Branding/settings payloads are not authoritative for signed plan and
+        // add-on metadata. Keep the last dedicated status/activation response.
+        const src = brandingState.authoritativeLicense
+          ? { ...displaySource, ...brandingState.authoritativeLicense }
+          : displaySource;
+        const rawMode = String(src.facility_mode || src.facility_type || '').trim().toLowerCase();
+        const mode = ['radiology', 'lab', 'clinic', 'physio', 'polyclinic'].includes(rawMode) ? rawMode : null;
+        const modeCfg = mode && RIS.facilityMode ? RIS.facilityMode.getModeConfig(mode) : { labelAr: 'غير محدد', modalities: [] };
         const hwId = src.hardware_id || 'MK-....-....-....';
-        const status = src.status || src.license_status || 'trial';
+        const status = src.status || src.license_status || 'missing';
         const isActive = src.is_active !== undefined ? Boolean(src.is_active) : src.license_active !== false;
         const expiresAt = src.expires_at !== undefined ? src.expires_at : src.license_expires_at;
         const isLifetime = Boolean(src.is_lifetime || src.license_is_lifetime || expiresAt === 'lifetime');
@@ -2332,7 +2339,6 @@
         const graceDaysRemaining = Number(src.grace_days_remaining || src.license_grace_days_remaining) || 0;
         const clockRollback = Boolean(src.clock_rollback || src.license_clock_rollback || status === 'clock_rollback');
         const licensedName = src.licensed_facility_name || '';
-        const trial = src.trial || src.license_trial || null;
 
         if (brandingEls.licenseHardwareId) brandingEls.licenseHardwareId.textContent = hwId;
         if (brandingEls.licenseActiveMode) brandingEls.licenseActiveMode.textContent = modeCfg.labelAr;
@@ -2351,9 +2357,6 @@
             brandingEls.licenseExpiryBadge.className = renewalWarning
               ? 'px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-sky-100 text-sky-900 border border-sky-300'
               : 'px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-900 border border-emerald-300';
-          } else if (status === 'trial' && isActive) {
-            brandingEls.licenseExpiryBadge.textContent = 'فترة سماح تجريبية';
-            brandingEls.licenseExpiryBadge.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-900 border border-amber-300';
           } else {
             brandingEls.licenseExpiryBadge.textContent = 'يتطلب تفعيل الترخيص';
             brandingEls.licenseExpiryBadge.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-900 border border-rose-300';
@@ -2361,20 +2364,23 @@
         }
 
         if (brandingEls.licenseValidityDate) {
-          if (status === 'licensed' || status === 'grace_period') {
-            brandingEls.licenseValidityDate.textContent = isLifetime ? 'Lifetime' : `صالح حتى: ${expiresAt || '—'}`;
-          } else if (status === 'trial' && trial) {
-            brandingEls.licenseValidityDate.textContent = `متبقي: ${trial.days_remaining} يوم / ${trial.studies_remaining} حالة`;
-          } else {
-            brandingEls.licenseValidityDate.textContent = 'غير مفعل';
-          }
+          const planLabels = { '14d': 'تجريبي · 14 يوماً', '30d': 'شهري · 30 يوماً', '365d': 'سنوي · 365 يوماً', lifetime: 'مدى الحياة' };
+          const plan = src.license_type || src.plan_type || '';
+          const planLabel = planLabels[plan] || plan || 'غير محدد';
+          const activated = src.activated_at ? `التفعيل: ${String(src.activated_at).slice(0, 10)}` : '';
+          const expiry = isLifetime ? 'لا يوجد انتهاء' : (expiresAt ? `الانتهاء: ${expiresAt}` : 'غير مفعل');
+          const remaining = !isLifetime && Number.isFinite(Number(src.days_remaining)) && isActive
+            ? `المتبقي: ${Number(src.days_remaining)} يوم` : '';
+          brandingEls.licenseValidityDate.textContent = [planLabel, activated, expiry, remaining].filter(Boolean).join(' · ');
         }
 
         if (brandingEls.licenseDetailSummary) {
-          const deptList = (modeCfg.modalities || []).join(' · ');
-          brandingEls.licenseDetailSummary.textContent = licensedName
-            ? `مرخص باسم: ${licensedName} — الأقسام المفعلة: ${deptList}`
-            : (src.message || src.license_message || `الأقسام المفعلة حالياً: ${deptList}`);
+          const deptList = mode ? (modeCfg.modalities || []).join(' · ') : 'لا يوجد وضع منشأة قبل التفعيل';
+          const addOnLabels = { prior_studies_archive: 'أرشيف الفحوصات السابقة والتصوير بالموبايل' };
+          const addOns = (Array.isArray(src.features) ? src.features : []).map((key) => addOnLabels[key] || key);
+          const name = licensedName ? `المنشأة: ${licensedName}` : '';
+          const entitlements = addOns.length ? ` · الإضافات: ${addOns.join('، ')}` : ' · لا توجد إضافات مدفوعة';
+          brandingEls.licenseDetailSummary.textContent = `${name}${name ? ' · ' : ''}الأقسام: ${deptList}${entitlements}${src.message ? ` · ${src.message}` : ''}`;
         }
 
         if (RIS.facilityMode) {
@@ -2383,6 +2389,7 @@
             facility_mode: mode,
             facility_type: mode,
             hardware_id: hwId,
+            licensed_features: Array.isArray(src.features) ? src.features : RIS.getCenterSettings().licensed_features,
             license_active: isActive,
             license_expires_at: expiresAt,
             license_days_remaining: src.days_remaining !== undefined ? src.days_remaining : src.license_days_remaining,
@@ -2398,6 +2405,7 @@
       async function refreshLicenseStatus() {
         try {
           const lic = await RIS.apiFetch('/api/license/status');
+          brandingState.authoritativeLicense = lic;
           renderLicensePanel(lic);
         } catch (_) {
           renderLicensePanel(RIS.getCenterSettings());
@@ -2483,6 +2491,7 @@
               populateBrandingForm(resp.settings);
             }
             if (resp.license) {
+              brandingState.authoritativeLicense = resp.license;
               renderLicensePanel(resp.license);
             }
             if (brandingEls.licenseKeyInput) brandingEls.licenseKeyInput.value = '';
@@ -2847,7 +2856,10 @@
         if (ev && ev.detail) renderLicensePanel(ev.detail);
       });
       window.addEventListener('ris:license-updated', (ev) => {
-        if (ev && ev.detail) renderLicensePanel(ev.detail);
+        if (ev && ev.detail) {
+          brandingState.authoritativeLicense = ev.detail;
+          renderLicensePanel(ev.detail);
+        }
       });
 
       // Sync Pre-printed Letterhead controls & Smart Image-Only Pruning UI

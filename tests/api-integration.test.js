@@ -6,13 +6,19 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+const crypto = require('node:crypto');
+const licensing = require('../lib/licensing');
 const { runPageScripts } = require('./helpers/page');
 const root = path.resolve(__dirname, '..');
 
 test('API, permissions, audit, approvals, expenses and realtime', { timeout: 60000 }, async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-audit-'));
   const port = 32000 + Math.floor(Math.random() * 20000);
-  const env = { ...process.env, PORT: String(port), RIS_DB_PATH: path.join(temp, 'db.sqlite'), RIS_UPLOADS_DIR: path.join(temp, 'uploads'), RIS_BRANDING_DIR: path.join(temp, 'branding'), DEFAULT_ADMIN_PASSWORD: 'testadmin', DEFAULT_RECEPTION_PASSWORD: 'testrec' };
+  const keys = crypto.generateKeyPairSync('ed25519', {
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
+  });
+  const env = { ...process.env, PORT: String(port), RIS_DB_PATH: path.join(temp, 'db.sqlite'), RIS_UPLOADS_DIR: path.join(temp, 'uploads'), RIS_BRANDING_DIR: path.join(temp, 'branding'), DEFAULT_ADMIN_PASSWORD: 'testadmin', DEFAULT_RECEPTION_PASSWORD: 'testrec', RIS_LICENSE_PUBLIC_KEY: keys.publicKey };
   const child = spawn(process.execPath, ['server.js'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const childClosed = new Promise(resolve => child.once('close', resolve));
   let output = ''; child.stdout.on('data', b => output += b); child.stderr.on('data', b => output += b);
@@ -43,6 +49,15 @@ test('API, permissions, audit, approvals, expenses and realtime', { timeout: 600
         assert.equal(row.count, 0, table);
       }
     } finally { await new Promise(resolve => raw.close(resolve)); }
+    const licenseStatus = (await call('/api/license/status', { cookie: admin })).data;
+    const testLicense = licensing.signLicensePayload({
+      hardware_id: licenseStatus.hardware_id,
+      facility_name: 'Integration Test Center',
+      facility_mode: 'radiology',
+      expires_at: 'lifetime',
+      plan_type: 'lifetime'
+    }, keys.privateKey);
+    await call('/api/license/activate', { cookie: admin, method: 'POST', body: { license_key: testLicense } });
     await call('/api/users', {cookie:admin, method:'POST', expected:201, body:{username:'reception',full_name:'موظف الاستقبال',role:'reception',password:'testrec1'}});
     await call('/api/users', {cookie:admin, method:'POST', expected:201, body:{username:'doctor',full_name:'طبيب',role:'doctor',password:'testdoctor'}});
     const rec = (await call('/api/login', {method:'POST', body:{username:'reception',password:'testrec1'}})).cookie;

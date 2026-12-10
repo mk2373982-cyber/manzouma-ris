@@ -143,130 +143,191 @@ test('Ed25519 license verifier rejects forgery, payload tampering, wrong hardwar
   assert.equal(expiredRes.code, 'LICENSE_EXPIRED');
 });
 
-test('server blocks HTTP settings tampering, DB column edits, forged/foreign keys, and enforces trial limits', { timeout: 60000 }, async (t) => {
+test('fresh installs are locked; all existing plans and facility modes verify offline', () => {
+  const keys = makeEd25519KeyPair();
+  const hardwareId = 'MK-1234-ABCD-9876';
+  const initial = licensing.resolveLicenseState({ hardwareId, nowMs: Date.parse('2026-12-10T12:00:00Z') });
+  assert.equal(initial.status, 'missing');
+  assert.equal(initial.is_active, false);
+  assert.equal(initial.facility_mode, null);
+
+  for (const [plan, days] of [['14d', 14], ['30d', 30], ['365d', 365], ['lifetime', null]]) {
+    const key = licensing.signLicensePayload({
+      hardware_id: hardwareId,
+      facility_name: 'منشأة اختبار',
+      facility_mode: 'polyclinic',
+      issued_at: '2026-12-10T12:00:00.000Z',
+      plan_type: plan,
+      ...(days === null ? { expires_at: 'lifetime' } : { duration_days: days })
+    }, keys.privateKey);
+    const result = licensing.verifyLicenseKey(key, {
+      expectedHardwareId: hardwareId,
+      publicKeyPem: keys.publicKey,
+      nowMs: Date.parse('2026-12-10T12:00:00Z')
+    });
+    assert.equal(result.valid, true, plan);
+    assert.equal(result.plan_type, plan);
+    assert.equal(result.is_lifetime, plan === 'lifetime');
+    if (days !== null) assert.equal(result.days_remaining, days);
+    const resolved = licensing.resolveLicenseState({
+      hardwareId, licenseKey: key, nowMs: Date.parse('2026-12-10T12:00:00Z'), publicKeyPem: keys.publicKey
+    });
+    assert.equal(resolved.facility_mode, 'polyclinic');
+    assert.equal(resolved.is_active, true);
+  }
+
+  for (const mode of licensing.ALLOWED_FACILITY_MODES) {
+    const key = licensing.signLicensePayload({
+      hardware_id: hardwareId, facility_name: 'منشأة اختبار', facility_mode: mode, expires_at: 'lifetime'
+    }, keys.privateKey);
+    assert.equal(licensing.verifyLicenseKey(key, {
+      expectedHardwareId: hardwareId, publicKeyPem: keys.publicKey
+    }).facility_mode, mode);
+  }
+  const expiredKey = licensing.signLicensePayload({
+    hardware_id: hardwareId, facility_name: 'منشأة اختبار', facility_mode: 'clinic',
+    expires_at: '2026-12-01', plan_type: '30d'
+  }, keys.privateKey);
+  const expired = licensing.resolveLicenseState({
+    hardwareId, licenseKey: expiredKey, publicKeyPem: keys.publicKey,
+    nowMs: Date.parse('2026-12-10T12:00:00Z')
+  });
+  assert.equal(expired.status, 'expired');
+  assert.equal(expired.is_active, false, 'expiry must not retain an operational grace period');
+  assert.equal(expired.facility_mode, 'clinic');
+  assert.equal(licensing.hasLicensedFeature([], 'prior_studies_archive'), false);
+});
+
+test('activation screen logout uses the authenticated CSRF-protected logout endpoint', { timeout: 30000 }, async (t) => {
+  const devKeys = makeEd25519KeyPair();
+  const env = await startTestServer(t, { RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey, disableTestLicense: true });
+  const admin = await env.login('admin', 'testadmin');
+  const me = (await env.call('/api/me', { cookie: admin })).data;
+  const activationPage = await fetch(`${env.base}/activation.html`, { headers: { cookie: admin } });
+  const html = await activationPage.text();
+  assert.match(html, /fetch\('\/api\/logout'/);
+  assert.match(html, /X-CSRF-Token/);
+
+  await env.call('/api/logout', { cookie: admin, method: 'POST', expected: 403, headers: { origin: env.base, 'X-CSRF-Token': '' } });
+  await env.call('/api/logout', {
+    cookie: admin, method: 'POST', headers: { origin: env.base, 'X-CSRF-Token': me.csrf_token }
+  });
+  await env.call('/api/me', { cookie: admin, expected: 401 });
+});
+
+test('locked recovery permits administrator full restore only and leaves clinical writes locked', { timeout: 60000 }, async (t) => {
+  const devKeys = makeEd25519KeyPair();
+  const env = await startTestServer(t, { RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey, disableTestLicense: true });
+  let admin = await env.login('admin', 'testadmin');
+  const before = (await env.call('/api/license/status', { cookie: admin })).data;
+  const backupResponse = await fetch(`${env.base}/api/backup/full`, { headers: { cookie: admin } });
+  assert.equal(backupResponse.status, 200);
+  const archive = Buffer.from(await backupResponse.arrayBuffer());
+  const csrf = (await env.call('/api/me', { cookie: admin })).data.csrf_token;
+
+  await env.closeDatabase();
+  const form = new FormData();
+  form.append('backup', new Blob([archive], { type: 'application/zip' }), 'locked-recovery.zip');
+  const restoreResponse = await fetch(`${env.base}/api/restore/full`, {
+    method: 'POST', headers: { cookie: admin, 'X-CSRF-Token': csrf }, body: form
+  });
+  const restoreText = await restoreResponse.text();
+  assert.equal(restoreResponse.status, 200, restoreText);
+  assert.match(JSON.parse(restoreText).message, /تمت الاستعادة الشاملة/);
+
+  // Restore revokes every previous session; re-authenticate and confirm no
+  // activation was silently granted and patient/financial writes remain locked.
+  admin = await env.login('admin', 'testadmin');
+  const after = (await env.call('/api/license/status', { cookie: admin })).data;
+  assert.equal(after.status, 'missing');
+  assert.equal(after.hardware_id, before.hardware_id);
+  const blocked = await env.call('/api/studies', {
+    cookie: admin, method: 'POST', expected: 423,
+    body: { full_name: 'يجب أن تبقى محظورة', modality: 'X-Ray', study_name: 'X-Ray', price: 1, paid_amount: 0 }
+  });
+  assert.equal(blocked.data.code, 'LICENSE_REQUIRED');
+});
+
+test('fresh installs require activation; signed licenses unlock APIs and cannot change facility mode', { timeout: 60000 }, async (t) => {
   const devKeys = makeEd25519KeyPair();
   const attackerKeys = makeEd25519KeyPair();
-
-  const env = await startTestServer(t, {
-    RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey,
-    RIS_TRIAL_MAX_STUDIES: '1'
-  });
-
+  const env = await startTestServer(t, { RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey, disableTestLicense: true });
   const admin = await env.login('admin', 'testadmin');
+  const initial = (await env.call('/api/license/status', { cookie: admin })).data;
+  assert.equal(initial.status, 'missing');
+  assert.equal(initial.is_active, false);
+  assert.equal(initial.facility_mode, null, 'fresh installs must not silently choose radiology');
+  const activationPage = await fetch(`${env.base}/admin.html`, { headers: { cookie: admin } });
+  assert.equal(activationPage.status, 200);
+  const activationHtml = await activationPage.text();
+  assert.match(activationHtml, /تفعيل المنظومة/);
+  assert.match(activationHtml, /استعادة نسخة كاملة/);
+  const csrfToken = (await env.call('/api/me', { cookie: admin })).data.csrf_token;
+  const restoreHeaders = { cookie: admin, origin: env.base, 'X-CSRF-Token': csrfToken };
+  const restoreWithoutArchive = await fetch(`${env.base}/api/restore/full`, { method: 'POST', headers: restoreHeaders });
+  assert.equal(restoreWithoutArchive.status, 400, 'admin restore remains reachable while locked and validates uploaded archive');
+  const unauthenticatedRestore = await fetch(`${env.base}/api/restore/full`, { method: 'POST', headers: { origin: env.base } });
+  assert.equal(unauthenticatedRestore.status, 401, 'locked recovery still requires an administrator session');
+
+  const deniedWrite = await env.call('/api/studies', {
+    cookie: admin, method: 'POST', expected: 423,
+    body: { full_name: 'يجب عدم التسجيل', modality: 'X-Ray', study_name: 'X-Ray', price: 10, paid_amount: 10 }
+  });
+  assert.equal(deniedWrite.data.code, 'LICENSE_REQUIRED');
   await env.call('/api/users', {
-    cookie: admin,
-    method: 'POST',
-    expected: 201,
+    cookie: admin, method: 'POST', expected: 423,
     body: { username: 'rec1', full_name: 'موظف الاستقبال', role: 'reception', password: 'testpass' }
   });
-  const reception = await env.login('rec1', 'testpass');
 
-  const licStatus = (await env.call('/api/license/status', { cookie: admin })).data;
-  assert.equal(licStatus.status, 'trial');
-  assert.equal(licStatus.is_active, true);
-  assert.equal(licStatus.facility_mode, 'radiology');
-  assert.match(licStatus.hardware_id, /^MK-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}$/);
+  const trialKey = licensing.signLicensePayload({
+    hardware_id: initial.hardware_id,
+    facility_name: 'مركز الاختبار',
+    facility_mode: 'radiology',
+    issued_at: new Date().toISOString(),
+    duration_days: 14,
+    plan_type: '14d'
+  }, devKeys.privateKey);
+  const activated = await env.call('/api/license/activate', {
+    cookie: admin, method: 'POST', body: { license_key: trialKey }
+  });
+  assert.equal(activated.data.license.is_active, true);
+  assert.equal(activated.data.license.license_type, '14d');
+  assert.equal(activated.data.license.days_remaining, 14);
 
-  // 1. Block modifying facility_mode or facility_type via POST /api/settings
   const tamperMode = await env.call('/api/settings', {
-    cookie: admin,
-    method: 'POST',
-    expected: 403,
+    cookie: admin, method: 'POST', expected: 403,
     body: { facility_mode: 'polyclinic', center_name_ar: 'محاولة تلاعب' }
   });
   assert.equal(tamperMode.data.code, 'FACILITY_MODE_LOCKED');
-
-  const tamperType = await env.call('/api/settings', {
-    cookie: admin,
-    method: 'POST',
-    expected: 403,
-    body: { facility_type: 'lab', center_name_ar: 'محاولة تلاعب 2' }
-  });
-  assert.equal(tamperType.data.code, 'FACILITY_MODE_LOCKED');
-
-  // 2. Even direct SQLite modification of center_settings.facility_type is ignored!
   await env.run("UPDATE center_settings SET facility_type = 'polyclinic' WHERE id = 1");
-  const afterSqlEdit = (await env.call('/api/settings')).data;
-  assert.equal(afterSqlEdit.facility_mode, 'radiology');
-  assert.equal(afterSqlEdit.facility_type, 'radiology');
+  const settings = (await env.call('/api/settings')).data;
+  assert.equal(settings.facility_mode, 'radiology');
+  assert.equal(settings.facility_type, 'radiology');
 
-  // 3. Reception cannot activate license keys
+  await env.call('/api/users', {
+    cookie: admin, method: 'POST', expected: 201,
+    body: { username: 'rec1', full_name: 'موظف الاستقبال', role: 'reception', password: 'testpass' }
+  });
+  const reception = await env.login('rec1', 'testpass');
   await env.call('/api/license/activate', {
-    cookie: reception,
-    method: 'POST',
-    expected: 403,
-    body: { license_key: 'MRIS1.fake.fake' }
+    cookie: reception, method: 'POST', expected: 403, body: { license_key: trialKey }
   });
 
-  // 4. Forged key and foreign-machine key are rejected by POST /api/license/activate
-  const forged = licensing.signLicensePayload(
-    {
-      hardware_id: licStatus.hardware_id,
-      facility_name: 'معمل مزور',
-      facility_mode: 'lab',
-      expires_at: 'lifetime'
-    },
-    attackerKeys.privateKey
-  );
+  const forged = licensing.signLicensePayload({
+    hardware_id: initial.hardware_id, facility_name: 'مركز مزور', facility_mode: 'lab', expires_at: 'lifetime'
+  }, attackerKeys.privateKey);
   const forgedResp = await env.call('/api/license/activate', {
-    cookie: admin,
-    method: 'POST',
-    expected: 400,
-    body: { license_key: forged }
+    cookie: admin, method: 'POST', expected: 400, body: { license_key: forged }
   });
   assert.equal(forgedResp.data.code, 'LICENSE_INVALID_SIGNATURE');
 
-  const otherPcHw = licStatus.hardware_id === 'MK-AAAA-BBBB-CCCC' ? 'MK-1111-2222-3333' : 'MK-AAAA-BBBB-CCCC';
-  const wrongMachineKey = licensing.signLicensePayload(
-    {
-      hardware_id: otherPcHw,
-      facility_name: 'معمل جهاز آخر',
-      facility_mode: 'lab',
-      expires_at: 'lifetime'
-    },
-    devKeys.privateKey
-  );
+  const wrongMachineKey = licensing.signLicensePayload({
+    hardware_id: 'MK-AAAA-BBBB-CCCC', facility_name: 'منشأة أخرى', facility_mode: 'lab', expires_at: 'lifetime'
+  }, devKeys.privateKey);
   const wrongMachineResp = await env.call('/api/license/activate', {
-    cookie: admin,
-    method: 'POST',
-    expected: 400,
-    body: { license_key: wrongMachineKey }
+    cookie: admin, method: 'POST', expected: 400, body: { license_key: wrongMachineKey }
   });
   assert.equal(wrongMachineResp.data.code, 'LICENSE_HARDWARE_MISMATCH');
-
-  // 5. Trial grace limit enforcement (RIS_TRIAL_MAX_STUDIES = 1)
-  await env.call('/api/studies', {
-    cookie: reception,
-    method: 'POST',
-    expected: 201,
-    body: {
-      full_name: 'مريض الفترة التجريبية',
-      age: 35,
-      gender: 'ذكر',
-      modality: 'X-Ray',
-      study_name: 'Chest X-Ray',
-      price: 200,
-      paid_amount: 200
-    }
-  });
-
-  // Second study exceeds trial limit of 1 -> locked until activated!
-  const blockedTrial = await env.call('/api/studies', {
-    cookie: reception,
-    method: 'POST',
-    expected: 403,
-    body: {
-      full_name: 'مريض بعد انتهاء التجربة',
-      age: 40,
-      gender: 'ذكر',
-      modality: 'X-Ray',
-      study_name: 'Knee X-Ray',
-      price: 200,
-      paid_amount: 200
-    }
-  });
-  assert.equal(blockedTrial.data.code, 'LICENSE_REQUIRED');
-  assert.equal(blockedTrial.data.hardware_id, licStatus.hardware_id);
 });
 
 test('valid license activation dynamically switches Lab, Clinic (Rx PDF), and Polyclinic modes end-to-end', { timeout: 90000 }, async (t) => {
@@ -276,6 +337,17 @@ test('valid license activation dynamically switches Lab, Clinic (Rx PDF), and Po
   });
 
   const admin = await env.login('admin', 'testadmin');
+  const hwid = (await env.call('/api/license/status', { cookie: admin })).data.hardware_id;
+  const initialLicense = licensing.signLicensePayload({
+    hardware_id: hwid,
+    facility_name: 'مركز الاختبار',
+    facility_mode: 'radiology',
+    expires_at: 'lifetime',
+    plan_type: 'lifetime'
+  }, devKeys.privateKey);
+  await env.call('/api/license/activate', {
+    cookie: admin, method: 'POST', body: { license_key: initialLicense }
+  });
   await env.call('/api/users', {
     cookie: admin,
     method: 'POST',
@@ -284,15 +356,13 @@ test('valid license activation dynamically switches Lab, Clinic (Rx PDF), and Po
   });
   const doctor = await env.login('doc1', 'testpass');
 
-  const hwid = (await env.call('/api/license/status', { cookie: admin })).data.hardware_id;
-
   // ── 1. Activate LAB Mode License ───────────────────────────────────────────
   const labKey = licensing.signLicensePayload(
     {
       hardware_id: hwid,
       facility_name: 'معمل الشفاء للتحاليل الطبية',
       facility_mode: 'lab',
-      expires_at: '2029-12-31'
+      expires_at: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10)
     },
     devKeys.privateKey
   );
@@ -303,7 +373,7 @@ test('valid license activation dynamically switches Lab, Clinic (Rx PDF), and Po
   });
   assert.equal(labActivation.data.license.facility_mode, 'lab');
   assert.equal(labActivation.data.settings.facility_mode, 'lab');
-  assert.equal(labActivation.data.settings.center_name_ar, 'معمل الشفاء للتحاليل الطبية');
+  assert.equal(labActivation.data.license.licensed_facility_name, 'معمل الشفاء للتحاليل الطبية');
 
   // Radiology modality is blocked in lab mode
   const radBlocked = await env.call('/api/studies', {
