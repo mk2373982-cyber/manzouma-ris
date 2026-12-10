@@ -25,10 +25,9 @@ const RELEASE_DIR = path.join(DIST_ROOT, 'medcore-release');
 const INNO_SCRIPT_PATH = path.join(ROOT_DIR, 'installer', 'medcore-setup.iss');
 const SERVICE_CS_PATH = path.join(ROOT_DIR, 'installer', 'MedCoreServiceHost.cs');
 const LAUNCHER_VBS_PATH = path.join(ROOT_DIR, 'installer', 'Open-MedCore.vbs');
-// Node 18 is the newest pkg base binary that still loads on Windows 7 SP1 x64:
-// Node 20.3+ runtimes import GetSystemTimePreciseAsFileTime (Windows 8+) from
-// KERNEL32.dll and fail at load time on Windows 7, before any code runs.
-const PKG_TARGET = 'node18-win-x64';
+// Use the maintained Node 24 LTS runtime for packaged releases. Windows 7/8.1
+// support was retired rather than shipping an end-of-life Node 18 runtime.
+const PKG_TARGET = 'node24-win-x64';
 const CLIENT_ENTRY_FILES = Object.freeze([
   'server.js',
   'database.js',

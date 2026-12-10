@@ -22,8 +22,8 @@
   <main class="max-w-4xl mx-auto px-4 sm:px-6 py-8 space-y-6">
     <section class="atelier-card p-6 space-y-3">
       <h1 class="font-display text-xl font-extrabold text-[#0B1F3A]">فحص الاتصال بالخادم المركزي</h1>
-      <p class="text-sm text-slate-600 leading-relaxed">
-        استخدم هذه الصفحة على جهاز الريسبشن أو الطبيب أو المعمل للتحقق من الوصول إلى الخادم. لا تحتاج إلى تسجيل دخول، ولا تعرض أي بيانات مرضى.
+        <p class="text-sm text-slate-600 leading-relaxed">
+        استخدم هذه الصفحة على جهاز الريسبشن أو الطبيب أو المعمل للتحقق من الوصول إلى الخادم عبر وكيل HTTPS وشهادة موثوقة. لا تحتاج إلى تسجيل دخول، ولا تعرض أي بيانات مرضى.
       </p>
       <div class="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700 leading-relaxed">
         <strong>عنوان هذا الجهاز الحالي:</strong>
@@ -34,35 +34,35 @@
     <section class="atelier-card p-6 space-y-4">
       <h2 class="font-display text-lg font-bold text-[#0B1F3A]">اختبار عنوان الخادم</h2>
       <form id="connectForm" class="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end" novalidate>
-        <label class="sm:col-span-3 block text-xs font-bold text-slate-700">عنوان الخادم (IP أو اسم الجهاز)
-          <input id="connectAddress" type="text" dir="ltr" required placeholder="192.168.1.10:3000" class="mt-1 w-full atelier-input font-mono text-xs text-left bg-white">
+        <label class="sm:col-span-3 block text-xs font-bold text-slate-700">عنوان HTTPS للخادم
+          <input id="connectAddress" type="text" dir="ltr" required placeholder="https://medcore.example.local" class="mt-1 w-full atelier-input font-mono text-xs text-left bg-white">
         </label>
         <button type="submit" id="connectTestBtn" class="btn-atelier-primary px-4 py-2.5 text-xs font-bold">فحص الاتصال</button>
       </form>
-      <p class="text-[11px] text-slate-500">يمكنك كتابة العنوان كاملاً مثل <span class="font-mono" dir="ltr">http://192.168.1.10:3000</span> أو العنوان والمنفذ فقط.</p>
+      <p class="text-[11px] text-slate-500">العنوان المفضّل <span class="font-mono" dir="ltr">https://medcore.example.local</span>، أو اسم الخادم بعد فتح الصفحة عبر HTTPS. HTTP مباشر غير مشفّر ويُسمح به فقط باستثناء موقع موقّع وفق نموذج قبول المخاطر.</p>
       <div id="connectResult" class="hidden rounded-xl border px-4 py-3 text-xs font-bold leading-relaxed" role="status" aria-live="polite"></div>
     </section>
 
     <section class="atelier-card p-6 space-y-3">
       <h2 class="font-display text-lg font-bold text-[#0B1F3A]">خطوات الحل عند تعذر الاتصال</h2>
       <ol class="list-decimal pr-5 space-y-2 text-sm text-slate-700 leading-relaxed">
-        <li>تأكد أن جهاز الخادم يعمل وأن برنامج MedCore يعمل عليه (اطلب من الإدارة فتح لوحة الإدارة ← النظام والخادم ← حالة الخادم).</li>
-        <li>تأكد أن هذا الجهاز متصل بنفس شبكة المركز (نفس الراوتر/السويتش) وليس على شبكة أو VPN أخرى.</li>
-        <li>تأكد أن عنوان الخادم صحيح. يُفضّل تثبيت عنوان الخادم من الراوتر (DHCP Reservation) حتى لا يتغير بعد إعادة التشغيل.</li>
-        <li>إذا كان الاتصال يعمل على جهاز الخادم نفسه ولا يعمل على الأجهزة الأخرى، فغالباً جدار حماية Windows يمنع المنفذ. اسمح بالمنفذ على "الشبكات الخاصة" فقط، ولا تفتحه على الإنترنت.</li>
-        <li>أعد تشغيل خدمة MedCore من لوحة الإدارة أو من خدمات Windows، ثم أعد المحاولة.</li>
+        <li>تأكد أن جهاز الخادم يعمل وأن خدمة MedCore تعمل عليه (افحص حالة الخدمة من لوحة الإدارة أو Windows).</li>
+        <li>تأكد أن الجهاز متصل بشبكة المركز المصرّح بها أو بـVPN خاص بالمركز إلى الوكيل المحلي.</li>
+        <li>استخدم اسم DNS المطابق لشهادة TLS الموثوقة، وتأكد من صحة الساعة وشهادة الجذر على محطة العمل.</li>
+        <li>اسمح في جدار الحماية بمنفذ وكيل HTTPS فقط من نطاق المركز على ملف Private/Domain؛ لا تفتح TCP 3000 الخاص بالخادم الخلفي.</li>
+        <li>أعد تشغيل خدمة MedCore والوكيل المحلي عند الحاجة، ثم أعد المحاولة.</li>
         <li>إذا استمرت المشكلة، صدّر تقرير التشخيص من لوحة الإدارة (النظام والخادم ← تنزيل تقرير التشخيص) وأرسله للدعم الفني.</li>
       </ol>
       <div class="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-bold text-rose-900 leading-relaxed">
-        تحذير أمني: لا تفتح منفذ الخادم على الإنترنت ولا تضبط إعادة توجيه من الراوتر (Port Forwarding). الوصول يجب أن يكون من داخل شبكة المركز فقط.
+        تحذير أمني: لا تفتح منفذ MedCore أو وكيل HTTPS على الإنترنت ولا تستخدم Port Forwarding أو DMZ أو نفقاً عاماً. لا تستخدم HTTP مباشر على LAN إلا بعد توقيع نموذج قبول المخاطر من الموقع.
       </div>
     </section>
 
     <section class="atelier-card p-6 space-y-2">
       <h2 class="font-display text-lg font-bold text-[#0B1F3A]">المساعد الذكي (Smart Helper) وتكامل Word</h2>
       <p class="text-sm text-slate-600 leading-relaxed">
-        يُضبط عنوان الخادم في برنامج المساعد الذكي مرة واحدة لكل جهاز (عنوان الشبكة المحلية نفسه المستخدم في المتصفح).
-        إذا فشل المساعد في الاتصال، اختبر العنوان هنا أولاً ثم أعد تشغيل المساعد.
+        يُضبط عنوان الخادم في برنامج المساعد الذكي مرة واحدة لكل جهاز (أصل HTTPS نفسه المستخدم في المتصفح).
+        إذا فشل المساعد في الاتصال، تحقق من شهادة الوكيل وجرّب العنوان هنا ثم أعد تشغيل المساعد.
       </p>
     </section>
   </main>

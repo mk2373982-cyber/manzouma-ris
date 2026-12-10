@@ -88,6 +88,26 @@ if (-not $hasExe -and -not $hasJs) {
     Write-Error "MedCore-Server.exe (or server.js) was not found in $InstallDir."
     exit 1
 }
+
+# Portable/scheduled-task deployments do not run through Inno Setup, so apply
+# the same SYSTEM/Administrators-only ACL policy before creating or starting a
+# SYSTEM task. This protects the storage pointer, migration journal, logs and
+# default data root even when the server was installed without the MSI-style
+# installer. Fail closed if the shared ACL migration script is missing/fails.
+$aclScript = Join-Path $PSScriptRoot "secure-data-acls.ps1"
+if (-not (Test-Path -LiteralPath $aclScript -PathType Leaf)) {
+    throw "Required MedCore data ACL script was not found: $aclScript"
+}
+$programData = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::CommonApplicationData)
+$medCoreDataRoot = Join-Path $programData "MedCore"
+$windowsPowerShell = Join-Path $PSHOME "powershell.exe"
+Write-Step "Restricting MedCore data, configuration and service-control files to SYSTEM and Administrators."
+& $windowsPowerShell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass `
+    -File $aclScript -Root $medCoreDataRoot
+if ($LASTEXITCODE -ne 0) {
+    throw "MedCore data ACL hardening failed (exit code $LASTEXITCODE); no SYSTEM task was registered."
+}
+
 $launcher = Join-Path $InstallDir "medcore-autostart.cmd"
 if ($hasExe) {
     $launchLine = '"%~dp0MedCore-Server.exe"'
@@ -110,7 +130,6 @@ setlocal
 set "PORT=$Port"
 set "MEDCORE_SERVICE_MODE=1"
 set "RIS_NO_AUTO_BROWSER=1"
-set "NODE_SKIP_PLATFORM_CHECK=1"
 cd /d "%~dp0"
 $launchLine
 "@
@@ -131,16 +150,16 @@ if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
 
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
     -Settings $settings -Principal $principal `
-    -Description "MedCore Medical Server - automatic start with Windows (LAN only, port $Port)" | Out-Null
+    -Description "MedCore Medical Server - automatic start with Windows (loopback backend, port $Port)" | Out-Null
 
-# Local-network-only firewall rule. Never expose the medical server to the internet.
+# Remove the direct-HTTP firewall rule created by older versions. MedCore now
+# binds to loopback by default; remote stations need a separately configured
+# same-host HTTPS reverse proxy and its own narrow firewall rule.
 $ruleName = "MedCore Medical System (TCP $Port)"
 Remove-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
-New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Protocol TCP `
-    -LocalPort $Port -Profile Private,Domain -RemoteAddress LocalSubnet | Out-Null
 
 Start-ScheduledTask -TaskName $TaskName
 Write-Step "Task '$TaskName' installed and started. MedCore will start automatically with Windows."
 Write-Step "Logs: %PROGRAMDATA%\MedCore\logs (service-host/ system logs)"
 Write-Step "Launcher: $launcher (PORT=$Port)"
-Write-Step "Open http://localhost:$Port/ to verify the server responds."
+Write-Step "MedCore listens on loopback. Open http://localhost:$Port/; configure a local TLS reverse proxy before connecting other workstations."

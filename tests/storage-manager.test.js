@@ -92,6 +92,17 @@ test('storage destination validation rejects unsafe paths and never writes to th
   assert.equal(busy.ok, false);
   assert.match(busy.errors.join(' '), /غير فارغ/);
 
+  if (process.platform !== 'win32') {
+    const outside = path.join(root, 'outside-target');
+    const symlink = path.join(root, 'linked-target');
+    fs.mkdirSync(outside, { recursive: true });
+    fs.symlinkSync(outside, symlink, 'dir');
+    const linked = await manager.inspect(symlink);
+    assert.equal(linked.ok, false);
+    assert.match(linked.errors.join(' '), /وصلة رمزية|إعادة تحليل/);
+    assert.deepEqual(fs.readdirSync(outside), [], 'validation must not write through a destination symlink');
+  }
+
   const good = await manager.inspect(path.join(root, 'D-drive-like', 'MK-MedCore-Data'));
   assert.equal(good.ok, true, JSON.stringify(good.errors));
   assert.ok(good.required_bytes > 0);
@@ -110,8 +121,18 @@ test('migration copies the database and files, verifies them, and switches the p
 
   const configPath = path.join(root, 'config', 'storage-config.json');
   const target = path.join(root, 'dedicated-disk', 'MK-MedCore-Data');
-  const manager = createStorageManager({ currentPaths: paths, configPath, appRoot: paths.appRoot });
+  const hardenedTargets = [];
+  const manager = createStorageManager({
+    currentPaths: paths, configPath, appRoot: paths.appRoot,
+    secureWindowsTreeImpl: async (directory, options) => {
+      hardenedTargets.push({ directory, platform: options.platform });
+      assert.deepEqual(fs.readdirSync(directory), [], 'the DACL is secured before the migration marker or medical files are created');
+    }
+  });
   const report = await manager.migrate(target);
+
+  assert.deepEqual(hardenedTargets, [{ directory: path.resolve(target), platform: process.platform }],
+    'the destination DACL is hardened before medical files are copied');
 
   assert.equal(report.ok, true);
   assert.equal(report.restart_required, true);
@@ -278,13 +299,19 @@ test('an interrupted migration whose pointer already names the target is treated
   fs.writeFileSync(path.join(target, '.medcore-data-root.json'), JSON.stringify({ db_relative_path: 'data/radiology.db' }));
   const journalPath = path.join(configDir, 'storage-migration.json');
   fs.mkdirSync(configDir, { recursive: true });
+  const migrationId = 'a'.repeat(24);
+  const staging = path.join(target, `.medcore-staging-${migrationId}`);
+  fs.mkdirSync(staging, { recursive: true });
+  fs.writeFileSync(path.join(staging, 'migration-marker.json'), JSON.stringify({
+    version: 1, id: migrationId, source, target
+  }));
   fs.writeFileSync(journalPath, JSON.stringify({
-    id: 'id-1', phase: 'moving', source, target, moved: ['data'], started_at: new Date().toISOString()
+    version: 1, id: migrationId, phase: 'moving', source, target, moved: ['data'], started_at: new Date().toISOString()
   }));
   storageConfig.writeStorageConfig(configPath, { dataDir: target, previousDataDir: source });
 
   const manager = createStorageManager({
-    currentPaths: { ...makePaths(root), dataRoot: source, dbPath: path.join(source, 'data', 'radiology.db') },
+    currentPaths: { ...makePaths(root), dataRoot: target, dbPath: path.join(target, 'data', 'radiology.db') },
     configPath,
     logger: { log: () => {} }
   });
@@ -293,6 +320,32 @@ test('an interrupted migration whose pointer already names the target is treated
   assert.equal(result.action, 'committed');
   assert.equal(fs.existsSync(path.join(target, 'data', 'radiology.db')), true, 'committed data is never deleted');
   assert.equal(fs.existsSync(journalPath), false);
+});
+
+test('storage recovery rejects an unmarked journal path without deleting target data', async (t) => {
+  const root = sandbox(t);
+  const source = path.join(root, 'active-data');
+  const target = path.join(root, 'untrusted-target');
+  const configPath = path.join(root, 'config', 'storage-config.json');
+  const journalPath = path.join(root, 'config', 'storage-migration.json');
+  const migrationId = 'b'.repeat(24);
+  fs.mkdirSync(path.join(source, 'data'), { recursive: true });
+  fs.writeFileSync(path.join(source, 'data', 'radiology.db'), 'active-database');
+  fs.mkdirSync(path.join(target, 'data'), { recursive: true });
+  const protectedCandidate = path.join(target, 'data', 'radiology.db');
+  fs.writeFileSync(protectedCandidate, 'must-not-be-deleted');
+  storageConfig.writeStorageConfig(configPath, { dataDir: source });
+  fs.writeFileSync(journalPath, JSON.stringify({
+    version: 1, id: migrationId, phase: 'moving', source, target, moved: ['data'], started_at: new Date().toISOString()
+  }));
+
+  const paths = { ...makePaths(root), dataRoot: source, dbPath: path.join(source, 'data', 'radiology.db') };
+  const manager = createStorageManager({ currentPaths: paths, configPath, appRoot: paths.appRoot });
+  const result = await manager.recover();
+  assert.equal(result.recovered, false);
+  assert.match(result.error, /علامة جذر التجهيز/);
+  assert.equal(fs.readFileSync(protectedCandidate, 'utf8'), 'must-not-be-deleted');
+  assert.equal(storageConfig.readMigrationJournal(configPath).id, migrationId, 'rejected journal remains for operator review');
 });
 
 test('a legacy previous data root is never opened when the configured target is unavailable', (t) => {

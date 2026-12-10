@@ -42,9 +42,8 @@ DisableProgramGroupPage=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
-; Explicit Windows 7 SP1 x64 (6.1sp1) baseline: the helper targets Windows 7
-; through Windows 11, and this guards the floor against future Inno defaults.
-MinVersion=6.1sp1
+; Node 24 package floor: Windows 10 x64 and later. Windows 7/8.1 are no longer supported.
+MinVersion=10.0
 OutputDir=..\dist
 OutputBaseFilename=MK-MedCore-Client-Setup
 Compression=lzma2/ultra64
@@ -417,22 +416,69 @@ end;
 // no reinstall is ever needed when the server address changes.
 // An empty address is allowed: the first shortcut then starts the wizard.
 // ===========================================================================
-// Unattended deployments may preseed the address:
-//   MK-MedCore-Client-Setup.exe /SERVERURL=192.168.1.10:3000
-// The interactive path is the connection wizard (identity-proof + elevation),
-// which runs after installation whenever no address was provided.
+// Unattended deployments may preseed a verified HTTPS origin:
+//   MK-MedCore-Client-Setup.exe /SERVERURL=https://medcore.example.local
+// HTTP exceptions require the interactive wizard's signed-risk confirmation.
 function IsValidServerText(Value: String): Boolean;
 var
-  v: String;
-  i: Integer;
+  v, rest, hostPart, portPart: String;
+  i, colonPos, closeBracket, portValue: Integer;
 begin
   Result := False;
   v := Trim(Value);
   if v = '' then Exit;
   if Pos(' ', v) > 0 then Exit;
   if Pos('@', v) > 0 then Exit;
-  for i := 1 to Length(v) do
-    if Pos(Copy(v, i, 1), 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.:/-_[]') = 0 then Exit;
+  if Pos('?', v) > 0 then Exit;
+  if Pos('#', v) > 0 then Exit;
+  if Pos('\', v) > 0 then Exit;
+  if Pos('https://', Lowercase(v)) = 1 then
+    rest := Copy(v, 9, Length(v))
+  else if Pos('http://', Lowercase(v)) = 1 then
+    rest := Copy(v, 8, Length(v))
+  else
+    rest := v;
+  if (rest = '') or (Pos('://', rest) > 0) or (Pos('/', rest) > 0) then Exit;
+
+  hostPart := rest;
+  portPart := '';
+  if Copy(rest, 1, 1) = '[' then
+  begin
+    closeBracket := Pos(']', rest);
+    if closeBracket < 3 then Exit;
+    hostPart := Copy(rest, 1, closeBracket);
+    if closeBracket < Length(rest) then
+    begin
+      if Copy(rest, closeBracket + 1, 1) <> ':' then Exit;
+      portPart := Copy(rest, closeBracket + 2, Length(rest));
+    end;
+    for i := 2 to Length(hostPart) - 1 do
+      if Pos(Copy(hostPart, i, 1), '0123456789abcdefABCDEF:.') = 0 then Exit;
+  end
+  else
+  begin
+    colonPos := Pos(':', rest);
+    if colonPos > 0 then
+    begin
+      hostPart := Copy(rest, 1, colonPos - 1);
+      portPart := Copy(rest, colonPos + 1, Length(rest));
+      if Pos(':', portPart) > 0 then Exit;
+    end;
+    if (hostPart = '') or (Copy(hostPart, 1, 1) = '.') or (Copy(hostPart, 1, 1) = '-') or
+       (Copy(hostPart, Length(hostPart), 1) = '.') or (Copy(hostPart, Length(hostPart), 1) = '-') or
+       (Pos('..', hostPart) > 0) then Exit;
+    for i := 1 to Length(hostPart) do
+      if Pos(Copy(hostPart, i, 1), 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-') = 0 then Exit;
+  end;
+
+  if portPart <> '' then
+  begin
+    if (Length(portPart) > 5) or (portPart = '') then Exit;
+    for i := 1 to Length(portPart) do
+      if Pos(Copy(portPart, i, 1), '0123456789') = 0 then Exit;
+    portValue := StrToIntDef(portPart, 0);
+    if (portValue < 1) or (portValue > 65535) then Exit;
+  end;
   Result := True;
 end;
 
@@ -443,8 +489,8 @@ begin
   v := Trim(Value);
   while (Length(v) > 0) and (Copy(v, Length(v), 1) = '/') do
     v := Copy(v, 1, Length(v) - 1);
-  if (v <> '') and (Pos('http://', Lowercase(v)) <> 1) and (Pos('https://', Lowercase(v)) <> 1) then
-    v := 'http://' + v;
+  if (v <> '') and (Pos('https://', Lowercase(v)) <> 1) and (Pos('http://', Lowercase(v)) <> 1) then
+    v := 'https://' + v;
   Result := v;
 end;
 
@@ -458,9 +504,9 @@ begin
     Result := '';
     Exit;
   end;
-  if not IsValidServerText(raw) then
+  if not IsValidServerText(raw) or (Pos('http://', Lowercase(raw)) = 1) then
   begin
-    Log('MedCore Client: ignoring the invalid /SERVERURL parameter.');
+    Log('MedCore Client: ignoring invalid or unencrypted /SERVERURL; use an HTTPS origin.');
     Result := '';
     Exit;
   end;

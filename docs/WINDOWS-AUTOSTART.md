@@ -29,18 +29,17 @@ _آخر تحديث: 2026-12-10_
 3. `sc create MedCoreService binPath= "{app}\MedCore-ServiceHost.exe" start= auto obj= LocalSystem`
 4. `sc failure MedCoreService reset= 86400 actions= restart/5000/restart/10000/restart/30000` + `failureflag 1`
 5. `sc start MedCoreService`
-6. إضافة قاعدة جدار حماية **محلية فقط**:
-   `profile=private,domain remoteip=LocalSubnet` (لا يوجد `public`).
-7. عند إلغاء التثبيت: إيقاف الخدمة وحذفها وحذف قاعدة الجدار الناري، **مع الاحتفاظ ببيانات المرضى**.
+6. حذف قاعدة HTTP القديمة التي كان ينشئها الإصدار السابق؛ لا يفتح المثبّت منفذ 3000. يستمع MedCore على loopback فقط، ويحتاج الوصول من المحطات إلى وكيل HTTPS محلي وشهادة موثوقة.
+7. عند إلغاء التثبيت: إيقاف الخدمة وحذفها وإزالة قاعدة الجدار القديمة، **مع الاحتفاظ ببيانات المرضى**.
 
 ### ماذا يفعل المضيف (`installer/MedCoreServiceHost.cs`)
 
 * **Mutex عام** باسم `Global\MedCoreServiceHost`: لا يعمل مضيفان معاً، حتى لو حاول شخص تشغيل الخدمة مرتين.
 * **خيط مشرف (supervisor)** يشغّل `MedCore-Server.exe` (أو `node server.js` للنسخ المصدرية) في مجلد التطبيق، ويستمع لخروجه.
 * **إعادة تشغيل تلقائية** بتباعد تصاعدي: 5 ثوانٍ ← 10 ← 20 ← 40 ← 60 ثانية كحد أقصى، بلا حد للمحاولات، ويتوقف فقط عند إيقاف الخدمة.
-* **بيئة التشغيل**: يضبط `MEDCORE_SERVICE_MODE=1` و`MEDCORE_RESTART_SUPERVISED=1` و`RIS_NO_AUTO_BROWSER=1` و`NODE_SKIP_PLATFORM_CHECK=1`، ويحترم `MEDCORE_PORT` إن ضُبط كمتغير نظام (وإلا فالافتراضي 3000). **لا يفرض** `MEDCORE_DATA_DIR` — مكان البيانات يُحدد من لوحة الإدارة أو من إعدادات التثبيت، حتى لا يُفقد مسار البيانات عند الترقية.
+* **بيئة التشغيل**: يضبط `MEDCORE_SERVICE_MODE=1` و`MEDCORE_RESTART_SUPERVISED=1` و`RIS_NO_AUTO_BROWSER=1`، ويحترم `MEDCORE_PORT` إن ضُبط كمتغير نظام (وإلا فالافتراضي 3000). يستمع الخادم على `127.0.0.1` افتراضياً. **لا يفرض** `MEDCORE_DATA_DIR` — مكان البيانات يُحدد من لوحة الإدارة أو من إعدادات التثبيت.
 * **سجل تشخيصي**: `%PROGRAMDATA%\MedCore\logs\service-host.log` بصيغة `[YYYY-MM-DD HH:MM:SS] رسالة`، مع تدوير عند 5 ميجابايت (`service-host.log.1`). إذا تعذر الكتابة في ProgramData يعود إلى مجلد التطبيق.
-* **C# 5 فقط**، بلا أي مكتبة خارجية، ليعمل على Windows 7 SP1 فأحدث بنفس ملف المصدر.
+* **C# 5 فقط**، بلا أي مكتبة خارجية؛ حزم Windows تستهدف Windows 10 x64 أو أحدث.
 
 ### التحكم
 
@@ -70,11 +69,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File installer\install-autostart.
 
 * تبحث عن `MedCore-Server.exe` داخل المجلد، وإلا عن `node.exe` في PATH مع `server.js` (نسخة مصدرية).
 * ترفض المجلد القابل للكتابة من المستخدمين العاديين (المهمة تعمل كـ SYSTEM): إما انقل البرنامج إلى مجلد للمسؤولين فقط، أو مرّر `-AllowNonAdminWritable` لقبول المخاطرة بعد فهمها.
-* تكتب `medcore-autostart.cmd` في مجلد التثبيت يحمل `PORT` و`MEDCORE_SERVICE_MODE=1` و`RIS_NO_AUTO_BROWSER=1` و`NODE_SKIP_PLATFORM_CHECK=1`، وتشغّل المهمة هذا الملف — لذلك المنفذ المطلوب هو نفسه الذي يستمع عليه الخادم ويُفتح في الجدار الناري.
+* تكتب `medcore-autostart.cmd` في مجلد التثبيت ويحمل `PORT` و`MEDCORE_SERVICE_MODE=1` و`RIS_NO_AUTO_BROWSER=1`. يستمع الخادم على loopback؛ تغيير `-Port` يغيّر منفذ HTTP الداخلي فقط.
 * تنشئ مهمة `MedCoreServer` بمشغّل `AtStartup`، وحساب `SYSTEM`، وأعلى الصلاحيات، وإعدادات:
   `AllowStartIfOnBatteries`, `DontStopIfGoingOnBatteries`, `StartWhenAvailable`, `RestartCount 999`, `RestartInterval 1 minute`, `ExecutionTimeLimit 0` (بلا حد), `MultipleInstances IgnoreNew`.
 * تستبدل المهمة السابقة إن وُجدت (آمنة التكرار).
-* تضيف قاعدة جدار حماية بالاسم `MedCore Medical System (TCP <port>)` بنطاقات `Private,Domain` وعنوان `LocalSubnet` فقط.
+* تزيل قاعدة `MedCore Medical System (TCP <port>)` القديمة، ولا تفتح منفذ MedCore. إذا استُخدم وكيل HTTPS فأنشئ قاعدة منفصلة لمنفذ الوكيل فقط، محصورة في شبكة المركز.
 * تبدأ المهمة فوراً وتطبع مسار السجلات.
 
 الإلغاء:
@@ -83,7 +82,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File installer\install-autostart.
 installer\uninstall-autostart.cmd
 ```
 
-يحذف المهمة وقاعدة الجدار الناري التي أنشأها **وملف التشغيل `medcore-autostart.cmd`**، ولا يمس أي بيانات أو إعدادات.
+يحذف المهمة وملف التشغيل `medcore-autostart.cmd` ويزيل قاعدة HTTP القديمة إن وجدت، ولا يمس أي بيانات أو إعدادات.
 
 ---
 
@@ -125,9 +124,9 @@ sc.exe qc MedCoreService
 3. قتل عملية الخادم من Task Manager → تعود الخدمة خلال ≤ 60 ثانية، وسطر في `service-host.log`.
 4. فصل الكهرباء أثناء العمل → بعد الإقلاع: الخادم يعمل، قاعدة البيانات تُفتح، ولا نسخة مكررة.
 5. تشغيل `MedCore-ServiceHost.exe` يدوياً أثناء عمل الخدمة → يرفض بفضل الـ Mutex.
-6. من جهاز آخر على نفس الشبكة: `http://<ip>:3000/` يفتح، و`connect.html` ينجح.
+6. اضبط وكيل HTTPS محلياً وتحقق من `https://<اسم-الخادم>/` و`/connect.html` من محطة العمل؛ يجب أن تتطابق الشهادة مع اسم المضيف.
 7. من خارج الشبكة (بيانات موبايل): المنفذ **غير قابل للوصول**.
-8. `netsh advfirewall firewall show rule name=all | findstr MedCore` → النطاقات `Private, Domain` فقط و`RemoteIP: LocalSubnet`.
+8. تحقق أن قاعدة `MedCore Medical System (TCP 3000)` القديمة أزيلت وأن TCP 3000 غير مفتوح لمحطات الشبكة؛ إن أُعد وكيل HTTPS فاسمح لمنفذه فقط من شبكة المركز، دون `Any` أو `Public`.
 9. ترقية فوق تثبيت موجود → الخدمة تعمل، البيانات القديمة سليمة، والمسار لم يتغيّر.
 10. إلغاء التثبيت → الخدمة وقاعدة الجدار تُحذف، وبيانات المرضى باقية.
 11. إيقاف الخدمة أثناء نسخة احتياطية → لا تلف في قاعدة البيانات؛ النسخة التالية سليمة.
@@ -137,11 +136,11 @@ sc.exe qc MedCoreService
 
 ## 7. قيود معروفة (موثّقة، غير مخفية)
 
-* **إيقاف غير لطيف**: عند إيقاف الخدمة يُنهى الخادم بـ `Process.Kill()` بدون مصافحة إغلاق داخلية. قاعدة البيانات في وضع WAL فتبقى سليمة، لكن الطلبات الجارية تُقطع. مهمة لازمة قبل الإصدار: إشارة إيقاف لطيفة (ملف/مقبس تحكم محلي) ثم مهلة قبل الإنهاء.
-* **Windows 7 SP1 / 8.1**: الكود مكتوب ليعمل (C# 5، Node 18، بلا APIs حديثة)، لكنه غير مُتحقَّق منه فعلياً. راجع [مصفوفة التوافق](legacy-windows-compatibility.md).
-* **`ExecutionTimeLimit=0`** في المهمة المجدولة يحتاج PowerShell 5 (Windows 10+). على Windows 7 قد تحتاج `-ExecutionTimeLimit` بقيمة كبيرة بدلاً من الصفر.
-* **جدار الحماية**: إذا كان المركز يستخدم برنامج جدار حماية من طرف ثالث (Kaspersky/ESET)، فقد يحتاج فتح المنفذ يدوياً له ومنحه نطاق الشبكة المحلية.
-* **الوصول العام**: لا تضف قاعدة تسمح بمنفذ MedCore من `Any`، ولا تستخدم Port Forwarding. لا يوجد في MedCore أي دعم لـ TLS؛ الاتصال داخل الشبكة المحلية عبر HTTP كما كان، وأي وصول من خارج المركز عبر VPN فقط.
+* **الاختبار الميداني**: CI يترجم المثبّت ويختبر ACL على Windows، لكن تثبيت الخدمة وتشغيلها قبل تسجيل الدخول والوكيل وشهاداته لم تُختبر على جهاز عيادة فعلي؛ نفّذ قائمة القبول أدناه.
+* **Windows 7 / 8 / 8.1**: غير مدعومة. الحد الأدنى لحزم Node 24 هو Windows 10 x64؛ راجع [سياسة التوافق](legacy-windows-compatibility.md).
+* **`ExecutionTimeLimit=0`** في المهمة المجدولة يتطلب PowerShell 5 (Windows 10+)، وهو ضمن حد نظام التشغيل المدعوم.
+* **جدار الحماية**: افتح منفذ وكيل HTTPS فقط في ملف تعريف `Private` أو `Domain` وبنطاق الشبكة المحلية. لا تفتح TCP 3000، ولا تضف قاعدة `Any` أو `Public`.
+* **HTTP المحلي**: الاستخدام من الجهاز نفسه عبر `localhost` يعمل دون TLS. وصول المحطات يجب أن يمر عبر وكيل TLS؛ تجاوز سياسة loopback يتطلب توثيقاً وتوقيع [نموذج قبول المخاطر](LAN-HTTP-RISK-ACCEPTANCE.md).
 
 ### إيقاف الخدمة بأمان (بدون قتل العملية)
 

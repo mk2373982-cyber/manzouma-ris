@@ -16,10 +16,9 @@ const path = require('path');
 
 const ROOT_DIR = __dirname;
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
-// node18-win-x64: newest Node runtime whose binaries still load on
-// Windows 7 SP1 (Node 20.3+ imports GetSystemTimePreciseAsFileTime from
-// KERNEL32.dll, which does not exist on Windows 7).
-const TARGET = process.env.MANZOUMA_PKG_TARGET || 'node18-win-x64';
+// Use the maintained Node 24 LTS runtime. Windows 7/8.1 support was retired
+// rather than shipping an end-of-life runtime in the standalone helper.
+const TARGET = process.env.MANZOUMA_PKG_TARGET || 'node24-win-x64';
 const OUTPUT_EXE = path.join(DIST_DIR, 'Manzouma-Word-Helper.exe');
 const SILENT_VBS_SRC = path.join(ROOT_DIR, 'installer', 'launch-helper-silent.vbs');
 const SILENT_VBS_DEST = path.join(DIST_DIR, 'launch-helper-silent.vbs');

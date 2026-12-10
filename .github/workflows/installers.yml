@@ -5,8 +5,8 @@ name: Windows Installers
 # reviewed with the real .exe files in hand (no release/tag required):
 #
 #   MK-MedCore-Server-Setup.exe  — central server: bundled runtime, automatic
-#                                  Windows service, LAN firewall rule, admin and
-#                                  connection-test shortcuts
+#                                  Windows service, loopback-only backend, admin
+#                                  and connection-test shortcuts
 #   MK-MedCore-Client-Setup.exe  — workstation: Smart Helper (Word integration),
 #                                  manzouma:// protocol, persistent server
 #                                  connection wizard and desktop shortcuts
@@ -50,14 +50,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # Node 18 is the runtime that still loads on Windows 7 SP1 x64 (Node 20.3+
-      # imports GetSystemTimePreciseAsFileTime, a Windows 8+ symbol). The same
-      # runtime is bundled into both installers, so workstations and the server
-      # never need Node.js installed.
-      - name: Setup Node.js 18 (Windows 7-compatible toolchain)
+      # Build and package the maintained Node 24 runtime. Windows 7/8.1 support
+      # was retired rather than continuing to ship EOL Node 18 executables; the
+      # supported installer floor is Windows 10 x64.
+      - name: Setup Node.js 24 (maintained release toolchain)
         uses: actions/setup-node@v6
         with:
-          node-version: '18'
+          node-version: '24'
           cache: npm
 
       - name: Install server dependencies
@@ -65,6 +64,12 @@ jobs:
 
       - name: Install desktop-listener dependencies (@yao-pkg/pkg)
         run: npm ci --prefix desktop-listener
+
+      - name: Audit the standalone Word Helper build tree
+        run: npm run check:desktop-audit
+
+      - name: Test protected Windows data ACL migration
+        run: node --test tests/windows-acl.test.js
 
       - name: Lint and verify the release bundle (no vendor-portal, no keys)
         run: |
@@ -92,8 +97,7 @@ jobs:
       - name: Build Smart Helper runtime and compile MK-MedCore-Client-Setup.exe
         shell: pwsh
         run: |
-          # node18-win-x64: last pkg base binaries that load on Windows 7 SP1.
-          $env:MANZOUMA_PKG_TARGET = "node18-win-x64"
+          $env:MANZOUMA_PKG_TARGET = "node24-win-x64"
           npm run build:word-helper
           $iscc = & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "desktop-listener\installer\setup.iss" 2>&1 | Out-String
           Write-Host $iscc
@@ -161,7 +165,7 @@ jobs:
 
           | Installer | Purpose |
           |---|---|
-          | `MK-MedCore-Server-Setup.exe` | Central server: bundled Node.js runtime, `MedCoreService` automatic startup, LAN-only firewall rule, admin + network-test shortcuts |
+          | `MK-MedCore-Server-Setup.exe` | Central server: bundled Node.js runtime, `MedCoreService` automatic startup, loopback-only backend, admin + network-test shortcuts |
           | `MK-MedCore-Client-Setup.exe` | Workstation: Smart Helper (Word integration), `manzouma://` protocol, server connection wizard, desktop shortcuts |
 
           Download both from the **Artifacts** section of this workflow run.

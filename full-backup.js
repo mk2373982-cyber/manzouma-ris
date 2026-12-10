@@ -24,9 +24,9 @@ function allowedFile(name) {
   return name === 'radiology.db' || ROOTS.some(root => name.startsWith(root + '/'));
 }
 
-// CRC32 is computed locally: Node 18 (the Windows 7-compatible release
-// runtime) predates zlib.crc32. The value is stored in new manifests so archive
-// verification can compare it with the ZIP central directory without extracting.
+// CRC32 is computed locally to keep the backup format independent of the
+// particular Node runtime's zlib API. The value is stored in new manifests so
+// archive verification can compare it with the ZIP central directory without extracting.
 const CRC_TABLE = (() => {
   const table = new Uint32Array(256);
   for (let n = 0; n < 256; n++) {

@@ -34,6 +34,7 @@ const storageConfig = require('./lib/storage-config');
 const { createStorageManager } = require('./lib/storage-manager');
 const { createBackupManager } = require('./lib/backup-manager');
 const { createSystemService } = require('./lib/system-service');
+const { resolveBindHost, isLoopbackHost, validateDirectLanBind } = require('./lib/network-bind-policy');
 const { createPublicGuard } = require('./lib/public-assets');
 const { acquireServerLock } = require('./lib/server-lock');
 const systemInfo = require('./lib/system-info');
@@ -49,17 +50,10 @@ const errorLogger = createRotatingErrorLogger({ logsDir: runtimePaths.logsDir })
 const systemLog = createRotatingEventLogger({ logsDir: runtimePaths.logsDir });
 const STARTED_AT = new Date();
 
-// Server bind address. 0.0.0.0 serves the local network; operators can restrict
-// it to one interface for stricter deployments. It is still a LAN address by
-// design — never port-forward this port from the internet (see docs).
-const BIND_HOST = (() => {
-  const raw = String(process.env.MEDCORE_BIND_HOST || '').trim();
-  if (!raw) return '0.0.0.0';
-  const parts = raw.split('.');
-  const valid = raw === 'localhost' || (parts.length === 4 && parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255));
-  if (!valid) throw new Error('MEDCORE_BIND_HOST must be 0.0.0.0 or a valid IPv4 address of one of this server\'s network cards.');
-  return raw;
-})();
+// Plain HTTP is loopback-only by default. Remote workstations must use a
+// same-host TLS reverse proxy; direct LAN HTTP needs an explicit environment
+// opt-in plus the site's signed risk acceptance (see the network policy docs).
+const BIND_HOST = resolveBindHost();
 
 const storageManager = createStorageManager({ currentPaths: runtimePaths, logger: systemLog });
 const systemService = createSystemService({ logger: systemLog });
@@ -85,8 +79,8 @@ const configuredOrigin = process.env.RIS_PUBLIC_ORIGIN || '';
 let publicOrigin = '';
 if (configuredOrigin) {
   const parsed = new URL(configuredOrigin);
-  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password ||
-      parsed.pathname !== '/' || parsed.search || parsed.hash) throw new Error('RIS_PUBLIC_ORIGIN must be an HTTP(S) origin without a path.');
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password ||
+      parsed.pathname !== '/' || parsed.search || parsed.hash) throw new Error('RIS_PUBLIC_ORIGIN must be an HTTPS origin without a path.');
   publicOrigin = parsed.origin;
 }
 const PORT = parseInt(process.env.PORT, 10) || 3000;
@@ -1407,29 +1401,6 @@ app.use('/api', async (req, res, next) => {
 
 
 
-function getLocalNetworkIPs() {
-  const interfaces = os.networkInterfaces();
-  const ips = [];
-  for (const name of Object.keys(interfaces)) {
-    for (const iface of interfaces[name] || []) {
-      if (iface.family === 'IPv4' && !iface.internal) {
-        ips.push({ interface: name, address: iface.address });
-      }
-    }
-  }
-  return ips;
-}
-
-
-
-
-
-
-
-
-
-
-
 function validateSqliteBuffer(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 100) {
     return 'الملف المرفوع صغير جداً أو تالف وليس قاعدة بيانات صالحة.';
@@ -2507,7 +2478,10 @@ app.get('/api/events', requireAuth, async (req, res) => {
 // centre or its patients. CORS is reflected only for private/LAN or loopback
 // origins so a browser can test an address typed by staff.
 app.use('/api/ping', (req, res, next) => {
-  const origin = systemInfo.parsePrivateOrigin(req.headers.origin);
+  const requestOrigin = String(req.headers.origin || '');
+  const origin = publicOrigin && requestOrigin === publicOrigin
+    ? publicOrigin
+    : systemInfo.parsePrivateOrigin(requestOrigin);
   if (origin) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
@@ -2532,16 +2506,19 @@ app.get('/api/ping', (req, res) => {
 });
 
 app.get('/api/network-info', requireAuth, (req, res) => {
-  const ips = getLocalNetworkIPs();
+  const addresses = systemInfo.listNetworkAddresses(os.networkInterfaces(), PORT, { bindHost: BIND_HOST });
   res.json({
     port: PORT,
+    bind_host: BIND_HOST,
     localhost: `http://localhost:${PORT}`,
-    lan_addresses: ips.map((item) => ({
+    public_origin: publicOrigin,
+    lan_addresses: addresses.map((item) => ({
       interface: item.interface,
       ip: item.address,
-      reception_url: `http://${item.address}:${PORT}/`,
-      doctor_url: `http://${item.address}:${PORT}/doctor.html`,
-      admin_url: `http://${item.address}:${PORT}/admin.html`
+      listening: item.listening,
+      reception_url: item.urls.reception,
+      doctor_url: item.urls.doctor,
+      admin_url: item.urls.admin
     }))
   });
 });
@@ -4029,17 +4006,22 @@ function resolveMobileScanToken(rawToken) {
   return { tokenHash, entry };
 }
 
-function resolveMobileScanUploadOrigin(req) {
-  try {
-    const forwardedHost = String(req.get('x-forwarded-host') || '').trim();
-    if (forwardedHost && proxySetting !== 'false' && proxySetting !== '') {
-      const host = forwardedHost.split(',')[0].trim();
-      return `http://${host}`;
-    }
-    return `${req.protocol}://${req.get('host')}`;
-  } catch (_) {
-    return publicOrigin || 'http://localhost:3000';
+function resolveMobileScanUploadOrigin() {
+  // Mobile upload tokens are bearer credentials in the URL. Never construct
+  // that URL from X-Forwarded-Host or silently downgrade a TLS deployment.
+  if (publicOrigin) return publicOrigin;
+
+  // The only supported plaintext exception is an explicitly acknowledged,
+  // private-LAN bind. Use the configured private address rather than the
+  // request Host header so a crafted Host cannot poison the QR destination.
+  if (!isLoopbackHost(BIND_HOST) && process.env.MEDCORE_ALLOW_INSECURE_LAN_HTTP === '1') {
+    const addresses = systemInfo.listNetworkAddresses(os.networkInterfaces(), PORT, { bindHost: BIND_HOST })
+      .filter((item) => item.reachable_from_lan);
+    const address = BIND_HOST === '0.0.0.0' ? addresses[0]?.address : BIND_HOST;
+    if (address) return `http://${address}:${PORT}`;
   }
+
+  throw financeError(503, 'لإنشاء رابط تصوير آمن، اضبط RIS_PUBLIC_ORIGIN على عنوان HTTPS للوكيل المحلي.');
 }
 
 // A doctor may also attach documents to the permanent record (e.g. an external
@@ -11462,7 +11444,9 @@ async function executeFullRestore(req, res, archivePath) {
     try { fullRestore.finish(plan); } catch (cleanupError) { console.warn('Restore cleanup deferred until restart:', cleanupError.message); }
     endMaintenance(); locked = false;
     res.json({ message: 'تمت الاستعادة الشاملة. يرجى تسجيل الدخول مجدداً.', safety_backup: path.basename(safetyPath) });
-    broadcastEvent('system:restored');
+    // Strict-privacy delivery checks are asynchronous; wait until the restore
+    // event is written before closing streams so clients can discard stale state.
+    await broadcastEvent('system:restored');
     for (const client of sseClients.keys()) client.end();
     sseClients.clear();
   } catch (err) {
@@ -11563,7 +11547,10 @@ async function readActiveSessions() {
 
 async function buildSystemOverview(req) {
   const started = Date.now();
-  const addresses = systemInfo.listNetworkAddresses(os.networkInterfaces(), PORT);
+  const addresses = systemInfo.listNetworkAddresses(os.networkInterfaces(), PORT, { bindHost: BIND_HOST });
+  const lanAddress = addresses.find((item) => item.reachable_from_lan);
+  const directBase = lanAddress ? `http://${lanAddress.address}:${PORT}` : `http://localhost:${PORT}`;
+  const publicBase = publicOrigin || directBase;
   const [sessions, dbRow, schemaRow, backupStatus, serviceStatus] = await Promise.all([
     readActiveSessions(),
     db.get('SELECT 1 AS ok').catch(() => null),
@@ -11576,7 +11563,8 @@ async function buildSystemOverview(req) {
   const networkWarnings = systemInfo.connectionWarnings({
     addresses,
     publicOrigin,
-    port: PORT
+    port: PORT,
+    bindHost: BIND_HOST
   });
   const warnings = [...networkWarnings];
   if (!dbRow) warnings.push('قاعدة البيانات لا تستجيب حالياً. تحقق من مساحة القرص ومن ملفات السجل.');
@@ -11604,17 +11592,19 @@ async function buildSystemOverview(req) {
       bind_host: BIND_HOST,
       maintenance: maintenanceInProgress,
       single_instance_guard: Boolean(serverLock),
+      public_origin: publicOrigin,
+      proxy_required_for_lan_access: isLoopbackHost(BIND_HOST),
       urls: {
         localhost: `http://localhost:${PORT}/`,
-        reception: addresses.length ? addresses[0].urls.reception : `http://localhost:${PORT}/`,
-        doctor: addresses.length ? addresses[0].urls.doctor : `http://localhost:${PORT}/doctor.html`,
-        admin: addresses.length ? addresses[0].urls.admin : `http://localhost:${PORT}/admin.html`
+        reception: `${publicBase}/`,
+        doctor: `${publicBase}/doctor.html`,
+        admin: `${publicBase}/admin.html`
       },
       requested_by: req && req.ip ? req.ip : ''
     },
     network: {
       addresses,
-      public_exposure_detected: addresses.some((item) => item.kind === 'public'),
+      public_exposure_detected: addresses.some((item) => item.listening && item.kind === 'public'),
       warnings: networkWarnings
     },
     sessions: {
@@ -12489,8 +12479,14 @@ function openSystemBrowser(targetUrl) {
   }
 }
 
+function validateNetworkBind() {
+  const interfaces = systemInfo.listNetworkAddresses(os.networkInterfaces(), PORT, { bindHost: BIND_HOST });
+  return validateDirectLanBind(BIND_HOST, interfaces);
+}
+
 async function startServer() {
   try {
+    validateNetworkBind();
     // Single-Instance Lock: if MedCore is already listening on PORT, open browser & exit cleanly without EADDRINUSE
     if (require.main === module) {
       const existing = await probeRunningServerInstance(PORT);
@@ -12546,9 +12542,18 @@ async function startServer() {
       }
     }
 
-    // A storage migration is only activated by the pointer file; clean up any
-    // interrupted attempt before anything opens the database.
-    await storageManager.recover().catch((err) => systemLog.log('warn', 'storage.recovery.error', { message: err.message }));
+    // Recover only a journal that matches the protected service pointer and
+    // server-created staging marker. A rejected/unfinished journal is fatal:
+    // do not open SQLite or guess which data root is authoritative.
+    const storageRecovery = await storageManager.recover().catch((err) => {
+      systemLog.log('error', 'storage.recovery.error', { message: err.message });
+      throw err;
+    });
+    if (storageRecovery && storageRecovery.error) {
+      const recoveryError = Object.assign(new Error(storageRecovery.error), { code: 'STORAGE_RECOVERY_FAILED' });
+      systemLog.log('error', 'storage.recovery.error', { code: recoveryError.code, message: recoveryError.message });
+      throw recoveryError;
+    }
 
     // An interrupted restore leaves the database moved aside with a recovery
     // journal; finish that first so the guard below does not mistake it for a
@@ -12601,27 +12606,28 @@ async function startServer() {
     // run in the background; the first check happens one minute after boot.
     backupManager.start();
     httpServer = app.listen(PORT, BIND_HOST, () => {
-      const ips = getLocalNetworkIPs();
+      const addresses = systemInfo.listNetworkAddresses(os.networkInterfaces(), PORT, { bindHost: BIND_HOST });
+      const lanAddresses = addresses.filter((item) => item.reachable_from_lan);
       console.log('\n============================================================');
       console.log('  MedCore — نظام إدارة المنشآت الطبية المتكامل (Powered by MK)');
       console.log('============================================================');
-      console.log(`  الجهاز المحلي (Localhost):`);
+      console.log('  الجهاز المحلي (Localhost):');
       console.log(`    - الريسبشن : http://localhost:${PORT}/`);
       console.log(`    - الطبيب   : http://localhost:${PORT}/doctor.html`);
       console.log(`    - الإدارة  : http://localhost:${PORT}/admin.html`);
-      if (ips.length > 0) {
-        console.log('\n  الشبكة المحلية (Local Wi-Fi / LAN):');
-        for (const item of ips) {
-          console.log(`    [${item.interface}] IP: ${item.address}`);
-          console.log(`      • الريسبشن : http://${item.address}:${PORT}/`);
-          console.log(`      • الطبيب   : http://${item.address}:${PORT}/doctor.html`);
-          console.log(`      • الإدارة  : http://${item.address}:${PORT}/admin.html`);
-        }
+      if (publicOrigin) console.log(`\n  رابط HTTPS المعتمد للمستخدمين: ${publicOrigin}/`);
+      if (isLoopbackHost(BIND_HOST)) {
+        console.log('\n  الوصول من محطات العمل عبر الشبكة غير مفتوح مباشرة. ثبّت وكيلاً عكسياً محلياً مع HTTPS قبل إضافة المحطات.');
       } else {
-        console.log('\n  ملاحظة: لم يتم اكتشاف واجهة شبكة خارجية حالياً.');
+        console.log('\n  تحذير: HTTP مباشر على LAN مفعّل بعد قبول المخاطر صراحةً؛ لا تفتح هذا المنفذ على الإنترنت.');
+        for (const item of lanAddresses) {
+          console.log(`    [${item.interface}] الاستقبال: ${item.urls.reception}`);
+          console.log(`      • الطبيب: ${item.urls.doctor}`);
+          console.log(`      • الإدارة: ${item.urls.admin}`);
+        }
       }
       console.log('============================================================\n');
-      systemLog.log('info', 'server.listening', { port: PORT, bind_host: BIND_HOST, addresses: ips.map((item) => item.address) });
+      systemLog.log('info', 'server.listening', { port: PORT, bind_host: BIND_HOST, addresses: addresses.filter((item) => item.listening).map((item) => item.address) });
     });
     httpServer.on('error', async (err) => {
       if (err.code === 'EADDRINUSE') {
@@ -12659,18 +12665,27 @@ let serviceStopWatcher = null;
 function watchServiceStopRequests() {
   if (serviceStopWatcher || process.platform !== 'win32') return;
   if (String(process.env.MEDCORE_SERVICE_MODE || '') !== '1') return;
-  const dirs = new Set([LOGS_DIR]);
-  const programData = process.env.PROGRAMDATA || process.env.ProgramData;
-  if (programData) dirs.add(path.join(programData, 'MedCore', 'logs'));
-  const files = Array.from(dirs).map((dir) => path.join(dir, SERVICE_STOP_REQUEST_FILE));
+  // Only trust the exact control file supplied by the protected Windows
+  // service host. Never poll LOGS_DIR or a user-selected data path: those may
+  // be on removable/custom storage and must not become a service-control ACL.
+  const configuredFile = String(process.env.MEDCORE_SERVICE_STOP_FILE || '').trim();
+  if (!configuredFile || !path.isAbsolute(configuredFile) || path.basename(configuredFile) !== SERVICE_STOP_REQUEST_FILE) {
+    systemLog.log('warn', 'service.stop.channel.missing');
+    return;
+  }
+  const file = path.resolve(configuredFile);
   serviceStopWatcher = setInterval(() => {
-    for (const file of files) {
-      if (!fs.existsSync(file)) continue;
-      try { fs.rmSync(file, { force: true }); } catch (_) {}
-      systemLog.log('info', 'service.stop.requested', { file });
-      shutdown('SERVICE_STOP');
+    let stat;
+    try { stat = fs.lstatSync(file); }
+    catch (error) { if (error.code !== 'ENOENT') systemLog.log('warn', 'service.stop.channel.read-failed', { code: error.code }); return; }
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      systemLog.log('warn', 'service.stop.channel.invalid');
       return;
     }
+    try { fs.rmSync(file, { force: true }); }
+    catch (error) { systemLog.log('warn', 'service.stop.channel.remove-failed', { code: error.code }); return; }
+    systemLog.log('info', 'service.stop.requested');
+    shutdown('SERVICE_STOP');
   }, 500);
   if (typeof serviceStopWatcher.unref === 'function') serviceStopWatcher.unref();
 }

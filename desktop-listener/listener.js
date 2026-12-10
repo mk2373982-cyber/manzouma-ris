@@ -477,11 +477,10 @@ function defaultLaunchEditor(docxPath) {
   if (process.platform === 'win32') {
     // Open through the shell's registered file association:
     //   start "" /WAIT "C:\...\Report_Case_1.docx"
-    // `start` is a cmd.exe built-in available on every Windows version from
-    // Windows 7 onward — no hardcoded Office install paths, no PowerShell or
-    // COM automation, no admin rights and no Windows 10+ only APIs. /WAIT
-    // keeps the session alive until the document window is closed, and
-    // windowsHide guarantees zero black CMD console flash (silent mode).
+    // `start` is a cmd.exe built-in on supported Windows versions — no
+    // hardcoded Office install paths, PowerShell or COM automation, and no
+    // admin rights. /WAIT keeps the session alive until the document window
+    // is closed; windowsHide prevents a CMD console flash (silent mode).
     const child = exec(`start "" /WAIT "${String(docxPath).replace(/"/g, '')}"`, {
       windowsHide: true
     });
@@ -1090,11 +1089,11 @@ async function runWordListenerSession(rawUrl, options = {}) {
 }
 
 /**
- * Windows 7-compatible user-visible failure dialog. Uses PowerShell
- * System.Windows.Forms.MessageBox (available in every supported desktop
- * Windows since XP) — no WebView, no extra installers. Word launch happens
- * in a silent helper (no console), so logging alone is invisible to the
- * clinician; a failure they never see leaves the click feeling dead.
+ * User-visible Windows failure dialog. Uses PowerShell
+ * System.Windows.Forms.MessageBox — no WebView or extra installers. Word
+ * launch happens in a silent helper (no console), so logging alone is
+ * invisible to the clinician; a failure they never see leaves the click
+ * feeling dead.
  *
  * SECURITY — zero command injection surface: the script passed to
  * -EncodedCommand is a FIXED, server-data-free constant. The title and

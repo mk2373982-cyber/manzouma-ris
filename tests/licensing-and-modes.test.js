@@ -355,6 +355,7 @@ test('valid license activation dynamically switches Lab, Clinic (Rx PDF), and Po
     body: { username: 'doc1', full_name: 'د. سارة المختبر والعيادة', role: 'doctor', password: 'testpass' }
   });
   const doctor = await env.login('doc1', 'testpass');
+  const doctorId = (await env.all("SELECT id FROM users WHERE username='doc1'"))[0].id;
 
   // ── 1. Activate LAB Mode License ───────────────────────────────────────────
   const labKey = licensing.signLicensePayload(
@@ -472,7 +473,8 @@ test('valid license activation dynamically switches Lab, Clinic (Rx PDF), and Po
       modality: 'CLINIC',
       study_name: 'كشف باطنة واستشارة',
       price: 250,
-      paid_amount: 250
+      paid_amount: 250,
+      performing_provider_id: doctorId
     }
   })).data;
 

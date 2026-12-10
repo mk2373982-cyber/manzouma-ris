@@ -2,8 +2,9 @@
 
 **Assessment date:** 2026-12-10 (UTC)\
 **Audited baseline:** `d962d03ecdeba6324bb4af4451c079d28afce395` — merged `main` through PR #70\
+**Follow-up worktree:** branch `arena/35bd2bc8-manzouma-ris`, based on `d962d03`; latest committed `HEAD` is `c23bbfc`. The release-readiness changes described below are currently uncommitted and have not run in GitHub CI.\
 **Excluded change:** PR #69 was open and conflicting at review time; its unmerged code is not part of this baseline.\
-**Disposition:** **No-go for a production release on the audited baseline** until the verified PHI/privacy, backup-exposure, data-divergence and Windows-installation findings below are remediated or explicitly resolved. The Windows CI failure also needs a green rerun. This audit PR documents findings only; it does not change application or installer behavior.
+**Disposition:** **No-go for production release until the follow-up patch passes Windows CI/installer validation and a facility deploys trusted TLS or retains a signed, current LAN-HTTP risk acceptance.** RR-01–RR-04 have committed code fixes on this branch; RR-05–RR-09 and remaining validation are tracked below. The original findings remain accurate for the audited baseline; follow-up implementation does not change that historical evidence.
 
 ## Executive summary
 
@@ -15,7 +16,19 @@ Five release-significant issues were confirmed in the merged baseline:
 4. When the configured migrated data drive is unavailable, startup falls back to the previous database but continues accepting writes; those acknowledged writes are absent when the configured target returns.
 5. The Windows installer grants the built-in Users group `Modify` on the ProgramData data, backup, configuration and log locations while the service runs as `LocalSystem`. The log directory also contains a file-based shutdown signal consumed by the service-mode server.
 
-These are distinct from the outstanding CI and product-policy gates: one Windows install-compatibility job is red; the standalone Word Helper build dependency tree has unresolved advisories; the packaged Windows executables intentionally use EOL Node 18 for legacy Windows compatibility; and LAN traffic is HTTP without TLS.
+The table separates the original baseline findings from the follow-up patch and the evidence still needed. A code/test fix is not a release validation result.
+
+| ID | Follow-up status |
+|---|---|
+| RR-01 | Fix committed as `1f576cc`: canonical destination/served-root checks and symlink regression coverage. |
+| RR-02 | Fix committed as `7d06398`: provider scoping across patient/history/media/archive routes and SSE, with regression tests. |
+| RR-03 | Fix committed as `67219ba` and `c23bbfc`: shared strict provider authorization on report/Word boundaries; completion no longer claims an unassigned study. |
+| RR-04 | Fix committed as `6273c34`: fail closed when the configured storage target is unavailable; do not write to a stale fallback database. |
+| RR-05 | Implemented in the uncommitted worktree: SYSTEM/Administrators-only ACL migration, validation of recovery journal/staging marker, and protected service-stop channel. Windows execution is still required. |
+| RR-06 | Implemented in the uncommitted worktree: nested helper dependency updates and an explicit desktop audit in CI; both local audit gates pass. |
+| RR-07 | **Open:** current worktree has not run in GitHub Actions. Latest remote run for `c23bbfc` failed; see below. |
+| RR-08 | Decision implemented in the worktree: Windows 10 x64 minimum and Node 24 packaged server/helper. Actual Windows build verification is pending. |
+| RR-09 | Decision implemented in the worktree: loopback by default, HTTPS reverse proxy for workstations, and a narrowly gated signed-risk exception for private-LAN HTTP. Each site still needs its own deployment/approval. |
 
 ## Scope and method
 
@@ -73,30 +86,35 @@ This was a focused release-readiness audit, not a complete penetration test or a
 
 **Recommendation.** Remove broad Users Modify grants from the data, backup, configuration, branding and log roots; use a dedicated least-privilege service identity and grant only the required service/admin principals. Put pointer/journal/control files in a protected directory, validate journal paths against a server-created staging root, and replace the shared writable shutdown file with an ACL-protected service-control channel. Test effective ACLs on clean installs and upgrades with a standard Windows account.
 
+**Follow-up status (uncommitted worktree).** `installer/secure-data-acls.ps1` removes inherited/broad grants from the ProgramData MedCore tree, leaves only SYSTEM and Administrators, and fails on reparse points; Inno Setup runs it before service startup/upgrades, and portable auto-start applies it before registering a SYSTEM task. Storage migration hardens a destination before copying, recovery now requires a matching protected pointer and server-created staging marker, and recovery failure blocks startup. The service-stop request uses the protected service-log path rather than a configurable data/log directory. `tests/windows-acl.test.js` includes a Windows-only PowerShell integration test and static/failed-command tests. The full local suite passes, but its Windows integration case is skipped on Linux; no effective ACL, upgrade, or service behavior has yet been exercised on Windows. The service still runs as `LocalSystem`; the follow-up narrows file ACLs, but does not introduce a dedicated service identity. Keep Windows validation as a release gate.
+
 ## Additional release gates and decisions
 
-### RR-06 — Build-chain advisories in the standalone Word Helper tree
+### RR-06 — Resolved in the worktree: standalone Word Helper build-chain advisories
 
-`npm audit --prefix desktop-listener --json` reported three advisories: high `tar` (lockfile `tar` 7.5.24; affected range `<=8.0.1`), moderate `esbuild` 0.24.2, and moderate `@yao-pkg/pkg` 6.13.1 through esbuild. These entries are marked development dependencies in `desktop-listener/package-lock.json`; this is a build-toolchain risk, not an identified runtime dependency exposure in the shipped helper. npm reported a compatible fix path, including `@yao-pkg/pkg` 6.26.3. The root audit gate (`scripts/check-audit.js`) audits the root package tree only, and the Windows helper-installer workflow installs the nested tree without a corresponding nested audit (`.github/workflows/ci.yml:50–60`). Update the nested lockfile, run its audit, and gate it in CI before building release artifacts.
+The audited baseline had high `tar` (7.5.24), moderate `esbuild` (0.24.2), and moderate `@yao-pkg/pkg` (6.13.1) advisories in the nested build tree. The worktree updates the standalone helper build dependencies (including `@yao-pkg/pkg` 6.26.3 and the patched `tar` override) and adds `npm run check:desktop-audit` to CI, installer, and release workflows. Both `npm run check:audit` and `npm run check:desktop-audit` pass locally with no unaccepted moderate-or-higher advisories. This resolves the reported gate for the current dependency tree; rerun the CI audits against the exact submitted commit before release.
 
-### RR-07 — Windows install-compatibility CI is red; cause remains unknown
+### RR-07 — Open: Windows CI and installer validation have not run on the follow-up patch
 
-GitHub Actions run [48574299108](https://github.com/mk2373982-cyber/manzouma-ris/actions/runs/48574299108), for the audited baseline, failed in `install (windows-latest, Node 22.12.0)` at `node --test tests/tar-install-compat.test.js`. The same test file passed locally 7/7; the failed-job log could not be retrieved, so this audit does not attribute a cause. Keep the release blocked on reproducing the Windows failure and obtaining a passing Windows run.
+The latest remotely visible CI run is [48594373620](https://github.com/mk2373982-cyber/manzouma-ris/actions/runs/48594373620) for committed `c23bbfc`. Its Node 22.12/22/24 test jobs failed at `npm test`; the subsequent local rerun exposed three authorization-fixture mismatches, now corrected in the worktree. The Windows Node 22.12 install-compatibility job also failed at `tests/tar-install-compat.test.js`; the job log could not be retrieved (GitHub returned EOF), so its Windows-specific cause remains unknown. The current uncommitted worktree passes the full local suite, but this does not establish Windows behavior or clear either CI failure. Submit the patch on this branch and require green Node matrix, Windows ACL integration, Node 24 packaging, and Inno Setup jobs before release. Do not infer a Windows result from Linux verification.
 
-### RR-08 — Product decision: packaged Windows executables use EOL Node 18
+### RR-08 — Decision implemented: Windows 10 x64 minimum; packaged Node 24
 
-`scripts/build-medcore.js:28–31` and `desktop-listener/build-word-helper.js:19–22` target `node18-win-x64`, citing Windows 7 compatibility. Node 18 reached end of life on 2025-04-30; that predates this audit. The ordinary root package requires Node `>=22.12.0`, but the packaged server and helper still embed Node 18. Decide explicitly whether Windows 7/8.1 support is worth shipping an unsupported runtime. Either retire that OS support and move the packaged target to a maintained Node line, or record a bounded exception with compensating controls and an end-of-support date. Source: [Node.js release schedule](https://api.github.com/repos/nodejs/Release/contents/schedule.json).
+The worktree sets both Inno installer floors to Windows 10 x64, both packaged targets to `node24-win-x64`, and removes the Node 18 platform-check bypass. `docs/legacy-windows-compatibility.md` records the retirement of Windows 7/8.1 support because Node 18 is end-of-life. Static policy tests and Linux verify-only checks pass. The actual Node 24 Windows executable builds and Inno compilation remain pending a green Windows workflow; no Windows host test has been performed in this environment.
 
-### RR-09 — Product/security decision: clinical traffic on the LAN is unencrypted
+### RR-09 — Decision implemented: TLS by default; explicit private-LAN HTTP exception
 
-The documented direct deployment uses HTTP on the LAN (`README.md:23–38`); the Windows firewall rule is restricted to `LocalSubnet` (`installer/medcore-setup.iss:94–98`). The README recommends a TLS reverse proxy for off-LAN access (`README.md:64`), while the Windows deployment guide states that MedCore itself has no TLS support (`docs/WINDOWS-AUTOSTART.md:144`). The implementation report explicitly calls for a documented TLS decision or site risk acceptance (`docs/CENTRAL-SERVER-IMPLEMENTATION-REPORT.md:176`). This is an acknowledged architecture/deployment risk, not a defect in a separately supplied reverse proxy. Before release, decide whether internal TLS, a mandatory VPN/reverse proxy, or signed risk acceptance is required; do not expose the service directly to the internet.
+MedCore now binds to loopback by default and the installer removes the legacy direct-HTTP firewall rule rather than opening TCP 3000. Workstation access is documented through a same-host HTTPS reverse proxy with a trusted certificate and HTTPS-only `RIS_PUBLIC_ORIGIN`. An exception requires explicit process opt-ins, a private IPv4 bind, narrow site firewall rules, and a signed, time-limited approval using `docs/LAN-HTTP-RISK-ACCEPTANCE.md`; public/non-private binds and HTTP origins are rejected. UI, server policy, installer wizard, and documentation checks pass locally. This records the product policy, not a site deployment: production facilities still need a trusted TLS configuration or their own signed approval, and no production network review has been performed.
 
 ## Checks and limitations
 
 - Local environment: Node `v22.22.3`, npm `10.9.8`.
-- `npm run lint`, `npm run check:css` and root `npm run check:audit` passed; the root production-only audit reported zero vulnerabilities across 524 dependencies. The nested desktop-listener audit is reported separately in RR-06.
-- Full local `npm test`: 337 passed, one failure from a child-server port collision in `tests/auth-permissions.test.js` (port 36170). The cause was not established; the auth test passed 2/2 when rerun alone. `tests/tar-install-compat.test.js` passed 7/7 alone.
+- Latest full local `npm test`: **353 passed, 0 failed, 1 skipped** (354 tests reported; 353 completed successfully). The skip is the Windows-only ACL integration test on this Linux host. The three authorization failures from the prior local run were fixture mismatches: provider authorization correctly prioritizes `performing_provider_id`; fixtures now assign/reassign both provider fields where required. The three affected tests pass when run directly.
+- `npm run lint`, `npm run check:css`, `npm run check:audit`, and `npm run check:desktop-audit` passed. Both audit gates report no unaccepted moderate-or-higher advisories.
+- `npm run build:medcore -- --verify-only` passed (66 staged files); `node desktop-listener/build-word-helper.js --verify-only` and desktop CSS checks passed. `npm run build:word-helper -- --verify-only` could not produce the Windows-targeted helper on Linux (`node24-win-x64`); this is not Windows build evidence. See RR-07 for pending Windows CI.
+- `tests/windows-acl.test.js` has a Windows-only PowerShell integration test; it is skipped here. No Windows ACL, service, Inno Setup, or workstation/Office test was physically run in this environment.
+- GitHub Actions run [48594373620](https://github.com/mk2373982-cyber/manzouma-ris/actions/runs/48594373620) tests committed `c23bbfc`, not this uncommitted worktree. Its full test matrix and Windows Node 22.12 install-compatibility job failed; the current local green result does not replace the required rerun on the submitted patch.
 - SQLite’s prebuilt/header downloads initially failed TLS verification in this sandbox; the native module was rebuilt from source using the installed Node headers. LibreOffice was unavailable, so PDF tests used the fallback renderer.
 - A stored-backup restore attempted after a pending storage migration returned HTTP 409 `STORAGE_RESTART_REQUIRED` while creating the restore safety snapshot. The archive was not applied and no restore mutation occurred; this is consistent with the migration write barrier, not evidence of a restore bypass. The merged `public/activation.html` also contains an admin-only restore form while the license is inactive, so the older PR #70 “restore unreachable” lead does not apply to this baseline.
-- The PR #69 collision/rollback comment describes a different unmerged implementation. In this baseline, `storage-manager.inspect()` rejects populated destinations (`lib/storage-manager.js:213–240`), migration copies to a unique `.medcore-staging-*` directory, and rollback is limited to journaled managed items (`:375–436`). This does not remove the separate Windows control-file ACL concern in RR-05.
+- The PR #69 collision/rollback comment describes a different unmerged implementation. The follow-up storage manager rejects populated destinations, copies only to a unique `.medcore-staging-*` directory, validates recovery against its marker, and limits rollback to journaled managed items. This does not remove the separate need for Windows ACL/service validation in RR-05.
 - Authentication review was a focused spot check, not a complete authentication audit; no blanket security certification is implied.

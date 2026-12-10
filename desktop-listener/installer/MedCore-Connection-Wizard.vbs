@@ -22,7 +22,7 @@ Option Explicit
 
 Const REG_PATH      = "Software\MK\MedCoreClient"
 Const REG_VALUE     = "ServerUrl"
-Const DEFAULT_HINT  = "192.168.1.10:3000"
+Const DEFAULT_HINT  = "https://medcore.example.local"
 
 Dim shell, current, entered, serverUrl, answer, ping
 
@@ -38,9 +38,9 @@ End If
 current = ReadSavedUrl()
 entered = InputBox( _
   "Enter the address of the MedCore server as given by the administrator." & vbCrLf & vbCrLf & _
-  "Examples:" & vbCrLf & _
-  "    192.168.1.10:3000" & vbCrLf & _
-  "    http://medcore-server:3000" & vbCrLf & vbCrLf & _
+  "HTTPS example:" & vbCrLf & _
+  "    https://medcore.example.local" & vbCrLf & vbCrLf & _
+  "Unencrypted HTTP is allowed only for a private IPv4 address after signed site risk acceptance." & vbCrLf & vbCrLf & _
   "Leave it empty and choose OK/Cancel to keep the current address.", _
   "MK MedCore Client - Server Connection", _
   IIf(current = "", DEFAULT_HINT, current))
@@ -51,8 +51,8 @@ If Trim(CStr(entered)) = "" Then WScript.Quit 0
 serverUrl = NormalizeServerUrl(entered)
 If serverUrl = "" Then
   MsgBox "This address is not valid:" & vbCrLf & "    " & entered & vbCrLf & vbCrLf & _
-    "Use only the server IP address or host name and, optionally, the port." & vbCrLf & _
-    "Examples: 192.168.1.10:3000, http://medcore-server:3000" & vbCrLf & _
+    "Use an HTTPS origin such as https://medcore.example.local." & vbCrLf & _
+    "For an approved LAN HTTP exception, enter an explicit private IPv4 URL such as http://192.168.1.10:3000." & vbCrLf & _
     "No folders, no spaces, no user name and password.", _
     vbExclamation, "MK MedCore Client"
   WScript.Quit 1
@@ -71,14 +71,24 @@ If ping = 2 Then
 End If
 
 If ping = 0 Then
-  answer = MsgBox("The MedCore server did not answer at:" & vbCrLf & "    " & serverUrl & "/api/ping" & vbCrLf & vbCrLf & _
-    "Check that:" & vbCrLf & _
-    "    1. The server computer is switched on and MedCoreService is running." & vbCrLf & _
-    "    2. This workstation is connected to the same clinic network." & vbCrLf & _
-    "    3. The address and port are exactly as the administrator provided." & vbCrLf & _
-    "    4. The Windows firewall on the server allows the MedCore port on the local network." & vbCrLf & vbCrLf & _
-    "Save this address anyway?", _
-    vbQuestion + vbYesNo, "MK MedCore Client")
+  MsgBox "The MedCore server did not prove its identity at:" & vbCrLf & "    " & serverUrl & "/api/ping" & vbCrLf & vbCrLf & _
+    "The address was NOT saved. Check that MedCore is running, the DNS name and port are correct, and the HTTPS certificate is trusted." & vbCrLf & _
+    "Do not bypass this check. Ask the network administrator to configure the local TLS proxy and retry.", _
+    vbExclamation, "MK MedCore Client"
+  WScript.Quit 1
+End If
+
+If LCase(Left(serverUrl, 7)) = "http://" Then
+  If Not IsPrivateHttpOrigin(serverUrl) Then
+    MsgBox "Direct HTTP is allowed only to a private IPv4 address. This public or unrecognized address was NOT saved." & vbCrLf & vbCrLf & _
+      "Use a trusted HTTPS origin instead.", vbCritical, "MK MedCore Client"
+    WScript.Quit 1
+  End If
+  answer = MsgBox("SECURITY WARNING: this is an unencrypted HTTP connection." & vbCrLf & vbCrLf & _
+    "Anyone able to observe or alter traffic on this clinic network could read patient data, capture session cookies, or modify requests." & vbCrLf & vbCrLf & _
+    "Continue only if the facility has completed and signed docs/LAN-HTTP-RISK-ACCEPTANCE.md and approved this exact private network." & vbCrLf & _
+    "Have you verified the signed site approval and do you accept this risk?", _
+    vbExclamation + vbYesNo, "MK MedCore Client - Unencrypted HTTP")
   If answer <> vbYes Then WScript.Quit 1
 End If
 
@@ -168,8 +178,8 @@ End Function
 ' URL validation: a strict http(s) origin, never a path, query or credentials
 ' ---------------------------------------------------------------------------
 
-' Accepts "192.168.1.10:3000", "http://host:3000/" or a host name and returns a
-' clean scheme://host[:port] origin, or "" when the value is not a valid origin.
+' Accepts an HTTPS origin, or explicit private HTTP for a signed risk exception.
+' A bare host defaults to HTTPS; returns a clean scheme://host[:port] origin.
 Function NormalizeServerUrl(raw)
   Dim value, scheme, rest, hostPart, portPart, closeBracket, colonPos
   NormalizeServerUrl = ""
@@ -177,9 +187,10 @@ Function NormalizeServerUrl(raw)
   If value = "" Then Exit Function
   If InStr(value, " ") > 0 Or InStr(value, vbTab) > 0 Then Exit Function
 
-  scheme = "http://"
+  scheme = "https://"
   rest = value
   If LCase(Left(value, 7)) = "http://" Then
+    scheme = "http://"
     rest = Mid(value, 8)
   ElseIf LCase(Left(value, 8)) = "https://" Then
     scheme = "https://"
@@ -232,6 +243,28 @@ Function NormalizeServerUrl(raw)
   End If
 End Function
 
+' Direct HTTP is never accepted for a DNS/public host. Require an explicit
+' RFC1918 or loopback IPv4 literal, then require an administrator risk prompt.
+Function IsPrivateHttpOrigin(origin)
+  Dim rest, host, colonPos, octets, first, second, i
+  IsPrivateHttpOrigin = False
+  If LCase(Left(origin, 7)) <> "http://" Then Exit Function
+  rest = Mid(origin, 8)
+  If Left(rest, 1) = "[" Then Exit Function
+  colonPos = InStr(rest, ":")
+  If colonPos > 0 Then host = Left(rest, colonPos - 1) Else host = rest
+  If Not Matches(host, "^[0-9]{1,3}(\.[0-9]{1,3}){3}$") Then Exit Function
+  octets = Split(host, ".")
+  If UBound(octets) <> 3 Then Exit Function
+  For i = 0 To 3
+    If CLng(octets(i)) < 0 Or CLng(octets(i)) > 255 Then Exit Function
+  Next
+  first = CLng(octets(0))
+  second = CLng(octets(1))
+  IsPrivateHttpOrigin = (first = 10) Or (first = 127) Or _
+    (first = 192 And second = 168) Or (first = 172 And second >= 16 And second <= 31)
+End Function
+
 Function Matches(text, pattern)
   Dim re
   Matches = False
@@ -253,8 +286,8 @@ End Function
 ' ---------------------------------------------------------------------------
 
 ' 0 = no answer, 1 = MedCore confirmed, 2 = something else answered.
-' MSXML2.ServerXMLHTTP ships with Windows 7+ and supports explicit timeouts, so
-' an unreachable server fails in seconds instead of hanging the wizard.
+' MSXML2.ServerXMLHTTP supports explicit timeouts, so an unreachable server
+' fails in seconds instead of hanging the wizard.
 Function PingServer(origin)
   Dim http, body
   PingServer = 0
@@ -278,8 +311,7 @@ Function PingServer(origin)
       End If
     Else
       ' Any other status (server still starting, proxy error page) carries no
-      ' identity proof: treat it like "no answer" so an administrator can still
-      ' save a valid address while the service is warming up.
+      ' identity proof. The caller fails closed and never saves this address.
       PingServer = 0
     End If
   Else

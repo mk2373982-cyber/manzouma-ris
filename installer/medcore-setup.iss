@@ -13,11 +13,11 @@
 ;   2. Writable data, SQLite WAL DB, logs & backups in C:\ProgramData\MedCore
 ;   3. Silent Windows Service registration (MedCoreService) + Auto-Recovery on failure
 ;      so the server starts with Windows before anybody logs in
-;   4. Automatic Windows Defender Firewall inbound rule on TCP port 3000
-;      (Private/Domain profiles, local subnet only — never the internet)
+;   4. Loopback-only HTTP by default; no direct LAN firewall opening. Remote
+;      clients require an administrator-configured local TLS reverse proxy.
 ;   5. Desktop & Start Menu shortcuts: open MedCore, server/network administration
-;      page (admin.html → الخادم والنظام) and the LAN connection tester (connect.html)
-;   6. Clean Uninstaller removing service & firewall rule while preserving medical data
+;      page (admin.html → الخادم والنظام) and the connection tester (connect.html)
+;   6. Clean Uninstaller removing service & legacy firewall rule while preserving medical data
 ; ============================================================================
 
 #define MyAppName "MedCore"
@@ -38,9 +38,8 @@ DefaultGroupName={#MyAppName}
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
-; Explicit Windows 7 SP1 x64 (6.1sp1) baseline: the product targets Windows 7
-; through Windows 11, and this guards the floor against future Inno defaults.
-MinVersion=6.1sp1
+; Node 24 package floor: Windows 10 x64 and later. Windows 7/8.1 are no longer supported.
+MinVersion=10.0
 OutputDir=..\dist\installer
 OutputBaseFilename=MK-MedCore-Server-Setup
 Compression=lzma2/ultra64
@@ -52,12 +51,14 @@ UninstallDisplayName={#MyAppName} — Powered by MK
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Dirs]
-Name: "{commonappdata}\MedCore"; Permissions: admins-full system-full users-modify
-Name: "{commonappdata}\MedCore\data"; Permissions: admins-full system-full users-modify
-Name: "{commonappdata}\MedCore\uploads"; Permissions: admins-full system-full users-modify
-Name: "{commonappdata}\MedCore\branding"; Permissions: admins-full system-full users-modify
-Name: "{commonappdata}\MedCore\backups"; Permissions: admins-full system-full users-modify
-Name: "{commonappdata}\MedCore\logs"; Permissions: admins-full system-full users-modify
+; The server is a LocalSystem service and serves files through HTTP. Local
+; interactive users must not read or modify protected files directly.
+Name: "{commonappdata}\MedCore"; Permissions: admins-full system-full
+Name: "{commonappdata}\MedCore\data"; Permissions: admins-full system-full
+Name: "{commonappdata}\MedCore\uploads"; Permissions: admins-full system-full
+Name: "{commonappdata}\MedCore\branding"; Permissions: admins-full system-full
+Name: "{commonappdata}\MedCore\backups"; Permissions: admins-full system-full
+Name: "{commonappdata}\MedCore\logs"; Permissions: admins-full system-full
 
 [Files]
 Source: "..\dist\medcore-release\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -67,6 +68,11 @@ Source: "install-autostart.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "install-autostart.cmd"; DestDir: "{app}"; Flags: ignoreversion
 Source: "uninstall-autostart.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "uninstall-autostart.cmd"; DestDir: "{app}"; Flags: ignoreversion
+; Also installed beside the portable/autostart scripts so that setup path can
+; enforce the same ACL policy. The dontcopy entry is the temporary pre-copy
+; copy used above during CurStepChanged(ssInstall).
+Source: "secure-data-acls.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "secure-data-acls.ps1"; Flags: dontcopy
 
 [Icons]
 ; Client workstations only need the browser; these shortcuts run on the server
@@ -91,11 +97,9 @@ Filename: "{sys}\sc.exe"; Parameters: "description {#MyServiceName} ""MedCore Lo
 Filename: "{sys}\sc.exe"; Parameters: "failure {#MyServiceName} reset= 86400 actions= restart/5000/restart/10000/restart/30000"; Flags: runhidden waituntilterminated; StatusMsg: "Configuring Auto-Recovery policy..."
 Filename: "{sys}\sc.exe"; Parameters: "failureflag {#MyServiceName} 1"; Flags: runhidden waituntilterminated
 
-; 4. Open TCP port 3000 in Windows Defender Firewall for clinic/center LAN devices.
-;    Restricted to the local subnet on Private/Domain profiles: the medical server
-;    must never be reachable from the internet.
+; 4. Remove the direct-HTTP firewall rule created by older installers. MedCore
+;    now binds to loopback; only a separately configured HTTPS proxy may be exposed.
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""MedCore Medical System (TCP {#MyAppPort})"""; Flags: runhidden waituntilterminated
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""MedCore Medical System (TCP {#MyAppPort})"" dir=in action=allow protocol=TCP localport={#MyAppPort} profile=private,domain remoteip=LocalSubnet"; Flags: runhidden waituntilterminated; StatusMsg: "Opening port {#MyAppPort} in Windows Defender Firewall (local subnet only)..."
 
 ; 5. Start MedCoreService immediately and offer to launch MedCore in browser
 Filename: "{sys}\sc.exe"; Parameters: "start {#MyServiceName}"; Flags: runhidden waituntilterminated; StatusMsg: "Starting MedCore server..."
@@ -105,3 +109,29 @@ Filename: "{sys}\wscript.exe"; Parameters: """{app}\Open-MedCore.vbs"""; Descrip
 Filename: "{sys}\sc.exe"; Parameters: "stop {#MyServiceName}"; Flags: runhidden waituntilterminated; RunOnceId: "StopMedCoreService"
 Filename: "{sys}\sc.exe"; Parameters: "delete {#MyServiceName}"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteMedCoreService"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""MedCore Medical System (TCP {#MyAppPort})"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveMedCoreFirewallRule"
+
+[Code]
+procedure HardenMedCoreDataAcls;
+var
+  PowerShellPath: String;
+  ScriptPath: String;
+  Parameters: String;
+  ResultCode: Integer;
+begin
+  ExtractTemporaryFile('secure-data-acls.ps1');
+  PowerShellPath := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+  ScriptPath := ExpandConstant('{tmp}\secure-data-acls.ps1');
+  Parameters := '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ScriptPath + '" -Root "' + ExpandConstant('{commonappdata}\MedCore') + '"';
+  if not Exec(PowerShellPath, Parameters, ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    RaiseException('Unable to start PowerShell while securing MedCore data ACLs.');
+  if ResultCode <> 0 then
+    RaiseException('MedCore data ACL hardening failed; refusing to continue installation.');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  // Run before file copying and all [Run] service start entries. This cleans
+  // up ACLs left by older installers before the updated service can start.
+  if CurStep = ssInstall then
+    HardenMedCoreDataAcls;
+end;

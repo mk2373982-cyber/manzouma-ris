@@ -1,13 +1,13 @@
 <#
 .SYNOPSIS
-    Removes the MedCore automatic-start scheduled task and its firewall rule.
+    Removes the MedCore automatic-start scheduled task and any legacy direct-HTTP firewall rule.
 
 .DESCRIPTION
     Medical data, configuration, backups and the database are never deleted by
     this script. It only removes the automatic startup registration.
 
 .PARAMETER Port
-    TCP port that was opened for MedCore. Default 3000.
+    TCP port used by older direct-HTTP firewall rules to remove. Default 3000.
 
 .PARAMETER TaskName
     Scheduled task name. Default MedCoreServer.
@@ -40,5 +40,5 @@ if (Test-Path $launcher) {
 
 $ruleName = "MedCore Medical System (TCP $Port)"
 Remove-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
-Write-Host "[MedCore] Firewall rule for TCP $Port removed."
+Write-Host "[MedCore] Legacy firewall rule for TCP $Port removed, if present."
 Write-Host "[MedCore] Medical data and backups were NOT deleted."

@@ -45,8 +45,8 @@ End If
 If serverUrl = "" Then
   MsgBox "The MedCore server address is not configured on this workstation yet." & vbCrLf & vbCrLf & _
     "Ask the clinic administrator to run ""MedCore Connection Wizard"" from the Start Menu " & _
-    "(Windows will ask for administrator approval) and enter the address, for example:" & vbCrLf & _
-    "192.168.1.10:3000", vbExclamation, "MK MedCore Client"
+    "(Windows will ask for administrator approval) and enter the HTTPS address, for example:" & vbCrLf & _
+    "https://medcore.example.local", vbExclamation, "MK MedCore Client"
   WScript.Quit 1
 End If
 
@@ -99,9 +99,9 @@ Function ReadRegistry()
   ReadRegistry = value
 End Function
 
-' Accepts "192.168.1.10:3000", "http://192.168.1.10:3000/" or a host name and
-' returns a clean http(s) origin, or "" when the value is not a usable origin.
-' Kept byte-for-byte compatible with the wizard's rules.
+' Accepts the administrator-saved HTTPS origin or explicit private HTTP
+' exception and returns a clean origin, or "" when it is not usable. Bare
+' host names default to HTTPS, matching the connection wizard.
 Function NormalizeServerUrl(raw)
   Dim value, scheme, rest, hostPart, portPart, closeBracket, colonPos
   NormalizeServerUrl = ""
@@ -109,9 +109,10 @@ Function NormalizeServerUrl(raw)
   If value = "" Then Exit Function
   If InStr(value, " ") > 0 Or InStr(value, vbTab) > 0 Then Exit Function
 
-  scheme = "http://"
+  scheme = "https://"
   rest = value
   If LCase(Left(value, 7)) = "http://" Then
+    scheme = "http://"
     rest = Mid(value, 8)
   ElseIf LCase(Left(value, 8)) = "https://" Then
     scheme = "https://"

@@ -54,6 +54,8 @@ async function startManualServer(t, overrides = {}) {
     DEFAULT_ADMIN_PASSWORD: 'testadmin',
     RIS_TRUST_PROXY: 'false',
     RIS_PUBLIC_ORIGIN: '',
+    MEDCORE_BIND_HOST: '127.0.0.1',
+    MEDCORE_ALLOW_INSECURE_LAN_HTTP: '',
     ...overrides
   };
   const servers = [];
@@ -129,8 +131,16 @@ test('administration dashboard exposes server, network, sessions and storage sta
   assert.equal(overview.app.name, 'MedCore');
   assert.equal(overview.app.version, require('../package.json').version);
   assert.equal(overview.server.port, Number(env.port));
-  assert.equal(overview.server.bind_host, '0.0.0.0');
+  assert.equal(overview.server.bind_host, '127.0.0.1');
+  assert.equal(overview.server.proxy_required_for_lan_access, true);
+  assert.equal(overview.server.public_origin, '');
+  assert.equal(overview.server.urls.reception, `http://localhost:${env.port}/`);
+  assert.ok(overview.network.addresses.every((item) => !item.listening && !item.reachable_from_lan));
   assert.equal(overview.health.database_ok, true);
+  const networkInfo = (await env.call('/api/network-info', { cookie: admin })).data;
+  assert.equal(networkInfo.bind_host, '127.0.0.1');
+  assert.equal(networkInfo.public_origin, '');
+  assert.ok(networkInfo.lan_addresses.every((item) => !item.listening && item.reception_url === ''));
   assert.ok(overview.sessions.active_users >= 1);
   assert.equal(overview.sessions.users[0].username, 'admin');
   assert.equal(overview.storage.db_path, env.env.RIS_DB_PATH);
@@ -193,6 +203,23 @@ test('administration dashboard exposes server, network, sessions and storage sta
   if (process.platform !== 'win32') {
     await env.call('/api/admin/system/service/restart', { cookie: admin, method: 'POST', body: {}, expected: 501 });
   }
+});
+
+test('HTTPS reverse-proxy origin is shown as the client URL and allowed by the connection probe', { timeout: 120000 }, async (t) => {
+  const publicOrigin = 'https://medcore.example.test';
+  const env = await startTestServer(t, {
+    RIS_PUBLIC_ORIGIN: publicOrigin,
+    RIS_TRUST_PROXY: 'loopback'
+  });
+  const admin = await env.login('admin', 'testadmin', { origin: publicOrigin });
+  const overview = (await env.call('/api/admin/system/overview', { cookie: admin })).data;
+  assert.equal(overview.server.public_origin, publicOrigin);
+  assert.equal(overview.server.urls.reception, `${publicOrigin}/`);
+  assert.equal(overview.server.urls.doctor, `${publicOrigin}/doctor.html`);
+  const ping = await fetch(env.base + '/api/ping', { headers: { origin: publicOrigin } });
+  assert.equal(ping.status, 200);
+  assert.equal(ping.headers.get('access-control-allow-origin'), publicOrigin);
+  await ping.text();
 });
 
 test('backup lifecycle: manual full and database backups, integrity verification, retention and failure warnings', { timeout: 180000 }, async (t) => {

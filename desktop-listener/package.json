@@ -14,7 +14,7 @@
       "com-bridge.js"
     ],
     "targets": [
-      "node18-win-x64"
+      "node24-win-x64"
     ],
     "outputPath": "dist"
   },
@@ -25,9 +25,12 @@
     "build:installer": "npm run build:word-helper && iscc installer/setup.iss"
   },
   "devDependencies": {
-    "@yao-pkg/pkg": "6.13.1"
+    "@yao-pkg/pkg": "6.26.3"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.12.0"
+  },
+  "overrides": {
+    "tar": "8.1.7"
   }
 }

@@ -178,7 +178,7 @@ function createWordAddinRouter({
         [id]
       );
       if (!row) return res.status(404).json({ error: 'الفحص غير موجود.' });
-      assertReportAuthor(row, req.user);
+      await assertReportAuthor(row, req.user);
 
       const enriched = attachStudyFolderMeta(row);
       const reportStage = enriched.status === 'completed'
@@ -269,11 +269,11 @@ function createWordAddinRouter({
       const id = parsePositiveId(req.params.id);
       if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
       const row = await db.get(
-        'SELECT id, status, report_stage, assigned_doctor_id FROM studies WHERE id = ?',
+        'SELECT id, status, report_stage, performing_provider_id, assigned_doctor_id FROM studies WHERE id = ?',
         [id]
       );
       if (!row) return res.status(404).json({ error: 'الفحص غير موجود.' });
-      assertReportAuthor(row, req.user);
+      await assertReportAuthor(row, req.user);
       return res.json({ study: { id: row.id, status: row.status, report_stage: row.report_stage || 'none' } });
     } catch (err) {
       financeFail(res, err, 'تعذر تحميل حالة الفحص.');
@@ -370,11 +370,11 @@ function createWordAddinRouter({
         ? resolveReportSignature(rawSig, req.user)
         : '';
 
-      const assertActionAllowed = (existing) => {
+      const assertActionAllowed = async (existing) => {
         if (!existing) throw financeError(404, 'الفحص غير موجود.');
         const denied = checkStudyTransition(existing, req.user, 'report', targetDbStatus);
         if (denied) throw denied;
-        assertReportAuthor(existing, req.user);
+        await assertReportAuthor(existing, req.user);
         if (existing.status === 'completed' || existing.signed_at) {
           throw financeError(409, 'التقرير معتمد ومقفل.');
         }
@@ -387,7 +387,7 @@ function createWordAddinRouter({
       };
 
       const snapshot = await reportStudy(db, id);
-      assertActionAllowed(snapshot);
+      await assertActionAllowed(snapshot);
       const revision = crypto.randomUUID();
       const pdfBannerSigner = rawAction === 'final'
         ? signedByName
@@ -398,7 +398,7 @@ function createWordAddinRouter({
 
       const result = await db.withTransaction(async (tx) => {
         const existing = await reportStudy(tx, id);
-        assertActionAllowed(existing);
+        await assertActionAllowed(existing);
         assertStudyUnchanged(snapshot, existing);
 
         if (rawAction === 'final') {
@@ -542,7 +542,7 @@ function createWordAddinRouter({
       if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
       const study = await reportStudy(db, id);
       if (!study) return res.status(404).json({ error: 'الفحص غير موجود.' });
-      assertReportAuthor(study, req.user);
+      await assertReportAuthor(study, req.user);
 
       // Delivering the approved document out of the system is the "print
       // authorized documents" capability — the Word route must honour it too,
@@ -688,9 +688,9 @@ function createWordAddinRouter({
   }
 
   async function recordPatientForStudy(studyId) {
-    // `assigned_doctor_id` is REQUIRED here: assertReportAuthor() only rejects a
-    // different doctor when the projection carries the assignment, so omitting
-    // it silently disabled the guard on every record route below.
+    // Both provider columns are required because assertReportAuthor() uses the
+    // same effective-provider predicate as study reads (performing provider
+    // takes precedence over assigned doctor).
     return db.get(
       `SELECT s.id, s.patient_id, s.visit_id, s.modality, s.study_name, s.status, s.signed_at,
               s.assigned_doctor_id, s.performing_provider_id,
@@ -709,7 +709,7 @@ function createWordAddinRouter({
       if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
       const study = await recordPatientForStudy(id);
       if (!study) return res.status(404).json({ error: 'الفحص غير موجود.' });
-      assertReportAuthor(study, req.user);
+      await assertReportAuthor(study, req.user);
 
       const ctx = await loadRecordContext(req);
       if (!recordPermissions.hasPermission(ctx.effective, 'view_patient_record')) {
@@ -794,7 +794,7 @@ function createWordAddinRouter({
       if (!id) return res.status(400).json({ error: 'معرّف الفحص غير صالح.' });
       const study = await recordPatientForStudy(id);
       if (!study) return res.status(404).json({ error: 'الفحص غير موجود.' });
-      assertReportAuthor(study, req.user);
+      await assertReportAuthor(study, req.user);
 
       const ctx = await loadRecordContext(req);
       if (!recordPermissions.hasPermission(ctx.effective, 'add_clinical_notes')) {
@@ -880,7 +880,7 @@ function createWordAddinRouter({
       if (!id || !priorId) return res.status(400).json({ error: 'معرّف غير صالح.' });
       const study = await recordPatientForStudy(id);
       if (!study) return res.status(404).json({ error: 'الفحص غير موجود.' });
-      assertReportAuthor(study, req.user);
+      await assertReportAuthor(study, req.user);
 
       const ctx = await loadRecordContext(req);
       if (!recordPermissions.hasPermission(ctx.effective, 'view_previous_visits')) {
@@ -957,7 +957,7 @@ function createWordAddinRouter({
       if (!id || !attachmentId) return res.status(400).json({ error: 'معرّف غير صالح.' });
       const study = await recordPatientForStudy(id);
       if (!study) return res.status(404).json({ error: 'الفحص غير موجود.' });
-      assertReportAuthor(study, req.user);
+      await assertReportAuthor(study, req.user);
 
       const ctx = await loadRecordContext(req);
       if (!recordPermissions.hasPermission(ctx.effective, 'view_attachments')) {
