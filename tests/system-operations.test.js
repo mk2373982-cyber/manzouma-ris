@@ -213,7 +213,9 @@ test('backup lifecycle: manual full and database backups, integrity verification
   assert.equal(full.verified, true);
   const fullPath = path.join(destination, full.file);
   assert.equal(fs.existsSync(fullPath), true);
-  assert.equal(fs.statSync(fullPath).mode & 0o777, 0o600, 'backup archives are owner-only');
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(fullPath).mode & 0o777, 0o600, 'backup archives are owner-only');
+  }
   assert.equal(fs.existsSync(`${fullPath}.sha256`), true);
 
   // Database-only backup.
