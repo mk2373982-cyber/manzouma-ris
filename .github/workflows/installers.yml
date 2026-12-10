@@ -81,7 +81,13 @@ jobs:
           if (-not (Test-Path "dist\medcore-release\MedCore-Server.exe")) {
             throw "The packaged server runtime dist\medcore-release\MedCore-Server.exe was not produced."
           }
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "installer\medcore-setup.iss"
+          $iscc = & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "installer\medcore-setup.iss" 2>&1 | Out-String
+          Write-Host $iscc
+          if ($LASTEXITCODE -ne 0) {
+            $tail = (($iscc -split "\r?\n") | Where-Object { $_ -match '\S' } | Select-Object -Last 6) -join ' | '
+            Write-Host "::error title=ISCC server::exit $LASTEXITCODE - $tail"
+            throw "ISCC failed for the server installer (exit $LASTEXITCODE)"
+          }
 
       - name: Build Smart Helper runtime and compile MK-MedCore-Client-Setup.exe
         shell: pwsh
@@ -89,7 +95,13 @@ jobs:
           # node18-win-x64: last pkg base binaries that load on Windows 7 SP1.
           $env:MANZOUMA_PKG_TARGET = "node18-win-x64"
           npm run build:word-helper
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "desktop-listener\installer\setup.iss"
+          $iscc = & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "desktop-listener\installer\setup.iss" 2>&1 | Out-String
+          Write-Host $iscc
+          if ($LASTEXITCODE -ne 0) {
+            $tail = (($iscc -split "\r?\n") | Where-Object { $_ -match '\S' } | Select-Object -Last 6) -join ' | '
+            Write-Host "::error title=ISCC client::exit $LASTEXITCODE - $tail"
+            throw "ISCC failed for the client installer (exit $LASTEXITCODE)"
+          }
 
       - name: Verify the two installer artifacts
         shell: pwsh
