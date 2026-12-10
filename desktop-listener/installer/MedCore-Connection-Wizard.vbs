@@ -8,31 +8,25 @@ Option Explicit
 ' desktop shortcut on this workstation.
 '
 ' SECURITY: the server address decides where clinicians type their passwords,
-' so only administrators may change it. The value is stored twice, both in
-' administrator-only locations:
+' so only administrators may change it. It is stored in exactly one place:
 '
-'   HKLM\Software\MK\MedCoreClient\ServerUrl   (machine policy, read first)
-'   %PROGRAMDATA%\MK MedCore Client\server-url.txt   (administrators writable,
-'                                                      users readable)
+'   HKLM\Software\MK\MedCoreClient\ServerUrl
 '
-' The wizard therefore requests elevation (Windows UAC) when it is started by a
-' standard user, and never writes to HKCU (a per-user value any user can forge).
+' HKLM is readable by every user and writable only by administrators, so the
+' desktop shortcuts work for clinicians without elevation while no standard user
+' can redirect the workstation. The wizard therefore requests elevation (UAC)
+' when it is started by a standard user, and HKCU is never read or written.
 '
 ' ASCII only: wscript reads .vbs files with the system ANSI codepage.
 ' ============================================================================
 
-Const CONFIG_FOLDER = "MK MedCore Client"
-Const CONFIG_FILE   = "server-url.txt"
 Const REG_PATH      = "Software\MK\MedCoreClient"
 Const REG_VALUE     = "ServerUrl"
 Const DEFAULT_HINT  = "192.168.1.10:3000"
 
-Dim fso, shell, configFolder, configPath, current, entered, serverUrl, answer, ping
+Dim shell, current, entered, serverUrl, answer, ping
 
-Set fso = CreateObject("Scripting.FileSystemObject")
 Set shell = CreateObject("WScript.Shell")
-configFolder = fso.BuildPath(shell.ExpandEnvironmentStrings("%ProgramData%"), CONFIG_FOLDER)
-configPath = fso.BuildPath(configFolder, CONFIG_FILE)
 
 ' Only an administrator may change the shared server address. Re-launch this
 ' script elevated (the user sees the standard UAC prompt) and exit quietly.
@@ -96,8 +90,7 @@ End If
 
 MsgBox "The address could not be saved." & vbCrLf & vbCrLf & _
   "Run the wizard as an administrator (approve the Windows prompt) and try again." & vbCrLf & _
-  "Locations: HKLM\" & REG_PATH & "\" & REG_VALUE & vbCrLf & _
-  "           " & configPath, _
+  "Location: HKLM\" & REG_PATH & "\" & REG_VALUE, _
   vbExclamation, "MK MedCore Client"
 WScript.Quit 1
 
@@ -105,33 +98,19 @@ WScript.Quit 1
 ' Elevation
 ' ---------------------------------------------------------------------------
 
-' True when the account can write into the (administrators-only) config folder.
+' True when the account may write the machine-wide configuration (HKLM).
+' Writing a throw-away value is the only reliable check that does not depend on
+' the locale, on "net session" output or on the ProgramData ACL layout.
 Function IsElevated()
-  Dim folder, probe, stream, ok
   IsElevated = False
-  ok = False
   On Error Resume Next
-  If Not fso.FolderExists(configFolder) Then
-    fso.CreateFolder configFolder
-    If Err.Number <> 0 Then Err.Clear
+  shell.RegWrite "HKLM\" & REG_PATH & "\ElevationProbe", "1", "REG_SZ"
+  If Err.Number = 0 Then
+    IsElevated = True
+    shell.RegDelete "HKLM\" & REG_PATH & "\ElevationProbe"
   End If
-  If fso.FolderExists(configFolder) Then
-    probe = fso.BuildPath(configFolder, "elevation-probe.tmp")
-    Set stream = fso.CreateTextFile(probe, True)
-    If Err.Number = 0 Then
-      stream.Close
-      ok = True
-    Else
-      Err.Clear
-    End If
-    If ok Then
-      On Error Resume Next
-      fso.DeleteFile probe, True
-      If Err.Number <> 0 Then Err.Clear
-    End If
-  End If
+  Err.Clear
   On Error GoTo 0
-  IsElevated = ok
 End Function
 
 Sub RelaunchElevated()
@@ -153,12 +132,9 @@ End Sub
 ' Configuration (single precedence shared with Open-MedCore-Client.vbs)
 ' ---------------------------------------------------------------------------
 
-' Machine policy (HKLM, administrators only) wins over the ProgramData file.
+' The machine-wide value is the single source of truth.
 Function ReadSavedUrl()
-  Dim value
-  value = ReadRegistry()
-  If NormalizeServerUrl(value) = "" Then value = ReadConfigFile()
-  ReadSavedUrl = NormalizeServerUrl(value)
+  ReadSavedUrl = NormalizeServerUrl(ReadRegistry())
 End Function
 
 Function ReadRegistry()
@@ -174,64 +150,18 @@ Function ReadRegistry()
   ReadRegistry = value
 End Function
 
-Function ReadConfigFile()
-  Dim value, stream
-  value = ""
-  On Error Resume Next
-  If fso.FileExists(configPath) Then
-    Set stream = fso.OpenTextFile(configPath, 1, False)
-    If Err.Number = 0 Then
-      value = Trim(stream.ReadLine)
-      stream.Close
-    End If
-    Err.Clear
-  End If
-  On Error GoTo 0
-  ReadConfigFile = value
-End Function
-
+' Saved, then read back: a write that silently did nothing must be reported as a
+' failure instead of a success dialog.
 Function SaveServerUrl(origin)
-  Dim fileOk, regOk
-  fileOk = WriteConfigFile(origin)
-  regOk = WriteRegistry(origin)
-  SaveServerUrl = (fileOk And regOk)
-End Function
-
-Function WriteConfigFile(origin)
-  Dim stream, verification
-  WriteConfigFile = False
-  verification = ""
-  On Error Resume Next
-  If Not fso.FolderExists(configFolder) Then fso.CreateFolder configFolder
-  If Err.Number = 0 Then
-    Set stream = fso.CreateTextFile(configPath, True)
-    If Err.Number = 0 Then
-      stream.WriteLine origin
-      stream.Close
-      If Err.Number = 0 Then
-        verification = ReadConfigFile()
-      End If
-    Else
-      Err.Clear
-    End If
-  Else
-    Err.Clear
-  End If
-  If Err.Number <> 0 Then Err.Clear
-  On Error GoTo 0
-  WriteConfigFile = (LCase(verification) = LCase(origin))
-End Function
-
-Function WriteRegistry(origin)
   Dim verification
-  WriteRegistry = False
+  SaveServerUrl = False
   verification = ""
   On Error Resume Next
   shell.RegWrite "HKLM\" & REG_PATH & "\" & REG_VALUE, origin, "REG_SZ"
   If Err.Number = 0 Then verification = ReadRegistry()
   If Err.Number <> 0 Then Err.Clear
   On Error GoTo 0
-  WriteRegistry = (LCase(verification) = LCase(origin))
+  SaveServerUrl = (LCase(verification) = LCase(origin))
 End Function
 
 ' ---------------------------------------------------------------------------

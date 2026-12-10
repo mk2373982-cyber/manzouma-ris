@@ -14,8 +14,8 @@
 ;   3. Launches the helper on demand via manzouma:// (no background services,
 ;      no startup entries — zero CMD console flash via wscript.exe //B //Nologo)
 ;   4. Persistent server connection: a wizard asks for the central server
-;      address, tests /api/ping and saves it for every desktop shortcut
-;      (%PROGRAMDATA%\MK MedCore Client\server-url.txt + HKCU registry).
+;      address, proves the server identity through /api/ping and saves it in
+;      HKLM\Software\MK\MedCoreClient (user-readable, administrator-writable).
 ;      Re-run it any time from the Start Menu when the server address changes.
 ;   5. Desktop & Start Menu shortcuts (Reception / Doctors / Administration /
 ;      LAN connection test) that open the saved server in the default browser.
@@ -61,12 +61,9 @@ VersionInfoDescription={#MyAppName} - MedCore workstation (Word integration + se
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
-[Dirs]
-; Writable by standard users so any clinician can re-run the connection wizard.
-; Administrators own the shared server address (it decides where clinicians
-; type their passwords). Standard users must be able to READ it, never to
-; change it; the connection wizard requests elevation before writing.
-Name: "{commonappdata}\MK MedCore Client"; Permissions: users-read admins-full system-full
+; The shared server address lives ONLY in HKLM (below): machine-wide, readable
+; by every user and writable by administrators only. No user-writable copy is
+; read anywhere, so a standard user cannot redirect this workstation.
 
 [Files]
 Source: "..\dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
@@ -102,9 +99,8 @@ Root: HKA; Subkey: "Software\Classes\manzouma\shell\open\command"; ValueType: st
 ; value, never at uninstall time, and never any other Run value.
 Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "ManzoumaWordHelper"; Flags: deletevalue
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "ManzoumaWordHelper"; Flags: deletevalue
-; Central server address for this workstation (also written to
-; %PROGRAMDATA%\MK MedCore Client\server-url.txt at install time; the wizard
-; keeps both in sync when the address changes).
+; Central server address for this workstation. Machine-wide and administrator
+; writable only: standard users can read it but never redirect the client.
 Root: HKLM; Subkey: "Software\MK\MedCoreClient"; ValueType: string; ValueName: "ServerUrl"; ValueData: "{code:GetServerUrl}"; Flags: uninsdeletekey
 
 [InstallDelete]
@@ -135,11 +131,6 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#MyAppExeName} /T"; Flags: 
 ; backup fails (see InitializeUninstall). Nothing is removed here.
 
 [Code]
-// Global state for the client connection wizard page (must be declared before
-// any routine in Pascal Script).
-var
-  ServerUrl: string;
-
 // ---------------------------------------------------------------------------
 // Unsynchronized patient DOCX protection (inherited legacy uninstall records)
 // ---------------------------------------------------------------------------
@@ -418,11 +409,10 @@ end;
 // A wizard page asks for the MedCore server address, validates the format, and
 // saves it so every desktop shortcut opens the right server. The address is
 // stored twice:
-//   * %PROGRAMDATA%\MK MedCore Client\server-url.txt  (read by the shortcuts)
-//   * HKLM\Software\MK\MedCoreClient\ServerUrl        (machine policy, read first)
-// Both locations are administrator-only (the folder is created with
-// "users-read admins-full"), so a standard user cannot redirect this
-// workstation to another server. A standard user CAN still read the address.
+//   HKLM\Software\MK\MedCoreClient\ServerUrl
+// HKLM is readable by every user and writable only by administrators, so the
+// address cannot be forged by a standard user and no elevation is needed to
+// READ it (the shortcuts run as the clinician).
 // The standalone connection wizard (Start Menu) can change and test it later —
 // no reinstall is ever needed when the server address changes.
 // An empty address is allowed: the first shortcut then starts the wizard.
@@ -451,10 +441,10 @@ begin
 end;
 
 // The wizard runs after a normal install only when the address is still unknown
-// (no /SERVERURL and no previously saved administrator value).
+// (no /SERVERURL parameter; the wizard itself fills HKLM when it saves).
 function NeedsConnectionWizard(): Boolean;
 begin
-  Result := ServerUrl = '';
+  Result := GetServerUrl('') = '';
 end;
 
 function IsValidServerText(Value: String): Boolean;
@@ -482,19 +472,4 @@ begin
   if (v <> '') and (Pos('http://', Lowercase(v)) <> 1) and (Pos('https://', Lowercase(v)) <> 1) then
     v := 'http://' + v;
   Result := v;
-end;
-
-procedure CurStepChanged(CurStep: TSetupStep);
-var
-  target: String;
-begin
-  if CurStep = ssPostInstall then
-  begin
-    ServerUrl := GetServerUrl('');
-    if ServerUrl = '' then Exit;
-    target := ExpandConstant('{commonappdata}\MK MedCore Client\server-url.txt');
-    ForceDirectories(ExtractFileDir(target));
-    if not SaveStringToFile(target, ServerUrl, False) then
-      Log('MedCore Client: could not save the server address to ' + target);
-  end;
 end;

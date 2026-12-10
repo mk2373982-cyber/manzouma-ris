@@ -11,26 +11,23 @@ Option Explicit
 '   wscript.exe //B //Nologo Open-MedCore-Client.vbs ""            -> home page
 '   wscript.exe //B //Nologo Open-MedCore-Client.vbs "doctor.html" -> valid LAN
 '
-' Configuration precedence (identical to MedCore-Connection-Wizard.vbs):
-'   1. HKLM\Software\MK\MedCoreClient\ServerUrl   (administrators only)
-'   2. %PROGRAMDATA%\MK MedCore Client\server-url.txt
-' HKCU is deliberately ignored: a per-user value could redirect every clinician
-' on this workstation to an unknown server without administrator approval.
+' Configuration (identical to MedCore-Connection-Wizard.vbs):
+'   HKLM\Software\MK\MedCoreClient\ServerUrl   (readable by users, writable by
+'                                                administrators only)
+' No per-user (HKCU) or user-writable file value is ever read: either could
+' redirect every clinician on this workstation to an unknown server.
 '
 ' ASCII only: wscript reads .vbs files with the system ANSI codepage.
 ' ============================================================================
 
-Const CONFIG_FOLDER = "MK MedCore Client"
-Const CONFIG_FILE   = "server-url.txt"
 Const REG_PATH      = "Software\MK\MedCoreClient"
 Const REG_VALUE     = "ServerUrl"
 
-Dim fso, shell, scriptDir, configPath, serverUrl, page, target
+Dim fso, shell, scriptDir, serverUrl, page, target
 
 Set fso = CreateObject("Scripting.FileSystemObject")
 Set shell = CreateObject("WScript.Shell")
 scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)
-configPath = fso.BuildPath(fso.BuildPath(shell.ExpandEnvironmentStrings("%ProgramData%"), CONFIG_FOLDER), CONFIG_FILE)
 
 serverUrl = ReadServerUrl()
 
@@ -86,10 +83,7 @@ WScript.Quit 0
 ' ---------------------------------------------------------------------------
 
 Function ReadServerUrl()
-  Dim value
-  value = ReadRegistry()
-  If NormalizeServerUrl(value) = "" Then value = ReadConfigFile()
-  ReadServerUrl = NormalizeServerUrl(value)
+  ReadServerUrl = NormalizeServerUrl(ReadRegistry())
 End Function
 
 Function ReadRegistry()
@@ -103,22 +97,6 @@ Function ReadRegistry()
   End If
   On Error GoTo 0
   ReadRegistry = value
-End Function
-
-Function ReadConfigFile()
-  Dim value, stream
-  value = ""
-  On Error Resume Next
-  If fso.FileExists(configPath) Then
-    Set stream = fso.OpenTextFile(configPath, 1, False)
-    If Err.Number = 0 Then
-      value = Trim(stream.ReadLine)
-      stream.Close
-    End If
-    Err.Clear
-  End If
-  On Error GoTo 0
-  ReadConfigFile = value
 End Function
 
 ' Accepts "192.168.1.10:3000", "http://192.168.1.10:3000/" or a host name and

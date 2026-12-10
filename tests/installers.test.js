@@ -78,17 +78,17 @@ test('client installer produces MK-MedCore-Client-Setup.exe with Smart Helper, W
   // writable ProgramData folder, wizard page, registry value and postinstall run.
   assert.match(CLIENT_ISS, /Source: "MedCore-Connection-Wizard\.vbs"/);
   assert.match(CLIENT_ISS, /Source: "Open-MedCore-Client\.vbs"/);
-  // Only administrators may change the shared server address; standard users
-  // may read it.
-  assert.match(CLIENT_ISS, /Name: "\{commonappdata\}\\MK MedCore Client"; Permissions: users-read admins-full/);
-  assert.doesNotMatch(CLIENT_ISS, /Permissions: users-modify/);
+  // The shared address lives only in HKLM: users can read it, only
+  // administrators can write it, and no user-writable copy is read anywhere.
+  assert.match(CLIENT_ISS, /Root: HKLM; Subkey: "Software\\MK\\MedCoreClient"; ValueType: string; ValueName: "ServerUrl"/);
+  assert.doesNotMatch(CLIENT_ISS, /server-url\.txt/);
+  assert.doesNotMatch(CLIENT_ISS, /MK MedCore Client"; Permissions:/);
   // Unattended installs may preseed the address; the interactive path is the
   // identity-checking wizard, which runs only while the address is unknown.
   assert.match(CLIENT_ISS, /ExpandConstant\('\{param:SERVERURL\|\}'\)/);
   assert.match(CLIENT_ISS, /function NeedsConnectionWizard\(\): Boolean;/);
   assert.match(CLIENT_ISS, /Check: NeedsConnectionWizard/);
-  assert.match(CLIENT_ISS, /SaveStringToFile\(target, ServerUrl, False\)/);
-  assert.match(CLIENT_ISS, /server-url\.txt/);
+
   assert.match(CLIENT_ISS, /ValueData: "\{code:GetServerUrl\}"/);
   assert.match(CLIENT_ISS, /MedCore-Connection-Wizard\.vbs"""; Description: .*Flags: postinstall nowait skipifsilent/);
 
@@ -114,11 +114,9 @@ test('connection wizard and client launcher are ASCII and share one administrato
   const launcher = read('desktop-listener', 'installer', 'Open-MedCore-Client.vbs');
   for (const [name, source] of [['wizard', wizard], ['launcher', launcher]]) {
     assert.ok(!/[^\x00-\x7F]/.test(source), name + ' must stay ASCII-only (wscript uses the ANSI codepage)');
-    assert.match(source, /%ProgramData%/, name + ' reads the shared ProgramData configuration');
-    assert.match(source, /MK MedCore Client/, name + ' uses the MK MedCore Client folder');
-    assert.match(source, /server-url\.txt/, name + ' uses the saved server address file');
-    // HKLM first, then the ProgramData file — the same order in both scripts.
-    assert.match(source, /value = ReadRegistry\(\)[\s\S]{0,80}If NormalizeServerUrl\(value\) = "" Then value = ReadConfigFile\(\)/);
+    // Machine-wide configuration only: one readable, administrator-writable key.
+    assert.match(source, /RegRead\("HKLM\\" & REG_PATH/);
+    assert.doesNotMatch(source, /%ProgramData%|server-url\.txt|ReadConfigFile/, name + ' must not read any user-writable copy');
     // No per-user (HKCU) configuration: any standard user could forge it.
     assert.doesNotMatch(source, /(?:RegRead|RegWrite)\s*\(?"?HKCU/, name + ' must never read or write HKCU');
   }
@@ -136,7 +134,8 @@ test('connection wizard and client launcher are ASCII and share one administrato
   assert.ok(wizard.includes('"""ok""\\s*:\\s*true"'), 'ping must require ok:true');
   assert.match(wizard, /is not a MedCore server/);
   assert.match(wizard, /RegWrite "HKLM\\" & REG_PATH/);
-  assert.match(wizard, /WriteConfigFile/);
+  assert.match(wizard, /Function SaveServerUrl/);
+  assert.match(wizard, /shell\.RegWrite "HKLM\\" & REG_PATH/);
   // Strict origin rules: no path, query, fragment, credentials or bad ports.
   assert.ok(!/InStr\("abcdefghijklmnopqrstuvwxyz/.test(wizard), 'the permissive character whitelist must be gone');
   for (const rule of [/InStr\(rest, "\/"\) > 0 Then Exit Function/, /InStr\(rest, "\?"\) > 0 Then Exit Function/, /InStr\(rest, "@"\) > 0 Then Exit Function/, /\^\[0-9\]\{1,5\}\$/, /> 65535/]) {
