@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <title>تفعيل MK MedCore</title>
+  <link rel="stylesheet" href="/tailwind.css">
+  <link rel="stylesheet" href="/fonts.css">
+  <style>
+    :root { color-scheme: light; font-family: Cairo, sans-serif; }
+    body { margin: 0; min-height: 100vh; color: #10253e; background: radial-gradient(circle at 12% 10%, #d9f2ed 0, transparent 32%), linear-gradient(145deg,#f6f9fc,#eaf1f6); }
+    .shell { width: min(100% - 32px, 980px); margin: 0 auto; padding: 44px 0; }
+    .card { background: rgba(255,255,255,.96); border: 1px solid #dce5ec; border-radius: 22px; box-shadow: 0 24px 70px rgba(15,37,62,.12); }
+    .mono { direction: ltr; text-align: left; font-family: "IBM Plex Mono", monospace; }
+    .btn { border: 0; border-radius: 12px; padding: 12px 18px; font: inherit; font-weight: 800; cursor: pointer; }
+    .primary { color: white; background: #087f79; }
+    .secondary { color: #12304d; background: #eaf0f5; }
+    .danger { color: #912e2e; background: #fff0ef; }
+    .field { width: 100%; box-sizing: border-box; border: 1px solid #cbd7e1; border-radius: 12px; padding: 12px; font: inherit; background: white; }
+    .field:focus { outline: 3px solid #99ddd4; border-color: #087f79; }
+    #feedback[hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="flex items-center justify-between gap-4 mb-7">
+      <div>
+        <div class="text-xs font-bold tracking-widest text-teal-800">MK MEDCORE · ACTIVATION</div>
+        <h1 class="text-3xl sm:text-4xl font-extrabold mt-2">تفعيل المنظومة</h1>
+        <p class="text-slate-600 mt-2">يلزم ترخيص صالح قبل بدء العمليات السريرية أو المالية. تبقى بيانات المنشأة محفوظة ولا يتم حذفها عند انتهاء الترخيص.</p>
+      </div>
+      <a class="btn secondary whitespace-nowrap" href="/login.html">تسجيل الخروج</a>
+    </header>
+
+    <section class="card p-5 sm:p-8 space-y-6">
+      <div class="grid md:grid-cols-2 gap-5">
+        <div class="rounded-2xl bg-slate-50 border border-slate-200 p-5 space-y-3">
+          <h2 class="font-extrabold">بصمة الخادم المركزي</h2>
+          <p class="text-sm text-slate-600">أرسل هذه البصمة إلى الجهة المرخصة لإصدار مفتاح مرتبط بخادم المنشأة. لا تحتاج أجهزة العملاء إلى مفاتيح منفصلة.</p>
+          <div class="flex gap-2">
+            <code id="hwid" class="mono flex-1 overflow-x-auto rounded-xl border bg-white px-3 py-3 font-bold">جارٍ التحميل…</code>
+            <button id="copy-hwid" class="btn secondary" type="button">نسخ</button>
+          </div>
+        </div>
+        <div class="rounded-2xl bg-slate-50 border border-slate-200 p-5 space-y-3">
+          <h2 class="font-extrabold">حالة الترخيص</h2>
+          <p id="status" class="text-sm text-slate-700">جارٍ التحقق من حالة التفعيل…</p>
+          <dl class="text-sm grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+            <dt class="text-slate-500">المنشأة</dt><dd id="facility">—</dd>
+            <dt class="text-slate-500">الحالة</dt><dd id="state">—</dd>
+            <dt class="text-slate-500">الصلاحية</dt><dd id="expiry">—</dd>
+          </dl>
+        </div>
+      </div>
+
+      <form id="activate-form" class="space-y-3">
+        <label class="block font-extrabold" for="license-key">مفتاح الترخيص</label>
+        <p class="text-sm text-slate-600">الصق المفتاح MRIS1 أو اختر ملف ترخيص محفوظاً. يتحقق الخادم من التوقيع والبصمة والصلاحية قبل التفعيل.</p>
+        <textarea id="license-key" class="field mono min-h-32" autocomplete="off" spellcheck="false" placeholder="MRIS1.…" required></textarea>
+        <div class="flex flex-wrap items-center gap-3">
+          <label class="btn secondary cursor-pointer">استيراد ملف ترخيص<input id="license-file" class="hidden" type="file" accept=".lic,.txt,text/plain"></label>
+          <button id="submit-license" class="btn primary" type="submit">تحقق وتفعيل</button>
+          <span id="role-note" class="text-xs text-slate-500"></span>
+        </div>
+        <p id="feedback" class="rounded-xl p-3 text-sm font-bold" role="status" aria-live="polite" hidden></p>
+      </form>
+
+      <aside class="border-t border-slate-200 pt-4 text-xs text-slate-600 leading-6 space-y-3">
+        <p><strong>استعادة البيانات:</strong> انتهاء الترخيص لا يحذف أو يعدّل سجلات المرضى أو التقارير أو المرفقات أو الحسابات. يمكن للمسؤول استخدام النسخ الاحتياطي الكامل والاستعادة المعتمدة. التحقق يعمل دون اتصال بالإنترنت؛ ولا يمكن ضمان الإلغاء الفوري أو منع استنساخ بصمة الجهاز بالكامل في بيئة غير متصلة.</p>
+        <div id="recovery-actions" class="flex flex-wrap gap-2" hidden>
+          <a class="btn secondary" href="/api/backup/full">تنزيل نسخة بيانات كاملة</a>
+          <a class="btn secondary" href="/api/backup">تنزيل نسخة قاعدة البيانات</a>
+          <a class="btn secondary" href="/api/admin/system/diagnostics">تشخيص الخادم</a>
+        </div>
+      </aside>
+    </section>
+    <footer class="text-center text-xs text-slate-500 mt-5">MK MedCore · ترخيص الخادم يخدم جميع محطات العمل المصرح بها داخل المنشأة</footer>
+  </main>
+  <script>
+    (() => {
+      const $ = (id) => document.getElementById(id);
+      let isAdmin = false;
+      let csrfToken = '';
+      function feedback(message, success = false) {
+        const box = $('feedback'); box.hidden = false; box.textContent = message;
+        box.className = `rounded-xl p-3 text-sm font-bold ${success ? 'bg-emerald-50 text-emerald-800' : 'bg-rose-50 text-rose-800'}`;
+      }
+      async function refresh() {
+        try {
+          const [licenseRes, meRes] = await Promise.all([fetch('/api/license/status'), fetch('/api/me')]);
+          if (meRes.ok) { const me = await meRes.json(); isAdmin = me.user?.role === 'admin'; csrfToken = me.csrf_token || ''; }
+          if (!licenseRes.ok) throw new Error('يلزم تسجيل الدخول بحساب مسؤول النظام لعرض بيانات التفعيل.');
+          const lic = await licenseRes.json();
+          $('hwid').textContent = lic.hardware_id || 'غير متاح';
+          $('status').textContent = lic.message || 'لم يتم تفعيل النظام.';
+          $('facility').textContent = lic.licensed_facility_name || 'غير محدد';
+          $('state').textContent = lic.status || 'غير معروف';
+          $('expiry').textContent = lic.is_lifetime ? 'مدى الحياة' : (lic.expires_at || '—');
+          $('role-note').textContent = isAdmin ? '' : 'التفعيل متاح لمسؤول النظام فقط.';
+          $('submit-license').disabled = !isAdmin;
+          $('recovery-actions').hidden = !isAdmin;
+          if (lic.is_active) feedback('الترخيص صالح. جارٍ فتح المنظومة…', true), setTimeout(() => { location.href = isAdmin ? '/admin.html' : '/'; }, 900);
+        } catch (err) {
+          $('status').textContent = err.message;
+          $('role-note').textContent = 'سجّل الدخول بحساب مسؤول النظام لإكمال التفعيل.';
+          $('submit-license').disabled = true;
+        }
+      }
+      $('copy-hwid').addEventListener('click', async () => {
+        try { await navigator.clipboard.writeText($('hwid').textContent); feedback('تم نسخ بصمة الخادم.', true); }
+        catch (_) { feedback('تعذر النسخ تلقائياً. حدّد البصمة وانسخها يدوياً.'); }
+      });
+      $('license-file').addEventListener('change', async (event) => {
+        const file = event.target.files?.[0]; if (!file) return;
+        try { $('license-key').value = (await file.text()).trim(); }
+        catch (_) { feedback('تعذر قراءة الملف. الصق مفتاح الترخيص يدوياً.'); }
+      });
+      $('activate-form').addEventListener('submit', async (event) => {
+        event.preventDefault(); if (!isAdmin) return;
+        const key = $('license-key').value.trim(); if (!key) return feedback('أدخل مفتاح الترخيص أولاً.');
+        const button = $('submit-license'); button.disabled = true; button.textContent = 'جارٍ التحقق…';
+        try {
+          const response = await fetch('/api/license/activate', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken }, body: JSON.stringify({ license_key: key }) });
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.error || 'فشل التحقق من الترخيص.');
+          feedback(result.message || 'تم التفعيل بنجاح.', true); $('license-key').value = '';
+          setTimeout(() => { location.href = '/admin.html'; }, 900);
+        } catch (err) { feedback(err.message); }
+        finally { button.disabled = !isAdmin; button.textContent = 'تحقق وتفعيل'; }
+      });
+      refresh();
+    })();
+  </script>
+</body>
+</html>

@@ -5,13 +5,27 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+const crypto = require('node:crypto');
+const licensing = require('../lib/licensing');
 const { runPageScripts } = require('./helpers/page');
 const root = path.resolve(__dirname, '..');
+async function activateTestLicense(call, cookie, privateKey) {
+  const status = (await call('/api/license/status', { cookie })).data;
+  const key = licensing.signLicensePayload({
+    hardware_id: status.hardware_id,
+    facility_name: 'Automated Test Facility',
+    facility_mode: 'radiology',
+    expires_at: 'lifetime',
+    plan_type: 'lifetime'
+  }, privateKey);
+  await call('/api/license/activate', { cookie, method: 'POST', body: { license_key: key } });
+}
 
 test('study transitions are role- and workflow-gated, terminal and audited', { timeout: 60000 }, async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-transitions-'));
   const port = 32000 + Math.floor(Math.random() * 20000);
-  const env = { ...process.env, PORT: String(port), RIS_DB_PATH: path.join(temp, 'db.sqlite'),
+  const testKeys = crypto.generateKeyPairSync('ed25519', { publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
+  const env = { ...process.env, PORT: String(port), RIS_LICENSE_PUBLIC_KEY: testKeys.publicKey, RIS_DB_PATH: path.join(temp, 'db.sqlite'),
     RIS_UPLOADS_DIR: path.join(temp, 'uploads'), RIS_BRANDING_DIR: path.join(temp, 'branding'), DEFAULT_ADMIN_PASSWORD: 'testadmin' };
   const child = spawn(process.execPath, ['server.js'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const closed = new Promise(resolve => child.once('close', resolve));
@@ -37,6 +51,7 @@ test('study transitions are role- and workflow-gated, terminal and audited', { t
       return { data, cookie: response.headers.get('set-cookie')?.split(';')[0] };
     }
     const admin = (await call('/api/login', { method: 'POST', body: { username: 'admin', password: 'testadmin' } })).cookie;
+    await activateTestLicense(call, admin, testKeys.privateKey);
     for (const role of ['reception', 'doctor']) {
       await call('/api/users', { cookie: admin, method: 'POST', expected: 201,
         body: { username: role, full_name: role, role, password: 'testpass' } });
@@ -175,7 +190,8 @@ test('study transitions are role- and workflow-gated, terminal and audited', { t
 test('sensitive study edits require authorization and preserve finance and audit invariants', { timeout: 60000 }, async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-sensitive-edits-'));
   const port = 32000 + Math.floor(Math.random() * 20000);
-  const env = { ...process.env, PORT: String(port), RIS_DB_PATH: path.join(temp, 'db.sqlite'),
+  const testKeys = crypto.generateKeyPairSync('ed25519', { publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
+  const env = { ...process.env, PORT: String(port), RIS_LICENSE_PUBLIC_KEY: testKeys.publicKey, RIS_DB_PATH: path.join(temp, 'db.sqlite'),
     RIS_UPLOADS_DIR: path.join(temp, 'uploads'), RIS_BRANDING_DIR: path.join(temp, 'branding'), DEFAULT_ADMIN_PASSWORD: 'testadmin' };
   const child = spawn(process.execPath, ['server.js'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const closed = new Promise(resolve => child.once('close', resolve));
@@ -201,6 +217,7 @@ test('sensitive study edits require authorization and preserve finance and audit
       return { data, cookie: response.headers.get('set-cookie')?.split(';')[0] };
     }
     const admin = (await call('/api/login', { method: 'POST', body: { username: 'admin', password: 'testadmin' } })).cookie;
+    await activateTestLicense(call, admin, testKeys.privateKey);
     for (const role of ['reception', 'doctor']) {
       await call('/api/users', { cookie: admin, method: 'POST', expected: 201,
         body: { username: role, full_name: role, role, password: 'testpass' } });

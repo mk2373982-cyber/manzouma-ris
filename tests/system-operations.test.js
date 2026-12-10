@@ -19,6 +19,7 @@ const sqlite3 = require('sqlite3');
 
 const fetch = require('./helpers/fetch');
 const { startTestServer } = require('./helpers/server');
+const { createTestLicenseKeys, activateTestLicense } = require('./helpers/license-fixture');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 
@@ -39,9 +40,11 @@ async function reservePort() {
 async function startManualServer(t, overrides = {}) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'medcore-manual-'));
   const port = await reservePort();
+  const licenseKeys = createTestLicenseKeys();
   const env = {
     ...process.env,
     PORT: String(port),
+    RIS_LICENSE_PUBLIC_KEY: licenseKeys.publicKey,
     RIS_DB_PATH: path.join(temp, 'db.sqlite'),
     RIS_UPLOADS_DIR: path.join(temp, 'uploads'),
     RIS_BRANDING_DIR: path.join(temp, 'branding'),
@@ -92,7 +95,7 @@ async function startManualServer(t, overrides = {}) {
     return instance.closed;
   }
 
-  return { env, temp, port, start, stop };
+  return { env, temp, port, start, stop, licenseKeys };
 }
 
 async function login(base, username, password) {
@@ -325,6 +328,7 @@ test('restoring a stored full backup keeps a safety copy and rolls back on inval
 
   const beforeRestore = await countPatientsInFile(env.env.RIS_DB_PATH);
   assert.equal(beforeRestore.length, 2);
+  await env.closeDatabase();
 
   // Cutting the archive makes restoration fail without touching live data.
   const brokenName = 'medcore-full-2021-01-01_000000.zip';
@@ -465,6 +469,7 @@ test('duplicate instances are refused, and a restart keeps every record', { time
   assert.equal(first.ready, true, first.getOutput());
 
   const admin = await login(first.base, 'admin', 'testadmin');
+  await activateTestLicense(fetch, first.base, admin, harness.licenseKeys);
   const create = await fetch(first.base + '/api/patients', {
     method: 'POST', headers: { 'content-type': 'application/json', cookie: admin },
     body: JSON.stringify({ full_name: 'مريض بعد إعادة التشغيل' })

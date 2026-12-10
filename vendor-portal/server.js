@@ -100,8 +100,8 @@ function resolveModeKey(rawMode) {
   return licensing.normalizeFacilityMode(rawMode) || 'radiology';
 }
 
-function getClientEmbeddedPublicKeyPem() {
-  return String(process.env.RIS_LICENSE_PUBLIC_KEY_PEM || licensing.DEFAULT_PUBLIC_KEY_PEM || '').trim();
+function getClientEmbeddedPublicKeyPem(overridePem = null) {
+  return String(overridePem || process.env.RIS_LICENSE_PUBLIC_KEY_PEM || licensing.DEFAULT_PUBLIC_KEY_PEM || '').trim();
 }
 
 function buildWhatsAppRenewalPayload({ customer, licenseKey, actionLabelAr = 'تفعيل' }) {
@@ -154,8 +154,8 @@ function saveCustomers(customers, filePath = DEFAULT_CUSTOMERS_PATH) {
   fs.renameSync(tmpPath, filePath);
 }
 
-function resolveOrInitVendorKeyPair({ privateKeyPem = null, keysDir = DEFAULT_KEYS_DIR } = {}) {
-  const clientPubPem = getClientEmbeddedPublicKeyPem();
+function resolveOrInitVendorKeyPair({ privateKeyPem = null, keysDir = DEFAULT_KEYS_DIR, clientPublicKeyPem = null } = {}) {
+  const clientPubPem = getClientEmbeddedPublicKeyPem(clientPublicKeyPem);
   if (privateKeyPem) {
     const privObj = crypto.createPrivateKey(privateKeyPem);
     const pubPem = crypto.createPublicKey(privObj).export({ type: 'spki', format: 'pem' });
@@ -239,8 +239,18 @@ function createVendorPortalApp(options = {}) {
   function getSigningMaterial() {
     return resolveOrInitVendorKeyPair({
       privateKeyPem: options.privateKeyPem || null,
-      keysDir
+      keysDir,
+      clientPublicKeyPem: options.clientPublicKeyPem || null
     });
+  }
+
+  function requireCompatibleSigningKey(res, signing) {
+    if (signing.matchesClientPublicKey) return true;
+    res.status(503).json({
+      error: 'مفتاح التوقيع في لوحة الترخيص لا يطابق المفتاح العام المضمّن في MedCore. أوقف إصدار التراخيص واضبط زوج المفاتيح الصحيح أولاً.',
+      code: 'LICENSE_SIGNING_KEY_MISMATCH'
+    });
+    return false;
   }
 
   function decorateCustomer(c) {
@@ -362,6 +372,7 @@ function createVendorPortalApp(options = {}) {
       const planInfo = resolvePlanExpiry(body.plan_type || '365d', body.expires_at, nowMs, body.duration_days);
       if (planInfo.error) return res.status(400).json({ error: planInfo.error });
       const signing = getSigningMaterial();
+      if (!requireCompatibleSigningKey(res, signing)) return;
       const features = licensing.normalizeLicenseFeatures(body.features);
 
       const licenseKey = licensing.signLicensePayload(
@@ -472,18 +483,20 @@ function createVendorPortalApp(options = {}) {
       // If renewing an active subscription that hasn't expired yet, extend from its current expiry date!
       let baseRenewalMs = nowMs;
       if (current.expires_at && current.expires_at !== 'lifetime') {
-        const curMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(current.expires_at));
-        if (curMatch) {
-          const curExpMs = Date.UTC(Number(curMatch[1]), Number(curMatch[2]) - 1, Number(curMatch[3]));
-          if (Number.isFinite(curExpMs) && curExpMs > nowMs && body.extend_from_current !== false) {
-            baseRenewalMs = curExpMs;
-          }
+        const expiryText = String(current.expires_at).trim();
+        const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(expiryText);
+        const curExpMs = dateOnly
+          ? Date.UTC(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3]), 23, 59, 59, 999)
+          : Date.parse(expiryText);
+        if (Number.isFinite(curExpMs) && curExpMs > nowMs && body.extend_from_current !== false) {
+          baseRenewalMs = curExpMs;
         }
       }
 
       const planInfo = resolvePlanExpiry(body.plan_type || current.license_type || '365d', body.expires_at, baseRenewalMs, body.duration_days);
       if (planInfo.error) return res.status(400).json({ error: planInfo.error });
       const signing = getSigningMaterial();
+      if (!requireCompatibleSigningKey(res, signing)) return;
       const todayIso = new Date(nowMs).toISOString().slice(0, 10);
       // Renewals keep the customer's existing paid add-ons unless the body
       // explicitly passes a new features list (add/remove at renewal time).

@@ -12,6 +12,7 @@ const sqlite3 = require('sqlite3');
 const { JSDOM } = require('jsdom');
 const { runPageScripts } = require('./helpers/page');
 const testFetch = require('./helpers/fetch');
+const { createTestLicenseKeys, activateTestLicense } = require('./helpers/license-fixture');
 const nativeFetch = globalThis.fetch;
 
 const root = path.resolve(__dirname, '..');
@@ -20,9 +21,11 @@ const read = (...parts) => fs.readFileSync(path.join(root, ...parts), 'utf8');
 test('multi-item visit registration groups studies under one Visit/Order with a receptionist snapshot', { timeout: 60000 }, async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-visit-'));
   const port = 32000 + Math.floor(Math.random() * 20000);
+  const licenseKeys = createTestLicenseKeys();
   const env = {
     ...process.env,
     PORT: String(port),
+    RIS_LICENSE_PUBLIC_KEY: licenseKeys.publicKey,
     RIS_DB_PATH: path.join(temp, 'db.sqlite'),
     RIS_UPLOADS_DIR: path.join(temp, 'uploads'),
     RIS_BRANDING_DIR: path.join(temp, 'branding'),
@@ -57,6 +60,7 @@ test('multi-item visit registration groups studies under one Visit/Order with a 
     }
 
     const admin = (await call('/api/login', { method: 'POST', body: { username: 'admin', password: 'testadmin' } })).cookie;
+    await activateTestLicense(testFetch, base, admin, licenseKeys);
     // A dedicated receptionist with a KNOWN display name for the receipt column.
     await call('/api/users', {
       cookie: admin,
@@ -280,9 +284,11 @@ test('Job Order receipt renders two identical A4 copies with per-item rows, tota
 test('doctor workstation opens a visit with per-item tabs, active-item banner and case-list chips', { timeout: 60000 }, async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-doctabs-'));
   const port = 32000 + Math.floor(Math.random() * 20000);
+  const licenseKeys = createTestLicenseKeys();
   const env = {
     ...process.env,
     PORT: String(port),
+    RIS_LICENSE_PUBLIC_KEY: licenseKeys.publicKey,
     RIS_DB_PATH: path.join(temp, 'db.sqlite'),
     RIS_UPLOADS_DIR: path.join(temp, 'uploads'),
     RIS_BRANDING_DIR: path.join(temp, 'branding'),
@@ -314,6 +320,7 @@ test('doctor workstation opens a visit with per-item tabs, active-item banner an
     }
 
     const admin = (await call('/api/login', { method: 'POST', body: { username: 'admin', password: 'testadmin' } })).cookie;
+    await activateTestLicense(testFetch, base, admin, licenseKeys);
     await call('/api/users', {
       cookie: admin,
       method: 'POST',

@@ -1069,6 +1069,11 @@ async function serveProtectedHtml(req, res, filename, allowedRoles) {
       return res.redirect(302, `${getHomeRouteForRole(user.role)}?denied=${encodeURIComponent(deniedTag)}`);
     }
     res.setHeader('Cache-Control', 'no-store');
+    const license = await db.getSystemLicenseState();
+    if (!license.is_active) {
+      res.setHeader('X-MedCore-License-Status', String(license.status || 'missing'));
+      return res.sendFile(path.join(PUBLIC_DIR, 'activation.html'));
+    }
     return res.sendFile(path.join(PUBLIC_DIR, filename));
   } catch (err) {
     console.error(`serveProtectedHtml (${filename}) error:`, err);
@@ -1345,6 +1350,41 @@ app.use((req, res, next) => {
 
 app.use(express.static(PUBLIC_DIR, { index: false }));
 app.use('/assets', express.static(PUBLIC_DIR, { index: false }));
+
+// Server-side activation gate: deny every mutating API operation unless the
+// central server currently verifies a signed license. Keep authentication,
+// activation, diagnostics and explicitly authorized backup/recovery available.
+// Read-only GETs remain available for archival review and data export.
+const LICENSE_LOCK_MUTATION_EXEMPTIONS = new Set([
+  'POST /api/login',
+  'POST /api/logout',
+  'POST /api/license/activate',
+  'POST /api/restore',
+  'POST /api/restore/full',
+  'POST /api/admin/backups/run-now'
+]);
+app.use('/api', async (req, res, next) => {
+  const method = String(req.method || '').toUpperCase();
+  if (['GET', 'HEAD', 'OPTIONS'].includes(method)) return next();
+  const requestPath = String(req.originalUrl || req.path || '').split('?')[0];
+  const pathKey = `${method} ${requestPath}`;
+  if (LICENSE_LOCK_MUTATION_EXEMPTIONS.has(pathKey) || requestPath.startsWith('/api/admin/system/')) return next();
+  try {
+    const state = await db.getSystemLicenseState();
+    if (state.is_active) return next();
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(423).json({
+      error: state.message || 'يلزم تفعيل ترخيص صالح قبل إجراء عمليات سريرية أو مالية.',
+      code: 'LICENSE_REQUIRED',
+      license_status: state.status,
+      hardware_id: state.hardware_id,
+      facility_mode: state.facility_mode
+    });
+  } catch (err) {
+    console.error('license mutation gate error:', err);
+    return res.status(503).json({ error: 'تعذر التحقق من الترخيص؛ تم إيقاف العملية حفاظاً على البيانات.', code: 'LICENSE_CHECK_UNAVAILABLE' });
+  }
+});
 
 // ─── Security & Sanitization Helpers ────────────────────────────────────────
 

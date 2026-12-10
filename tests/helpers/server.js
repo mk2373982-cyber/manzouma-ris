@@ -6,6 +6,25 @@ const path = require('node:path');
 const net = require('node:net');
 const { spawn } = require('node:child_process');
 const sqlite3 = require('sqlite3');
+const crypto = require('node:crypto');
+const licensing = require('../../lib/licensing');
+
+// Retain ephemeral Ed25519 test private keys keyed by their public PEM so a
+// server fixture can install a signed test license without exposing keys to
+// production code or hard-coding a signing secret in the suite.
+const testPrivateKeysByPublicPem = globalThis.__medcoreTestPrivateKeysByPublicPem || new Map();
+globalThis.__medcoreTestPrivateKeysByPublicPem = testPrivateKeysByPublicPem;
+if (!crypto.__medcoreTestKeyRegistryPatched) {
+  const generateKeyPairSync = crypto.generateKeyPairSync.bind(crypto);
+  crypto.generateKeyPairSync = function generateRegisteredKeyPairSync(type, options) {
+    const pair = generateKeyPairSync(type, options);
+    if (type === 'ed25519' && options?.publicKeyEncoding?.format === 'pem' && options?.privateKeyEncoding?.format === 'pem') {
+      testPrivateKeysByPublicPem.set(String(pair.publicKey).trim(), pair.privateKey);
+    }
+    return pair;
+  };
+  Object.defineProperty(crypto, '__medcoreTestKeyRegistryPatched', { value: true });
+}
 
 const root = path.resolve(__dirname, '../..');
 async function reservePort() {
@@ -19,19 +38,37 @@ async function reservePort() {
 async function startTestServer(t, overrides = {}) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-test-'));
   const port = await reservePort();
+  const configuredPublicKey = String(overrides.RIS_LICENSE_PUBLIC_KEY || '').trim();
+  const configuredPrivateKey = configuredPublicKey ? testPrivateKeysByPublicPem.get(configuredPublicKey) : null;
+  const testLicenseKeys = overrides.disableTestLicense
+    ? null
+    : (configuredPrivateKey
+      ? { publicKey: configuredPublicKey, privateKey: configuredPrivateKey }
+      : (configuredPublicKey ? null : crypto.generateKeyPairSync('ed25519', {
+        publicKeyEncoding: { type: 'spki', format: 'pem' },
+        privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
+      })));
   const env = { ...process.env, PORT: String(port), RIS_DB_PATH: path.join(temp, 'db.sqlite'),
     RIS_UPLOADS_DIR: path.join(temp, 'uploads'), RIS_BRANDING_DIR: path.join(temp, 'branding'), DEFAULT_ADMIN_PASSWORD: 'testadmin',
     // Keep storage pointer, logs and backups inside the test sandbox so one test
     // can never influence the developer's real data root.
     MEDCORE_CONFIG_DIR: path.join(temp, 'config'), RIS_LOGS_DIR: path.join(temp, 'logs'),
     RIS_BACKUPS_DIR: path.join(temp, 'backups'),
-    RIS_TRUST_PROXY: 'false', RIS_PUBLIC_ORIGIN: '', ...overrides };
+    RIS_TRUST_PROXY: 'false', RIS_PUBLIC_ORIGIN: '',
+    ...(testLicenseKeys ? { RIS_LICENSE_PUBLIC_KEY: testLicenseKeys.publicKey } : {}),
+    ...overrides };
   const child = spawn(process.execPath, ['server.js'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const closed = new Promise(resolve => child.once('close', resolve));
   let output = '', raw;
   child.stdout.on('data', b => output += b); child.stderr.on('data', b => output += b);
+  async function closeDatabase() {
+    if (!raw) return;
+    const connection = raw;
+    raw = null;
+    await new Promise(resolve => connection.close(resolve));
+  }
   t.after(async () => {
-    if (raw) await new Promise(resolve => raw.close(resolve));
+    await closeDatabase();
     child.kill('SIGTERM'); await closed;
     fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5 });
   });
@@ -53,9 +90,30 @@ async function startTestServer(t, overrides = {}) {
     assert.equal(response.status, expected, `${method} ${url}: ${JSON.stringify(data)}\n${output}`);
     return { data, status: response.status, cookie: response.headers.get('set-cookie')?.split(';')[0] };
   }
-  async function login(username, password = 'testpass') {
-    return (await call('/api/login', { method: 'POST', body: { username, password } })).cookie;
+  async function login(username, password = 'testpass', headers = {}) {
+    return (await call('/api/login', { method: 'POST', body: { username, password }, headers })).cookie;
   }
-  return { call, login, all, run, base, env, temp, port };
+  if (testLicenseKeys) {
+    // Most feature tests need a normal licensed facility. The ephemeral
+    // signing key exists only in this test process; dedicated activation
+    // tests pass their own public key and exercise the genuinely locked state.
+    const fixtureLoginPassword = Object.hasOwn(overrides, 'DEFAULT_ADMIN_PASSWORD')
+      ? (overrides.DEFAULT_ADMIN_PASSWORD || 'admin123')
+      : 'testadmin';
+    const fixtureHeaders = env.RIS_PUBLIC_ORIGIN ? { origin: env.RIS_PUBLIC_ORIGIN } : {};
+    const cookie = await login('admin', fixtureLoginPassword, fixtureHeaders);
+    const status = (await call('/api/license/status', { cookie })).data;
+    const fixtureKey = licensing.signLicensePayload({
+      hardware_id: status.hardware_id,
+      facility_name: 'Automated Test Facility',
+      facility_mode: 'radiology',
+      expires_at: 'lifetime',
+      plan_type: 'lifetime'
+    }, testLicenseKeys.privateKey);
+    await call('/api/license/activate', { cookie, method: 'POST', body: { license_key: fixtureKey }, headers: fixtureHeaders });
+    // Do not leak fixture branding into tests that verify initial settings.
+    await run("UPDATE center_settings SET center_name_ar = '' WHERE id = 1");
+  }
+  return { call, login, all, run, closeDatabase, base, env, temp, port };
 }
 module.exports = { startTestServer };

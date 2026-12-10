@@ -283,11 +283,11 @@ test('Smart Image-Only Pruning deletes raw local + Orthanc images ONLY while pre
   assert.equal(ledgerTotal, 850, 'Financial ledger records must remain 100% untouched');
 });
 
-test('Time-bound licenses, 15-day Admin-only reminder, 7-day Grace Period, post-grace read-only archive, and Anti-Clock-Rollback', { timeout: 90000 }, async (t) => {
+test('Time-bound licenses, 15-day Admin-only reminder, immediate expiry lock, read-only archive, and Anti-Clock-Rollback', { timeout: 90000 }, async (t) => {
   const keys = makeEd25519KeyPair();
   const baseNowMs = Date.UTC(2026, 11, 6, 12, 0, 0); // 2026-12-06
 
-  // Unit verification of duration_days (30d), 15-day warning, 7-day grace period, post-grace lock, and Anti-Clock-Rollback
+  // Unit verification of exact duration_days (30d), 15-day warning, immediate expiry lock, and Anti-Clock-Rollback
   const key30d = licensing.signLicensePayload(
     {
       hardware_id: 'MK-ABCD-1111-2222',
@@ -338,20 +338,19 @@ test('Time-bound licenses, 15-day Admin-only reminder, 7-day Grace Period, post-
   assert.match(adminBanner.textContent, /تذكير هادئ للإدارة/);
   dom.window.close();
 
-  // Day 34 (4 days AFTER expiry -> within 7-day grace period): STILL active (`grace_period`)!
-  const graceMs = Date.UTC(2027, 0, 9, 12, 0, 0); // 2027-01-09 (expiry was 2027-01-05)
+  // Expired subscriptions lock immediately; read-only access remains separate from operational validity.
+  const graceMs = Date.UTC(2027, 0, 9, 12, 0, 0); // after the 2027-01-05 expiry
   const graceState = licensing.resolveLicenseState({
     licenseKey: key30d,
     hardwareId: 'MK-ABCD-1111-2222',
     publicKeyPem: keys.publicKey,
     nowMs: graceMs
   });
-  assert.equal(graceState.is_active, true);
-  assert.equal(graceState.status, 'grace_period');
-  assert.equal(graceState.in_grace_period, true);
-  assert.ok(graceState.grace_days_remaining >= 1 && graceState.grace_days_remaining <= 7);
+  assert.equal(graceState.is_active, false);
+  assert.equal(graceState.status, 'expired');
+  assert.equal(graceState.in_grace_period, false);
 
-  // Day 40 (10 days AFTER expiry -> past 7-day grace period): locked for new registrations, mode preserved for archive
+  // Further beyond expiry remains locked and preserves the signed mode for archive access
   const expiredPostGraceMs = Date.UTC(2027, 0, 15, 12, 0, 0);
   const postGraceState = licensing.resolveLicenseState({
     licenseKey: key30d,
@@ -440,7 +439,7 @@ test('Time-bound licenses, 15-day Admin-only reminder, 7-day Grace Period, post-
   const blockedCreate = await env.call('/api/studies', {
     cookie: adminCookie,
     method: 'POST',
-    expected: 403,
+    expected: 423,
     body: {
       full_name: 'حالة مرفوضة بسبب تلاعب الساعة',
       age: 30,
@@ -469,6 +468,7 @@ test('MK License Dashboard (vendor-portal) manages customers, Renewal Radar, Wha
     customersFilePath: path.join(tmpStudioDir, 'customers.json'),
     keysDir: path.join(tmpStudioDir, 'keys'),
     privateKeyPem: devKeys.privateKey,
+    clientPublicKeyPem: devKeys.publicKey,
     getNowMs: () => fixedNowMs
   });
 
@@ -503,6 +503,13 @@ test('MK License Dashboard (vendor-portal) manages customers, Renewal Radar, Wha
   const created = await createRes.json();
   assert.equal(created.ok, true);
   assert.match(created.license_key, /^MRIS1\./);
+  const dashboardPayload = JSON.parse(Buffer.from(created.license_key.split('.')[1], 'base64url').toString('utf8'));
+  assert.equal(dashboardPayload.plan_type, '30d');
+  assert.equal(dashboardPayload.facility_mode, 'lab');
+  assert.equal(dashboardPayload.hardware_id, clientHwId);
+  assert.equal(licensing.verifyLicenseKey(created.license_key, {
+    expectedHardwareId: clientHwId, publicKeyPem: devKeys.publicKey, nowMs: fixedNowMs
+  }).valid, true, 'Dashboard token signature and exact client key are compatible');
   assert.equal(normalizeEgyptWhatsAppPhone('01012345678'), '201012345678');
   assert.match(created.whatsapp_url, /^https:\/\/wa\.me\/201012345678\?text=/);
 
@@ -545,6 +552,26 @@ test('MK License Dashboard (vendor-portal) manages customers, Renewal Radar, Wha
   });
   assert.equal(activatedPoly.data.license.facility_mode, 'polyclinic');
   assert.equal(activatedPoly.data.license.is_lifetime, true);
+
+  // A Dashboard signing key that does not match MedCore's trusted public key
+  // must fail closed rather than issue a token that clients will reject.
+  const mismatchApp = createVendorPortalApp({
+    customersFilePath: path.join(tmpStudioDir, 'mismatch-customers.json'),
+    keysDir: path.join(tmpStudioDir, 'mismatch-keys'),
+    privateKeyPem: devKeys.privateKey,
+    getNowMs: () => fixedNowMs
+  });
+  const mismatchServer = mismatchApp.listen(0, '127.0.0.1');
+  await new Promise((resolve) => mismatchServer.once('listening', resolve));
+  t.after(() => new Promise((resolve) => mismatchServer.close(resolve)));
+  const mismatchSummary = await (await fetch(`http://127.0.0.1:${mismatchServer.address().port}/api/studio/summary`)).json();
+  assert.equal(mismatchSummary.keypair.matches_client_public_key, false);
+  const refusedIssue = await fetch(`http://127.0.0.1:${mismatchServer.address().port}/api/customers`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ facility_name: 'مركز لا يجب إصدار مفتاح له', hardware_id: clientHwId, facility_mode: 'lab', plan_type: '30d' })
+  });
+  assert.equal(refusedIssue.status, 503);
+  assert.equal((await refusedIssue.json()).code, 'LICENSE_SIGNING_KEY_MISMATCH');
 });
 
 test('Pre-printed Letterhead hides header/footer and applies exact custom millimeter margins in HTML & PDF', async () => {

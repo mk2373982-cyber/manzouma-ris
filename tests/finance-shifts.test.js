@@ -5,12 +5,14 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+const { createTestLicenseKeys, activateTestLicense } = require('./helpers/license-fixture');
 const root = path.resolve(__dirname, '..');
 
 test('refunds reconcile with the executing shift and transaction-date dashboard', { timeout: 60000 }, async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-refunds-'));
   const port = 32000 + Math.floor(Math.random() * 20000);
-  const env = { ...process.env, PORT: String(port), RIS_DB_PATH: path.join(temp, 'db.sqlite'),
+  const licenseKeys = createTestLicenseKeys();
+  const env = { ...process.env, PORT: String(port), RIS_LICENSE_PUBLIC_KEY: licenseKeys.publicKey, RIS_DB_PATH: path.join(temp, 'db.sqlite'),
     RIS_UPLOADS_DIR: path.join(temp, 'uploads'), RIS_BRANDING_DIR: path.join(temp, 'branding'), DEFAULT_ADMIN_PASSWORD: 'testadmin' };
   const child = spawn(process.execPath, ['server.js'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const closed = new Promise(resolve => child.once('close', resolve));
@@ -35,6 +37,7 @@ test('refunds reconcile with the executing shift and transaction-date dashboard'
       return { data, cookie: response.headers.get('set-cookie')?.split(';')[0] };
     }
     const admin = (await call('/api/login', { method: 'POST', body: { username: 'admin', password: 'testadmin' } })).cookie;
+    await activateTestLicense(fetch, base, admin, licenseKeys);
     await call('/api/users', { cookie: admin, method: 'POST', expected: 201,
       body: { username: 'reception', full_name: 'Reception', role: 'reception', password: 'testpass' } });
     const rec = (await call('/api/login', { method: 'POST', body: { username: 'reception', password: 'testpass' } })).cookie;
