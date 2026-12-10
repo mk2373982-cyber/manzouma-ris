@@ -42,7 +42,17 @@ jobs:
         run: npm run check:desktop-audit
 
       - name: Test protected Windows data ACL migration
-        run: node --test tests/windows-acl.test.js
+        shell: pwsh
+        run: |
+          $testOutput = & node --test --test-reporter=spec tests/windows-acl.test.js 2>&1
+          $testExitCode = $LASTEXITCODE
+          $testOutput | ForEach-Object { Write-Host $_ }
+          if ($testExitCode -ne 0) {
+            $diagnostic = ($testOutput -join "`n").Replace('%', '%25').Replace("`r", '').Replace("`n", '%0A')
+            Write-Host "::error title=Windows ACL integration test details::$diagnostic"
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "## Windows ACL test output`n````text`n$($testOutput -join "`n")`n````"
+            exit $testExitCode
+          }
 
       - name: Lint & verify release bundle integrity
         run: |
