@@ -26,14 +26,52 @@ const { createOrthancPacsService } = require('./lib/orthanc-pacs');
 const whatsappCloud = require('./lib/whatsapp-cloud');
 const { resolveRuntimePaths, ensureRuntimeDirectories } = require('./lib/runtime-paths');
 const licensing = require('./lib/licensing');
-const { createRotatingErrorLogger } = require('./lib/error-logger');
+const { createRotatingErrorLogger, createRotatingEventLogger, readLogTail } = require('./lib/error-logger');
 const { spawn: spawnChildProcess } = require('child_process');
 const recordPermissions = require('./lib/patient-record-permissions');
 const medicalRecord = require('./lib/medical-record');
+const storageConfig = require('./lib/storage-config');
+const { createStorageManager } = require('./lib/storage-manager');
+const { createBackupManager } = require('./lib/backup-manager');
+const { createSystemService } = require('./lib/system-service');
+const { createPublicGuard } = require('./lib/public-assets');
+const { acquireServerLock } = require('./lib/server-lock');
+const systemInfo = require('./lib/system-info');
+
+let APP_VERSION = '0.0.0';
+try { APP_VERSION = String(require('./package.json').version || APP_VERSION); } catch (_) { /* packaged without package.json */ }
 
 const pacsService = createOrthancPacsService();
 const runtimePaths = ensureRuntimeDirectories(resolveRuntimePaths());
 const errorLogger = createRotatingErrorLogger({ logsDir: runtimePaths.logsDir });
+// Operational diagnostics: startup/shutdown, backups, storage migrations and
+// service control. Kept separate from server-errors.log stack traces.
+const systemLog = createRotatingEventLogger({ logsDir: runtimePaths.logsDir });
+const STARTED_AT = new Date();
+
+// Server bind address. 0.0.0.0 serves the local network; operators can restrict
+// it to one interface for stricter deployments. It is still a LAN address by
+// design — never port-forward this port from the internet (see docs).
+const BIND_HOST = (() => {
+  const raw = String(process.env.MEDCORE_BIND_HOST || '').trim();
+  if (!raw) return '0.0.0.0';
+  const parts = raw.split('.');
+  const valid = raw === 'localhost' || (parts.length === 4 && parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255));
+  if (!valid) throw new Error('MEDCORE_BIND_HOST must be 0.0.0.0 or a valid IPv4 address of one of this server\'s network cards.');
+  return raw;
+})();
+
+const storageManager = createStorageManager({ currentPaths: runtimePaths, logger: systemLog });
+const systemService = createSystemService({ logger: systemLog });
+const backupManager = createBackupManager({
+  db,
+  paths: runtimePaths,
+  fullBackup,
+  createDbSnapshot: (destination) => db.createSnapshot(destination),
+  createFullBackup: (destination, options) => writeManagedFullBackup(destination, options || {}),
+  logger: systemLog
+});
+let serverLock = null;
 
 const app = express();
 // Direct LAN connections must not trust client-supplied forwarding headers.
@@ -965,7 +1003,7 @@ let maintenanceInProgress = false;
 const activeRequests = new Set();
 const drainListeners = new Set();
 function releaseRequest(req) {
-  if (!req.maintenanceToken) return;
+  if (!req || !req.maintenanceToken) return;
   activeRequests.delete(req.maintenanceToken);
   req.maintenanceToken = null;
   for (const listener of drainListeners) listener();
@@ -1255,9 +1293,56 @@ for (const [name, css] of [
   app.use(`/vendor/fonts/${name}`, express.static(root, { index: false, maxAge: '1h' }));
 }
 
-const serveBranding = [express.static(BRANDING_DIR, { index: false }), (_req, res) => res.sendStatus(404)];
+// Medical data must never be downloadable through the web server. The database,
+// journals and backups live outside public/ by design; the guard below is
+// defence in depth for misconfigured or migrated installations and also defeats
+// symlink/junction escapes and case-insensitive name bypasses. It runs before
+// every static mount, including the branding folder.
+const publicGuard = createPublicGuard({ publicDir: PUBLIC_DIR });
+const brandingGuard = createPublicGuard({ publicDir: BRANDING_DIR, privateFileRe: null });
+
+function notFoundStatic(res) {
+  return res.status(404).type('text/plain; charset=utf-8').send('Not found');
+}
+
+app.use((req, res, next) => {
+  if (req.path.startsWith('/api/')) return next();
+  if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+  const verdict = publicGuard.inspect(req.path);
+  if (verdict.blocked) {
+    try { systemLog.log('warn', 'static.blocked', { path: req.path, reason: verdict.reason }); } catch (_) {}
+    return notFoundStatic(res);
+  }
+  next();
+});
+
+const serveBranding = [
+  (req, res, next) => {
+    if (brandingGuard.inspect(req.path).blocked) return notFoundStatic(res);
+    next();
+  },
+  express.static(BRANDING_DIR, { index: false }),
+  (_req, res) => res.sendStatus(404)
+];
 app.use('/uploads/branding', serveBranding);
 app.use('/assets/uploads/branding', serveBranding);
+
+// A completed migration only takes effect after a restart, so the running server
+// keeps the OLD database open. Any record written now would silently disappear
+// when the migrated copy is activated — block writes until the restart.
+let storageActivationPending = false;
+const STORAGE_ACTIVATION_MESSAGE = 'تم نقل بيانات المرضى إلى مسار جديد. أعد تشغيل الخادم (خدمة MedCoreService أو من لوحة الإدارة) لتفعيل المسار الجديد قبل تسجيل أي عملية.';
+
+app.use((req, res, next) => {
+  if (!storageActivationPending) return next();
+  if (!String(req.path || '').startsWith('/api/')) return next();
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next();
+  const allowed = ['/api/login', '/api/logout', '/api/me', '/api/ping'];
+  if (allowed.includes(req.path) || req.path.startsWith('/api/admin/system/')) return next();
+  res.setHeader('Cache-Control', 'no-store');
+  return res.status(409).json({ error: STORAGE_ACTIVATION_MESSAGE, code: 'STORAGE_RESTART_REQUIRED' });
+});
+
 app.use(express.static(PUBLIC_DIR, { index: false }));
 app.use('/assets', express.static(PUBLIC_DIR, { index: false }));
 
@@ -2347,6 +2432,35 @@ app.get('/api/events', requireAuth, (req, res) => {
 
   req.on('close', () => {
     sseClients.delete(res);
+  });
+});
+
+// Public, database-free connectivity probe. Used by the client connection
+// tester (/connect.html) and by desktop launchers; it reveals nothing about the
+// centre or its patients. CORS is reflected only for private/LAN or loopback
+// origins so a browser can test an address typed by staff.
+app.use('/api/ping', (req, res, next) => {
+  const origin = systemInfo.parsePrivateOrigin(req.headers.origin);
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Access-Control-Max-Age', '600');
+  }
+  if (req.method === 'OPTIONS') return res.status(204).end();
+  next();
+});
+
+app.get('/api/ping', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    ok: true,
+    app: 'MedCore',
+    powered_by: 'Powered by MK',
+    version: APP_VERSION,
+    port: PORT,
+    server_time: new Date().toISOString()
   });
 });
 
@@ -11153,21 +11267,18 @@ async function readSchemaVersion(file) {
   finally { await new Promise(resolve => connection.close(resolve)); }
 }
 
-app.post('/api/restore/full', requireRoles('admin'), (req, res, next) => {
-  fullRestoreUpload(req, res, err => {
-    if (err || !req.file) {
-      if (req.restoreUploadDir) fs.rmSync(req.restoreUploadDir, { recursive: true, force: true });
-      return res.status(400).json({ error: 'تعذر رفع النسخة الشاملة (ZIP حتى 24 جيجابايت).' });
-    }
-    next();
-  });
-}, async (req, res) => {
+// Full restore pipeline shared by the upload endpoint and by "restore from a
+// stored backup" in the system dashboard. The archive is validated completely
+// (manifest, checksums, SQLite header, schema version) before the maintenance
+// barrier is taken, a safety backup is written, and the swap is journalled so a
+// crash or failure rolls back to the previous data.
+async function executeFullRestore(req, res, archivePath) {
   let extracted, plan, safetyStage, locked = false, journalStarted = false, committed = false, failedRecovery = false;
   const targets = [db.DB_PATH, UPLOADS_DIR, BRANDING_DIR];
   const safetyPath = `${db.DB_PATH}.pre-restore-full.zip`;
   const safetyTemp = `${safetyPath}.${crypto.randomBytes(8).toString('hex')}.tmp`;
   try {
-    extracted = await fullBackup.extractAndValidate(req.file.path);
+    extracted = await fullBackup.extractAndValidate(archivePath);
     const inputDb = path.join(extracted.dir, 'radiology.db');
     const header = Buffer.alloc(100);
     const fd = fs.openSync(inputDb, 'r');
@@ -11225,11 +11336,495 @@ app.post('/api/restore/full', requireRoles('admin'), (req, res, next) => {
     if (req.restoreUploadDir) fs.rmSync(req.restoreUploadDir, { recursive: true, force: true });
     if (locked && !failedRecovery) endMaintenance();
   }
-});
+}
+
+app.post('/api/restore/full', requireRoles('admin'), (req, res, next) => {
+  fullRestoreUpload(req, res, err => {
+    if (err || !req.file) {
+      if (req.restoreUploadDir) fs.rmSync(req.restoreUploadDir, { recursive: true, force: true });
+      return res.status(400).json({ error: 'تعذر رفع النسخة الشاملة (ZIP حتى 24 جيجابايت).' });
+    }
+    next();
+  });
+}, (req, res) => executeFullRestore(req, res, req.file.path));
+
 
 // Database-only restore cannot coordinate uploads, branding, or session revocation.
 app.post('/api/restore', requireRoles('admin'), (_req, res) => {
   res.status(410).json({ error: 'استعادة قاعدة البيانات وحدها معطلة؛ استخدم الاستعادة الشاملة بصيغة ZIP.' });
+});
+
+
+// ─── System Administration: central server, storage, backups, Windows service ─
+//
+// Every endpoint here is admin-only. The dashboard is intentionally read-mostly:
+// destructive actions require an explicit confirmation string and always keep a
+// recoverable copy of the previous state.
+
+async function auditSystemAction(req, reason, details) {
+  try {
+    await db.createAuditLog({
+      study_id: null,
+      action_type: 'edit',
+      old_values: '{}',
+      new_values: JSON.stringify(details || {}),
+      reason,
+      changed_by: req.user.id,
+      approved_by: req.user.id
+    });
+  } catch (err) {
+    console.warn('System audit log warning:', err.message);
+  }
+}
+
+// A scheduled/managed full backup runs behind the same maintenance barrier and
+// SQLite writer reservation as the manual download, so no managed file is being
+// written while it is copied.
+async function writeManagedFullBackup(destination, { req = null } = {}) {
+  let locked = false;
+  // Release the calling administration request from the maintenance drain so a
+  // dashboard-triggered backup can take the barrier; a scheduled backup passes
+  // null and simply waits for other requests.
+  await beginMaintenance(req);
+  locked = true;
+  try {
+    const stage = await stageFullBackup();
+    try {
+      await fullBackup.writeArchive(stage, fs.createWriteStream(destination, { flags: 'wx', mode: 0o600 }));
+    } finally {
+      await stage.cleanup().catch((err) => console.warn('Backup cleanup failed:', err.message));
+    }
+  } finally {
+    if (locked) endMaintenance();
+  }
+}
+
+async function readActiveSessions() {
+  const rows = await db.all(
+    `SELECT s.user_id, s.created_at, s.expires_at, u.username, u.full_name, u.role
+       FROM user_sessions s JOIN users u ON u.id = s.user_id
+      WHERE s.expires_at > datetime('now')
+      ORDER BY u.username ASC, s.created_at ASC`
+  ).catch(() => []);
+  return systemInfo.summarizeSessions(rows || []);
+}
+
+async function buildSystemOverview(req) {
+  const started = Date.now();
+  const addresses = systemInfo.listNetworkAddresses(os.networkInterfaces(), PORT);
+  const [sessions, dbRow, schemaRow, backupStatus, serviceStatus] = await Promise.all([
+    readActiveSessions(),
+    db.get('SELECT 1 AS ok').catch(() => null),
+    db.get('PRAGMA user_version').catch(() => null),
+    backupManager.getStatus().catch((err) => ({ error: err.message })),
+    systemService.status().catch((err) => ({ supported: false, detail: err.message }))
+  ]);
+  const storage = storageManager.status();
+  const disk = systemInfo.diskSpace(runtimePaths.dataRoot);
+  const networkWarnings = systemInfo.connectionWarnings({
+    addresses,
+    publicOrigin,
+    port: PORT
+  });
+  const warnings = [...networkWarnings];
+  if (!dbRow) warnings.push('قاعدة البيانات لا تستجيب حالياً. تحقق من مساحة القرص ومن ملفات السجل.');
+  if (storage.config_error) warnings.push(storage.config_error);
+  if (storage.pending_restart) warnings.push(`تم تغيير مسار البيانات إلى ${storage.data_dir} في ملف الإعدادات؛ أعد تشغيل الخادم لتفعيله.`);
+  if (!serviceStatus.autostart || !serviceStatus.autostart.configured) {
+    warnings.push('التشغيل التلقائي مع Windows غير مُهيّأ. استخدم مثبّت MedCore أو سكربت التشغيل التلقائي (docs/WINDOWS-AUTOSTART.md) حتى لا يحتاج الموظفون لتشغيل الخادم يدوياً.');
+  }
+  if (backupStatus && Array.isArray(backupStatus.warnings)) warnings.push(...backupStatus.warnings);
+  return {
+    app: {
+      name: 'MedCore',
+      version: APP_VERSION,
+      powered_by: 'Powered by MK',
+      started_at: STARTED_AT.toISOString(),
+      uptime_sec: Math.round((Date.now() - STARTED_AT.getTime()) / 1000),
+      pid: process.pid,
+      node: process.version,
+      platform: `${process.platform} ${process.arch}`,
+      server_time: new Date().toISOString(),
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || ''
+    },
+    server: {
+      port: PORT,
+      bind_host: BIND_HOST,
+      maintenance: maintenanceInProgress,
+      single_instance_guard: Boolean(serverLock),
+      urls: {
+        localhost: `http://localhost:${PORT}/`,
+        reception: addresses.length ? addresses[0].urls.reception : `http://localhost:${PORT}/`,
+        doctor: addresses.length ? addresses[0].urls.doctor : `http://localhost:${PORT}/doctor.html`,
+        admin: addresses.length ? addresses[0].urls.admin : `http://localhost:${PORT}/admin.html`
+      },
+      requested_by: req && req.ip ? req.ip : ''
+    },
+    network: {
+      addresses,
+      public_exposure_detected: addresses.some((item) => item.kind === 'public'),
+      warnings: networkWarnings
+    },
+    sessions: {
+      active_sessions: sessions.active_sessions,
+      active_users: sessions.active_users,
+      users: sessions.users,
+      event_streams: sseClients.size
+    },
+    storage: {
+      ...storage,
+      database: systemInfo.databaseSize(db.DB_PATH),
+      disk,
+      logs_dir: runtimePaths.logsDir,
+      backups_dir: runtimePaths.backupsDir,
+      uploads_size_bytes: systemInfo.directoryBytes(runtimePaths.uploadsDir)
+    },
+    backup: backupStatus,
+    service: serviceStatus,
+    health: {
+      database_ok: Boolean(dbRow && dbRow.ok === 1),
+      schema_version: schemaRow ? Number(schemaRow.user_version) || 0 : null,
+      response_ms: Date.now() - started
+    },
+    version: APP_VERSION,
+    warnings
+  };
+}
+
+app.get('/api/admin/system/overview', requireRoles('admin'), async (req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await buildSystemOverview(req));
+  } catch (err) {
+    errorLogger.logServerError('systemOverview', err);
+    console.error('GET /api/admin/system/overview error:', err);
+    res.status(500).json({ error: 'تعذر قراءة حالة الخادم.' });
+  }
+});
+
+function renderDiagnosticsText(data) {
+  const lines = [];
+  const push = (label, value) => lines.push(`${label}: ${value === undefined || value === null ? '' : value}`);
+  lines.push('MedCore diagnostics');
+  push('generated_at', data.generated_at);
+  push('version', data.app.version);
+  push('uptime_sec', data.app.uptime_sec);
+  push('pid', data.app.pid);
+  push('node', data.app.node);
+  push('platform', data.app.platform);
+  push('port', data.server.port);
+  push('bind_host', data.server.bind_host);
+  push('data_dir', data.paths.data_dir);
+  push('db_path', data.paths.db_path);
+  push('uploads_dir', data.paths.uploads_dir);
+  push('logs_dir', data.paths.logs_dir);
+  push('storage_config', data.paths.config_path);
+  push('schema_version', data.database.schema_version);
+  push('quick_check', data.database.quick_check);
+  push('database_bytes', data.database.size.total_bytes);
+  push('free_disk_bytes', data.storage.free_bytes);
+  push('backup_destination', data.backup.destination);
+  push('backup_last_success', data.backup.last_successful_backup);
+  push('service_autostart', data.service.autostart && data.service.autostart.mode);
+  push('warnings', data.warnings.join(' | '));
+  lines.push('');
+  lines.push('--- system.log (tail) ---');
+  lines.push(data.logs.system);
+  lines.push('--- server-errors.log (tail) ---');
+  lines.push(data.logs.errors);
+  return lines.join('\n');
+}
+
+app.get('/api/admin/system/diagnostics', requireRoles('admin'), async (req, res) => {
+  try {
+    const overview = await buildSystemOverview(req);
+    const quick = await db.get('PRAGMA quick_check').catch(() => null);
+    const counts = {};
+    for (const table of ['patients', 'studies', 'users', 'user_sessions']) {
+      const row = await db.get(`SELECT COUNT(*) AS count FROM ${table}`).catch(() => null);
+      counts[table] = row ? Number(row.count) || 0 : null;
+    }
+    const data = {
+      generated_at: new Date().toISOString(),
+      app: overview.app,
+      server: { port: overview.server.port, bind_host: overview.server.bind_host },
+      paths: {
+        data_dir: runtimePaths.dataRoot,
+        db_path: runtimePaths.dbPath,
+        uploads_dir: runtimePaths.uploadsDir,
+        branding_dir: runtimePaths.brandingDir,
+        backups_dir: runtimePaths.backupsDir,
+        logs_dir: runtimePaths.logsDir,
+        config_path: storageConfig.resolveStorageConfigPath()
+      },
+      environment: {
+        MEDCORE_SERVICE_MODE: process.env.MEDCORE_SERVICE_MODE === '1',
+        MEDCORE_RESTART_SUPERVISED: process.env.MEDCORE_RESTART_SUPERVISED === '1',
+        MEDCORE_DATA_DIR_OVERRIDE: Boolean(String(process.env.MEDCORE_DATA_DIR || '').trim()),
+        RIS_PUBLIC_ORIGIN_SET: Boolean(publicOrigin),
+        RIS_TRUST_PROXY: process.env.RIS_TRUST_PROXY || 'false'
+      },
+      database: {
+        size: systemInfo.databaseSize(db.DB_PATH),
+        schema_version: overview.health.schema_version,
+        quick_check: quick ? String(Object.values(quick)[0]) : 'unknown',
+        counts
+      },
+      storage: overview.storage,
+      backup: overview.backup,
+      service: overview.service,
+      warnings: overview.warnings,
+      logs: {
+        system: readLogTail(path.join(runtimePaths.logsDir, 'system.log'), 32 * 1024),
+        errors: readLogTail(path.join(runtimePaths.logsDir, 'server-errors.log'), 32 * 1024)
+      }
+    };
+    if (String(req.query.download || '') === '1') {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="medcore-diagnostics-${getTodayDateString()}.txt"`);
+      return res.send(renderDiagnosticsText(data));
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(data);
+  } catch (err) {
+    errorLogger.logServerError('systemDiagnostics', err);
+    console.error('GET /api/admin/system/diagnostics error:', err);
+    res.status(500).json({ error: 'تعذر إنشاء تقرير التشخيص.' });
+  }
+});
+
+// ─── Data storage location ──────────────────────────────────────────────────
+
+app.get('/api/admin/system/storage', requireRoles('admin'), async (_req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ...storageManager.status(),
+      database: systemInfo.databaseSize(db.DB_PATH),
+      disk: systemInfo.diskSpace(runtimePaths.dataRoot),
+      uploads_size_bytes: systemInfo.directoryBytes(runtimePaths.uploadsDir)
+    });
+  } catch (err) {
+    console.error('GET /api/admin/system/storage error:', err);
+    res.status(500).json({ error: 'تعذر قراءة إعدادات التخزين.' });
+  }
+});
+
+app.post('/api/admin/system/storage/validate', requireRoles('admin'), async (req, res) => {
+  try {
+    const report = await storageManager.inspect(req.body && req.body.path);
+    res.status(report.ok ? 200 : 400).json(report);
+  } catch (err) {
+    console.error('POST /api/admin/system/storage/validate error:', err);
+    res.status(500).json({ ok: false, errors: ['تعذر التحقق من المسار المحدد.'], warnings: [] });
+  }
+});
+
+app.post('/api/admin/system/storage/migrate', requireRoles('admin'), async (req, res) => {
+  const body = req.body || {};
+  if (String(body.confirm || '') !== 'MIGRATE') {
+    return res.status(400).json({ error: 'لتأكيد نقل بيانات المرضى اكتب كلمة MIGRATE في خانة التأكيد.' });
+  }
+  let locked = false;
+  try {
+    // Freeze writes and drain in-flight requests before any file is read.
+    await beginMaintenance(req);
+    locked = true;
+    const report = await storageManager.migrate(body.path);
+    await auditSystemAction(req, 'system_storage_migration', {
+      target: report.target,
+      previous_data_dir: report.previous_data_dir,
+      files_copied: report.files_copied,
+      bytes_copied: report.bytes_copied
+    });
+    systemLog.log('info', 'storage.migrate.completed', { by: req.user.username, target: report.target });
+    storageActivationPending = true;
+    // Belt and braces: the HTTP gate above only covers API requests, so block
+    // writes inside the database layer too (scheduled backups, audit trails,
+    // timers). The running process still holds the OLD file until the restart.
+    db.setWritesBlocked(STORAGE_ACTIVATION_MESSAGE);
+    endMaintenance();
+    locked = false;
+    res.json({
+      ...report,
+      writes_blocked: true,
+      message: 'تم نقل البيانات بنجاح. أعد تشغيل الخادم الآن لتفعيل المسار الجديد؛ تم إيقاف تسجيل البيانات مؤقتاً حتى إعادة التشغيل.'
+    });
+  } catch (err) {
+    console.error('POST /api/admin/system/storage/migrate error:', err);
+    if (locked) { endMaintenance(); locked = false; }
+    res.status(err.status || 500).json({ error: err.message || 'تعذر نقل بيانات المرضى.' });
+  } finally {
+    if (locked) endMaintenance();
+  }
+});
+
+// ─── Backup & restore controls ──────────────────────────────────────────────
+
+app.get('/api/admin/system/backup', requireRoles('admin'), async (_req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await backupManager.getStatus());
+  } catch (err) {
+    console.error('GET /api/admin/system/backup error:', err);
+    res.status(500).json({ error: 'تعذر قراءة حالة النسخ الاحتياطي.' });
+  }
+});
+
+// A backup destination must never live in a folder the web server publishes.
+const FORBIDDEN_BACKUP_ROOTS = [PUBLIC_DIR, BRANDING_DIR, UPLOADS_DIR];
+function backupDestinationProblem(target) {
+  const resolved = path.resolve(target);
+  for (const root of FORBIDDEN_BACKUP_ROOTS) {
+    const resolvedRoot = path.resolve(root);
+    if (resolved === resolvedRoot || resolved.startsWith(resolvedRoot + path.sep)) {
+      return `لا يمكن استخدام مجلد يخدمه الخادم عبر الويب كوجهة للنسخ الاحتياطية (${resolvedRoot}). اختر مجلداً خارج ملفات التطبيق والمرفقات.`;
+    }
+  }
+  return '';
+}
+
+app.put('/api/admin/system/backup/config', requireRoles('admin'), async (req, res) => {
+  try {
+    const body = req.body || {};
+    if (body.destination !== undefined && String(body.destination).trim()) {
+      const forbidden = backupDestinationProblem(String(body.destination).trim());
+      if (forbidden) return res.status(400).json({ error: forbidden });
+      const probe = backupManager.destinationStatus(path.resolve(String(body.destination).trim()));
+      if (!probe.drive_ok) return res.status(400).json({ error: probe.error || 'وجهة النسخ الاحتياطية غير متاحة.' });
+      try {
+        fs.mkdirSync(path.resolve(String(body.destination).trim()), { recursive: true, mode: 0o700 });
+        fs.accessSync(path.resolve(String(body.destination).trim()), fs.constants.W_OK);
+      } catch (err) {
+        return res.status(400).json({ error: `لا توجد صلاحية كتابة في وجهة النسخ الاحتياطية: ${err.message}` });
+      }
+    }
+    const config = await backupManager.saveConfig(body);
+    await auditSystemAction(req, 'system_backup_config', config);
+    systemLog.log('info', 'backup.config.updated', { by: req.user.username, config });
+    res.json({ config, status: await backupManager.getStatus() });
+  } catch (err) {
+    console.error('PUT /api/admin/system/backup/config error:', err);
+    res.status(500).json({ error: 'تعذر حفظ إعدادات النسخ الاحتياطي.' });
+  }
+});
+
+app.post('/api/admin/system/backup/validate-destination', requireRoles('admin'), async (req, res) => {
+  try {
+    const raw = String((req.body && req.body.path) || '').trim();
+    if (!raw) return res.status(400).json({ ok: false, error: 'أدخل مسار وجهة النسخ الاحتياطية.' });
+    const target = path.resolve(raw);
+    const forbidden = backupDestinationProblem(target);
+    if (forbidden) return res.status(400).json({ ok: false, ok_to_use: false, error: forbidden, errors: [forbidden] });
+    const status = backupManager.destinationStatus(target);
+    res.status(status.ok ? 200 : 400).json({ ...status, ok: status.ok });
+  } catch (err) {
+    console.error('POST /api/admin/system/backup/validate-destination error:', err);
+    res.status(500).json({ ok: false, error: 'تعذر التحقق من وجهة النسخ الاحتياطية.' });
+  }
+});
+
+app.post('/api/admin/system/backup/run', requireRoles('admin'), async (req, res) => {
+  try {
+    const kind = req.body && (req.body.kind === 'database' || req.body.kind === 'full') ? req.body.kind : null;
+    const result = await backupManager.run({ trigger: 'manual', kind, req });
+    await auditSystemAction(req, 'system_backup_run', { file: result.file, bytes: result.bytes, kind: result.kind, verified: result.verified });
+    res.status(201).json({
+      ...result,
+      status: await backupManager.getStatus(),
+      message: `تم إنشاء نسخة احتياطية (${result.file}) والتحقق من سلامتها.`
+    });
+  } catch (err) {
+    console.error('POST /api/admin/system/backup/run error:', err);
+    res.status(err.status || 500).json({ error: err.message || 'تعذر إنشاء النسخة الاحتياطية.' });
+  }
+});
+
+app.post('/api/admin/system/backup/verify', requireRoles('admin'), async (req, res) => {
+  try {
+    const report = await backupManager.verifyBackup(String((req.body && req.body.file) || ''));
+    res.status(report.ok ? 200 : 422).json(report);
+  } catch (err) {
+    console.error('POST /api/admin/system/backup/verify error:', err);
+    res.status(err.status || 500).json({ ok: false, error: err.message || 'تعذر التحقق من النسخة الاحتياطية.' });
+  }
+});
+
+app.get('/api/admin/system/backup/download', requireRoles('admin'), async (req, res) => {
+  try {
+    const target = await backupManager.restoreTargetPath(String(req.query.file || ''));
+    res.setHeader('Cache-Control', 'no-store');
+    res.download(target, path.basename(target));
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message || 'ملف النسخة الاحتياطية غير متاح.' });
+  }
+});
+
+app.post('/api/admin/system/backup/restore', requireRoles('admin'), async (req, res) => {
+  const body = req.body || {};
+  if (String(body.confirm || '') !== 'RESTORE') {
+    return res.status(400).json({ error: 'لتأكيد الاستعادة اكتب كلمة RESTORE في خانة التأكيد.' });
+  }
+  let archivePath;
+  try {
+    archivePath = await backupManager.restoreTargetPath(String(body.file || ''));
+  } catch (err) {
+    return res.status(err.status || 400).json({ error: err.message });
+  }
+  systemLog.log('warn', 'backup.restore.requested', { by: req.user.username, file: path.basename(archivePath) });
+  await auditSystemAction(req, 'system_backup_restore', { file: path.basename(archivePath) });
+  // Filesystem cleanup is performed by executeFullRestore itself.
+  return executeFullRestore(req, res, archivePath);
+});
+
+// ─── Windows service / automatic startup ────────────────────────────────────
+
+app.get('/api/admin/system/service', requireRoles('admin'), async (_req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await systemService.status());
+  } catch (err) {
+    console.error('GET /api/admin/system/service error:', err);
+    res.status(500).json({ error: 'تعذر قراءة حالة خدمة Windows.' });
+  }
+});
+
+app.post('/api/admin/system/service/:action', requireRoles('admin'), async (req, res) => {
+  const action = String(req.params.action || '').toLowerCase();
+  if (!['start', 'stop', 'restart'].includes(action)) {
+    return res.status(400).json({ error: 'إجراء غير معروف. المتاح: start أو stop أو restart.' });
+  }
+  // Restarting or stopping the service terminates this process, so the HTTP
+  // response must be flushed before the control command runs.
+  if (action !== 'start') {
+    const supervised = String(process.env.MEDCORE_RESTART_SUPERVISED || '') === '1';
+    const status = await systemService.status().catch(() => ({ can_control: false, supported: false }));
+    if (!status.supported && !supervised) {
+      return res.status(501).json({ error: status.detail || 'التحكم في الخدمة متاح على خادم Windows فقط.' });
+    }
+    await auditSystemAction(req, `system_service_${action}`, { service: systemService.serviceName });
+    systemLog.log('warn', `service.${action}.scheduled`, { by: req.user.username });
+    res.json({ ok: true, action, queued: true, message: action === 'restart' ? 'جارٍ إعادة تشغيل الخادم. أعد تحميل الصفحة بعد حوالي 15 ثانية.' : 'جارٍ إيقاف الخادم.' });
+    setTimeout(() => {
+      if (status.supported) {
+        systemService.control(action).catch((err) => errorLogger.logServerError('serviceControl', err, { action }));
+      } else if (supervised) {
+        // The MedCore service wrapper restarts the child process automatically.
+        process.exitCode = 75;
+        process.exit(75);
+      }
+    }, 750);
+    return;
+  }
+  try {
+    const result = await systemService.control(action);
+    await auditSystemAction(req, 'system_service_start', { service: systemService.serviceName, ok: result.ok });
+    systemLog.log('info', 'service.start.result', { ok: result.ok });
+    res.json({ ok: result.ok, action, output: result.output, state: result.state });
+  } catch (err) {
+    console.error('POST /api/admin/system/service/start error:', err);
+    res.status(err.status || 500).json({ error: err.message || 'تعذر بدء الخدمة.' });
+  }
 });
 
 // ─── Health Monitoring, External Timeout Isolation & Smart Image-Only Pruning ─
@@ -11716,10 +12311,85 @@ async function startServer() {
         process.exit(0);
         return;
       }
+      // Second guard, for the window before the socket is bound (service
+      // restart racing a desktop shortcut, two scheduled tasks, etc.).
+      try {
+        serverLock = acquireServerLock({
+          lockPath: path.join(LOGS_DIR, 'medcore-server.lock'),
+          port: PORT,
+          host: BIND_HOST,
+          logger: systemLog
+        });
+        process.once('exit', () => serverLock.release());
+      } catch (lockErr) {
+        if (lockErr.code === 'INSTANCE_RUNNING') {
+          // The recorded PID may have been recycled by an unrelated process
+          // after a crash or reboot. Only refuse when a MedCore server really
+          // answers; otherwise take the stale lock over (and mark it).
+          const recordedPort = lockErr.existing && lockErr.existing.port ? lockErr.existing.port : PORT;
+          const live = await probeRunningServerInstance(recordedPort);
+          if (!live.running) {
+            try {
+              serverLock = acquireServerLock({
+                lockPath: path.join(LOGS_DIR, 'medcore-server.lock'),
+                port: PORT,
+                host: BIND_HOST,
+                logger: systemLog,
+                assumeStale: true
+              });
+              process.once('exit', () => serverLock.release());
+              systemLog.log('warn', 'server.lock.recycled-pid', { pid: lockErr.existing && lockErr.existing.pid });
+              lockErr = null;
+            } catch (retryErr) {
+              lockErr = retryErr;
+            }
+          }
+        }
+        if (lockErr) {
+          errorLogger.logServerError('singleInstanceLock', lockErr);
+          console.error(lockErr.message);
+          systemLog.log('error', 'server.lock.denied', { message: lockErr.message });
+          openSystemBrowser(`http://localhost:${PORT}/`);
+          process.exit(0);
+          return;
+        }
+      }
     }
 
+    // A storage migration is only activated by the pointer file; clean up any
+    // interrupted attempt before anything opens the database.
+    await storageManager.recover().catch((err) => systemLog.log('warn', 'storage.recovery.error', { message: err.message }));
+
+    // An interrupted restore leaves the database moved aside with a recovery
+    // journal; finish that first so the guard below does not mistake it for a
+    // lost data root.
     fullRestore.recover([db.DB_PATH, UPLOADS_DIR, BRANDING_DIR]);
+
+    // Never silently create an empty database when the configured location once
+    // held live data (disconnected drive, wrong path, failed migration).
+    storageConfig.assertExistingDataAvailable({
+      dataRoot: runtimePaths.dataRoot,
+      dbPath: db.DB_PATH,
+      configPath: storageConfig.resolveStorageConfigPath(process.env, Boolean(process.pkg))
+    });
     await db.initDatabase();
+    const schemaRow = await db.get('PRAGMA user_version').catch(() => null);
+    storageConfig.markDataRootInitialized(runtimePaths.dataRoot, {
+      appVersion: APP_VERSION,
+      dbRelativePath: path.relative(runtimePaths.dataRoot, db.DB_PATH).split(path.sep).join('/')
+    });
+    systemLog.log('info', 'server.started', {
+      version: APP_VERSION,
+      port: PORT,
+      bind_host: BIND_HOST,
+      data_dir: runtimePaths.dataRoot,
+      schema_version: schemaRow ? Number(schemaRow.user_version) || 0 : null,
+      node: process.version,
+      platform: process.platform,
+      service_mode: process.env.MEDCORE_SERVICE_MODE === '1',
+      packaged: Boolean(process.pkg)
+    });
+
     const initialToggles = await getEffectiveFeatureToggles().catch(() => ({}));
     if (initialToggles.enable_daily_auto_backup) {
       await ensureDailyAutoBackup({ force: false }).catch((err) => console.warn('Initial daily auto-backup warning:', err.message));
@@ -11735,7 +12405,12 @@ async function startServer() {
       }, 6 * 60 * 60 * 1000);
       autoBackupTimer.unref();
     }
-    httpServer = app.listen(PORT, '0.0.0.0', () => {
+    // Service-mode graceful stop handshake (Windows only, no-op elsewhere).
+    watchServiceStopRequests();
+    // Administrator-configured scheduled backups (full archive or .db snapshot)
+    // run in the background; the first check happens one minute after boot.
+    backupManager.start();
+    httpServer = app.listen(PORT, BIND_HOST, () => {
       const ips = getLocalNetworkIPs();
       console.log('\n============================================================');
       console.log('  MedCore — نظام إدارة المنشآت الطبية المتكامل (Powered by MK)');
@@ -11756,6 +12431,7 @@ async function startServer() {
         console.log('\n  ملاحظة: لم يتم اكتشاف واجهة شبكة خارجية حالياً.');
       }
       console.log('============================================================\n');
+      systemLog.log('info', 'server.listening', { port: PORT, bind_host: BIND_HOST, addresses: ips.map((item) => item.address) });
     });
     httpServer.on('error', async (err) => {
       if (err.code === 'EADDRINUSE') {
@@ -11782,6 +12458,33 @@ async function startServer() {
   }
 }
 
+// The Windows service host cannot send SIGTERM to a child process, so it asks
+// for a graceful stop by creating this file instead of killing the process.
+// Killing the server during a WAL checkpoint can lose the last committed
+// transaction, so the request file is the primary path and the kill in the host
+// is only the timeout fallback.
+const SERVICE_STOP_REQUEST_FILE = 'shutdown.request';
+let serviceStopWatcher = null;
+
+function watchServiceStopRequests() {
+  if (serviceStopWatcher || process.platform !== 'win32') return;
+  if (String(process.env.MEDCORE_SERVICE_MODE || '') !== '1') return;
+  const dirs = new Set([LOGS_DIR]);
+  const programData = process.env.PROGRAMDATA || process.env.ProgramData;
+  if (programData) dirs.add(path.join(programData, 'MedCore', 'logs'));
+  const files = Array.from(dirs).map((dir) => path.join(dir, SERVICE_STOP_REQUEST_FILE));
+  serviceStopWatcher = setInterval(() => {
+    for (const file of files) {
+      if (!fs.existsSync(file)) continue;
+      try { fs.rmSync(file, { force: true }); } catch (_) {}
+      systemLog.log('info', 'service.stop.requested', { file });
+      shutdown('SERVICE_STOP');
+      return;
+    }
+  }, 500);
+  if (typeof serviceStopWatcher.unref === 'function') serviceStopWatcher.unref();
+}
+
 // Stop accepting connections, end event streams, let in-flight requests finish
 // and close SQLite cleanly (WAL checkpoint) on Ctrl+C or a service stop.
 async function shutdown(signal) {
@@ -11791,6 +12494,12 @@ async function shutdown(signal) {
     clearInterval(autoBackupTimer);
     autoBackupTimer = null;
   }
+  if (serviceStopWatcher) {
+    clearInterval(serviceStopWatcher);
+    serviceStopWatcher = null;
+  }
+  backupManager.stop();
+  systemLog.log('info', 'server.shutdown', { signal });
   console.log(`${signal} received; shutting down the RIS server...`);
   const forceExit = setTimeout(() => {
     console.error('Shutdown timed out; forcing exit.');
@@ -11812,6 +12521,7 @@ async function shutdown(signal) {
   } catch (err) {
     console.error('Database close error during shutdown:', err);
   }
+  if (serverLock) serverLock.release();
   process.exit(0);
 }
 

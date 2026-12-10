@@ -376,12 +376,20 @@ test('Time-bound licenses, 15-day Admin-only reminder, 7-day Grace Period, post-
   assert.equal(rolledBackState.code, 'LICENSE_CLOCK_ROLLBACK');
   assert.equal(rolledBackState.clock_rollback, true);
 
-  // End-to-end live server check: Anti-Clock-Rollback & Post-Grace Read-Only Patient Archive
+  // End-to-end live server check: Anti-Clock-Rollback & Post-Grace Read-Only Patient Archive.
+  // The simulated clock is pinned to "now" (not a hard-coded calendar date): the
+  // licence table also records real-clock activity, so a fixed future-free date
+  // makes the suite fail the moment that date becomes "the past".
+  const liveNow = new Date();
+  const isoDay = (ms) => new Date(ms).toISOString().slice(0, 10);
+  const liveIssued = isoDay(liveNow.getTime() - 24 * 3600 * 1000);
+  const liveExpiry = isoDay(liveNow.getTime() + 30 * 24 * 3600 * 1000);
+  const futureActivity = new Date(liveNow.getTime() + 8 * 24 * 3600 * 1000).toISOString();
   const env = await startTestServer(t, {
     RIS_LICENSE_PUBLIC_KEY: keys.publicKey,
     RIS_TRIAL_DAYS: '0',
     RIS_TRIAL_MAX_STUDIES: '0',
-    RIS_SYSTEM_CLOCK_NOW_ISO: '2026-12-10T12:00:00.000Z'
+    RIS_SYSTEM_CLOCK_NOW_ISO: liveNow.toISOString()
   });
   const adminCookie = await env.login('admin', 'testadmin');
   const statusRes = await env.call('/api/license/status', { cookie: adminCookie });
@@ -392,8 +400,8 @@ test('Time-bound licenses, 15-day Admin-only reminder, 7-day Grace Period, post-
       hardware_id: hwId,
       facility_mode: 'radiology',
       facility_name: 'مركز الشفاء للأشعة',
-      issued_at: '2026-12-01',
-      expires_at: '2026-12-20'
+      issued_at: liveIssued,
+      expires_at: liveExpiry
     },
     keys.privateKey
   );
@@ -421,8 +429,8 @@ test('Time-bound licenses, 15-day Admin-only reminder, 7-day Grace Period, post-
   });
   assert.equal(createdStudy.data.full_name, 'مريض الأرشيف الدائم');
 
-  // Simulate future activity recorded at 2026-12-18 (i.e. Windows clock was later rolled backward to 2026-12-10!)
-  await env.run(`UPDATE system_license SET last_activity_at = '2026-12-18T12:00:00.000Z' WHERE id = 1`);
+  // Simulate future activity (the Windows clock was later rolled backward).
+  await env.run(`UPDATE system_license SET last_activity_at = '${futureActivity}' WHERE id = 1`);
 
   const rollbackStatus = await env.call('/api/license/status', { cookie: adminCookie });
   assert.equal(rollbackStatus.data.is_active, false);
@@ -663,7 +671,7 @@ test('MedCore commercial packaging stages clean bundle, enforces %PROGRAMDATA%\\
 
   // 3. Validate Inno Setup installer (`installer/medcore-setup.iss`) requirements
   const issContent = fs.readFileSync(path.join(ROOT_DIR, 'installer', 'medcore-setup.iss'), 'utf8');
-  assert.match(issContent, /OutputBaseFilename=MedCore-Setup/);
+  assert.match(issContent, /OutputBaseFilename=MK-MedCore-Server-Setup/);
   assert.match(issContent, /\{commonappdata\}\\MedCore/);
   assert.match(issContent, /sc\.exe.*create \{#MyServiceName\}.*start= auto/);
   assert.match(issContent, /sc\.exe.*failure \{#MyServiceName\}.*restart\/5000/);

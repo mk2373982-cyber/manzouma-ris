@@ -21,6 +21,10 @@ async function startTestServer(t, overrides = {}) {
   const port = await reservePort();
   const env = { ...process.env, PORT: String(port), RIS_DB_PATH: path.join(temp, 'db.sqlite'),
     RIS_UPLOADS_DIR: path.join(temp, 'uploads'), RIS_BRANDING_DIR: path.join(temp, 'branding'), DEFAULT_ADMIN_PASSWORD: 'testadmin',
+    // Keep storage pointer, logs and backups inside the test sandbox so one test
+    // can never influence the developer's real data root.
+    MEDCORE_CONFIG_DIR: path.join(temp, 'config'), RIS_LOGS_DIR: path.join(temp, 'logs'),
+    RIS_BACKUPS_DIR: path.join(temp, 'backups'),
     RIS_TRUST_PROXY: 'false', RIS_PUBLIC_ORIGIN: '', ...overrides };
   const child = spawn(process.execPath, ['server.js'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const closed = new Promise(resolve => child.once('close', resolve));
@@ -52,6 +56,6 @@ async function startTestServer(t, overrides = {}) {
   async function login(username, password = 'testpass') {
     return (await call('/api/login', { method: 'POST', body: { username, password } })).cookie;
   }
-  return { call, login, all, run, base };
+  return { call, login, all, run, base, env, temp, port };
 }
 module.exports = { startTestServer };

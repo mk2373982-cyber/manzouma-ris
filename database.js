@@ -11,6 +11,63 @@ let db = null;
 let closingConnection = false;
 const activeTransactions = new Set();
 
+// A completed storage migration only takes effect after a restart: the running
+// process still holds the OLD database file. Every write path in this module is
+// funneled through the guard below, so a background job (scheduler, audit trail,
+// licence heartbeat) can never resurrect a stale database behind the HTTP
+// middleware's back.
+let writesBlockedReason = '';
+
+function setWritesBlocked(reason) {
+  writesBlockedReason = String(reason || 'تم إيقاف تسجيل البيانات مؤقتاً. أعد تشغيل الخادم.');
+  return writesBlockedReason;
+}
+
+function clearWritesBlocked() {
+  writesBlockedReason = '';
+}
+
+function isWritesBlocked() {
+  return Boolean(writesBlockedReason);
+}
+
+function writesBlockedError() {
+  const error = new Error(writesBlockedReason || 'تم إيقاف تسجيل البيانات مؤقتاً. أعد تشغيل الخادم.');
+  error.code = 'STORAGE_RESTART_REQUIRED';
+  error.status = 409;
+  return error;
+}
+
+// Leading whitespace, SQL comments and PRAGMA statements are stripped before
+// deciding whether a statement can modify the database.
+const WRITE_STATEMENT_RE = /^(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|VACUUM|REINDEX|ANALYZE|ATTACH|DETACH)\b/i;
+const WRITE_PRAGMA_RE = /^PRAGMA\s+[A-Za-z0-9_]+\s*(?:=|\()/i;
+
+function stripLeadingNoise(sql) {
+  let text = String(sql || '');
+  for (;;) {
+    const before = text;
+    text = text.replace(/^\s+/, '');
+    text = text.replace(/^--[^\n]*(?:\n|$)/, '');
+    text = text.replace(/^\/\*[\s\S]*?\*\//, '');
+    if (text === before) return text;
+  }
+}
+
+function statementWrites(sql) {
+  const text = stripLeadingNoise(sql);
+  if (!text) return false;
+  if (/^BEGIN\b/i.test(text)) return false;
+  if (/^PRAGMA\s+[A-Za-z0-9_]+\s*(?:;|$)/i.test(text)) return false;
+  return WRITE_STATEMENT_RE.test(text) || WRITE_PRAGMA_RE.test(text);
+}
+
+function assertWritable(sql) {
+  if (!writesBlockedReason) return;
+  if (!statementWrites(sql)) return;
+  throw writesBlockedError();
+}
+
 const DEFAULT_CENTER_SETTINGS = Object.freeze({
   id: 1,
   center_name_ar: '',
@@ -78,6 +135,11 @@ function openConnection() {
 function run(sql, params = []) {
   return new Promise((resolve, reject) => {
     if (!db) return reject(new Error('Database connection is not initialized'));
+    try {
+      assertWritable(sql);
+    } catch (blocked) {
+      return reject(blocked);
+    }
     db.run(sql, params, function (err) {
       if (err) return reject(err);
       resolve({ lastID: this.lastID, changes: this.changes });
@@ -1360,6 +1422,9 @@ function withTransaction(work) {
 
 async function runTransaction(work) {
   if (!db) throw new Error('Database connection is not initialized');
+  // A transaction opens its own connection straight to the database file, so it
+  // must obey the same stale-database guard as the shared connection.
+  if (writesBlockedReason) throw writesBlockedError();
   const conn = await new Promise((resolve, reject) => {
     const connection = new sqlite3.Database(DB_PATH, err => err ? reject(err) : resolve(connection));
   });
@@ -1981,5 +2046,9 @@ module.exports = {
   getDailyExpensesTotal,
   getExpense,
   deleteExpense,
+  setWritesBlocked,
+  clearWritesBlocked,
+  isWritesBlocked,
+  statementWrites,
   getDb: () => db
 };

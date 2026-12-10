@@ -1,7 +1,9 @@
 name: Release Windows Installers
 
 # Commercial release pipeline: whenever a version tag (v1.0.0, v1.0.1, ...) is
-# pushed, build BOTH Windows installers (MedCore server + Manzouma Word helper)
+# pushed, build BOTH Windows installers
+#   - MK-MedCore-Server-Setup.exe  (central server: runtime + service + LAN)
+#   - MK-MedCore-Client-Setup.exe  (workstation: Word helper + connection wizard)
 # and publish them on the official GitHub Release with auto-generated notes.
 on:
   push:
@@ -47,13 +49,13 @@ jobs:
       - name: Install Inno Setup 6
         run: choco install innosetup -y
 
-      - name: Compile MedCore-Setup.exe (main server installer)
+      - name: Compile MK-MedCore-Server-Setup.exe (central server installer)
         shell: pwsh
         run: |
           npm run build:medcore
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "installer\medcore-setup.iss"
 
-      - name: Compile Manzouma-Word-Setup.exe (Word helper installer)
+      - name: Compile MK-MedCore-Client-Setup.exe (workstation installer)
         shell: pwsh
         run: |
           # node18-win-x64: last pkg base binaries that load on Windows 7 SP1
@@ -69,7 +71,7 @@ jobs:
       - name: Verify installer artifacts exist and are non-trivial
         shell: pwsh
         run: |
-          $artifacts = @("dist\installer\MedCore-Setup.exe", "desktop-listener\dist\Manzouma-Word-Setup.exe")
+          $artifacts = @("dist\installer\MK-MedCore-Server-Setup.exe", "desktop-listener\dist\MK-MedCore-Client-Setup.exe")
           foreach ($artifact in $artifacts) {
             if (-not (Test-Path $artifact)) { throw "Missing installer artifact: $artifact" }
             $sizeMb = [math]::Round((Get-Item $artifact).Length / 1MB, 1)
@@ -85,12 +87,12 @@ jobs:
           $exists = gh release view "$env:GITHUB_REF_NAME" 2>$null
           if ($LASTEXITCODE -eq 0) {
             gh release upload "$env:GITHUB_REF_NAME" --clobber `
-              "dist/installer/MedCore-Setup.exe#MedCore-Setup.exe (MedCore Server Installer)" `
-              "desktop-listener/dist/Manzouma-Word-Setup.exe#Manzouma-Word-Setup.exe (Word Helper Installer)"
+              "dist/installer/MK-MedCore-Server-Setup.exe#MK-MedCore-Server-Setup.exe (Central Server)" `
+              "desktop-listener/dist/MK-MedCore-Client-Setup.exe#MK-MedCore-Client-Setup.exe (Workstation Client)"
           } else {
             gh release create "$env:GITHUB_REF_NAME" `
               --title "MedCore $env:GITHUB_REF_NAME" `
               --generate-notes `
-              "dist/installer/MedCore-Setup.exe#MedCore-Setup.exe (MedCore Server Installer)" `
-              "desktop-listener/dist/Manzouma-Word-Setup.exe#Manzouma-Word-Setup.exe (Word Helper Installer)"
+              "dist/installer/MK-MedCore-Server-Setup.exe#MK-MedCore-Server-Setup.exe (Central Server)" `
+              "desktop-listener/dist/MK-MedCore-Client-Setup.exe#MK-MedCore-Client-Setup.exe (Workstation Client)"
           }

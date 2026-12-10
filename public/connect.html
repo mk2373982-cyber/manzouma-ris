@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>فحص الاتصال بالخادم — MedCore</title>
+  <meta name="description" content="أداة فحص اتصال أجهزة المركز بالخادم المركزي: عنوان الخادم، المنفذ، والحلول العملية عند تعذر الاتصال.">
+  <link rel="stylesheet" href="/fonts.css">
+  <link rel="stylesheet" href="/tailwind.css">
+  <link rel="stylesheet" href="/styles.css">
+  <meta name="theme-color" content="#0F766E">
+  <link rel="icon" type="image/png" sizes="32x32" href="/app-icon-32.png">
+</head>
+<body class="min-h-screen bg-[#f4f7fb] text-slate-900">
+  <header class="bg-white border-b border-slate-200">
+    <div class="max-w-4xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+      <a href="/" class="font-display text-lg font-extrabold text-[#0f3b68]">نظام إدارة المركز</a>
+      <a href="/login.html" class="text-xs font-bold px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800">تسجيل الدخول</a>
+    </div>
+  </header>
+
+  <main class="max-w-4xl mx-auto px-4 sm:px-6 py-8 space-y-6">
+    <section class="atelier-card p-6 space-y-3">
+      <h1 class="font-display text-xl font-extrabold text-[#0B1F3A]">فحص الاتصال بالخادم المركزي</h1>
+      <p class="text-sm text-slate-600 leading-relaxed">
+        استخدم هذه الصفحة على جهاز الريسبشن أو الطبيب أو المعمل للتحقق من الوصول إلى الخادم. لا تحتاج إلى تسجيل دخول، ولا تعرض أي بيانات مرضى.
+      </p>
+      <div class="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700 leading-relaxed">
+        <strong>عنوان هذا الجهاز الحالي:</strong>
+        <span id="connectSelf" class="font-mono" dir="ltr">—</span>
+      </div>
+    </section>
+
+    <section class="atelier-card p-6 space-y-4">
+      <h2 class="font-display text-lg font-bold text-[#0B1F3A]">اختبار عنوان الخادم</h2>
+      <form id="connectForm" class="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end" novalidate>
+        <label class="sm:col-span-3 block text-xs font-bold text-slate-700">عنوان الخادم (IP أو اسم الجهاز)
+          <input id="connectAddress" type="text" dir="ltr" required placeholder="192.168.1.10:3000" class="mt-1 w-full atelier-input font-mono text-xs text-left bg-white">
+        </label>
+        <button type="submit" id="connectTestBtn" class="btn-atelier-primary px-4 py-2.5 text-xs font-bold">فحص الاتصال</button>
+      </form>
+      <p class="text-[11px] text-slate-500">يمكنك كتابة العنوان كاملاً مثل <span class="font-mono" dir="ltr">http://192.168.1.10:3000</span> أو العنوان والمنفذ فقط.</p>
+      <div id="connectResult" class="hidden rounded-xl border px-4 py-3 text-xs font-bold leading-relaxed" role="status" aria-live="polite"></div>
+    </section>
+
+    <section class="atelier-card p-6 space-y-3">
+      <h2 class="font-display text-lg font-bold text-[#0B1F3A]">خطوات الحل عند تعذر الاتصال</h2>
+      <ol class="list-decimal pr-5 space-y-2 text-sm text-slate-700 leading-relaxed">
+        <li>تأكد أن جهاز الخادم يعمل وأن برنامج MedCore يعمل عليه (اطلب من الإدارة فتح لوحة الإدارة ← النظام والخادم ← حالة الخادم).</li>
+        <li>تأكد أن هذا الجهاز متصل بنفس شبكة المركز (نفس الراوتر/السويتش) وليس على شبكة أو VPN أخرى.</li>
+        <li>تأكد أن عنوان الخادم صحيح. يُفضّل تثبيت عنوان الخادم من الراوتر (DHCP Reservation) حتى لا يتغير بعد إعادة التشغيل.</li>
+        <li>إذا كان الاتصال يعمل على جهاز الخادم نفسه ولا يعمل على الأجهزة الأخرى، فغالباً جدار حماية Windows يمنع المنفذ. اسمح بالمنفذ على "الشبكات الخاصة" فقط، ولا تفتحه على الإنترنت.</li>
+        <li>أعد تشغيل خدمة MedCore من لوحة الإدارة أو من خدمات Windows، ثم أعد المحاولة.</li>
+        <li>إذا استمرت المشكلة، صدّر تقرير التشخيص من لوحة الإدارة (النظام والخادم ← تنزيل تقرير التشخيص) وأرسله للدعم الفني.</li>
+      </ol>
+      <div class="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-bold text-rose-900 leading-relaxed">
+        تحذير أمني: لا تفتح منفذ الخادم على الإنترنت ولا تضبط إعادة توجيه من الراوتر (Port Forwarding). الوصول يجب أن يكون من داخل شبكة المركز فقط.
+      </div>
+    </section>
+
+    <section class="atelier-card p-6 space-y-2">
+      <h2 class="font-display text-lg font-bold text-[#0B1F3A]">المساعد الذكي (Smart Helper) وتكامل Word</h2>
+      <p class="text-sm text-slate-600 leading-relaxed">
+        يُضبط عنوان الخادم في برنامج المساعد الذكي مرة واحدة لكل جهاز (عنوان الشبكة المحلية نفسه المستخدم في المتصفح).
+        إذا فشل المساعد في الاتصال، اختبر العنوان هنا أولاً ثم أعد تشغيل المساعد.
+      </p>
+    </section>
+  </main>
+
+  <script src="connect.js"></script>
+</body>
+</html>
