@@ -837,6 +837,9 @@ function createWordAddinRouter({
         });
       }
       const note = await medicalRecord.createNote(db, {
+        // createNote re-asserts the owner, its approval state and this scope
+        // INSIDE its transaction, so the checks above are only a fast refusal.
+        authorize: { scope: writeScope },
         patientId,
         studyId: id,
         visitId: study.visit_id ? Number(study.visit_id) : Number(study.id),
@@ -1015,6 +1018,12 @@ function createWordAddinRouter({
             }
           }
         }
+      } else if (!recordPermissions.hasPermission(ctx.effective, 'view_previous_visits')) {
+        // A patient-level document has no visit that could authorize it, and the
+        // narrowed record projection omits these rows entirely. Listing must not
+        // disagree with delivery, so the bytes are refused on the same rule
+        // instead of relying on the caller not knowing the attachment id.
+        return denyRecordPermission(res, ctx, 'view_previous_visits');
       }
 
       const resolvedRoot = path.resolve(uploadsDir);

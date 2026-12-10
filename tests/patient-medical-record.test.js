@@ -297,20 +297,21 @@ test('approved reports cannot be silently overwritten and doctors browse prior r
   assert.match(copyData.prior.report_plain_text, /No active disease/);
   assert.equal(copyData.prior.immutable, true);
 
-  // A new note may be appended to an approved study (an addendum is new
-  // content), but it is born locked: it can never be corrected in place while
-  // the report stays approved, and the approved report text itself is intact.
-  const addendum = (await env.call(`/api/patients/${patient.id}/medical-record/notes`, {
-    cookie: doctor, method: 'POST', expected: 201,
-    body: { body: 'addendum after approval', study_id: priorId }
-  })).data.note;
-  assert.equal(addendum.editable, false, 'notes under an approved report are frozen');
-  assert.equal(addendum.study_approved, true);
-  const lockedCorrection = await env.call(`/api/patients/${patient.id}/medical-record/notes/${addendum.id}/correct`, {
+  // Approval eligibility is enforced at the SHARED write boundary, so the
+  // browser route now refuses exactly what the Word Helper already refused:
+  // no note may be appended under an already-approved report. Previously the
+  // browser created the row and merely marked it frozen, which meant the same
+  // operation succeeded or failed depending on which client asked.
+  const addendum = await env.call(`/api/patients/${patient.id}/medical-record/notes`, {
     cookie: doctor, method: 'POST', expected: 409,
-    body: { body: 'trying to rewrite the addendum', reason: 'correction' }
+    body: { body: 'addendum after approval', study_id: priorId }
   });
-  assert.match(lockedCorrection.data.error, /معتمد|مقفل/);
+  assert.match(addendum.data.error, /معتمد|مقفل/, 'the approval gate explains itself');
+  const leaked = await env.all(
+    "SELECT COUNT(*) AS c FROM patient_clinical_notes WHERE body = 'addendum after approval'"
+  );
+  assert.equal(Number(leaked[0].c), 0, 'no note row is written under an approved report');
+  // The approved report itself is untouched, byte for byte.
   const reportStillIntact = await env.all('SELECT report_text FROM studies WHERE id = ?', [priorId]);
   assert.match(reportStillIntact[0].report_text, /No active disease/);
 });
@@ -810,6 +811,12 @@ test('REGRESSION: revoking view_previous_visits removes reports, derived clinica
     performing_provider_id: doctorId,
     clinical_data: { diagnosis: 'OLD VISIT DIAGNOSIS', medications: [{ name: 'قديم', dose: '1' }] }
   });
+  // The note is written BEFORE the report is approved: approval eligibility is
+  // enforced at the shared write boundary, so a note can no longer be appended
+  // under an already-finalized report (see the approval test above).
+  await env.call(`/api/patients/${patient.id}/medical-record/notes`, {
+    cookie: admin, method: 'POST', expected: 201, body: { body: 'old visit note', study_id: oldVisit.id }
+  });
   await env.call(`/api/studies/${oldVisit.id}/report`, {
     cookie: doctor, method: 'PUT', expected: 200,
     body: { status: 'completed', report_text: '<p>IMPRESSION: old visit secret</p>', signature_name: 'د. س' }
@@ -820,10 +827,7 @@ test('REGRESSION: revoking view_previous_visits removes reports, derived clinica
     performing_provider_id: doctorId,
     clinical_data: { diagnosis: 'CURRENT VISIT DIAGNOSIS' }
   });
-  // A note and a document on the OLD visit.
-  await env.call(`/api/patients/${patient.id}/medical-record/notes`, {
-    cookie: admin, method: 'POST', expected: 201, body: { body: 'old visit note', study_id: oldVisit.id }
-  });
+  // A document on the OLD visit.
   const up = await uploadDocuments(env, admin, patient.id, [['old.pdf', 'application/pdf', MINIMAL_PDF]], {
     study_id: oldVisit.id, category: 'radiology_report', title: 'old visit document'
   });
@@ -1960,6 +1964,322 @@ test('REGRESSION: same-department historical visits stay hidden when previous-vi
   assert.equal(scoped.summary.total_paid, 250);
   assert.equal(scoped.summary.total_examinations, 1);
   assert.equal(scoped.summary.total_visits, 1);
+});
+
+test('REGRESSION: deleting a study never turns its linked notes into standalone notes', { timeout: 150000 }, async (t) => {
+  // `patient_clinical_notes.study_id` is ON DELETE SET NULL, so notes outlive
+  // the examination they belong to. Without a recorded owner such a note looks
+  // standalone and would be scoped by its author-supplied label.
+  const f = await makePolyclinicFixture(t);
+  const { env, admin, radDoc, labDoc, patient, labVisit } = f;
+
+  // A study with NO financial rows: a paid study cannot be deleted at all
+  // ("linked to preserved financial movements"), and the point here is the note
+  // surviving a successful deletion.
+  const freeVisit = await registerVisit(env, admin, {
+    patient_id: patient.id, modality: 'CT', study_name: 'CT Deletable', price: 0, paid_amount: 0,
+    performing_provider_id: f.radId
+  });
+  // A LEGACY row: written before owner_study_id existed, so it carries a live
+  // study link but no recorded owner. The deletion path must still stamp the
+  // owner from that link, otherwise the row becomes a standalone note.
+  await env.run(
+    `INSERT INTO patient_clinical_notes
+       (patient_id, study_id, visit_id, note_type, title, body, specialty_fields_json,
+        author_id, author_name, department, version, status, owner_study_id, owner_department)
+     VALUES (?, ?, ?, 'clinical_note', '', 'note that outlives its study', '{}', NULL, 'admin', 'radiology', 1, 'active', NULL, '')`,
+    [patient.id, freeVisit.id, freeVisit.visit_id]
+  );
+  const note = (await env.all(
+    'SELECT id, owner_study_id, owner_department FROM patient_clinical_notes WHERE body = ?',
+    ['note that outlives its study']
+  ))[0];
+  assert.equal(note.owner_study_id, null, 'the legacy row starts with no recorded owner');
+
+  // Lab could NOT see it while the study existed…
+  const beforeLab = (await env.call(`/api/patients/${patient.id}/medical-record/notes`, { cookie: labDoc })).data.notes;
+  assert.equal(beforeLab.some((n) => n.id === note.id), false);
+
+  // …and deleting the owning study must not hand it to them.
+  const del = await fetch(`${env.base}/api/studies/${freeVisit.id}`, {
+    method: 'DELETE', headers: { cookie: admin, 'content-type': 'application/json' }
+  });
+  const delBody = await del.text();
+  assert.equal(del.status, 200, `the manager-authorized deletion succeeds: ${delBody.slice(0, 300)}`);
+
+  const row = (await env.all(
+    'SELECT study_id, owner_study_id, owner_department, status FROM patient_clinical_notes WHERE id = ?',
+    [note.id]
+  ))[0];
+  assert.equal(row.study_id, null, 'the live link is cleared by the foreign key');
+  assert.equal(row.owner_study_id, freeVisit.id, 'but the original owner is preserved');
+  assert.equal(row.owner_department, 'radiology', 'and so is its department');
+  assert.equal(row.status, 'active', 'the note itself is retained, not deleted');
+
+  const afterLab = (await env.call(`/api/patients/${patient.id}/medical-record/notes`, { cookie: labDoc })).data.notes;
+  assert.equal(afterLab.some((n) => n.id === note.id), false,
+    'the orphaned note did not become a standalone lab note');
+
+  // No one may edit it: the authority it was written under is gone.
+  const editAttempt = await fetch(`${env.base}/api/patients/${patient.id}/medical-record/notes/${note.id}/correct`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie: radDoc },
+    body: JSON.stringify({ body: 'rewriting an orphan', reason: 'x' })
+  });
+  await editAttempt.text();
+  assert.equal(editAttempt.status, 409, 'an orphaned note cannot be corrected');
+
+  // A genuinely standalone note still follows the label rule — the fix is not
+  // "hide every unlinked note".
+  const standalone = (await env.call(`/api/patients/${patient.id}/medical-record/notes`, {
+    cookie: admin, method: 'POST', expected: 201, body: { body: 'true standalone note', department: 'lab' }
+  })).data.note;
+  assert.equal(standalone.owner_study_id, null, 'a note written without a study has no owner');
+  const labAfter = (await env.call(`/api/patients/${patient.id}/medical-record/notes`, { cookie: labDoc })).data.notes;
+  assert.equal(labAfter.some((n) => n.id === standalone.id), true,
+    'an unowned note in the caller own department stays visible');
+  void labVisit;
+});
+
+test('REGRESSION: note authority follows a reclassified study, not a stale snapshot', { timeout: 150000 }, async (t) => {
+  const f = await makePolyclinicFixture(t);
+  const { env, admin, radDoc, labDoc, patient, labVisit } = f;
+
+  // A note written against a LAB study by an admin.
+  const note = (await env.call(`/api/patients/${patient.id}/medical-record/notes`, {
+    cookie: admin, method: 'POST', expected: 201, body: { body: 'reclassification subject', study_id: labVisit.id }
+  })).data.note;
+  assert.equal(note.owner_department, 'lab');
+
+  // The radiology doctor may not touch it while it is a lab study.
+  const before = await fetch(`${env.base}/api/patients/${patient.id}/medical-record/notes/${note.id}/correct`, {
+    method: 'POST', headers: { 'content-type': 'application/json', cookie: radDoc },
+    body: JSON.stringify({ body: 'hijack before reclass', reason: 'x' })
+  });
+  await before.text();
+  assert.equal(before.status, 403, 'a cross-department note is refused');
+
+  // Reclassify the study into radiology. The LABEL on the note stays "lab", so
+  // answering from the note's own column would still refuse — the authority
+  // must come from the study row read inside the transaction.
+  await env.run("UPDATE studies SET modality = 'CT', clinical_data_json = '{}' WHERE id = ?", [labVisit.id]);
+  const after = await fetch(`${env.base}/api/patients/${patient.id}/medical-record/notes/${note.id}/correct`, {
+    method: 'POST', headers: { 'content-type': 'application/json', cookie: radDoc },
+    body: JSON.stringify({ body: 'now legitimately radiology', reason: 'reclassified' })
+  });
+  const afterBody = await after.json();
+  assert.equal(after.status, 201, `the owning study now authorizes it (got ${after.status} ${JSON.stringify(afterBody)})`);
+  assert.equal(afterBody.note.body, 'now legitimately radiology');
+  // The lab doctor has lost it, because the study they owned left their scope.
+  const labView = (await env.call(`/api/patients/${patient.id}/medical-record/notes`, { cookie: labDoc })).data.notes;
+  assert.equal(labView.some((n) => n.id === afterBody.note.id), false,
+    'the reclassified study no longer grants lab access');
+});
+
+test('REGRESSION: a note write re-checks its owner after a concurrent reclassification', { timeout: 150000 }, async (t) => {
+  // The owning study is reclassified from radiology to lab WHILE the note
+  // correction is being prepared. Authorization must be read inside the write
+  // transaction, so the correction is judged against the study as it stands at
+  // commit time — never against a snapshot taken before the change.
+  const f = await makePolyclinicFixture(t);
+  const { env, admin, radDoc, patient, radVisit } = f;
+
+  const note = (await env.call(`/api/patients/${patient.id}/medical-record/notes`, {
+    cookie: admin, method: 'POST', expected: 201, body: { body: 'racing note', study_id: radVisit.id }
+  })).data.note;
+  assert.equal(note.owner_department, 'radiology');
+
+  // Issue MANY corrections while the study genuinely changes underneath them.
+  // Whichever way the interleaving lands, every committed version must have
+  // been authorized against a study that was radiology at that moment; once the
+  // study is lab, no further version may be written.
+  const corrections = [];
+  for (let i = 0; i < 5; i += 1) {
+    corrections.push(fetch(`${env.base}/api/patients/${patient.id}/medical-record/notes/${note.id}/correct`, {
+      method: 'POST', headers: { 'content-type': 'application/json', cookie: radDoc },
+      body: JSON.stringify({ body: `racing version ${i}`, reason: 'race' })
+    }));
+  }
+  // Flip the study to the lab department directly, so no study-edit authorization
+  // path is involved and the change is unambiguous.
+  await env.run('UPDATE studies SET modality = ?, clinical_data_json = ? WHERE id = ?', ['LAB', JSON.stringify({ department: 'lab' }), radVisit.id]);
+  const results = await Promise.all(corrections);
+  const statuses = [];
+  for (const r of results) { statuses.push(r.status); await r.text(); }
+
+  const finalModality = (await env.all('SELECT modality FROM studies WHERE id = ?', [radVisit.id]))[0].modality;
+  assert.equal(finalModality, 'LAB', 'the study really is lab now');
+
+  // Whatever committed before the flip is legitimate history; what matters is
+  // that the LATEST state cannot be extended once the owner moved away.
+  const afterFlip = await fetch(`${env.base}/api/patients/${patient.id}/medical-record/notes/${note.id}/correct`, {
+    method: 'POST', headers: { 'content-type': 'application/json', cookie: radDoc },
+    body: JSON.stringify({ body: 'after the study moved to lab', reason: 'post-flip' })
+  });
+  await afterFlip.text();
+  assert.equal(afterFlip.status, 403, `a correction after the owner moved is refused (got ${afterFlip.status})`);
+  const leaked = await env.all(
+    "SELECT COUNT(*) AS c FROM patient_clinical_notes WHERE body = 'after the study moved to lab'"
+  );
+  assert.equal(Number(leaked[0].c), 0, 'no version was written against the old authority');
+  // Every concurrent attempt resolved to a definite verdict, never a 500.
+  assert.ok(statuses.every((st) => [200, 201, 403, 409].includes(st)),
+    `concurrent corrections returned definite verdicts, got ${JSON.stringify(statuses)}`);
+
+  // The transaction boundary itself: the study is reclassified from CT to LAB
+  // and back between two writes. A note written while it is LAB must be judged
+  // by the row at commit time, not by any earlier reading of it.
+  await env.run("UPDATE studies SET modality = 'CT', clinical_data_json = '{}' WHERE id = ?", [radVisit.id]);
+  const beforeFlip = await fetch(`${env.base}/api/patients/${patient.id}/medical-record/notes/${note.id}/correct`, {
+    method: 'POST', headers: { 'content-type': 'application/json', cookie: radDoc },
+    body: JSON.stringify({ body: 'radiology again', reason: 'back to CT' })
+  });
+  await beforeFlip.text();
+  assert.equal(beforeFlip.status, 201, 'radiology may write again once the study is CT');
+  await env.run('UPDATE studies SET modality = ?, clinical_data_json = ? WHERE id = ?', ['LAB', JSON.stringify({ department: 'lab' }), radVisit.id]);
+  const afterSecondFlip = await fetch(`${env.base}/api/patients/${patient.id}/medical-record/notes/${note.id}/correct`, {
+    method: 'POST', headers: { 'content-type': 'application/json', cookie: radDoc },
+    body: JSON.stringify({ body: 'lab now refuses', reason: 'second flip' })
+  });
+  await afterSecondFlip.text();
+  assert.equal(afterSecondFlip.status, 403, 'the same note is refused once the owner moves away again');
+});
+
+test('REGRESSION: strict provider privacy also gates the selected-visit note window', { timeout: 150000 }, async (t) => {
+  // The record-opening guard already refuses a doctor with no assignment when
+  // strict privacy is on, so the window rule is proven where THAT guard passes:
+  // the doctor is assigned to one study of the patient but must not open the
+  // visit window of a DIFFERENT provider's study.
+  const devKeys = makeEd25519KeyPair();
+  const env = await startTestServer(t, { RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey, RIS_UPLOADS_DIR: makeUploadsDir(t) });
+  const admin = await env.login('admin', 'testadmin');
+  await activateLicense(env, admin, devKeys, ['prior_studies_archive'], 'radiology');
+  const mine = await createStaff(env, admin, 'doctor', 'minedoc');
+  const mineId = (await env.all("SELECT id FROM users WHERE username='minedoc'"))[0].id;
+  const other = await createStaff(env, admin, 'doctor', 'otherdoc');
+  const otherId = (await env.all("SELECT id FROM users WHERE username='otherdoc'"))[0].id;
+
+  const patient = (await env.call('/api/patients', {
+    cookie: admin, method: 'POST', expected: 201, body: { full_name: 'مريض خصوصية', age: 51, gender: 'ذكر' }
+  })).data;
+
+  // One study assigned to each provider on the SAME patient.
+  const myVisit = await registerVisit(env, admin, {
+    patient_id: patient.id, modality: 'CT', study_name: 'CT Mine',
+    price: 100, paid_amount: 40, performing_provider_id: mineId
+  });
+  const otherVisit = await registerVisit(env, admin, {
+    patient_id: patient.id, modality: 'CT', study_name: 'CT Other',
+    price: 100, paid_amount: 40, performing_provider_id: otherId
+  });
+  await env.call(`/api/patients/${patient.id}/medical-record/notes`, {
+    cookie: admin, method: 'POST', expected: 201, body: { body: 'my visit note', study_id: myVisit.id }
+  });
+  await env.call(`/api/patients/${patient.id}/medical-record/notes`, {
+    cookie: admin, method: 'POST', expected: 201, body: { body: 'other provider note', study_id: otherVisit.id }
+  });
+  for (const id of [mineId, otherId]) {
+    await env.call(`/api/users/${id}/record-permissions`, {
+      cookie: admin, method: 'PUT', expected: 200,
+      body: { permissions: { view_clinical_notes: true, view_previous_visits: false }, department: 'radiology' }
+    });
+  }
+  await env.call('/api/admin/feature-toggles', {
+    cookie: admin, method: 'PUT', body: { strict_provider_privacy: true }
+  });
+
+  // My own study opens a window with my own note.
+  const ownWindow = await env.call(
+    `/api/patients/${patient.id}/medical-record/notes?study_id=${myVisit.id}`, { cookie: mine }
+  );
+  assert.equal(ownWindow.status, 200);
+  assert.equal(ownWindow.data.notes.some((n) => n.body === 'my visit note'), true,
+    'the assigned provider reads their own visit notes');
+
+  // Another provider's study is not a window I may open, even though I hold
+  // every note permission and can reach this patient's card through my own work.
+  const foreignWindow = await env.call(
+    `/api/patients/${patient.id}/medical-record/notes?study_id=${otherVisit.id}`, { cookie: mine }
+  );
+  assert.equal(foreignWindow.status, 200);
+  assert.equal(foreignWindow.data.notes.length, 0,
+    'a study the doctor cannot open grants no note window');
+  assert.equal(foreignWindow.data.notes.some((n) => n.body === 'other provider note'), false);
+
+  // With strict privacy off, another provider's study is open again — proving
+  // the refusal above is the privacy policy and not a blanket denial. The
+  // previous-visit permission is granted too, because with it FALSE the window
+  // rule would exclude the note for an unrelated reason.
+  await env.call('/api/admin/feature-toggles', {
+    cookie: admin, method: 'PUT', body: { strict_provider_privacy: false }
+  });
+  await env.call(`/api/users/${mineId}/record-permissions`, {
+    cookie: admin, method: 'PUT', expected: 200,
+    body: { permissions: { view_clinical_notes: true, view_previous_visits: true }, department: 'radiology' }
+  });
+  const relaxed = await env.call(
+    `/api/patients/${patient.id}/medical-record/notes?study_id=${otherVisit.id}`, { cookie: mine }
+  );
+  assert.equal(relaxed.data.notes.some((n) => n.body === 'other provider note'), true,
+    'the toggle is what makes the difference');
+  void other;
+});
+
+test('REGRESSION: reading notes requires BOTH the record and the notes grant', { timeout: 120000 }, async (t) => {
+  const devKeys = makeEd25519KeyPair();
+  const env = await startTestServer(t, { RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey, RIS_UPLOADS_DIR: makeUploadsDir(t) });
+  const admin = await env.login('admin', 'testadmin');
+  await activateLicense(env, admin, devKeys, ['prior_studies_archive'], 'radiology');
+  const doctor = await createStaff(env, admin, 'doctor', 'notesonly');
+  const doctorId = (await env.all("SELECT id FROM users WHERE username='notesonly'"))[0].id;
+
+  const patient = (await env.call('/api/patients', {
+    cookie: admin, method: 'POST', expected: 201, body: { full_name: 'مريض تصريح', age: 44, gender: 'أنثى' }
+  })).data;
+  const visit = await registerVisit(env, admin, {
+    patient_id: patient.id, modality: 'CT', study_name: 'CT Permit', price: 100, paid_amount: 100
+  });
+  await env.call(`/api/patients/${patient.id}/medical-record/notes`, {
+    cookie: admin, method: 'POST', expected: 201, body: { body: 'gated note body', study_id: visit.id }
+  });
+
+  // Notes granted, record denied: BOTH paths must refuse.
+  await env.call(`/api/users/${doctorId}/record-permissions`, {
+    cookie: admin, method: 'PUT', expected: 200,
+    body: { permissions: { view_patient_record: false, view_clinical_notes: true, view_previous_visits: true },
+      department: 'radiology' }
+  });
+  const standalone = await env.call(`/api/patients/${patient.id}/medical-record/notes`, { cookie: doctor, expected: 403 });
+  assert.equal(standalone.status, 403, `the standalone notes route requires the record grant; got ${JSON.stringify(standalone.data)}`);
+  assert.equal(standalone.data.code, 'RECORD_PERMISSION_DENIED');
+  assert.equal(standalone.data.permission, 'view_patient_record');
+
+  const record = await env.call(`/api/patients/${patient.id}/medical-record`, { cookie: doctor, expected: 403 });
+  assert.equal(record.status, 403, 'the record route refuses too — one rule, not two');
+
+  // Both granted: the same caller now reads the note through both paths.
+  await env.call(`/api/users/${doctorId}/record-permissions`, {
+    cookie: admin, method: 'PUT', expected: 200,
+    body: { permissions: { view_patient_record: true, view_clinical_notes: true, view_previous_visits: true },
+      department: 'radiology' }
+  });
+  const okStandaloneRes = await env.call(`/api/patients/${patient.id}/medical-record/notes`, { cookie: doctor });
+  assert.equal(okStandaloneRes.status, 200, `after restoring both grants the route must serve notes; got ${JSON.stringify(okStandaloneRes.data)}`);
+  const okStandalone = okStandaloneRes.data.notes;
+  assert.equal(okStandalone.some((n) => n.body === 'gated note body'), true);
+  const okRecord = (await env.call(`/api/patients/${patient.id}/medical-record`, { cookie: doctor })).data.record;
+  assert.equal(okRecord.notes.some((n) => n.body === 'gated note body'), true);
+
+  // Revoking the NOTES grant alone hides them again on both paths.
+  await env.call(`/api/users/${doctorId}/record-permissions`, {
+    cookie: admin, method: 'PUT', expected: 200,
+    body: { permissions: { view_patient_record: true, view_clinical_notes: false, view_previous_visits: true },
+      department: 'radiology' }
+  });
+  const revoked = await env.call(`/api/patients/${patient.id}/medical-record/notes`, { cookie: doctor, expected: 403 });
+  assert.equal(revoked.status, 403, 'the notes grant is still required');
+  const recordNoNotes = (await env.call(`/api/patients/${patient.id}/medical-record`, { cookie: doctor })).data.record;
+  assert.equal(recordNoNotes.notes.length, 0, 'the record simply omits notes when that grant is gone');
 });
 
 test('REGRESSION: a study-linked note is scoped by its owning study, not its stored label', { timeout: 120000 }, async (t) => {

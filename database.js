@@ -537,6 +537,31 @@ async function createExtensionTablesIfNeeded() {
   await run('CREATE INDEX IF NOT EXISTS idx_patient_notes_study ON patient_clinical_notes(study_id)');
   await run('CREATE INDEX IF NOT EXISTS idx_patient_notes_visit ON patient_clinical_notes(visit_id)');
 
+  // A note linked to a study is authorized by THAT STUDY. `study_id` alone
+  // cannot carry that authority: the foreign key is ON DELETE SET NULL, so
+  // deleting the examination silently turns a linked note into an apparently
+  // standalone one, which is then scoped by its author-supplied label. These
+  // two additive columns remember the original owner and the department of
+  // that owner at the time of writing, so the note stays bound to its study
+  // (and is DENIED, fail-closed, once that study is gone) instead of becoming
+  // unrestricted. `study_id` keeps its meaning: the CURRENT link, NULL when the
+  // study no longer exists.
+  const noteCols = new Set((await all(`PRAGMA table_info(patient_clinical_notes)`)).map((c) => c.name));
+  if (!noteCols.has('owner_study_id')) {
+    await run('ALTER TABLE patient_clinical_notes ADD COLUMN owner_study_id INTEGER DEFAULT NULL');
+  }
+  if (!noteCols.has('owner_department')) {
+    await run('ALTER TABLE patient_clinical_notes ADD COLUMN owner_department TEXT NOT NULL DEFAULT \'\'');
+  }
+  // Existing rows: a note that still carries a live study link was written
+  // before this column existed, so that study is its owner. Rows whose study is
+  // already gone cannot have their owner recovered; they keep a NULL owner and
+  // are denied by the missing-owner rule rather than falling back to a label.
+  await run(`UPDATE patient_clinical_notes
+             SET owner_study_id = study_id
+             WHERE owner_study_id IS NULL AND study_id IS NOT NULL`);
+  await run('CREATE INDEX IF NOT EXISTS idx_patient_notes_owner ON patient_clinical_notes(owner_study_id)');
+
   await run(`
     CREATE TABLE IF NOT EXISTS patient_record_audit (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
