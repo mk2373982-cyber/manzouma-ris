@@ -67,7 +67,7 @@ test('Windows PowerShell ACL migration strips legacy Users grants on existing ne
   execFileSync(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-Root', tree], { windowsHide: true });
 
   const quotedRoot = `'${tree.replace(/'/g, "''")}'`;
-  const inspect = `$root=${quotedRoot}; $items=@((Get-Item -LiteralPath $root -Force)) + @(Get-ChildItem -LiteralPath $root -Force -Recurse); foreach($item in $items){ foreach($rule in (Get-Acl -LiteralPath $item.FullName).Access){ $sid=$rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value; Write-Output ($sid+'|'+$rule.AccessControlType+'|'+$rule.IsInherited) } }`;
+  const inspect = `$root=${quotedRoot}; $items=@((Get-Item -LiteralPath $root -Force)) + @(Get-ChildItem -LiteralPath $root -Force -Recurse); foreach($item in $items){ $acl=if($item.PSIsContainer){[System.IO.Directory]::GetAccessControl($item.FullName)}else{[System.IO.File]::GetAccessControl($item.FullName)}; foreach($rule in $acl.Access){ $sid=$rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value; Write-Output ($sid+'|'+$rule.AccessControlType+'|'+$rule.IsInherited) } }`;
   const rows = execFileSync(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', inspect], { encoding: 'utf8', windowsHide: true })
     .split(/\r?\n/).filter(Boolean);
   assert.ok(rows.length >= 8, `expected protected ACLs on root, folders and files; got: ${rows.join(', ')}`);

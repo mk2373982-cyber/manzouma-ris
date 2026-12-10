@@ -203,6 +203,13 @@ test('the Windows installer removes broad Users ACLs and hardens existing Progra
   assert.match(portableSetup, /Join-Path \$PSScriptRoot "secure-data-acls\.ps1"/);
   assert.match(portableSetup, /Join-Path \$programData "MedCore"/);
   assert.match(portableSetup, /if \(\$LASTEXITCODE -ne 0\)/);
+  assert.match(portableSetup, /\[System\.IO\.Directory\]::GetAccessControl\(\$Path\)/);
+  assert.match(portableSetup, /catch \{[\s\S]*?return \$true[\s\S]*?\n    \}/,
+    'an unreadable install-directory ACL must fail closed');
+  assert.doesNotMatch(portableSetup, /\bGet-Acl\b/);
+  assert.match(aclScript, /\[System\.IO\.Directory\]::GetAccessControl\(\$Item\.FullName\)/);
+  assert.match(aclScript, /\[System\.IO\.File\]::GetAccessControl\(\$Item\.FullName\)/);
+  assert.doesNotMatch(aclScript, /\b(?:Get-Acl|Set-Acl)\b/);
   assert.ok(portableSetup.indexOf('secure-data-acls.ps1') < portableSetup.indexOf('Register-ScheduledTask'),
     'portable setup must harden ProgramData before the SYSTEM task can run');
 });

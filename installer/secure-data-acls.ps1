@@ -30,10 +30,16 @@ function Set-MedCoreObjectAcl([System.IO.FileSystemInfo]$Item) {
             [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
     }
 
-    $acl = Get-Acl -LiteralPath $Item.FullName
+    if ($Item.PSIsContainer) {
+        $acl = [System.IO.Directory]::GetAccessControl($Item.FullName)
+    } else {
+        $acl = [System.IO.File]::GetAccessControl($Item.FullName)
+    }
     # Break inheritance and discard every existing grant (including the old
     # Users Modify ACE). The two explicit principals below are the complete
-    # access list for this object.
+    # access list for this object. Use the .NET ACL APIs directly so this
+    # security boundary does not depend on autoloading PowerShell's security
+    # module during non-interactive installer/service setup.
     $acl.SetAccessRuleProtection($true, $false)
     foreach ($rule in @($acl.Access)) {
         $acl.RemoveAccessRuleSpecific($rule) | Out-Null
@@ -47,7 +53,11 @@ function Set-MedCoreObjectAcl([System.IO.FileSystemInfo]$Item) {
     )
     $acl.AddAccessRule($systemRule)
     $acl.AddAccessRule($adminsRule)
-    Set-Acl -LiteralPath $Item.FullName -AclObject $acl
+    if ($Item.PSIsContainer) {
+        [System.IO.Directory]::SetAccessControl($Item.FullName, $acl)
+    } else {
+        [System.IO.File]::SetAccessControl($Item.FullName, $acl)
+    }
 }
 
 try {

@@ -54,7 +54,7 @@ $serverJs = Join-Path $InstallDir "server.js"
 # unless the administrator explicitly accepts the risk.
 function Test-NonAdminWritable([string]$Path) {
     try {
-        $acl = Get-Acl -Path $Path
+        $acl = [System.IO.Directory]::GetAccessControl($Path)
         # Well-known SIDs, so localized Windows names still match:
         # Everyone, Users, Authenticated Users.
         $weakSids = @('S-1-1-0', 'S-1-5-32-545', 'S-1-5-11')
@@ -68,7 +68,9 @@ function Test-NonAdminWritable([string]$Path) {
         }
         return $false
     } catch {
-        return $false
+        # An unreadable/unsupported ACL is not evidence that the directory is
+        # safe for a SYSTEM startup task. Refuse by default rather than fail open.
+        return $true
     }
 }
 

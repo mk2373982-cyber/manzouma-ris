@@ -21,7 +21,7 @@ function fixture(t) {
   fs.writeFileSync(path.join(source, 'package', 'node.h'), 'test header');
   fs.writeFileSync(path.join(source, 'package', 'skip.txt'), 'not a header');
   const file = path.join(root, 'source.tar.gz');
-  engine.createSync({ cwd: source, file, gzip: true }, ['package']);
+  engine.createSync({ cwd: source, file, gzip: true, portable: true }, ['package']);
   return { root, source, dest, file };
 }
 
@@ -37,7 +37,7 @@ test('sqlite3 actual bundled extractor retains synchronous extraction and VERSIO
   const { root, source, dest } = fixture(t);
   fs.writeFileSync(path.join(source, 'package', 'VERSION'), '3.52.0');
   const archive = path.join(root, 'package.tar.gz');
-  engine.createSync({ cwd: source, file: archive, gzip: true }, ['package']);
+  engine.createSync({ cwd: source, file: archive, gzip: true, portable: true }, ['package']);
   const script = path.join(path.dirname(require.resolve('sqlite3/package.json')), 'deps', 'extract.js');
   const result = spawnSync(process.execPath, [script, archive, dest], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
@@ -73,7 +73,7 @@ test('patched engine rejects parent-path traversal through the adapter', async t
   const { root, source, dest } = fixture(t);
   fs.writeFileSync(path.join(root, 'escape.txt'), 'must not escape');
   const file = path.join(root, 'unsafe.tar');
-  engine.createSync({ cwd: source, file, preservePaths: true }, ['../escape.txt']);
+  engine.createSync({ cwd: source, file, preservePaths: true, portable: true }, ['../escape.txt']);
   const warnings = [];
   await tar.extract({ file, cwd: dest, onwarn: (...args) => warnings.push(args) });
   assert.ok(warnings.length);
@@ -85,7 +85,7 @@ test('actual node-gyp network header installer preserves checksum and streaming 
   const { root, source, file } = fixture(t);
   const prefix = 'node-v22.12.0';
   fs.renameSync(path.join(source, 'package'), path.join(source, prefix));
-  engine.createSync({ cwd: source, file, gzip: true }, [prefix]);
+  engine.createSync({ cwd: source, file, gzip: true, portable: true }, [prefix]);
   const archive = fs.readFileSync(file), lib = Buffer.from('fixture node.lib');
   const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
   const sums = `${hash(archive)}  ${prefix}-headers.tar.gz\n` +
