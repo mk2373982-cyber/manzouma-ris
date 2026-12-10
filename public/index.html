@@ -4344,15 +4344,24 @@
           const info = await RIS.apiFetch('/api/network-info');
           const host = window.location.hostname;
           const isLocal = host === 'localhost' || host === '127.0.0.1';
-          if (isLocal && Array.isArray(info.lan_addresses) && info.lan_addresses.length) {
-            const first = info.lan_addresses[0];
-            if (typeof first === 'string') {
-              state.preferredBaseOrigin = first;
-            } else if (first && first.reception_url) {
-              state.preferredBaseOrigin = String(first.reception_url).replace(/\/+$/, '');
-            } else if (first && first.ip) {
-              state.preferredBaseOrigin = `http://${first.ip}:${info.port || 3000}`;
-            }
+          if (!isLocal) return;
+          // When opened on the server itself, prefer the configured HTTPS proxy
+          // origin. A loopback-only backend still reports interface addresses
+          // for diagnostics; never turn those into invented, unreachable HTTP
+          // links. Direct links are considered only when the server confirms it
+          // is actually listening on that interface (the signed LAN exception).
+          if (typeof info.public_origin === 'string' && /^https:\/\//i.test(info.public_origin)) {
+            state.preferredBaseOrigin = info.public_origin.replace(/\/+$/, '');
+            return;
+          }
+          const direct = Array.isArray(info.lan_addresses)
+            ? info.lan_addresses.find((item) => item && item.listening === true && item.reception_url)
+            : null;
+          if (direct) {
+            try {
+              const url = new URL(String(direct.reception_url));
+              if (url.protocol === 'http:' || url.protocol === 'https:') state.preferredBaseOrigin = url.origin;
+            } catch (_) {}
           }
         } catch (_) {}
       }

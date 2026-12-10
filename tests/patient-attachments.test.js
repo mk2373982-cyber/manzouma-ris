@@ -67,7 +67,7 @@ async function uploadPatientAttachments(env, cookie, patientId, parts, { expecte
   if (title) form.append('title', title);
   const response = await fetch(`${env.base}/api/patients/${patientId}/attachments`, {
     method: 'POST',
-    headers: { cookie },
+    headers: { cookie, origin: env.env.RIS_PUBLIC_ORIGIN || env.base },
     body: form
   });
   const data = await response.json().catch(() => ({}));
@@ -116,10 +116,34 @@ test('trial license without prior_studies_archive feature blocks every attachmen
   assert.equal(rows[0].count, 0);
 });
 
+test('loopback deployments require a configured HTTPS origin before issuing mobile scan links', { timeout: 60000 }, async (t) => {
+  const devKeys = makeEd25519KeyPair();
+  const env = await startTestServer(t, { RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey });
+  const admin = await env.login('admin', 'testadmin');
+  await activateLicense(env, admin, devKeys, ['prior_studies_archive']);
+  const patient = (await env.call('/api/patients', {
+    cookie: admin,
+    method: 'POST',
+    expected: 201,
+    body: { full_name: 'اختبار رابط تصوير آمن', age: 30, gender: 'ذكر' }
+  })).data;
+
+  const result = await env.call(`/api/patients/${patient.id}/mobile-scan-token`, {
+    cookie: admin, method: 'POST', body: {}, expected: 503
+  });
+  assert.match(result.data.error, /RIS_PUBLIC_ORIGIN|HTTPS/);
+});
+
 test('licensed facility: full attachment flow — magic-byte validation, 15MB cap, storage layout, serving, deletion and mobile-scan upload', { timeout: 90000 }, async (t) => {
   const devKeys = makeEd25519KeyPair();
   const uploadsDir = makeManagedUploadsDir(t);
-  const env = await startTestServer(t, { RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey, RIS_UPLOADS_DIR: uploadsDir });
+  const publicOrigin = 'https://medcore.example.test';
+  const env = await startTestServer(t, {
+    RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey,
+    RIS_UPLOADS_DIR: uploadsDir,
+    RIS_PUBLIC_ORIGIN: publicOrigin,
+    RIS_TRUST_PROXY: 'loopback'
+  });
   const admin = await env.login('admin', 'testadmin');
   await activateLicense(env, admin, devKeys, ['prior_studies_archive']);
 
@@ -212,9 +236,11 @@ test('licensed facility: full attachment flow — magic-byte validation, 15MB ca
     cookie: admin,
     method: 'POST',
     expected: 201,
+    headers: { 'x-forwarded-host': 'attacker.example.test' },
     body: {}
   });
-  assert.match(tokenRes.data.upload_url, /\/mobile-upload\.html\?token=/);
+  assert.match(tokenRes.data.upload_url, /^https:\/\/medcore\.example\.test\/mobile-upload\.html\?token=/, 'mobile bearer-token URLs use the trusted HTTPS origin');
+  assert.doesNotMatch(tokenRes.data.upload_url, /attacker\.example\.test/);
   assert.match(tokenRes.data.qr_data_url, /^data:image\/png;base64,/);
   assert.ok(Date.parse(tokenRes.data.expires_at) > Date.now());
 

@@ -34,6 +34,7 @@ const storageConfig = require('./lib/storage-config');
 const { createStorageManager } = require('./lib/storage-manager');
 const { createBackupManager } = require('./lib/backup-manager');
 const { createSystemService } = require('./lib/system-service');
+const { resolveBindHost, isLoopbackHost, validateDirectLanBind } = require('./lib/network-bind-policy');
 const { createPublicGuard } = require('./lib/public-assets');
 const { acquireServerLock } = require('./lib/server-lock');
 const systemInfo = require('./lib/system-info');
@@ -49,17 +50,10 @@ const errorLogger = createRotatingErrorLogger({ logsDir: runtimePaths.logsDir })
 const systemLog = createRotatingEventLogger({ logsDir: runtimePaths.logsDir });
 const STARTED_AT = new Date();
 
-// Server bind address. 0.0.0.0 serves the local network; operators can restrict
-// it to one interface for stricter deployments. It is still a LAN address by
-// design — never port-forward this port from the internet (see docs).
-const BIND_HOST = (() => {
-  const raw = String(process.env.MEDCORE_BIND_HOST || '').trim();
-  if (!raw) return '0.0.0.0';
-  const parts = raw.split('.');
-  const valid = raw === 'localhost' || (parts.length === 4 && parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255));
-  if (!valid) throw new Error('MEDCORE_BIND_HOST must be 0.0.0.0 or a valid IPv4 address of one of this server\'s network cards.');
-  return raw;
-})();
+// Plain HTTP is loopback-only by default. Remote workstations must use a
+// same-host TLS reverse proxy; direct LAN HTTP needs an explicit environment
+// opt-in plus the site's signed risk acceptance (see the network policy docs).
+const BIND_HOST = resolveBindHost();
 
 const storageManager = createStorageManager({ currentPaths: runtimePaths, logger: systemLog });
 const systemService = createSystemService({ logger: systemLog });
@@ -85,8 +79,8 @@ const configuredOrigin = process.env.RIS_PUBLIC_ORIGIN || '';
 let publicOrigin = '';
 if (configuredOrigin) {
   const parsed = new URL(configuredOrigin);
-  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password ||
-      parsed.pathname !== '/' || parsed.search || parsed.hash) throw new Error('RIS_PUBLIC_ORIGIN must be an HTTP(S) origin without a path.');
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password ||
+      parsed.pathname !== '/' || parsed.search || parsed.hash) throw new Error('RIS_PUBLIC_ORIGIN must be an HTTPS origin without a path.');
   publicOrigin = parsed.origin;
 }
 const PORT = parseInt(process.env.PORT, 10) || 3000;
@@ -104,9 +98,6 @@ const LOGS_DIR = runtimePaths.logsDir;
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 fs.mkdirSync(BRANDING_DIR, { recursive: true });
 fs.mkdirSync(LOGS_DIR, { recursive: true });
-if (BRANDING_DIR !== path.join(PUBLIC_DIR, 'uploads', 'branding')) {
-  app.use('/uploads/branding', express.static(BRANDING_DIR));
-}
 
 const ALLOWED_ROLES = ['admin', 'reception', 'doctor'];
 const ALLOWED_FACILITY_TYPES = ['radiology', 'clinic', 'lab', 'physio', 'polyclinic'];
@@ -421,7 +412,25 @@ const uploadBrandingAssets = multer({
 
 // ─── Real-Time Server-Sent Events (SSE) Bus ─────────────────────────────────
 // Streams are bound to the session that opened them; see lib/realtime.js.
-const { sseClients, broadcastEvent, subscribeEvents, closeEventStreams } = createEventBus({ db });
+async function shouldDeliverSseEvent(meta, eventName, payload) {
+  if (meta.role !== 'doctor' || !meta.strictProviderPrivacy) return true;
+  const scope = { userId: Number(meta.userId), strict: true };
+  const studyId = parsePositiveId(payload.study_id || (/^study:/.test(eventName) ? payload.id : null));
+  if (studyId) {
+    const study = await db.get('SELECT performing_provider_id, assigned_doctor_id FROM studies WHERE id = ?', [studyId]);
+    return Boolean(study && providerScopeAllows(scope, study));
+  }
+  const patientId = parsePositiveId(payload.patient_id);
+  if (patientId) return patientHasProviderVisibleStudy(patientId, scope);
+  const hasPatientIdentifiers = ['patient_id', 'study_id', 'patient_code', 'full_name', 'accession_number', 'study_name']
+    .some(key => payload[key] !== undefined && payload[key] !== null);
+  if (hasPatientIdentifiers || /^(study|patient|approval|pacs|finance|expense|physio):/.test(eventName)) return false;
+  return true;
+}
+const { sseClients, broadcastEvent, subscribeEvents, closeEventStreams, setStrictProviderPrivacy } = createEventBus({
+  db,
+  shouldDeliver: shouldDeliverSseEvent
+});
 
 // ─── Authentication, HTTP-Only Sessions & RBAC Guards ──────────────────────
 
@@ -1304,7 +1313,7 @@ for (const [name, css] of [
 // symlink/junction escapes and case-insensitive name bypasses. It runs before
 // every static mount, including the branding folder.
 const publicGuard = createPublicGuard({ publicDir: PUBLIC_DIR });
-const brandingGuard = createPublicGuard({ publicDir: BRANDING_DIR, privateFileRe: null });
+const brandingGuard = createPublicGuard({ publicDir: BRANDING_DIR });
 
 function notFoundStatic(res) {
   return res.status(404).type('text/plain; charset=utf-8').send('Not found');
@@ -1387,29 +1396,6 @@ app.use('/api', async (req, res, next) => {
 });
 
 // ─── Security & Sanitization Helpers ────────────────────────────────────────
-
-
-
-
-
-function getLocalNetworkIPs() {
-  const interfaces = os.networkInterfaces();
-  const ips = [];
-  for (const name of Object.keys(interfaces)) {
-    for (const iface of interfaces[name] || []) {
-      if (iface.family === 'IPv4' && !iface.internal) {
-        ips.push({ interface: name, address: iface.address });
-      }
-    }
-  }
-  return ips;
-}
-
-
-
-
-
-
 
 
 
@@ -2459,7 +2445,14 @@ app.put('/api/users/:id/toggle', requireRoles('admin'), async (req, res) => {
 
 // ─── Real-Time Events Stream (SSE) & Network Info ───────────────────────────
 
-app.get('/api/events', requireAuth, (req, res) => {
+app.get('/api/events', requireAuth, async (req, res) => {
+  let strictProviderPrivacy = req.user.role === 'doctor';
+  try {
+    const toggles = await getEffectiveFeatureToggles();
+    strictProviderPrivacy = Boolean(toggles.strict_provider_privacy);
+  } catch (_err) {
+    // If scope cannot be read, a doctor stream remains fail-closed.
+  }
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
@@ -2467,7 +2460,12 @@ app.get('/api/events', requireAuth, (req, res) => {
   res.flushHeaders();
   releaseRequest(req); // Long-lived event streams do not touch the DB after setup.
 
-  sseClients.set(res, { tokenHash: req.sessionTokenHash, userId: req.user.id });
+  sseClients.set(res, {
+    tokenHash: req.sessionTokenHash,
+    userId: req.user.id,
+    role: req.user.role,
+    strictProviderPrivacy
+  });
   res.write(`event: connected\ndata: ${JSON.stringify({ status: 'ok', clients: sseClients.size })}\n\n`);
 
   req.on('close', () => {
@@ -2480,7 +2478,10 @@ app.get('/api/events', requireAuth, (req, res) => {
 // centre or its patients. CORS is reflected only for private/LAN or loopback
 // origins so a browser can test an address typed by staff.
 app.use('/api/ping', (req, res, next) => {
-  const origin = systemInfo.parsePrivateOrigin(req.headers.origin);
+  const requestOrigin = String(req.headers.origin || '');
+  const origin = publicOrigin && requestOrigin === publicOrigin
+    ? publicOrigin
+    : systemInfo.parsePrivateOrigin(requestOrigin);
   if (origin) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
@@ -2505,16 +2506,19 @@ app.get('/api/ping', (req, res) => {
 });
 
 app.get('/api/network-info', requireAuth, (req, res) => {
-  const ips = getLocalNetworkIPs();
+  const addresses = systemInfo.listNetworkAddresses(os.networkInterfaces(), PORT, { bindHost: BIND_HOST });
   res.json({
     port: PORT,
+    bind_host: BIND_HOST,
     localhost: `http://localhost:${PORT}`,
-    lan_addresses: ips.map((item) => ({
+    public_origin: publicOrigin,
+    lan_addresses: addresses.map((item) => ({
       interface: item.interface,
       ip: item.address,
-      reception_url: `http://${item.address}:${PORT}/`,
-      doctor_url: `http://${item.address}:${PORT}/doctor.html`,
-      admin_url: `http://${item.address}:${PORT}/admin.html`
+      listening: item.listening,
+      reception_url: item.urls.reception,
+      doctor_url: item.urls.doctor,
+      admin_url: item.urls.admin
     }))
   });
 });
@@ -2664,6 +2668,7 @@ app.put('/api/admin/feature-toggles', requireRoles('admin'), async (req, res) =>
       feature_toggles: resolved.toggles,
       available_feature_toggles: resolved.available
     };
+    setStrictProviderPrivacy(Boolean(resolved.toggles.strict_provider_privacy));
     broadcastEvent('settings:updated', payload);
     res.json({
       message: 'تم حفظ إعدادات ميزات التشغيل بنجاح.',
@@ -2974,27 +2979,42 @@ app.put('/api/admin/social-qr', requireRoles('admin'), (req, res, next) => {
 app.get('/api/patients', requireAuth, async (req, res) => {
   try {
     const q = cleanText(req.query.q, 100);
+    const scope = await studyProviderScope(req.user);
+    const countScope = providerScopeSql(scope, 'cs');
+    const dateScope = providerScopeSql(scope, 'ds');
+    const existsScope = providerScopeSql(scope, 'es');
+    const countFilter = countScope.sql ? ` AND ${countScope.sql}` : '';
+    const dateFilter = dateScope.sql ? ` AND ${dateScope.sql}` : '';
+    const patientFilter = existsScope.sql
+      ? `WHERE EXISTS (SELECT 1 FROM studies es WHERE es.patient_id = p.id AND ${existsScope.sql})`
+      : '';
     let rows;
     if (q) {
       const like = `%${q}%`;
+      const where = existsScope.sql
+        ? `WHERE (p.full_name LIKE ? OR p.phone LIKE ? OR p.patient_code LIKE ?)
+           AND EXISTS (SELECT 1 FROM studies es WHERE es.patient_id = p.id AND ${existsScope.sql})`
+        : `WHERE p.full_name LIKE ? OR p.phone LIKE ? OR p.patient_code LIKE ?`;
       rows = await db.all(
         `SELECT p.*,
-                (SELECT COUNT(*) FROM studies s WHERE s.patient_id = p.id) AS studies_count,
-                (SELECT MAX(created_at) FROM studies s WHERE s.patient_id = p.id) AS last_visit
+                (SELECT COUNT(*) FROM studies cs WHERE cs.patient_id = p.id${countFilter}) AS studies_count,
+                (SELECT MAX(ds.created_at) FROM studies ds WHERE ds.patient_id = p.id${dateFilter}) AS last_visit
          FROM patients p
-         WHERE p.full_name LIKE ? OR p.phone LIKE ? OR p.patient_code LIKE ?
+         ${where}
          ORDER BY p.id DESC
          LIMIT 50`,
-        [like, like, like]
+        [...countScope.params, ...dateScope.params, like, like, like, ...existsScope.params]
       );
     } else {
       rows = await db.all(
         `SELECT p.*,
-                (SELECT COUNT(*) FROM studies s WHERE s.patient_id = p.id) AS studies_count,
-                (SELECT MAX(created_at) FROM studies s WHERE s.patient_id = p.id) AS last_visit
+                (SELECT COUNT(*) FROM studies cs WHERE cs.patient_id = p.id${countFilter}) AS studies_count,
+                (SELECT MAX(ds.created_at) FROM studies ds WHERE ds.patient_id = p.id${dateFilter}) AS last_visit
          FROM patients p
+         ${patientFilter}
          ORDER BY p.id DESC
-         LIMIT 200`
+         LIMIT 200`,
+        [...countScope.params, ...dateScope.params, ...existsScope.params]
       );
     }
     res.json(rows);
@@ -3016,6 +3036,15 @@ app.get('/api/patients/check-duplicate', requireAuth, async (req, res) => {
       return res.json({ matches: [] });
     }
 
+    const scope = await studyProviderScope(req.user);
+    const countScope = providerScopeSql(scope, 'cs');
+    const dateScope = providerScopeSql(scope, 'ds');
+    const existsScope = providerScopeSql(scope, 'es');
+    const countFilter = countScope.sql ? ` AND ${countScope.sql}` : '';
+    const dateFilter = dateScope.sql ? ` AND ${dateScope.sql}` : '';
+    const visiblePatientFilter = existsScope.sql
+      ? ` AND EXISTS (SELECT 1 FROM studies es WHERE es.patient_id = p.id AND ${existsScope.sql})`
+      : '';
     const conditions = [];
     const params = [];
 
@@ -3030,10 +3059,10 @@ app.get('/api/patients/check-duplicate', requireAuth, async (req, res) => {
 
     const rows = await db.all(
       `SELECT p.*,
-              (SELECT COUNT(*) FROM studies s WHERE s.patient_id = p.id) AS studies_count,
-              (SELECT MAX(created_at) FROM studies s WHERE s.patient_id = p.id) AS last_visit
+              (SELECT COUNT(*) FROM studies cs WHERE cs.patient_id = p.id${countFilter}) AS studies_count,
+              (SELECT MAX(ds.created_at) FROM studies ds WHERE ds.patient_id = p.id${dateFilter}) AS last_visit
        FROM patients p
-       WHERE ${conditions.join(' OR ')}
+       WHERE (${conditions.join(' OR ')})${visiblePatientFilter}
        ORDER BY
          CASE
            WHEN ? != '' AND REPLACE(REPLACE(REPLACE(COALESCE(p.phone, ''), ' ', ''), '-', ''), '+', '') = ? THEN 0
@@ -3042,7 +3071,8 @@ app.get('/api/patients/check-duplicate', requireAuth, async (req, res) => {
          END,
          p.id DESC
        LIMIT 5`,
-      [...params, phoneDigits, phoneDigits, normalizedName, normalizedName]
+      [...countScope.params, ...dateScope.params, ...params, ...existsScope.params,
+        phoneDigits, phoneDigits, normalizedName, normalizedName]
     );
 
     const matches = rows.map((p) => {
@@ -3063,17 +3093,32 @@ app.get('/api/patients/check-duplicate', requireAuth, async (req, res) => {
   }
 });
 
+// Every ID-based patient route (record, history, attachments, archive and
+// medical-record APIs) shares the same provider visibility gate. A doctor may
+// open a patient only when at least one study is in their provider scope.
+app.use('/api/patients/:id', requireAuth, enforcePatientProviderScope);
+
 app.get('/api/patients/:id', requireAuth, async (req, res) => {
   try {
     const id = parsePositiveId(req.params.id);
     if (!id) return res.status(400).json({ error: 'معرّف المريض غير صالح.' });
 
-    const patient = await db.get(`SELECT * FROM patients WHERE id = ?`, [id]);
+    const readScope = Object.hasOwn(req, 'patientProviderScope')
+      ? req.patientProviderScope
+      : await studyProviderScope(req.user);
+    const patientScope = providerScopeSql(readScope, 'visible');
+    const patient = await db.get(
+      `SELECT p.* FROM patients p WHERE p.id = ?${patientScope.sql
+        ? ` AND EXISTS (SELECT 1 FROM studies visible WHERE visible.patient_id = p.id AND ${patientScope.sql})`
+        : ''}`,
+      [id, ...patientScope.params]
+    );
     if (!patient) return res.status(404).json({ error: 'المريض غير موجود.' });
 
+    const studyScope = providerScopeSql(readScope, 's');
     const studies = await db.all(
-      `SELECT * FROM studies WHERE patient_id = ? ORDER BY id DESC`,
-      [id]
+      `SELECT s.* FROM studies s WHERE s.patient_id = ?${studyScope.sql ? ` AND ${studyScope.sql}` : ''} ORDER BY s.id DESC`,
+      [id, ...studyScope.params]
     );
     res.json({ ...patient, studies: studies.map(sanitizeStudyReport) });
   } catch (err) {
@@ -3341,6 +3386,38 @@ function providerScopeAllows(scope, row) {
   if (!prov) return !scope.strict;
   return prov === scope.userId;
 }
+async function patientHasProviderVisibleStudy(patientId, scope) {
+  if (!scope) return true;
+  const visible = providerScopeSql(scope, 's');
+  const row = await db.get(
+    `SELECT 1 FROM studies s WHERE s.patient_id = ? AND ${visible.sql} LIMIT 1`,
+    [patientId, ...visible.params]
+  );
+  return Boolean(row);
+}
+async function enforcePatientProviderScope(req, res, next) {
+  try {
+    const patientId = parsePositiveId(req.params.id || req.params.patientId);
+    if (!patientId) return next();
+    const scope = await studyProviderScope(req.user);
+    req.patientProviderScope = scope;
+    if (!await patientHasProviderVisibleStudy(patientId, scope)) {
+      return res.status(403).json({ error: 'لا تملك صلاحية الوصول إلى ملف هذا المريض.', code: 'PROVIDER_PRIVACY_LOCKED' });
+    }
+    return next();
+  } catch (err) {
+    console.error('Patient provider-scope check failed:', err);
+    return res.status(503).json({ error: 'تعذر التحقق من صلاحية الوصول؛ أعد المحاولة لاحقاً.' });
+  }
+}
+async function countPatientStudies(patientId, scope) {
+  const visible = providerScopeSql(scope, 's');
+  const row = await db.get(
+    `SELECT COUNT(*) AS total FROM studies s WHERE s.patient_id = ?${visible.sql ? ` AND ${visible.sql}` : ''}`,
+    [patientId, ...visible.params]
+  );
+  return Number(row && row.total) || 0;
+}
 
 app.get('/api/studies', requireAuth, async (req, res) => {
   try {
@@ -3550,7 +3627,10 @@ app.get('/api/studies/:id', requireAuth, async (req, res) => {
 
 // ─── Unified Case ID Lookup & Longitudinal Patient History ──────────────────
 
-async function buildPatientCaseDossier(patientRow, matchedStudyId = null) {
+async function buildPatientCaseDossier(patientRow, matchedStudyId = null, readScope = null) {
+  const rowScope = providerScopeSql(readScope, 's');
+  const visitScope = providerScopeSql(readScope, 'sv');
+  const visitFilter = visitScope.sql ? ` AND ${visitScope.sql}` : '';
   const studyRows = await db.all(
     `SELECT s.*,
             p.patient_code,
@@ -3561,16 +3641,17 @@ async function buildPatientCaseDossier(patientRow, matchedStudyId = null) {
             p.referring_doctor,
             doc.full_name AS assigned_doctor_name,
             doc.username AS assigned_doctor_username,
-            (SELECT COUNT(*) FROM studies sv WHERE COALESCE(sv.visit_id, sv.id) = COALESCE(s.visit_id, s.id) AND sv.status <> 'cancelled') AS visit_study_count,
-            (SELECT group_concat(sv.study_name, ' · ') FROM studies sv WHERE COALESCE(sv.visit_id, sv.id) = COALESCE(s.visit_id, s.id) AND sv.status <> 'cancelled') AS visit_study_names,
-            (SELECT group_concat(sv.id, ',') FROM studies sv WHERE COALESCE(sv.visit_id, sv.id) = COALESCE(s.visit_id, s.id) AND sv.status <> 'cancelled') AS visit_study_ids
+            (SELECT COUNT(*) FROM studies sv WHERE COALESCE(sv.visit_id, sv.id) = COALESCE(s.visit_id, s.id) AND sv.status <> 'cancelled'${visitFilter}) AS visit_study_count,
+            (SELECT group_concat(sv.study_name, ' · ') FROM studies sv WHERE COALESCE(sv.visit_id, sv.id) = COALESCE(s.visit_id, s.id) AND sv.status <> 'cancelled'${visitFilter}) AS visit_study_names,
+            (SELECT group_concat(sv.id, ',') FROM studies sv WHERE COALESCE(sv.visit_id, sv.id) = COALESCE(s.visit_id, s.id) AND sv.status <> 'cancelled'${visitFilter}) AS visit_study_ids
      FROM studies s
      INNER JOIN patients p ON p.id = s.patient_id
-     LEFT JOIN users doc ON doc.id = s.assigned_doctor_id
-     WHERE s.patient_id = ?
+     LEFT JOIN users doc ON doc.id = COALESCE(s.performing_provider_id, s.assigned_doctor_id)
+     WHERE s.patient_id = ?${rowScope.sql ? ` AND ${rowScope.sql}` : ''}
      ORDER BY datetime(s.created_at) DESC, s.id DESC`,
-    [patientRow.id]
+    [...visitScope.params, ...visitScope.params, ...visitScope.params, patientRow.id, ...rowScope.params]
   );
+  if (readScope && !studyRows.length) return null;
 
   let completedCount = 0;
   let totalImages = 0;
@@ -3593,8 +3674,9 @@ async function buildPatientCaseDossier(patientRow, matchedStudyId = null) {
     };
   });
 
-  const resolvedMatchedStudyId = matchedStudyId
-    || (enrichedStudies.length > 0 ? enrichedStudies[0].id : null);
+  const resolvedMatchedStudyId = enrichedStudies.some(study => Number(study.id) === Number(matchedStudyId))
+    ? Number(matchedStudyId)
+    : (enrichedStudies.length > 0 ? enrichedStudies[0].id : null);
 
   return {
     patient: {
@@ -3623,6 +3705,7 @@ app.get('/api/cases/lookup', requireAuth, async (req, res) => {
       return res.status(400).json({ error: 'أدخل رقم الحالة (ID) أو كود المريض أو رقم الفحص للبحث.' });
     }
 
+    const readScope = await studyProviderScope(req.user);
     const normalized = rawQuery.replace(/^#/, '').trim();
     let matchedPatient = null;
     let matchedStudyId = null;
@@ -3676,24 +3759,25 @@ app.get('/api/cases/lookup', requireAuth, async (req, res) => {
         [like, like, like, like]
       );
 
-      if (candidates.length === 1) {
-        matchedPatient = candidates[0];
+      const visibleCandidates = [];
+      for (const candidate of candidates) {
+        if (await patientHasProviderVisibleStudy(candidate.id, readScope)) visibleCandidates.push(candidate);
+      }
+      if (visibleCandidates.length === 1) {
+        matchedPatient = visibleCandidates[0];
         const matchingStudy = await db.get(
           `SELECT id FROM studies WHERE patient_id = ? AND UPPER(accession_number) LIKE UPPER(?) ORDER BY id DESC LIMIT 1`,
           [matchedPatient.id, like]
         );
         if (matchingStudy) matchedStudyId = matchingStudy.id;
-      } else if (candidates.length > 1) {
+      } else if (visibleCandidates.length > 1) {
         const listWithCounts = await Promise.all(
-          candidates.map(async (p) => {
-            const c = await db.get(`SELECT COUNT(*) AS total FROM studies WHERE patient_id = ?`, [p.id]);
-            return {
-              ...p,
-              case_id: p.patient_code,
-              short_case_id: `#${p.id}`,
-              study_count: c ? c.total : 0
-            };
-          })
+          visibleCandidates.map(async (p) => ({
+            ...p,
+            case_id: p.patient_code,
+            short_case_id: `#${p.id}`,
+            study_count: await countPatientStudies(p.id, readScope)
+          }))
         );
         return res.json({
           multiple: true,
@@ -3706,7 +3790,8 @@ app.get('/api/cases/lookup', requireAuth, async (req, res) => {
       return res.status(404).json({ error: `لم يتم العثور على ملف حالة مطابق لـ "${rawQuery}".` });
     }
 
-    const dossier = await buildPatientCaseDossier(matchedPatient, matchedStudyId);
+    const dossier = await buildPatientCaseDossier(matchedPatient, matchedStudyId, readScope);
+    if (!dossier) return res.status(404).json({ error: `لم يتم العثور على ملف حالة مطابق لـ "${rawQuery}".` });
     res.json({ multiple: false, ...dossier });
   } catch (err) {
     console.error('GET /api/cases/lookup error:', err);
@@ -3722,7 +3807,11 @@ app.get('/api/patients/:id/history', requireAuth, async (req, res) => {
     const patient = await db.get(`SELECT * FROM patients WHERE id = ?`, [patientId]);
     if (!patient) return res.status(404).json({ error: 'ملف المريض غير موجود.' });
 
-    const dossier = await buildPatientCaseDossier(patient);
+    const readScope = Object.hasOwn(req, 'patientProviderScope')
+      ? req.patientProviderScope
+      : await studyProviderScope(req.user);
+    const dossier = await buildPatientCaseDossier(patient, null, readScope);
+    if (!dossier) return res.status(404).json({ error: 'ملف المريض غير موجود.' });
     res.json(dossier);
   } catch (err) {
     console.error('GET /api/patients/:id/history error:', err);
@@ -3917,17 +4006,22 @@ function resolveMobileScanToken(rawToken) {
   return { tokenHash, entry };
 }
 
-function resolveMobileScanUploadOrigin(req) {
-  try {
-    const forwardedHost = String(req.get('x-forwarded-host') || '').trim();
-    if (forwardedHost && proxySetting !== 'false' && proxySetting !== '') {
-      const host = forwardedHost.split(',')[0].trim();
-      return `http://${host}`;
-    }
-    return `${req.protocol}://${req.get('host')}`;
-  } catch (_) {
-    return publicOrigin || 'http://localhost:3000';
+function resolveMobileScanUploadOrigin() {
+  // Mobile upload tokens are bearer credentials in the URL. Never construct
+  // that URL from X-Forwarded-Host or silently downgrade a TLS deployment.
+  if (publicOrigin) return publicOrigin;
+
+  // The only supported plaintext exception is an explicitly acknowledged,
+  // private-LAN bind. Use the configured private address rather than the
+  // request Host header so a crafted Host cannot poison the QR destination.
+  if (!isLoopbackHost(BIND_HOST) && process.env.MEDCORE_ALLOW_INSECURE_LAN_HTTP === '1') {
+    const addresses = systemInfo.listNetworkAddresses(os.networkInterfaces(), PORT, { bindHost: BIND_HOST })
+      .filter((item) => item.reachable_from_lan);
+    const address = BIND_HOST === '0.0.0.0' ? addresses[0]?.address : BIND_HOST;
+    if (address) return `http://${address}:${PORT}`;
   }
+
+  throw financeError(503, 'لإنشاء رابط تصوير آمن، اضبط RIS_PUBLIC_ORIGIN على عنوان HTTPS للوكيل المحلي.');
 }
 
 // A doctor may also attach documents to the permanent record (e.g. an external
@@ -5680,9 +5774,10 @@ async function studyMutationLock(req, res, next) {
   res.end = function (...args) { const result = end.apply(this, args); if (this.destroyed) unlock(); return result; };
   next();
 }
-function assertReportAuthor(study, user) {
-  if (user.role === 'doctor' && study.assigned_doctor_id && Number(study.assigned_doctor_id) !== Number(user.id)) {
-    throw financeError(403, 'هذا الفحص مخصص لطبيب آخر.');
+async function assertReportAuthor(study, user) {
+  const scope = await studyProviderScope(user);
+  if (!providerScopeAllows(scope, study)) {
+    throw financeError(403, 'هذا الفحص مخصص لطبيب آخر أو غير مسند للطبيب الحالي.');
   }
 }
 async function reportStudy(tx, id) {
@@ -5772,11 +5867,11 @@ app.put('/api/studies/:id/report', requireAuth, studyMutationLock, async (req, r
     const targetStatus = req.body.status === 'final' ? 'completed' : req.body.status;
     const sanitizedReport = sanitizeHtml(req.body.report_text || '');
     const signedByName = resolveReportSignature(req.body.signature_name, req.user);
-    const assertReportUpdate = (existing) => {
+    const assertReportUpdate = async (existing) => {
       if (!existing) throw financeError(404, 'الفحص غير موجود.');
       const denied = checkStudyTransition(existing, req.user, 'report', targetStatus);
       if (denied) throw denied;
-      assertReportAuthor(existing, req.user);
+      await assertReportAuthor(existing, req.user);
       if (req.body.expected_report_text !== undefined && sanitizeHtml(req.body.expected_report_text) !== sanitizeHtml(existing.report_text || '')) throw financeError(409, 'تغير التقرير في جلسة أخرى؛ أعد تحميل الحالة قبل الحفظ.');
       if (existing.status === 'completed' || existing.signed_at) throw financeError(409, 'التقرير معتمد ومقفل.');
       // The displayed name is editable; authorization and audit identity still
@@ -5794,7 +5889,7 @@ app.put('/api/studies/:id/report', requireAuth, studyMutationLock, async (req, r
       // SQLite write lock, so reception/finance writes are never blocked by it.
       // The transaction then re-validates and commits only if nothing changed.
       const snapshot = await reportStudy(db, id);
-      assertReportUpdate(snapshot);
+      await assertReportUpdate(snapshot);
       const nextClinicalDataJson = sanitizeClinicalDataJson(req.body.clinical_data, snapshot.clinical_data_json);
       const parsedNextClinicalData = parseClinicalDataJson(nextClinicalDataJson);
       const renderOpts = {
@@ -5811,13 +5906,12 @@ app.put('/api/studies/:id/report', requireAuth, studyMutationLock, async (req, r
       }
       updated = await db.withTransaction(async tx => {
         const existing = await reportStudy(tx, id);
-        assertReportUpdate(existing);
+        await assertReportUpdate(existing);
         assertStudyUnchanged(snapshot, existing);
         await tx.run(
           `UPDATE studies SET report_text = ?, clinical_data_json = ?, status = ?, report_stage = ?, signed_by_name = ?,
             signed_at = CASE WHEN ? IS NULL THEN NULL ELSE CURRENT_TIMESTAMP END,
-            approved_pdf_revision = ?, final_pdf_path = ?,
-            draft_pdf_revision = NULL, assigned_doctor_id = CASE WHEN ? = 'completed' AND assigned_doctor_id IS NULL AND ? = 'doctor' THEN ? ELSE assigned_doctor_id END WHERE id = ?`,
+            approved_pdf_revision = ?, final_pdf_path = ?, draft_pdf_revision = NULL WHERE id = ?`,
           [
             sanitizedReport,
             nextClinicalDataJson,
@@ -5827,9 +5921,6 @@ app.put('/api/studies/:id/report', requireAuth, studyMutationLock, async (req, r
             revision,
             revision,
             finalPdfRelativePath,
-            targetStatus,
-            req.user.role,
-            req.user.id,
             id
           ]
         );
@@ -5914,7 +6005,7 @@ app.post('/api/studies/:id/report-preview', requireRoles('doctor', 'admin'), stu
     // Read-only: no transaction, so rendering never holds the SQLite write lock.
     const study = await reportStudy(db, id);
     if (!study) throw financeError(404, 'الفحص غير موجود.');
-    assertReportAuthor(study, req.user);
+    await assertReportAuthor(study, req.user);
     if (['completed', 'cancelled'].includes(study.status) || study.signed_at) throw financeError(409, 'التقرير مقفل.');
     const previewClinicalData = req.body?.clinical_data !== undefined
       ? parseClinicalDataJson(sanitizeClinicalDataJson(req.body.clinical_data, study.clinical_data_json))
@@ -6131,7 +6222,7 @@ app.post('/api/studies/:id/word-template', requireRoles('doctor', 'admin'), stud
     if (!id || (req.body?.template_id && !templateId)) throw financeError(400, 'اختر فحصاً وقالباً صالحين.');
     const study = await reportStudy(db, id);
     if (!study) throw financeError(404, 'الفحص غير موجود.');
-    assertReportAuthor(study, req.user);
+    await assertReportAuthor(study, req.user);
     if (['completed', 'cancelled'].includes(study.status) || study.signed_at) throw financeError(409, 'التقرير مقفل.');
     const { rawToken } = await mintWordLaunchToken(id, req.user, {
       templateId,
@@ -6180,7 +6271,7 @@ app.post('/api/studies/:id/word-launch-token', requireRoles('doctor', 'admin'), 
     }
     const study = await reportStudy(db, id);
     if (!study) throw financeError(404, 'الفحص غير موجود.');
-    assertReportAuthor(study, req.user);
+    await assertReportAuthor(study, req.user);
     if (['completed', 'cancelled'].includes(study.status) || study.signed_at) {
       throw financeError(409, 'التقرير معتمد أو ملغى ولا يمكن فتحه للتعديل.');
     }
@@ -6214,7 +6305,7 @@ app.get('/api/studies/:id/word-report', authenticateWordLaunchOrSession, studyMu
     }
     const study = await reportStudy(db, id);
     if (!study) throw financeError(404, 'الفحص غير موجود.');
-    assertReportAuthor(study, req.user);
+    await assertReportAuthor(study, req.user);
     if (['completed', 'cancelled'].includes(study.status) || study.signed_at) {
       throw financeError(409, 'التقرير مقفل.');
     }
@@ -6258,11 +6349,11 @@ app.post('/api/studies/:id/word-import', requireRoles('doctor', 'admin'), studyM
       if (error instanceof WordImportError) return res.status(400).json({ error: error.message, code: error.code });
       throw error;
     }
-    const assertImportAllowed = (study) => {
+    const assertImportAllowed = async (study) => {
       if (!study) throw financeError(404, 'الفحص غير موجود.');
       const denied = checkStudyTransition(study, req.user, 'report', 'in_progress');
       if (denied) throw denied;
-      assertReportAuthor(study, req.user);
+      await assertReportAuthor(study, req.user);
     };
     // Do not start or commit an import after the uploading client has gone away.
     // A disconnect racing an in-flight database commit still has an unknown result.
@@ -6272,14 +6363,14 @@ app.post('/api/studies/:id/word-import', requireRoles('doctor', 'admin'), studyM
     // Render before the write transaction (see PUT /report), then re-validate.
     assertConnected();
     const snapshot = await reportStudy(db, id);
-    assertImportAllowed(snapshot);
+    await assertImportAllowed(snapshot);
     const revision = crypto.randomUUID();
     const merged = await renderUnifiedReport(snapshot, html, '');
     assertConnected();
     written = writeReportPdf(snapshot, revision, 'draft', merged.bytes);
     const result = await db.withTransaction(async tx => {
       const study = await reportStudy(tx, id);
-      assertImportAllowed(study);
+      await assertImportAllowed(study);
       assertStudyUnchanged(snapshot, study);
       assertConnected();
       await tx.run("UPDATE studies SET report_text=?, status='in_progress', signed_by_name='', signed_at=NULL, draft_pdf_revision=? WHERE id=?", [html, revision, id]);
@@ -6392,11 +6483,11 @@ app.post(
         ? resolveReportSignature(rawSig, req.user)
         : '';
 
-      const assertSyncAllowed = (existing) => {
+      const assertSyncAllowed = async (existing) => {
         if (!existing) throw financeError(404, 'الفحص غير موجود.');
         const denied = checkStudyTransition(existing, req.user, 'report', targetStatus);
         if (denied) throw denied;
-        assertReportAuthor(existing, req.user);
+        await assertReportAuthor(existing, req.user);
         if (existing.status === 'completed' || existing.signed_at) {
           throw financeError(409, 'التقرير معتمد ومقفل.');
         }
@@ -6414,7 +6505,7 @@ app.post(
 
       assertConnected();
       const snapshot = await reportStudy(db, id);
-      assertSyncAllowed(snapshot);
+      await assertSyncAllowed(snapshot);
       const revision = crypto.randomUUID();
       const bannerSigner = targetStatus === 'completed'
         ? signedByName
@@ -6428,7 +6519,7 @@ app.post(
 
       const result = await db.withTransaction(async (tx) => {
         const existing = await reportStudy(tx, id);
-        assertSyncAllowed(existing);
+        await assertSyncAllowed(existing);
         assertStudyUnchanged(snapshot, existing);
         assertConnected();
 
@@ -6442,10 +6533,9 @@ app.post(
                  signed_at = CURRENT_TIMESTAMP,
                  approved_pdf_revision = ?,
                  final_pdf_path = ?,
-                 draft_pdf_revision = NULL,
-                 assigned_doctor_id = CASE WHEN assigned_doctor_id IS NULL AND ? = 'doctor' THEN ? ELSE assigned_doctor_id END
+                 draft_pdf_revision = NULL
              WHERE id = ?`,
-            [html, signedByName, revision, finalPdfRelativePath, req.user.role, req.user.id, id]
+            [html, signedByName, revision, finalPdfRelativePath, id]
           );
           await tx.run(`UPDATE word_launch_tokens SET finalized_at = CURRENT_TIMESTAMP WHERE study_id = ?`, [id]);
           await logStudyTransition(tx, existing, req.user, 'completed', 'report', 'accepted', {
@@ -6561,9 +6651,9 @@ app.post(
     }
   }
 );
-app.get('/api/studies/:id/draft-pdf', requireRoles('doctor', 'admin'), resolveStudyMiddleware, (req, res) => {
+app.get('/api/studies/:id/draft-pdf', requireRoles('doctor', 'admin'), resolveStudyMiddleware, async (req, res) => {
   try {
-    assertReportAuthor(req.studyRecord, req.user);
+    await assertReportAuthor(req.studyRecord, req.user);
     const file = getDraftPdfPath(req.studyRecord);
     if (!file || req.query.v !== req.studyRecord.draft_pdf_revision || !fs.existsSync(file)) return res.status(404).json({error:'مسودة الملف غير متاحة.'});
     res.setHeader('Cache-Control', 'no-store');
@@ -7433,6 +7523,10 @@ async function resolveStudyMiddleware(req, res, next) {
       [id]
     );
     if (!study) return res.status(404).json({ error: 'الفحص غير موجود.' });
+    const scope = await studyProviderScope(req.user);
+    if (!providerScopeAllows(scope, study)) {
+      return res.status(403).json({ error: 'هذه الحالة مسندة لطبيب/أخصائي آخر.', code: 'PROVIDER_PRIVACY_LOCKED' });
+    }
 
     // Reads must not create empty folders for every study that is merely viewed.
     const readOnly = req.method === 'GET' || req.method === 'HEAD';
@@ -11350,7 +11444,9 @@ async function executeFullRestore(req, res, archivePath) {
     try { fullRestore.finish(plan); } catch (cleanupError) { console.warn('Restore cleanup deferred until restart:', cleanupError.message); }
     endMaintenance(); locked = false;
     res.json({ message: 'تمت الاستعادة الشاملة. يرجى تسجيل الدخول مجدداً.', safety_backup: path.basename(safetyPath) });
-    broadcastEvent('system:restored');
+    // Strict-privacy delivery checks are asynchronous; wait until the restore
+    // event is written before closing streams so clients can discard stale state.
+    await broadcastEvent('system:restored');
     for (const client of sseClients.keys()) client.end();
     sseClients.clear();
   } catch (err) {
@@ -11451,7 +11547,10 @@ async function readActiveSessions() {
 
 async function buildSystemOverview(req) {
   const started = Date.now();
-  const addresses = systemInfo.listNetworkAddresses(os.networkInterfaces(), PORT);
+  const addresses = systemInfo.listNetworkAddresses(os.networkInterfaces(), PORT, { bindHost: BIND_HOST });
+  const lanAddress = addresses.find((item) => item.reachable_from_lan);
+  const directBase = lanAddress ? `http://${lanAddress.address}:${PORT}` : `http://localhost:${PORT}`;
+  const publicBase = publicOrigin || directBase;
   const [sessions, dbRow, schemaRow, backupStatus, serviceStatus] = await Promise.all([
     readActiveSessions(),
     db.get('SELECT 1 AS ok').catch(() => null),
@@ -11464,7 +11563,8 @@ async function buildSystemOverview(req) {
   const networkWarnings = systemInfo.connectionWarnings({
     addresses,
     publicOrigin,
-    port: PORT
+    port: PORT,
+    bindHost: BIND_HOST
   });
   const warnings = [...networkWarnings];
   if (!dbRow) warnings.push('قاعدة البيانات لا تستجيب حالياً. تحقق من مساحة القرص ومن ملفات السجل.');
@@ -11492,17 +11592,19 @@ async function buildSystemOverview(req) {
       bind_host: BIND_HOST,
       maintenance: maintenanceInProgress,
       single_instance_guard: Boolean(serverLock),
+      public_origin: publicOrigin,
+      proxy_required_for_lan_access: isLoopbackHost(BIND_HOST),
       urls: {
         localhost: `http://localhost:${PORT}/`,
-        reception: addresses.length ? addresses[0].urls.reception : `http://localhost:${PORT}/`,
-        doctor: addresses.length ? addresses[0].urls.doctor : `http://localhost:${PORT}/doctor.html`,
-        admin: addresses.length ? addresses[0].urls.admin : `http://localhost:${PORT}/admin.html`
+        reception: `${publicBase}/`,
+        doctor: `${publicBase}/doctor.html`,
+        admin: `${publicBase}/admin.html`
       },
       requested_by: req && req.ip ? req.ip : ''
     },
     network: {
       addresses,
-      public_exposure_detected: addresses.some((item) => item.kind === 'public'),
+      public_exposure_detected: addresses.some((item) => item.listening && item.kind === 'public'),
       warnings: networkWarnings
     },
     sessions: {
@@ -11711,14 +11813,52 @@ app.get('/api/admin/system/backup', requireRoles('admin'), async (_req, res) => 
   }
 });
 
-// A backup destination must never live in a folder the web server publishes.
+// A backup destination must never overlap a folder the web server publishes.
+// Resolve the nearest existing ancestor before checking so symlink/junction
+// aliases cannot bypass the policy, including not-yet-created child folders.
 const FORBIDDEN_BACKUP_ROOTS = [PUBLIC_DIR, BRANDING_DIR, UPLOADS_DIR];
+function canonicalPathWithMissingTail(target) {
+  const absolute = path.resolve(target);
+  let current = absolute;
+  const missing = [];
+  while (true) {
+    try {
+      fs.lstatSync(current);
+      break;
+    } catch (err) {
+      if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') return '';
+      const parent = path.dirname(current);
+      if (parent === current) return '';
+      missing.unshift(path.basename(current));
+      current = parent;
+    }
+  }
+  try {
+    const real = (fs.realpathSync.native || fs.realpathSync)(current);
+    return path.resolve(real, ...missing);
+  } catch (_) {
+    // In particular, refuse dangling links instead of comparing their lexical
+    // path and accidentally approving a target that will resolve after mkdir.
+    return '';
+  }
+}
+function pathsOverlap(left, right) {
+  const normalize = value => process.platform === 'win32' ? value.toLowerCase() : value;
+  const a = normalize(path.resolve(left));
+  const b = normalize(path.resolve(right));
+  const aToB = path.relative(a, b);
+  const bToA = path.relative(b, a);
+  const inside = relative => relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
+  return inside(aToB) || inside(bToA);
+}
 function backupDestinationProblem(target) {
-  const resolved = path.resolve(target);
+  const resolved = canonicalPathWithMissingTail(target);
+  if (!resolved) return 'تعذر التحقق من المسار الحقيقي لوجهة النسخ الاحتياطية. اختر مساراً صالحاً وغير مرتبط برابط رمزي غير متاح.';
   for (const root of FORBIDDEN_BACKUP_ROOTS) {
-    const resolvedRoot = path.resolve(root);
-    if (resolved === resolvedRoot || resolved.startsWith(resolvedRoot + path.sep)) {
-      return `لا يمكن استخدام مجلد يخدمه الخادم عبر الويب كوجهة للنسخ الاحتياطية (${resolvedRoot}). اختر مجلداً خارج ملفات التطبيق والمرفقات.`;
+    const resolvedRoot = canonicalPathWithMissingTail(root);
+    if (!resolvedRoot) return 'تعذر التحقق من مسار ملفات الويب أو المرفقات؛ أوقف إعداد النسخ الاحتياطي حتى إصلاح المسارات.';
+    if (pathsOverlap(resolved, resolvedRoot)) {
+      return `لا يمكن استخدام مسار يتداخل مع مجلد يخدمه الخادم عبر الويب أو مع المرفقات (${resolvedRoot}). اختر مجلداً مستقلاً.`;
     }
   }
   return '';
@@ -12339,8 +12479,14 @@ function openSystemBrowser(targetUrl) {
   }
 }
 
+function validateNetworkBind() {
+  const interfaces = systemInfo.listNetworkAddresses(os.networkInterfaces(), PORT, { bindHost: BIND_HOST });
+  return validateDirectLanBind(BIND_HOST, interfaces);
+}
+
 async function startServer() {
   try {
+    validateNetworkBind();
     // Single-Instance Lock: if MedCore is already listening on PORT, open browser & exit cleanly without EADDRINUSE
     if (require.main === module) {
       const existing = await probeRunningServerInstance(PORT);
@@ -12396,9 +12542,18 @@ async function startServer() {
       }
     }
 
-    // A storage migration is only activated by the pointer file; clean up any
-    // interrupted attempt before anything opens the database.
-    await storageManager.recover().catch((err) => systemLog.log('warn', 'storage.recovery.error', { message: err.message }));
+    // Recover only a journal that matches the protected service pointer and
+    // server-created staging marker. A rejected/unfinished journal is fatal:
+    // do not open SQLite or guess which data root is authoritative.
+    const storageRecovery = await storageManager.recover().catch((err) => {
+      systemLog.log('error', 'storage.recovery.error', { message: err.message });
+      throw err;
+    });
+    if (storageRecovery && storageRecovery.error) {
+      const recoveryError = Object.assign(new Error(storageRecovery.error), { code: 'STORAGE_RECOVERY_FAILED' });
+      systemLog.log('error', 'storage.recovery.error', { code: recoveryError.code, message: recoveryError.message });
+      throw recoveryError;
+    }
 
     // An interrupted restore leaves the database moved aside with a recovery
     // journal; finish that first so the guard below does not mistake it for a
@@ -12451,27 +12606,28 @@ async function startServer() {
     // run in the background; the first check happens one minute after boot.
     backupManager.start();
     httpServer = app.listen(PORT, BIND_HOST, () => {
-      const ips = getLocalNetworkIPs();
+      const addresses = systemInfo.listNetworkAddresses(os.networkInterfaces(), PORT, { bindHost: BIND_HOST });
+      const lanAddresses = addresses.filter((item) => item.reachable_from_lan);
       console.log('\n============================================================');
       console.log('  MedCore — نظام إدارة المنشآت الطبية المتكامل (Powered by MK)');
       console.log('============================================================');
-      console.log(`  الجهاز المحلي (Localhost):`);
+      console.log('  الجهاز المحلي (Localhost):');
       console.log(`    - الريسبشن : http://localhost:${PORT}/`);
       console.log(`    - الطبيب   : http://localhost:${PORT}/doctor.html`);
       console.log(`    - الإدارة  : http://localhost:${PORT}/admin.html`);
-      if (ips.length > 0) {
-        console.log('\n  الشبكة المحلية (Local Wi-Fi / LAN):');
-        for (const item of ips) {
-          console.log(`    [${item.interface}] IP: ${item.address}`);
-          console.log(`      • الريسبشن : http://${item.address}:${PORT}/`);
-          console.log(`      • الطبيب   : http://${item.address}:${PORT}/doctor.html`);
-          console.log(`      • الإدارة  : http://${item.address}:${PORT}/admin.html`);
-        }
+      if (publicOrigin) console.log(`\n  رابط HTTPS المعتمد للمستخدمين: ${publicOrigin}/`);
+      if (isLoopbackHost(BIND_HOST)) {
+        console.log('\n  الوصول من محطات العمل عبر الشبكة غير مفتوح مباشرة. ثبّت وكيلاً عكسياً محلياً مع HTTPS قبل إضافة المحطات.');
       } else {
-        console.log('\n  ملاحظة: لم يتم اكتشاف واجهة شبكة خارجية حالياً.');
+        console.log('\n  تحذير: HTTP مباشر على LAN مفعّل بعد قبول المخاطر صراحةً؛ لا تفتح هذا المنفذ على الإنترنت.');
+        for (const item of lanAddresses) {
+          console.log(`    [${item.interface}] الاستقبال: ${item.urls.reception}`);
+          console.log(`      • الطبيب: ${item.urls.doctor}`);
+          console.log(`      • الإدارة: ${item.urls.admin}`);
+        }
       }
       console.log('============================================================\n');
-      systemLog.log('info', 'server.listening', { port: PORT, bind_host: BIND_HOST, addresses: ips.map((item) => item.address) });
+      systemLog.log('info', 'server.listening', { port: PORT, bind_host: BIND_HOST, addresses: addresses.filter((item) => item.listening).map((item) => item.address) });
     });
     httpServer.on('error', async (err) => {
       if (err.code === 'EADDRINUSE') {
@@ -12509,18 +12665,27 @@ let serviceStopWatcher = null;
 function watchServiceStopRequests() {
   if (serviceStopWatcher || process.platform !== 'win32') return;
   if (String(process.env.MEDCORE_SERVICE_MODE || '') !== '1') return;
-  const dirs = new Set([LOGS_DIR]);
-  const programData = process.env.PROGRAMDATA || process.env.ProgramData;
-  if (programData) dirs.add(path.join(programData, 'MedCore', 'logs'));
-  const files = Array.from(dirs).map((dir) => path.join(dir, SERVICE_STOP_REQUEST_FILE));
+  // Only trust the exact control file supplied by the protected Windows
+  // service host. Never poll LOGS_DIR or a user-selected data path: those may
+  // be on removable/custom storage and must not become a service-control ACL.
+  const configuredFile = String(process.env.MEDCORE_SERVICE_STOP_FILE || '').trim();
+  if (!configuredFile || !path.isAbsolute(configuredFile) || path.basename(configuredFile) !== SERVICE_STOP_REQUEST_FILE) {
+    systemLog.log('warn', 'service.stop.channel.missing');
+    return;
+  }
+  const file = path.resolve(configuredFile);
   serviceStopWatcher = setInterval(() => {
-    for (const file of files) {
-      if (!fs.existsSync(file)) continue;
-      try { fs.rmSync(file, { force: true }); } catch (_) {}
-      systemLog.log('info', 'service.stop.requested', { file });
-      shutdown('SERVICE_STOP');
+    let stat;
+    try { stat = fs.lstatSync(file); }
+    catch (error) { if (error.code !== 'ENOENT') systemLog.log('warn', 'service.stop.channel.read-failed', { code: error.code }); return; }
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      systemLog.log('warn', 'service.stop.channel.invalid');
       return;
     }
+    try { fs.rmSync(file, { force: true }); }
+    catch (error) { systemLog.log('warn', 'service.stop.channel.remove-failed', { code: error.code }); return; }
+    systemLog.log('info', 'service.stop.requested');
+    shutdown('SERVICE_STOP');
   }, 500);
   if (typeof serviceStopWatcher.unref === 'function') serviceStopWatcher.unref();
 }

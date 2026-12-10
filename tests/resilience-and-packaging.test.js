@@ -727,7 +727,8 @@ test('MedCore commercial packaging stages clean bundle, enforces %PROGRAMDATA%\\
   assert.match(issContent, /\{commonappdata\}\\MedCore/);
   assert.match(issContent, /sc\.exe.*create \{#MyServiceName\}.*start= auto/);
   assert.match(issContent, /sc\.exe.*failure \{#MyServiceName\}.*restart\/5000/);
-  assert.match(issContent, /netsh\.exe.*advfirewall firewall add rule.*localport=\{#MyAppPort\}/);
+  assert.doesNotMatch(issContent, /netsh\.exe.*advfirewall firewall add rule/);
+  assert.match(issContent, /netsh\.exe.*advfirewall firewall delete rule/);
   assert.match(issContent, /\{commondesktop\}\\\{#MyAppName\}/);
   assert.match(issContent, /\[UninstallRun\]/);
 });

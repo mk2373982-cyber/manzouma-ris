@@ -98,25 +98,34 @@
     const box = el('systemAddressList');
     if (!box) return;
     const addresses = overview && overview.network && Array.isArray(overview.network.addresses) ? overview.network.addresses : [];
+    const server = overview && overview.server ? overview.server : {};
+    const proxyNote = server.public_origin
+      ? '<p class="text-xs font-semibold text-emerald-800">رابط HTTPS للمحطات: <span dir="ltr">' + escapeHtml(server.public_origin) + '</span></p>'
+      : (server.proxy_required_for_lan_access
+        ? '<p class="text-xs font-semibold text-amber-800">الخادم يستمع على localhost فقط. يلزم إعداد وكيل عكسي محلي بشهادة HTTPS قبل توصيل محطات العمل.</p>'
+        : '');
     if (!addresses.length) {
-      box.innerHTML = '<p class="text-xs text-rose-700 font-semibold">لم يتم العثور على عنوان شبكة محلية. وصّل الخادم بالراوتر أو السويتش وتحقق من إعدادات كارت الشبكة.</p>';
+      box.innerHTML = proxyNote + '<p class="text-xs text-rose-700 font-semibold">لم يتم العثور على عنوان شبكة محلية. وصّل الخادم بالراوتر أو السويتش وتحقق من إعدادات كارت الشبكة.</p>';
       return;
     }
-    box.innerHTML = addresses.map((item) => {
-      const badge = item.reachable_from_lan
-        ? '<span class="text-[11px] font-bold text-emerald-700">شبكة محلية</span>'
-        : '<span class="text-[11px] font-bold text-amber-700">' + (item.virtual ? 'كارت افتراضي' : 'غير مناسب للشبكة المحلية') + '</span>';
+    box.innerHTML = proxyNote + addresses.map((item) => {
+      const direct = item.listening === true || item.reachable_from_lan === true;
+      const badge = direct && item.reachable_from_lan
+        ? '<span class="text-[11px] font-bold text-emerald-700">HTTP مباشر مفعّل بعد قبول المخاطر</span>'
+        : '<span class="text-[11px] font-bold text-amber-700">' + (item.virtual ? 'كارت افتراضي — غير مستمع' : 'لا يُقدّم HTTP مباشر على هذه الواجهة') + '</span>';
+      const urls = item.urls || {};
+      const links = direct && item.reachable_from_lan
+        ? '<div class="flex flex-wrap gap-1.5 pt-1">' +
+          '<button type="button" class="text-[11px] font-bold px-2.5 py-1.5 rounded-lg bg-teal-50 text-teal-800 border border-teal-200" data-copy="' + escapeHtml(urls.reception || '') + '">نسخ رابط الريسبشن</button>' +
+          '<button type="button" class="text-[11px] font-bold px-2.5 py-1.5 rounded-lg bg-slate-50 text-slate-700 border border-slate-200" data-copy="' + escapeHtml(urls.doctor || '') + '">نسخ رابط الطبيب</button>' +
+          '</div>' : '';
       return (
         '<div class="rounded-xl border border-slate-200 bg-white px-3.5 py-3 space-y-1.5">' +
         '<div class="flex flex-wrap items-center justify-between gap-2">' +
-        '<div class="font-mono text-sm font-bold text-[#0B1F3A]" dir="ltr">' + escapeHtml(item.address) + ':' + escapeHtml(overview.server.port) + '</div>' +
+        '<div class="font-mono text-sm font-bold text-[#0B1F3A]" dir="ltr">' + escapeHtml(item.address) + (direct ? ':' + escapeHtml(server.port) : '') + '</div>' +
         '<div class="flex items-center gap-2">' + badge + '</div>' +
         '</div>' +
-        '<div class="text-[11px] text-slate-500">' + escapeHtml(item.interface) + '</div>' +
-        '<div class="flex flex-wrap gap-1.5 pt-1">' +
-        '<button type="button" class="text-[11px] font-bold px-2.5 py-1.5 rounded-lg bg-teal-50 text-teal-800 border border-teal-200" data-copy="' + escapeHtml(item.urls.reception) + '">نسخ رابط الريسبشن</button>' +
-        '<button type="button" class="text-[11px] font-bold px-2.5 py-1.5 rounded-lg bg-slate-50 text-slate-700 border border-slate-200" data-copy="' + escapeHtml(item.urls.doctor) + '">نسخ رابط الطبيب</button>' +
-        '</div>' +
+        '<div class="text-[11px] text-slate-500">' + escapeHtml(item.interface) + '</div>' + links +
         '</div>'
       );
     }).join('');

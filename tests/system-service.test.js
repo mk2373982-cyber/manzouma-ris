@@ -146,6 +146,9 @@ test('the Windows service host asks for a graceful stop and never restarts a sto
   const kill = host.indexOf('process.Kill()');
   assert.ok(graceful > 0, 'the host must write the graceful shutdown request file');
   assert.ok(kill > graceful, 'the kill must only run after the graceful request timed out');
+  assert.match(host, /MEDCORE_SERVICE_STOP_FILE/);
+  assert.match(host, /Path.Combine\(_logsDir, "shutdown\.request"\)/);
+  assert.match(host, /File.Delete\(stopRequestFile\)/, 'stale requests are removed before a supervised child starts');
 
   // A stop request must not race the supervisor into launching a new server.
   assert.match(host, /lock \(_lifecycleLock\)\s*\n\s*\{\s*\n\s*if \(_stopping\) break;/);
@@ -156,12 +159,57 @@ test('the server watches the service stop request file in service mode', () => {
   const fs = require('node:fs');
   const path = require('node:path');
   const server = fs.readFileSync(path.resolve(__dirname, '../server.js'), 'utf8');
+  const watcherStart = server.indexOf('function watchServiceStopRequests()');
+  const watcherEnd = server.indexOf('// Stop accepting connections', watcherStart);
+  const watcher = server.slice(watcherStart, watcherEnd);
 
   assert.match(server, /const SERVICE_STOP_REQUEST_FILE = 'shutdown\.request';/);
   assert.match(server, /function watchServiceStopRequests\(\)/);
   assert.match(server, /MEDCORE_SERVICE_MODE/);
+  assert.match(server, /MEDCORE_SERVICE_STOP_FILE/);
+  assert.match(server, /path\.isAbsolute\(configuredFile\)/);
+  assert.match(server, /path\.basename\(configuredFile\) !== SERVICE_STOP_REQUEST_FILE/);
+  assert.match(server, /fs\.lstatSync\(file\)/);
+  assert.match(server, /stat\.isSymbolicLink\(\)/);
+  assert.doesNotMatch(watcher, /path\.join\(LOGS_DIR/);
   assert.match(server, /shutdown\('SERVICE_STOP'\)/);
   assert.match(server, /watchServiceStopRequests\(\);/);
   // The watcher must be cleared when the process shuts down.
   assert.match(server, /clearInterval\(serviceStopWatcher\)/);
+});
+
+test('the Windows installer removes broad Users ACLs and hardens existing ProgramData files', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const installer = fs.readFileSync(path.resolve(__dirname, '../installer/medcore-setup.iss'), 'utf8');
+  const portableSetup = fs.readFileSync(path.resolve(__dirname, '../installer/install-autostart.ps1'), 'utf8');
+  const aclScript = fs.readFileSync(path.resolve(__dirname, '../installer/secure-data-acls.ps1'), 'utf8');
+  const dirs = installer.slice(installer.indexOf('[Dirs]'), installer.indexOf('[Files]'));
+
+  assert.doesNotMatch(dirs, /users-modify/i);
+  assert.match(dirs, /admins-full system-full/);
+  assert.match(installer, /secure-data-acls\.ps1/);
+  assert.match(installer, /DestDir: "\{app\}"; Flags: ignoreversion\nSource: "secure-data-acls\.ps1"; Flags: dontcopy/,
+    'include one copy for portable setup and one temporary pre-copy for installer upgrades');
+  assert.match(installer, /CurStep = ssInstall/);
+  assert.match(installer, /ExtractTemporaryFile\('secure-data-acls\.ps1'\)/);
+  assert.match(installer, /ResultCode <> 0/);
+  assert.match(aclScript, /SetAccessRuleProtection\(\$true, \$false\)/);
+  assert.match(aclScript, /RemoveAccessRuleSpecific/);
+  assert.match(aclScript, /S-1-5-18/);
+  assert.match(aclScript, /S-1-5-32-544/);
+  assert.match(aclScript, /FileAttributes\]::ReparsePoint/);
+  assert.match(aclScript, /Reparse points are not permitted/);
+  assert.match(portableSetup, /Join-Path \$PSScriptRoot "secure-data-acls\.ps1"/);
+  assert.match(portableSetup, /Join-Path \$programData "MedCore"/);
+  assert.match(portableSetup, /if \(\$LASTEXITCODE -ne 0\)/);
+  assert.match(portableSetup, /\[System\.IO\.Directory\]::GetAccessControl\(\$Path\)/);
+  assert.match(portableSetup, /catch \{[\s\S]*?return \$true[\s\S]*?\n    \}/,
+    'an unreadable install-directory ACL must fail closed');
+  assert.doesNotMatch(portableSetup, /\bGet-Acl\b/);
+  assert.match(aclScript, /\[System\.IO\.Directory\]::GetAccessControl\(\$Item\.FullName\)/);
+  assert.match(aclScript, /\[System\.IO\.File\]::GetAccessControl\(\$Item\.FullName\)/);
+  assert.doesNotMatch(aclScript, /\b(?:Get-Acl|Set-Acl)\b/);
+  assert.ok(portableSetup.indexOf('secure-data-acls.ps1') < portableSetup.indexOf('Register-ScheduledTask'),
+    'portable setup must harden ProgramData before the SYSTEM task can run');
 });

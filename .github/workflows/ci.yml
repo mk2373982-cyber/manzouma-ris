@@ -42,16 +42,29 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v6
         with:
-          node-version: '18' # match the release toolchain (Windows 7-compatible pkg target)
+          node-version: '24'
           cache: npm
           cache-dependency-path: |
             package-lock.json
             desktop-listener/package-lock.json
       - run: npm ci
       - run: npm ci --prefix desktop-listener
-      - name: Build Manzouma-Word-Helper.exe (Node 18, node18-win-x64)
+      - run: npm run check:desktop-audit
+      - name: Test protected Windows data ACL migration
+        shell: pwsh
+        run: |
+          $testOutput = & node --test --test-reporter=spec tests/windows-acl.test.js 2>&1
+          $testExitCode = $LASTEXITCODE
+          $testOutput | ForEach-Object { Write-Host $_ }
+          if ($testExitCode -ne 0) {
+            $diagnostic = ($testOutput -join "`n").Replace('%', '%25').Replace("`r", '').Replace("`n", '%0A')
+            Write-Host "::error title=Windows ACL integration test details::$diagnostic"
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "## Windows ACL test output`n````text`n$($testOutput -join "`n")`n````"
+            exit $testExitCode
+          }
+      - name: Build Manzouma-Word-Helper.exe (Node 24, node24-win-x64)
         env:
-          MANZOUMA_PKG_TARGET: node18-win-x64
+          MANZOUMA_PKG_TARGET: node24-win-x64
         run: npm run build:word-helper
       - name: Install Inno Setup 6
         run: choco install innosetup -y
@@ -75,7 +88,22 @@ jobs:
           node-version: ${{ matrix.node-version }}
           cache: npm
       - run: npm ci
-      - run: node --test tests/tar-install-compat.test.js
+      - name: Run tar compatibility tests (Windows; include failure details in summary)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $testOutput = & node --test --test-reporter=spec tests/tar-install-compat.test.js 2>&1
+          $testExitCode = $LASTEXITCODE
+          $testOutput | ForEach-Object { Write-Host $_ }
+          if ($testExitCode -ne 0) {
+            $diagnostic = ($testOutput -join "`n").Replace('%', '%25').Replace("`r", '').Replace("`n", '%0A')
+            Write-Host "::error title=Windows tar compatibility test details::$diagnostic"
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "## Windows tar compatibility test output`n````text`n$($testOutput -join "`n")`n````"
+            exit $testExitCode
+          }
+      - name: Run tar compatibility tests (Unix)
+        if: matrix.os != 'windows-latest'
+        run: node --test tests/tar-install-compat.test.js
       - name: Verify SQLite native binding
         run: node -e "const db = new (require('sqlite3').Database)(':memory:'); db.get('SELECT 1 AS ok', (err, row) => { if (err || row.ok !== 1) process.exitCode = 1; db.close(); });"
       - name: Exercise native source-build fallback

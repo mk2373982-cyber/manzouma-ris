@@ -1214,13 +1214,14 @@ test('REGRESSION: the Word record routes enforce study assignment, not just the 
     price: 0, paid_amount: 0, performing_provider_id: firstId, assigned_doctor_id: firstId
   });
 
-  // A token minted while the first doctor was assigned, then the study is
-  // REASSIGNED. The still-valid token must stop opening the record, because the
-  // guard now actually sees `assigned_doctor_id` in the study projection.
+  // A token minted while the first doctor was the effective provider, then
+  // both provider fields are REASSIGNED. The still-valid token must stop
+  // opening the record because the guard uses performing_provider_id first.
   const launch = (await env.call(`/api/studies/${visit.id}/word-launch-token`, {
     cookie: first, method: 'POST', expected: 201, body: { signature_name: 'د. أ' }
   })).data;
-  await env.run('UPDATE studies SET assigned_doctor_id = ? WHERE id = ?', [secondId, visit.id]);
+  await env.run('UPDATE studies SET assigned_doctor_id = ?, performing_provider_id = ? WHERE id = ?',
+    [secondId, secondId, visit.id]);
 
   const revoked = await fetch(`${env.base}/api/word-addin/studies/${visit.id}/patient-record`, {
     headers: { Authorization: `Bearer ${launch.token}` }
@@ -1330,17 +1331,18 @@ test('REGRESSION: a study-linked note is authorized by its owning study on every
   assert.equal(labNote.department, 'lab', 'the note is stamped with its owning study department');
 
   // ── (1) The Word Helper note route applies the same WRITE scope ─────────
-  // A doctor whose account department is RADIOLOGY is assigned as the report
-  // author of a LAB study. Report authorship passes (it is assignment-based),
-  // so this is exactly the case where only the department write scope can
-  // refuse: the browser route does, and the sidebar must not be a second door.
+  // A doctor whose account department is RADIOLOGY becomes both the assigned
+  // and performing provider for a LAB study. Provider authorization passes,
+  // so only the department write scope can refuse: the browser route does,
+  // and the sidebar must not be a second door.
   const crossDoc = await createStaff(env, admin, 'doctor', 'crossauthor');
   const crossDocId = (await env.all("SELECT id FROM users WHERE username='crossauthor'"))[0].id;
   await env.call(`/api/users/${crossDocId}/record-permissions`, {
     cookie: admin, method: 'PUT', expected: 200,
     body: { permissions: { add_clinical_notes: true }, department: 'radiology' }
   });
-  await env.run('UPDATE studies SET assigned_doctor_id = ? WHERE id = ?', [crossDocId, labVisit.id]);
+  await env.run('UPDATE studies SET assigned_doctor_id = ?, performing_provider_id = ? WHERE id = ?',
+    [crossDocId, crossDocId, labVisit.id]);
 
   const launch = (await env.call(`/api/studies/${labVisit.id}/word-launch-token`, {
     cookie: crossDoc, method: 'POST', expected: 201, body: { signature_name: 'د. أشعة' }

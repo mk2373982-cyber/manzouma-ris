@@ -1213,13 +1213,13 @@
         <div class="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h2 class="font-display text-lg font-bold text-[#0B1F3A]">الاتصال من أجهزة المركز</h2>
-            <p class="text-xs text-slate-500 mt-0.5 leading-relaxed">تفتح أجهزة الريسبشن والأطباء والمعمل والمساعد الذكي (Smart Helper) الواجهة عبر عنوان الخادم على الشبكة المحلية. لا تفتح منفذ الخادم على الإنترنت، ولا تستخدم عنواناً عاماً.</p>
+            <p class="text-xs text-slate-500 mt-0.5 leading-relaxed">تفتح أجهزة الريسبشن والأطباء والمعمل والمساعد الذكي (Smart Helper) الواجهة عبر أصل HTTPS للوكيل المحلي. لا تفتح منفذ MedCore الخلفي أو الوكيل على الإنترنت، ولا تستخدم عنواناً عاماً.</p>
           </div>
           <a href="/connect.html" target="_blank" rel="noopener" class="px-4 py-2 text-xs font-bold rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800">فتح أداة فحص الاتصال</a>
         </div>
         <div id="systemAddressList" class="grid grid-cols-1 md:grid-cols-2 gap-3"></div>
         <p class="text-[11px] text-slate-600 leading-relaxed">
-          يُفضّل تثبيت عنوان الخادم من الراوتر (DHCP Reservation) حتى لا يتغير. إذا تعذّر الاتصال من جهاز: تأكد من أن الجهاز على نفس الشبكة، وأن خدمة MedCore تعمل على الخادم، وأن جدار الحماية يسمح بالمنفذ على الشبكة المحلية فقط.
+          ثبّت اسماً داخلياً للوكيل يطابق شهادة TLS، وتأكد من موثوقية الشهادة والوقت. عند تعذر الاتصال افحص الخدمة والوكيل واسم DNS وقاعدة جدار الحماية لمنفذ HTTPS فقط؛ لا تفتح TCP 3000 للمحطات.
         </p>
       </section>
 

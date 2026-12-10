@@ -34,10 +34,10 @@ function adminDom() {
 function overviewPayload() {
   return {
     app: { version: '1.0.0', uptime_sec: 120, platform: 'win32 x64' },
-    server: { port: 3000, bind_host: '0.0.0.0', urls: { reception: 'http://192.168.1.10:3000/' } },
+    server: { port: 3000, bind_host: '192.168.1.10', public_origin: '', proxy_required_for_lan_access: false, urls: { reception: 'http://192.168.1.10:3000/' } },
     network: {
       addresses: [{
-        interface: 'Ethernet', address: '192.168.1.10', kind: 'private', virtual: false, reachable_from_lan: true,
+        interface: 'Ethernet', address: '192.168.1.10', kind: 'private', virtual: false, listening: true, reachable_from_lan: true,
         urls: { reception: 'http://192.168.1.10:3000/', doctor: 'http://192.168.1.10:3000/doctor.html' }
       }],
       warnings: []
@@ -92,7 +92,7 @@ test('the admin page wires a real system tab with controls and the admin script'
   assert.match(read('public', 'login.html'), /href="\/connect\.html"/);
   const connect = read('public', 'connect.html');
   assert.match(connect, /فحص الاتصال/);
-  assert.match(connect, /لا تفتح منفذ الخادم على الإنترنت/);
+  assert.match(connect, /لا تفتح منفذ MedCore أو وكيل HTTPS على الإنترنت/);
 });
 
 test('system-admin.js renders server, storage, backup and service state', async () => {
@@ -138,6 +138,44 @@ test('system-admin.js renders server, storage, backup and service state', async 
   assert.ok(calls.includes('/api/admin/system/backup'));
 });
 
+test('loopback dashboard advertises HTTPS proxy and never offers a direct LAN HTTP URL', async () => {
+  const dom = adminDom();
+  const { window } = dom;
+  const payload = overviewPayload();
+  payload.server = {
+    port: 3000,
+    bind_host: '127.0.0.1',
+    public_origin: 'https://medcore.example.local',
+    proxy_required_for_lan_access: true,
+    urls: { reception: 'https://medcore.example.local/', doctor: 'https://medcore.example.local/doctor.html' }
+  };
+  payload.network.addresses[0] = {
+    ...payload.network.addresses[0],
+    listening: false,
+    reachable_from_lan: false,
+    urls: { reception: '', doctor: '', admin: '' }
+  };
+  window.RIS = {
+    escapeHtml: (value) => String(value),
+    formatDateTime: (value) => String(value),
+    showToast: () => {},
+    showConfirmModal: async () => true,
+    apiFetch: async (url) => {
+      if (url === '/api/admin/system/overview') return payload;
+      if (url === '/api/admin/system/backup') return backupPayload('proxy.zip');
+      if (url === '/api/admin/system/diagnostics') return { logs: { system: '' } };
+      return {};
+    }
+  };
+  window.eval(read('public', 'system-admin.js'));
+  await window.MedCoreSystemAdmin.load();
+  const html = window.document.getElementById('systemAddressList').innerHTML;
+  assert.match(html, /https:\/\/medcore\.example\.local/);
+  assert.match(html, /لا يُقدّم HTTP مباشر/);
+  assert.doesNotMatch(html, /192\.168\.1\.10:3000/);
+  assert.doesNotMatch(html, /data-copy="http:\/\/192\.168\.1\.10/);
+});
+
 test('system-admin.js blocks restart/stop and storage migration without explicit confirmation', async () => {
   const dom = adminDom();
   const { window } = dom;
@@ -167,24 +205,40 @@ test('system-admin.js blocks restart/stop and storage migration without explicit
   assert.equal(validateCalls[0].options.body.path, 'E:\\MedCore-Data');
 });
 
+test('reception share links use the HTTPS proxy or a confirmed listening LAN address only', () => {
+  const page = read('public', 'index.html');
+  const start = page.indexOf('async function detectNetworkOrigin()');
+  const end = page.indexOf('// ─── Real-Time Server-Sent Events Sync', start);
+  assert.ok(start >= 0 && end > start, 'network-origin detection remains present');
+  const source = page.slice(start, end);
+  assert.match(source, /info\.public_origin/);
+  assert.match(source, /item\.listening === true && item\.reception_url/);
+  assert.doesNotMatch(source, /http:\/\/\$\{first\.ip\}/);
+});
+
 test('connect.js normalizes addresses and reports Arabic success and failure states', async () => {
   const html = '<!DOCTYPE html><html><body>' +
     '<span id="connectSelf"></span>' +
     '<form id="connectForm"><input id="connectAddress"><button id="connectTestBtn"></button></form>' +
     '<div id="connectResult" class="hidden"></div></body></html>';
-  const dom = new JSDOM(html, { url: 'http://127.0.0.1:3000/connect.html', runScripts: 'outside-only' });
+  const dom = new JSDOM(html, { url: 'https://medcore.example.test/connect.html', runScripts: 'outside-only' });
   const { window } = dom;
   window.fetch = async (url) => ({ ok: true, status: 200, json: async () => ({ ok: true, app: 'MedCore', version: '1.0.0', port: 3000 }) });
   window.eval(read('public', 'connect.js'));
-  assert.equal(window.MedCoreConnect.normalizeAddress('192.168.1.10').origin, 'http://192.168.1.10:3000');
-  assert.equal(window.MedCoreConnect.normalizeAddress('http://medcore-server:8080/').toString(), 'http://medcore-server:8080/');
+  assert.equal(window.MedCoreConnect.normalizeAddress('192.168.1.10:8443').origin, 'https://192.168.1.10:8443');
+  assert.equal(window.MedCoreConnect.normalizeAddress('medcore-server').origin, 'https://medcore-server');
+  assert.equal(window.MedCoreConnect.normalizeAddress('http://medcore-server:3000/').toString(), 'http://medcore-server:3000/');
   assert.equal(window.MedCoreConnect.normalizeAddress('https://user:pass@host:3000'), null);
+  assert.equal(window.MedCoreConnect.normalizeAddress('https://host/path'), null);
 
-  await window.MedCoreConnect.test('192.168.1.10');
+  await window.MedCoreConnect.test('https://medcore.example.test');
   const result = window.document.getElementById('connectResult');
   assert.match(result.textContent, /الاتصال ناجح/);
 
+  await window.MedCoreConnect.test('http://192.168.1.10:3000');
+  assert.match(result.textContent, /غير مشفّر/);
+
   window.fetch = async () => { throw new Error('network down'); };
-  await window.MedCoreConnect.test('192.168.1.11');
+  await window.MedCoreConnect.test('https://medcore.example.test');
   assert.match(result.textContent, /تعذر الوصول إلى الخادم/);
 });

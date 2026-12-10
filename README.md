@@ -2,7 +2,7 @@
 
 نظام إدارة لمراكز الأشعة والتشخيص الطبي يعمل على الشبكة المحلية (Local Wi-Fi / LAN)، مبني بـ `Node.js + Express + SQLite` في الخلفية و `HTML + Tailwind CSS + Vanilla JS` في الواجهة. يقدم خادم المركز التنسيق والخطوط ومكتبات عرض وتصدير PDF محليًا.
 
-> **English summary:** A self-hosted Radiology Information System for a single center on a local network. Node.js 22.12+, Express 4 and SQLite on the server; static HTML + Tailwind + vanilla JS in the browser. Reception (`index.html`), doctor portal (`doctor.html`) and admin/finance (`admin.html`) share one server. Install with `npm ci`, run with `npm start` (reads an optional `.env`, see `.env.example`), verify with `npm run check`. First login is `admin` / `admin123` and changing that password is optional (recommended); `DEFAULT_ADMIN_PASSWORD` can set a custom initial password. The configuration reference and the production setup notes are below.
+**English summary:** A self-hosted Radiology Information System for a single center. Node.js 22.12+, Express 4 and SQLite run on the server; static HTML + Tailwind + vanilla JS run in the browser. Reception (`index.html`), doctor portal (`doctor.html`) and admin/finance (`admin.html`) share one server. Install with `npm ci`, run with `npm start` (reads an optional `.env`, see `.env.example`), verify with `npm run check`. Remote workstation access must use a same-host TLS reverse proxy: MedCore binds to loopback by default and the Windows installer does not open a direct HTTP firewall port. First login is `admin` / `admin123`; `DEFAULT_ADMIN_PASSWORD` can set a custom initial password.
 
 ## المكونات الرئيسية
 1. **شاشة الريسبشن (`index.html`)**: البحث الفوري عن المرضى السابقين، توليد `Patient ID` و `Accession Number` تلقائياً، حساب المدفوع والمتبقي، طباعة إيصال حراري 80mm، وتحديث تلقائي لمعرفة التقارير المعتمدة وطباعتها فورياً.
@@ -19,23 +19,26 @@
    ```bash
    npm start
    ```
-4. عند التشغيل سيطبع السيرفر تلقائياً عنوان الـ IP المحلي لجهازك على الواي فاي في الـ Terminal لفتحه من أجهزة الأطباء والإدارة:
+4. يعمل الخادم على `127.0.0.1` فقط افتراضياً. افتح على جهاز الخادم:
    - **الريسبشن:** `http://localhost:3000/`
-   - **بوابة الطبيب:** `http://<LOCAL-IP>:3000/doctor.html`
-   - **الإدارة والحسابات:** `http://<LOCAL-IP>:3000/admin.html`
+   - **بوابة الطبيب:** `http://localhost:3000/doctor.html`
+   - **الإدارة والحسابات:** `http://localhost:3000/admin.html`
+   لتوصيل محطات العمل، اضبط وكيلاً عكسياً محلياً بشهادة TLS، ثم استخدم عنوان HTTPS الخاص به؛ لا توصل المحطات مباشرة إلى منفذ MedCore.
 5. سجّل الدخول بـ `admin` / `admin123` في قاعدة جديدة؛ يمكنك الدخول مباشرة، وتغيير كلمة المرور اختياري من لوحة الإدارة ← حسابات الموظفين فقط. يُنصح بكلمة مرور خاصة لحماية بيانات المركز؛ ويمكن تحديد `DEFAULT_ADMIN_PASSWORD` قبل أول تشغيل.
 
 ## متغيرات البيئة
 
 | المتغير | الافتراضي | الوصف |
 |---|---|---|
-| `PORT` | `3000` | منفذ HTTP؛ يستمع الخادم على جميع الواجهات `0.0.0.0`. |
+| `PORT` | `3000` | منفذ HTTP الخلفي؛ يستمع الخادم على loopback فقط افتراضياً. |
 | `RIS_DB_PATH` | `./radiology.db` | ملف قاعدة SQLite. |
 | `RIS_UPLOADS_DIR` | `./uploads` | مرفقات المرضى وملفات PDF والمسودات. |
 | `RIS_BRANDING_DIR` | `./public/uploads/branding` | شعار المركز والفورمة ورمز QR. لا يجوز تداخل المسارات الثلاثة أو جعلها روابط رمزية. |
 | `DEFAULT_ADMIN_PASSWORD` | — | كلمة مرور `admin` الأولية عند قاعدة فارغة فقط. بدونها تكون `admin123`، وتغييرها اختياري وليس شرطاً للدخول. |
-| `RIS_TRUST_PROXY` | `false` | عناوين الوكيل العكسي الموثوقة أو عدد القفزات؛ لا تستخدم `true`. |
-| `RIS_PUBLIC_ORIGIN` | — | الأصل العام الوحيد مثل `https://ris.example.com` (يوصى به خلف وكيل). |
+| `MEDCORE_BIND_HOST` | `127.0.0.1` | عنوان IPv4 للاستماع. أي ربط غير loopback يتطلب قبول مخاطر موقّعاً ومتغير `MEDCORE_ALLOW_INSECURE_LAN_HTTP=1`؛ ويُسمح فقط بواجهات IPv4 الخاصة RFC1918. |
+| `MEDCORE_ALLOW_INSECURE_LAN_HTTP` | — | تجاوز صريح لفتح HTTP مباشر على واجهة IPv4 خاصة RFC1918 فقط بعد توقيع نموذج قبول المخاطر؛ يرفض النظام أي واجهة غير خاصة أو عامة. |
+| `RIS_TRUST_PROXY` | `false` | عناوين الوكيل العكسي المحلية الموثوقة أو عدد القفزات؛ لا تستخدم `true`. |
+| `RIS_PUBLIC_ORIGIN` | — | أصل HTTPS الوحيد للوكيل مثل `https://medcore.example.local`؛ يجب أن يطابق اسم الشهادة والعنوان الذي تستخدمه المحطات. |
 | `RIS_FRAME_ANCESTORS` | `'self'` | قائمة CSP `frame-ancestors` للمواقع المسموح لها بتضمين صفحات النظام. في `.env` اكتبها بين علامتي تنصيص مزدوجتين: `"'self' https://portal.example.com"`. |
 | `RIS_SOFFICE_PATH` | بحث تلقائي | تجاوز البحث التلقائي بمسار مطلق لبرنامج LibreOffice؛ يُستخدم فقط للتثبيتات غير القياسية. |
 
@@ -61,8 +64,8 @@
   ثم `sudo systemctl enable --now ris` وتابع السجل بـ `journalctl -u ris -f`.
 - **Windows:** استخدم مدير خدمات مثل [NSSM](https://nssm.cc) (`nssm install RIS "C:\Program Files\nodejs\npm.cmd" start` مع ضبط مجلد العمل)، أو `pm2` مع `pm2-installer`، حتى يعود الخادم تلقائياً بعد إعادة التشغيل أو التوقف.
 - يُغلق الخادم بشكل آمن عند `Ctrl+C` أو إيقاف الخدمة (SIGINT/SIGTERM): يتوقف عن قبول الاتصالات وينهي الطلبات الجارية ويغلق قاعدة البيانات. إذا كان المنفذ مستخدماً يطبع رسالة واضحة ويخرج.
-- **HTTPS:** للوصول من خارج الشبكة المحلية ضع الخادم خلف وكيل عكسي (Caddy أو Nginx) مع شهادة TLS، واضبط `RIS_TRUST_PROXY` و`RIS_PUBLIC_ORIGIN` (انظر قسم الوكيل أدناه). لا تعرض المنفذ 3000 مباشرة على الإنترنت.
-- **الجدار الناري:** اسمح بمنفذ الخادم من شبكة المركز فقط.
+- **TLS إلزامي لكل محطة عمل:** يقتصر منفذ MedCore الخلفي على `127.0.0.1`. ثبّت Caddy أو Nginx على الجهاز نفسه، وأنهِ TLS بشهادة داخلية موثوقة، واضبط `RIS_TRUST_PROXY=127.0.0.1` و`RIS_PUBLIC_ORIGIN=https://<اسم-الخادم>`؛ راجع [سياسة الشبكة وقبول مخاطر HTTP](docs/LAN-HTTP-RISK-ACCEPTANCE.md). افتح جدار الحماية على منفذ الوكيل HTTPS فقط ضمن شبكة المركز، ولا تعرض منفذ MedCore أو الوكيل مباشرة للإنترنت.
+- الوصول المحلي على الخادم عبر `http://localhost:3000` يعمل دون وكيل. لا يُسمح بـHTTP مباشر على LAN إلا بتجاوز صريح وقبول مخاطر موقع موقّع.
 - **السجلات:** يكتب الخادم في stdout/stderr؛ تجمعها systemd أو مدير الخدمة. لا تحتوي السجلات على كلمات المرور أو رمز المدير.
 
 ## بنية المشروع
@@ -183,13 +186,13 @@ npm run build:css   # بعد تغيير أصناف Tailwind: أعِد توليد
 
 ### إعداد الوكيل والحماية من CSRF
 
-- الإعداد الافتراضي `RIS_TRUST_PROXY=false` مناسب للاتصال المباشر على الشبكة المحلية؛ يتجاهل الخادم عناوين IP والبروتوكول المقدمة في ترويسات الوكيل ولا يمكن للعميل تجاوز حدود محاولات الدخول أو رمز المدير بتغيير `X-Forwarded-For`. حدود المحاولات (12 محاولة لكل اسم مستخدم من نفس العنوان و60 محاولة فاشلة لكل عنوان خلال 10 دقائق) محفوظة في ذاكرة العملية الواحدة وتُصفّر عند إعادة تشغيلها.
+- الإعداد الافتراضي `RIS_TRUST_PROXY=false` مناسب للوصول المحلي على `localhost`؛ يتجاهل الخادم عناوين IP والبروتوكول المقدمة في ترويسات الوكيل ولا يمكن للعميل تجاوز حدود محاولات الدخول أو رمز المدير بتغيير `X-Forwarded-For`. حدود المحاولات (12 محاولة لكل اسم مستخدم من نفس العنوان و60 محاولة فاشلة لكل عنوان خلال 10 دقائق) محفوظة في ذاكرة العملية الواحدة وتُصفّر عند إعادة تشغيلها.
 - عند النشر خلف وكيل عكسي موثوق، امنع الوصول المباشر للخادم واضبط `RIS_TRUST_PROXY` على عناوين/شبكات الوكلاء الموثوقة مفصولة بفواصل (مثل `127.0.0.1`)، أو عدد القفزات الموثوقة فقط إذا كانت جميع مسارات الشبكة لها نفس الطول. لا تضبطه على `true`؛ يجب أن يمحو الوكيل ترويسات forwarding الواردة من العملاء ويضيف قيمه الصحيحة. يجب أن يحافظ الوكيل على ترويسة `Host` الأصلية.
-- يُنصح بضبط `RIS_PUBLIC_ORIGIN` إلى الأصل العام الوحيد بالصيغة `https://ris.example.com` (شامل المنفذ إن وجد، بلا مسار)، خاصة خلف وكيل. بدونه تُقارن الطلبات بأصل `Host` والبروتوكول الفعلي للطلب، وهو خيار الاتصال المباشر متعدد عناوين LAN؛ اضبط الأصل الصريح وحماية Host/الوصول في الوكيل لتثبيت هوية الموقع ومنع DNS rebinding. لا يُستخدم `X-Forwarded-Host` في التحقق.
+- اضبط `RIS_PUBLIC_ORIGIN` على أصل HTTPS ثابت بلا مسار، مثل `https://medcore.example.local`، مع شهادة موثوقة لدى جميع المحطات. يطابق الخادم هذا الأصل في CSRF وفحص الاتصال ويعرضه للمسؤول كعنوان المحطات. يجب على الوكيل حفظ ترويسة `Host` الأصلية؛ لا يُستخدم `X-Forwarded-Host` في التحقق.
 - طلبات تعديل البيانات بجلسة الكوكي يجب أن تحتوي على `Origin` مطابق (أو `Referer` مطابق عند غياب Origin) وعلى `X-CSRF-Token` صالح للجلسة؛ يمكن جلبه من `GET /api/me` بعد الدخول، وتضيفه الواجهة تلقائياً، بما في ذلك الرفع. تسجيل الدخول يتطلب أصلًا مطابقاً و`X-Requested-With: XMLHttpRequest`. العملاء البرمجيون الذين يستخدمون الكوكي عليهم إرسال هذه الترويسات؛ لا يُغني رمز المدير عن حماية CSRF.
 - تُنقّى التقارير والقوالب باستخدام محلل HTML وقائمة سماح للتنسيق، وتُنقّى التقارير القديمة مرة أخرى في تصدير HTML. لا يسمح التقرير بالصور أو الروابط أو SVG أو MathML أو السكربتات أو ترويسات الأحداث.
 - يرسل الخادم ترويسات حماية لكل الاستجابات: `Content-Security-Policy: frame-ancestors 'self'` و`X-Frame-Options: SAMEORIGIN` (لمنع تضمين صفحات الاعتماد والحذف داخل موقع آخر)، و`X-Content-Type-Options: nosniff` و`Referrer-Policy: same-origin`، ولا يكشف `X-Powered-By`. لتضمين النظام داخل بوابة موثوقة اضبط `RIS_FRAME_ANCESTORS`.
-- كل استجابات `/api` (بما فيها ملفات PDF وصور المرضى والأرشيف) تُرسل بـ `Cache-Control: no-store` حتى لا يحتفظ متصفح جهاز مشترك بنسخة منها بعد الخروج. ويرسل تسجيل الخروج `Clear-Site-Data: "cache"` لمسح أي نسخة خزّنتها إصدارات سابقة؛ تطبّقه المتصفحات على HTTPS و`localhost` فقط، أما على عنوان LAN بـ http فامسح ذاكرة المتصفح يدوياً مرة واحدة بعد الترقية على الأجهزة المشتركة.
+- كل استجابات `/api` (بما فيها ملفات PDF وصور المرضى والأرشيف) تُرسل بـ `Cache-Control: no-store` حتى لا يحتفظ متصفح جهاز مشترك بنسخة منها بعد الخروج. ويرسل تسجيل الخروج `Clear-Site-Data: "cache"` لمسح أي نسخة خزّنتها إصدارات سابقة؛ يُنصح بمسح ذاكرة المتصفح مرة واحدة بعد الترقية على الأجهزة المشتركة.
 
 ## دورة العمل الموحدة للتقارير والأرشفة
 
@@ -197,17 +200,17 @@ npm run build:css   # بعد تغيير أصناف Tailwind: أعِد توليد
 
 ## تشغيل الخادم المركزي على الشبكة المحلية
 
-يعمل MedCore كخادم واحد يخدم كل أجهزة المركز: قاعدة البيانات والصور والتقارير والإعدادات على الخادم، وكل المحطات (استقبال، أطباء، مختبر، إدارة، Smart Helper) تتصل عبر الشبكة المحلية بالمتصفح — ولا تصل أي محطة إلى ملف SQLite مباشرة.
+يعمل MedCore كخادم واحد يخدم كل أجهزة المركز: قاعدة البيانات والصور والتقارير والإعدادات على الخادم، وكل المحطات (استقبال، أطباء، مختبر، إدارة، Smart Helper) تتصل عبر الشبكة المحلية من خلال وكيل HTTPS محلي — ولا تصل أي محطة إلى ملف SQLite أو منفذ HTTP الخلفي مباشرة.
 
 - **دليل التشغيل الإداري (عربي):** [docs/SERVER-OPERATIONS.md](docs/SERVER-OPERATIONS.md) — إعداد الشبكة، عناوين DHCP المحجوزة، فحص الاتصال من كل محطة، مكان تخزين بيانات المرضى والنقل الآمن، النسخ الاحتياطي المجدول والاستعادة، واستكشاف الأخطاء.
 - **التشغيل التلقائي مع Windows:** [docs/WINDOWS-AUTOSTART.md](docs/WINDOWS-AUTOSTART.md) — خدمة `MedCoreService` أو مهمة `MedCoreServer`، منع التشغيل المزدوج، السجلات، وقائمة التحقق على جهاز Windows فعلي.
 - **تقرير التنفيذ وحدود التحقق:** [docs/CENTRAL-SERVER-IMPLEMENTATION-REPORT.md](docs/CENTRAL-SERVER-IMPLEMENTATION-REPORT.md).
-- **فحص الاتصال:** صفحة `http://<server>:3000/connect.html` تختبر الوصول من أي جهاز برسائل عربية واضحة.
+- **فحص الاتصال:** صفحة `https://<server>/connect.html` عبر الوكيل المحلي تختبر الوصول برسائل عربية واضحة.
 - **مثبّتا Windows (يبنيهما GitHub Actions):**
-  * **`MK-MedCore-Server-Setup.exe`** — للخادم: وقت تشغيل Node.js مُضمَّن، خدمة `MedCoreService` تعمل مع Windows قبل تسجيل الدخول، قاعدة جدار حماية محلية فقط، واختصارات إعداد الخادم وفحص الشبكة. لا حاجة لتثبيت Node.js أو فتح طرفية.
+  * **`MK-MedCore-Server-Setup.exe`** — للخادم: وقت تشغيل Node 24 مُضمَّن، خدمة `MedCoreService` تعمل مع Windows قبل تسجيل الدخول، ربط HTTP على loopback دون قاعدة جدار مباشرة، واختصارات إعداد الخادم وفحص الاتصال. للوصول من المحطات يلزم وكيل HTTPS محلي؛ لا حاجة لتثبيت Node.js أو فتح طرفية.
   * **`MK-MedCore-Client-Setup.exe`** — لمحطات العمل: Smart Helper وتكامل Word، بروتوكول `manzouma://`، معالج اتصال الخادم (إدخال + اختبار + حفظ)، واختصارات سطح المكتب للاستقبال والأطباء والإدارة وفحص الاتصال.
   * تُرفع نسختا الملفين كـ artifacts في كل تشغيل لسير العمل **Windows Installers**، وتُنشران على صفحة Release عند وسم الإصدار.
 
 > لا تُفتح منافذ MedCore على الإنترنت مطلقاً. الوصول من خارج المركز عبر VPN فقط.
 
-راجع [دليل التشغيل والإعداد وحدود Word والطباعة وواتساب](docs/WORKFLOW.md) قبل الاستخدام الإنتاجي، و[مصفوفة توافق ويندوز وWord القديمة](docs/legacy-windows-compatibility.md) لتشغيل المساعد على Windows 7 SP1 فأحدث.
+راجع [دليل التشغيل والإعداد وحدود Word والطباعة وواتساب](docs/WORKFLOW.md) قبل الاستخدام الإنتاجي، و[سياسة توافق Windows](docs/legacy-windows-compatibility.md) لمعرفة الحد الأدنى المدعوم (Windows 10 x64)، و[نموذج قبول مخاطر HTTP](docs/LAN-HTTP-RISK-ACCEPTANCE.md) لأي استثناء مباشر.

@@ -47,11 +47,8 @@ End If
 
 ' The server must never pop its own browser when the launcher starts it
 ' (the launcher itself opens the UI exactly once, after the health check).
-' NODE_SKIP_PLATFORM_CHECK keeps the packaged Node runtime startable on
-' Windows 7 / 8.1 (Node's unsupported-OS refusal); harmless on Windows 10/11.
 On Error Resume Next
 shell.Environment("PROCESS")("RIS_NO_AUTO_BROWSER") = "1"
-shell.Environment("PROCESS")("NODE_SKIP_PLATFORM_CHECK") = "1"
 On Error GoTo 0
 
 Dim ready, answer

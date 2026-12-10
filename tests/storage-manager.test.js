@@ -92,6 +92,17 @@ test('storage destination validation rejects unsafe paths and never writes to th
   assert.equal(busy.ok, false);
   assert.match(busy.errors.join(' '), /غير فارغ/);
 
+  if (process.platform !== 'win32') {
+    const outside = path.join(root, 'outside-target');
+    const symlink = path.join(root, 'linked-target');
+    fs.mkdirSync(outside, { recursive: true });
+    fs.symlinkSync(outside, symlink, 'dir');
+    const linked = await manager.inspect(symlink);
+    assert.equal(linked.ok, false);
+    assert.match(linked.errors.join(' '), /وصلة رمزية|إعادة تحليل/);
+    assert.deepEqual(fs.readdirSync(outside), [], 'validation must not write through a destination symlink');
+  }
+
   const good = await manager.inspect(path.join(root, 'D-drive-like', 'MK-MedCore-Data'));
   assert.equal(good.ok, true, JSON.stringify(good.errors));
   assert.ok(good.required_bytes > 0);
@@ -110,8 +121,18 @@ test('migration copies the database and files, verifies them, and switches the p
 
   const configPath = path.join(root, 'config', 'storage-config.json');
   const target = path.join(root, 'dedicated-disk', 'MK-MedCore-Data');
-  const manager = createStorageManager({ currentPaths: paths, configPath, appRoot: paths.appRoot });
+  const hardenedTargets = [];
+  const manager = createStorageManager({
+    currentPaths: paths, configPath, appRoot: paths.appRoot,
+    secureWindowsTreeImpl: async (directory, options) => {
+      hardenedTargets.push({ directory, platform: options.platform });
+      assert.deepEqual(fs.readdirSync(directory), [], 'the DACL is secured before the migration marker or medical files are created');
+    }
+  });
   const report = await manager.migrate(target);
+
+  assert.deepEqual(hardenedTargets, [{ directory: path.resolve(target), platform: process.platform }],
+    'the destination DACL is hardened before medical files are copied');
 
   assert.equal(report.ok, true);
   assert.equal(report.restart_required, true);
@@ -192,7 +213,7 @@ test('startup guard refuses to create an empty database when the data root once 
   assert.equal(storageConfig.assertExistingDataAvailable({ dataRoot, dbPath, env: {} }).ok, true);
 });
 
-test('runtime paths follow the saved storage pointer and fall back when the new drive disappears', (t) => {
+test('runtime paths keep the saved pointer authoritative and fail closed when its drive disappears', (t) => {
   const root = sandbox(t);
   const configDir = path.join(root, 'config');
   const configPath = path.join(configDir, 'storage-config.json');
@@ -212,11 +233,20 @@ test('runtime paths follow the saved storage pointer and fall back when the new 
   assert.equal(path.resolve(resolved.dbPath), path.resolve(path.join(target, 'data', 'radiology.db')));
   assert.equal(resolved.managedDataMode, true, 'a saved pointer switches to the managed layout');
 
-  // Simulate the new drive being disconnected after a migration.
+  // Simulate the new drive being disconnected after a migration. The old
+  // database remains available for recovery, but startup never opens it as the
+  // active copy; the authoritative pointer is retained and the startup guard
+  // refuses to run until the target returns or an operator performs rollback.
   fs.rmSync(path.join(target, 'data', 'radiology.db'));
-  const fallback = resolveRuntimePaths({ env, isPackaged: false, platform: 'linux' });
-  assert.equal(path.resolve(fallback.dataRoot), path.resolve(original));
-  assert.equal(path.resolve(fallback.dbPath), path.resolve(path.join(original, 'data', 'radiology.db')));
+  const unavailable = resolveRuntimePaths({ env, isPackaged: false, platform: 'linux' });
+  assert.equal(path.resolve(unavailable.dataRoot), path.resolve(target));
+  assert.equal(path.resolve(unavailable.dbPath), path.resolve(path.join(target, 'data', 'radiology.db')));
+  assert.throws(
+    () => storageConfig.assertExistingDataAvailable({
+      dataRoot: unavailable.dataRoot, dbPath: unavailable.dbPath, env, configPath
+    }),
+    (err) => err.code === 'EXISTING_DATA_UNAVAILABLE'
+  );
 
   // MEDCORE_DATA_DIR always wins over the saved pointer.
   const override = resolveRuntimePaths({ env: { ...env, MEDCORE_DATA_DIR: path.join(root, 'override') }, isPackaged: false, platform: 'linux' });
@@ -269,13 +299,19 @@ test('an interrupted migration whose pointer already names the target is treated
   fs.writeFileSync(path.join(target, '.medcore-data-root.json'), JSON.stringify({ db_relative_path: 'data/radiology.db' }));
   const journalPath = path.join(configDir, 'storage-migration.json');
   fs.mkdirSync(configDir, { recursive: true });
+  const migrationId = 'a'.repeat(24);
+  const staging = path.join(target, `.medcore-staging-${migrationId}`);
+  fs.mkdirSync(staging, { recursive: true });
+  fs.writeFileSync(path.join(staging, 'migration-marker.json'), JSON.stringify({
+    version: 1, id: migrationId, source, target
+  }));
   fs.writeFileSync(journalPath, JSON.stringify({
-    id: 'id-1', phase: 'moving', source, target, moved: ['data'], started_at: new Date().toISOString()
+    version: 1, id: migrationId, phase: 'moving', source, target, moved: ['data'], started_at: new Date().toISOString()
   }));
   storageConfig.writeStorageConfig(configPath, { dataDir: target, previousDataDir: source });
 
   const manager = createStorageManager({
-    currentPaths: { ...makePaths(root), dataRoot: source, dbPath: path.join(source, 'data', 'radiology.db') },
+    currentPaths: { ...makePaths(root), dataRoot: target, dbPath: path.join(target, 'data', 'radiology.db') },
     configPath,
     logger: { log: () => {} }
   });
@@ -286,7 +322,33 @@ test('an interrupted migration whose pointer already names the target is treated
   assert.equal(fs.existsSync(journalPath), false);
 });
 
-test('a legacy previous data root (radiology.db at the top level) is used as fallback', (t) => {
+test('storage recovery rejects an unmarked journal path without deleting target data', async (t) => {
+  const root = sandbox(t);
+  const source = path.join(root, 'active-data');
+  const target = path.join(root, 'untrusted-target');
+  const configPath = path.join(root, 'config', 'storage-config.json');
+  const journalPath = path.join(root, 'config', 'storage-migration.json');
+  const migrationId = 'b'.repeat(24);
+  fs.mkdirSync(path.join(source, 'data'), { recursive: true });
+  fs.writeFileSync(path.join(source, 'data', 'radiology.db'), 'active-database');
+  fs.mkdirSync(path.join(target, 'data'), { recursive: true });
+  const protectedCandidate = path.join(target, 'data', 'radiology.db');
+  fs.writeFileSync(protectedCandidate, 'must-not-be-deleted');
+  storageConfig.writeStorageConfig(configPath, { dataDir: source });
+  fs.writeFileSync(journalPath, JSON.stringify({
+    version: 1, id: migrationId, phase: 'moving', source, target, moved: ['data'], started_at: new Date().toISOString()
+  }));
+
+  const paths = { ...makePaths(root), dataRoot: source, dbPath: path.join(source, 'data', 'radiology.db') };
+  const manager = createStorageManager({ currentPaths: paths, configPath, appRoot: paths.appRoot });
+  const result = await manager.recover();
+  assert.equal(result.recovered, false);
+  assert.match(result.error, /علامة جذر التجهيز/);
+  assert.equal(fs.readFileSync(protectedCandidate, 'utf8'), 'must-not-be-deleted');
+  assert.equal(storageConfig.readMigrationJournal(configPath).id, migrationId, 'rejected journal remains for operator review');
+});
+
+test('a legacy previous data root is never opened when the configured target is unavailable', (t) => {
   const root = sandbox(t);
   const configDir = path.join(root, 'config');
   const configPath = path.join(configDir, 'storage-config.json');
@@ -300,6 +362,12 @@ test('a legacy previous data root (radiology.db at the top level) is used as fal
 
   const env = { MEDCORE_CONFIG_DIR: configDir };
   const resolved = resolveRuntimePaths({ env, isPackaged: false, platform: 'linux' });
-  assert.equal(path.resolve(resolved.dataRoot), path.resolve(legacy));
-  assert.equal(path.resolve(resolved.dbPath), path.resolve(legacy, 'radiology.db'));
+  assert.equal(path.resolve(resolved.dataRoot), path.resolve(target));
+  assert.equal(path.resolve(resolved.dbPath), path.resolve(target, 'data', 'radiology.db'));
+  assert.throws(
+    () => storageConfig.assertExistingDataAvailable({
+      dataRoot: resolved.dataRoot, dbPath: resolved.dbPath, env, configPath
+    }),
+    (err) => err.code === 'EXISTING_DATA_UNAVAILABLE'
+  );
 });

@@ -1,12 +1,14 @@
 /* ============================================================================
- * MedCore — LAN connectivity tester (/connect.html)
- * Public page: verifies that this workstation can reach a MedCore server by
- * calling the database-free /api/ping endpoint and shows Arabic recovery steps.
+ * MedCore — connectivity tester (/connect.html)
+ * Public page: verifies a MedCore server through the database-free /api/ping
+ * endpoint and shows Arabic recovery steps. HTTPS is the default; explicit HTTP
+ * is supported only for the site's signed private-LAN risk exception.
  * ============================================================================ */
 (function () {
   'use strict';
 
-  const DEFAULT_PORT = window.location.port || '3000';
+  const DEFAULT_HTTP_PORT = '3000';
+  const DEFAULT_PROTOCOL = window.location.protocol === 'https:' ? 'https:' : 'http:';
   const TIMEOUT_MS = 6000;
 
   function el(id) { return document.getElementById(id); }
@@ -15,18 +17,23 @@
     let value = String(raw || '').trim();
     if (!value) return null;
     value = value.replace(/\/+$/, '');
-    if (!/^https?:\/\//i.test(value)) value = 'http://' + value;
-    if (!/^https?:\/\/[^/]+:\d+/i.test(value)) {
-      const match = /^(https?:\/\/)([^/:]+)(:\d+)?(\/.*)?$/i.exec(value);
-      if (match && !match[3]) value = match[1] + match[2] + ':' + DEFAULT_PORT + (match[4] || '');
-    }
+    if (!/^https?:\/\//i.test(value)) value = DEFAULT_PROTOCOL + '//' + value;
     try {
       const url = new URL(value);
-      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
+          (url.pathname !== '/' && url.pathname !== '') || url.search || url.hash) return null;
+      // MedCore's loopback HTTP backend defaults to port 3000. For HTTPS, the
+      // browser's standards-compliant port 443 default is used.
+      if (url.protocol === 'http:' && !url.port) url.port = DEFAULT_HTTP_PORT;
       return url;
     } catch (_) {
       return null;
     }
+  }
+
+  function isLoopback(hostname) {
+    const host = String(hostname || '').toLowerCase();
+    return host === 'localhost' || host === '::1' || /^127\./.test(host);
   }
 
   function show(kind, message, details) {
@@ -45,7 +52,7 @@
   async function test(address) {
     const url = normalizeAddress(address);
     if (!url) {
-      show('error', 'العنوان غير صالح.', 'اكتب عنواناً مثل 192.168.1.10:3000');
+      show('error', 'العنوان غير صالح.', 'اكتب عنوان HTTPS مثل https://medcore.example.local؛ لا تضف مساراً أو بيانات دخول.');
       return;
     }
     const button = el('connectTestBtn');
@@ -71,13 +78,17 @@
         show('error', 'الخدمة على هذا العنوان ليست خادم MedCore.', 'تحقق من عنوان الخادم أو المنفذ.');
         return;
       }
-      show('success', 'الاتصال ناجح بخادم MedCore (إصدار ' + (data.version || 'غير معروف') + ').', 'يمكنك فتح ' + url.origin + '/ وتسجيل الدخول.');
+      const insecureLan = url.protocol === 'http:' && !isLoopback(url.hostname);
+      show('success', 'الاتصال ناجح بخادم MedCore (إصدار ' + (data.version || 'غير معروف') + ').',
+        insecureLan
+          ? 'تحذير: هذا اتصال LAN غير مشفّر؛ لا تستخدمه إلا بعد قبول مخاطر الموقع الموقّع. انقل التشغيل إلى HTTPS في أقرب وقت.'
+          : 'يمكنك فتح ' + url.origin + '/ وتسجيل الدخول.');
     } catch (err) {
       clearTimeout(timer);
       const aborted = err && err.name === 'AbortError';
       show('error',
         aborted ? 'انتهت مهلة الاتصال دون رد من الخادم.' : 'تعذر الوصول إلى الخادم من هذا الجهاز.',
-        'راجع الخطوات أدناه: تأكد أن الخادم يعمل، وأن الجهاز على نفس شبكة المركز، وأن جدار الحماية يسمح بالمنفذ على الشبكة المحلية فقط.');
+        'تحقق من تشغيل الخدمة، واسم DNS وشهادة TLS الموثوقة، وإتاحة منفذ وكيل HTTPS لشبكة المركز فقط. لا تفتح TCP 3000 للمحطات.');
     } finally {
       if (button) { button.disabled = false; button.textContent = 'فحص الاتصال'; }
     }
@@ -87,7 +98,7 @@
     const self = el('connectSelf');
     if (self) self.textContent = window.location.origin;
     const input = el('connectAddress');
-    if (input) input.value = window.location.host;
+    if (input) input.value = window.location.origin;
     const form = el('connectForm');
     if (form) {
       form.addEventListener('submit', (event) => {

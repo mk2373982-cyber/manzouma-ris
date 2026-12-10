@@ -55,6 +55,7 @@ async function startTestServer(t, overrides = {}) {
     MEDCORE_CONFIG_DIR: path.join(temp, 'config'), RIS_LOGS_DIR: path.join(temp, 'logs'),
     RIS_BACKUPS_DIR: path.join(temp, 'backups'),
     RIS_TRUST_PROXY: 'false', RIS_PUBLIC_ORIGIN: '',
+    MEDCORE_BIND_HOST: '127.0.0.1', MEDCORE_ALLOW_INSECURE_LAN_HTTP: '',
     ...(testLicenseKeys ? { RIS_LICENSE_PUBLIC_KEY: testLicenseKeys.publicKey } : {}),
     ...overrides };
   const child = spawn(process.execPath, ['server.js'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -84,8 +85,12 @@ async function startTestServer(t, overrides = {}) {
   const all = (sql, params = []) => new Promise((resolve, reject) => raw.all(sql, params, (err, rows) => err ? reject(err) : resolve(rows)));
   const run = (sql, params = []) => new Promise((resolve, reject) => raw.run(sql, params, err => err ? reject(err) : resolve()));
   async function call(url, { cookie, method = 'GET', body, expected = 200, headers = {} } = {}) {
-    const response = await fetch(base + url, { method, headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}), ...headers },
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+    const response = await fetch(base + url, { method, headers: {
+      'content-type': 'application/json',
+      origin: env.RIS_PUBLIC_ORIGIN || base,
+      ...(cookie ? { cookie } : {}),
+      ...headers
+    }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
     const data = await response.json();
     assert.equal(response.status, expected, `${method} ${url}: ${JSON.stringify(data)}\n${output}`);
     return { data, status: response.status, cookie: response.headers.get('set-cookie')?.split(';')[0] };

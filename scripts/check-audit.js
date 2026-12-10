@@ -2,7 +2,7 @@
 'use strict';
 // Fails on any npm advisory of moderate severity or higher, except packages in
 // ALLOWED with a documented reason. An exception that is no longer needed is
-// reported so it can be removed. Usage: node scripts/check-audit.js
+// reported so it can be removed. Usage: node scripts/check-audit.js [npm-prefix]
 const { spawnSync } = require('node:child_process');
 
 const LEVELS = ['info', 'low', 'moderate', 'high', 'critical'];
@@ -27,8 +27,11 @@ function evaluate(report, allowed = ALLOWED) {
   return { failures, accepted, stale };
 }
 
-function main() {
-  const result = spawnSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['audit', '--json'],
+function main(prefix = process.argv[2] || '') {
+  const auditArgs = ['audit'];
+  if (prefix) auditArgs.push('--prefix', prefix);
+  auditArgs.push('--json');
+  const result = spawnSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', auditArgs,
     { encoding: 'utf8', shell: process.platform === 'win32', maxBuffer: 64 * 1024 * 1024 });
   let report;
   try {

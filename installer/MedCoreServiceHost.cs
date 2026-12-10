@@ -16,7 +16,7 @@ namespace MedCoreServiceWrapper
     //   can see service starts/stops even when no user is logged in.
     //
     // C# 5 syntax only: this file is compiled by the .NET Framework 4 compiler
-    // that ships with Windows (Windows 7 SP1 and later).
+    // included with supported Windows 10+ systems.
     public class MedCoreWindowsService : ServiceBase
     {
         private const string MutexName = "Global\\MedCoreServiceHost";
@@ -94,14 +94,15 @@ namespace MedCoreServiceWrapper
             // Setting the variable here would override that choice.
             psi.EnvironmentVariables["MEDCORE_SERVICE_MODE"] = "1";
             psi.EnvironmentVariables["MEDCORE_RESTART_SUPERVISED"] = "1";
+            // The stop channel lives beside the host's service log, in a tree
+            // protected to SYSTEM/Administrators by the installer. Do not let
+            // the server watch a configurable medical-data logs directory.
+            psi.EnvironmentVariables["MEDCORE_SERVICE_STOP_FILE"] = Path.Combine(_logsDir, "shutdown.request");
             psi.EnvironmentVariables["RIS_NO_AUTO_BROWSER"] = "1";
-            // Windows 7 / 8.1: skip Node's unsupported-OS refusal inside the
-            // background service; harmless on Windows 10/11.
-            psi.EnvironmentVariables["NODE_SKIP_PLATFORM_CHECK"] = "1";
             // The service environment has no PORT; honour an explicit override
             // (set MEDCORE_PORT as a machine variable) and otherwise let the
-            // server use its own default so it can never disagree with the
-            // firewall rule by accident.
+            // server use its own default; remote clients must use the local
+            // HTTPS proxy rather than opening the backend port.
             string configuredPort = Environment.GetEnvironmentVariable("MEDCORE_PORT");
             if (!string.IsNullOrEmpty(configuredPort))
             {
@@ -114,6 +115,12 @@ namespace MedCoreServiceWrapper
         {
             try
             {
+                string stopRequestFile = Path.Combine(_logsDir ?? _baseDir, "shutdown.request");
+                if (File.Exists(stopRequestFile))
+                {
+                    File.Delete(stopRequestFile);
+                    Log("Removed a stale graceful-stop request before starting the server.");
+                }
                 _serverProcess = Process.Start(BuildStartInfo());
                 if (_serverProcess == null)
                 {

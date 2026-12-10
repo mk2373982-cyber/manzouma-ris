@@ -20,7 +20,7 @@ const CLIENT_ISS = read('desktop-listener', 'installer', 'setup.iss');
 const INSTALLERS_WF = read('.github', 'workflows', 'installers.yml');
 const RELEASE_WF = read('.github', 'workflows', 'release.yml');
 
-test('server installer produces MK-MedCore-Server-Setup.exe with runtime, service and LAN configuration', () => {
+test('server installer produces MK-MedCore-Server-Setup.exe with runtime, service and safe loopback configuration', () => {
   assert.match(SERVER_ISS, /OutputBaseFilename=MK-MedCore-Server-Setup/);
   assert.match(SERVER_ISS, /OutputDir=\.\.\\dist\\installer/);
 
@@ -38,15 +38,16 @@ test('server installer produces MK-MedCore-Server-Setup.exe with runtime, servic
     assert.match(SERVER_ISS, new RegExp(`Source: "${script.replace(/\./g, '\\.')}"`));
   }
 
-  // Central server configuration surface: LAN-only firewall rule, admin page
-  // (server & network settings) and the connection tester shortcut.
-  assert.match(SERVER_ISS, /advfirewall firewall add rule.*profile=private,domain remoteip=LocalSubnet/);
+  // Central server configuration surface: no direct HTTP firewall exposure,
+  // cleanup of the old broad rule, admin page and connection tester shortcut.
+  assert.doesNotMatch(SERVER_ISS, /advfirewall firewall add rule/);
+  assert.match(SERVER_ISS, /advfirewall firewall delete rule/);
   assert.match(SERVER_ISS, /Open-MedCore\.vbs"" admin\.html#system/, 'server/network settings shortcut');
   assert.match(SERVER_ISS, /Open-MedCore\.vbs"" connect\.html/, 'LAN connection test shortcut');
   assert.match(SERVER_ISS, /\{commonappdata\}\\MedCore/);
 
-  // Windows 7 SP1 floor, administrator install, no interactive console.
-  assert.match(SERVER_ISS, /MinVersion=6\.1sp1/);
+  // Windows 10+ floor, administrator install, no interactive console.
+  assert.match(SERVER_ISS, /MinVersion=10\.0/);
   assert.match(SERVER_ISS, /PrivilegesRequired=admin/);
   assert.match(SERVER_ISS, /ArchitecturesAllowed=x64compatible/);
 });
@@ -86,6 +87,8 @@ test('client installer produces MK-MedCore-Client-Setup.exe with Smart Helper, W
   // Unattended installs may preseed the address; the interactive path is the
   // identity-checking wizard, which runs only while the address is unknown.
   assert.match(CLIENT_ISS, /ExpandConstant\('\{param:SERVERURL\|\}'\)/);
+  assert.match(CLIENT_ISS, /ignoring invalid or unencrypted \/SERVERURL/);
+  assert.match(CLIENT_ISS, /v := 'https:\/\/' \+ v/);
   assert.match(CLIENT_ISS, /function NeedsConnectionWizard\(\): Boolean;/);
   assert.match(CLIENT_ISS, /Check: NeedsConnectionWizard/);
 
@@ -105,7 +108,7 @@ test('client installer produces MK-MedCore-Client-Setup.exe with Smart Helper, W
   // Client machines never need Node.js and never start a server locally.
   assert.doesNotMatch(CLIENT_ISS, /sc\.exe"?; Parameters: "create/);
   assert.doesNotMatch(CLIENT_ISS, /MedCore-Server\.exe/);
-  assert.match(CLIENT_ISS, /MinVersion=6\.1sp1/);
+  assert.match(CLIENT_ISS, /MinVersion=10\.0/);
   assert.match(CLIENT_ISS, /ArchivitecturesAllowed|x64compatible/);
 });
 
@@ -133,6 +136,12 @@ test('connection wizard and client launcher are ASCII and share one administrato
   assert.ok(wizard.includes('"""app""\\s*:\\s*""medcore"""'), 'ping must prove the MedCore identity');
   assert.ok(wizard.includes('"""ok""\\s*:\\s*true"'), 'ping must require ok:true');
   assert.match(wizard, /is not a MedCore server/);
+  assert.match(wizard, /did not prove its identity/);
+  assert.match(wizard, /IsPrivateHttpOrigin/);
+  assert.match(wizard, /signed site approval/);
+  assert.match(wizard, /DEFAULT_HINT\s*=\s*"https:\/\/medcore\.example\.local"/);
+  assert.match(wizard, /scheme = "https:\/\/"/);
+  assert.match(wizard, /scheme = "http:\/\/"/);
   assert.match(wizard, /RegWrite "HKLM\\" & REG_PATH/);
   assert.match(wizard, /Function SaveServerUrl/);
   assert.match(wizard, /shell\.RegWrite "HKLM\\" & REG_PATH/);
@@ -153,7 +162,9 @@ test('connection wizard and client launcher are ASCII and share one administrato
 test('GitHub Actions compiles and uploads both installers, and the release publishes them', () => {
   assert.match(INSTALLERS_WF, /name: Windows Installers/);
   assert.match(INSTALLERS_WF, /runs-on: windows-latest/);
-  assert.match(INSTALLERS_WF, /node-version: '18'/);
+  assert.match(INSTALLERS_WF, /node-version: '24'/);
+  assert.match(INSTALLERS_WF, /npm run check:desktop-audit/);
+  assert.match(INSTALLERS_WF, /tests\/windows-acl\.test\.js/);
   assert.match(INSTALLERS_WF, /npm run build:medcore/);
   assert.match(INSTALLERS_WF, /npm run build:medcore -- --verify-only/);
   assert.match(INSTALLERS_WF, /npm run build:word-helper/);

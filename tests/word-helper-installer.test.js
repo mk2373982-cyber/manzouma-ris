@@ -179,9 +179,10 @@ test('Zero-Code Word Helper: pkg bundler config, build:word-helper script & Inno
   assert.equal(listenerPkg.scripts['build:word-helper'], 'node build-word-helper.js');
   assert.ok(listenerPkg.devDependencies['@yao-pkg/pkg'], '@yao-pkg/pkg configured in desktop-listener');
   assert.ok(Array.isArray(listenerPkg.pkg.scripts) && listenerPkg.pkg.scripts.includes('com-bridge.js'));
-  // node18-win-x64: newest pkg base binaries that still load on Windows 7 SP1
-  // (Node 20.3+ imports GetSystemTimePreciseAsFileTime from KERNEL32.dll).
-  assert.ok(Array.isArray(listenerPkg.pkg.targets) && listenerPkg.pkg.targets.includes('node18-win-x64'));
+  // Maintained Node 24 runtime; Windows 7/8.1 support has been retired.
+  assert.ok(Array.isArray(listenerPkg.pkg.targets) && listenerPkg.pkg.targets.includes('node24-win-x64'));
+  assert.equal(listenerPkg.devDependencies['@yao-pkg/pkg'], '6.26.3');
+  assert.equal(listenerPkg.overrides.tar, '8.1.7');
 
   // Run build:word-helper --verify-only via CLI to verify artifact staging
   const buildScript = path.join(ROOT_DIR, 'desktop-listener/build-word-helper.js');
