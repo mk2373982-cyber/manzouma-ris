@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # Windows 7/8.1 support was retired; package a maintained Node 24 runtime
       # and refuse installs below the Windows 10 x64 floor.
