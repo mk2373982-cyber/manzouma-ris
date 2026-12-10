@@ -5792,9 +5792,10 @@ async function studyMutationLock(req, res, next) {
   res.end = function (...args) { const result = end.apply(this, args); if (this.destroyed) unlock(); return result; };
   next();
 }
-function assertReportAuthor(study, user) {
-  if (user.role === 'doctor' && study.assigned_doctor_id && Number(study.assigned_doctor_id) !== Number(user.id)) {
-    throw financeError(403, 'هذا الفحص مخصص لطبيب آخر.');
+async function assertReportAuthor(study, user) {
+  const scope = await studyProviderScope(user);
+  if (!providerScopeAllows(scope, study)) {
+    throw financeError(403, 'هذا الفحص مخصص لطبيب آخر أو غير مسند للطبيب الحالي.');
   }
 }
 async function reportStudy(tx, id) {
@@ -5884,11 +5885,11 @@ app.put('/api/studies/:id/report', requireAuth, studyMutationLock, async (req, r
     const targetStatus = req.body.status === 'final' ? 'completed' : req.body.status;
     const sanitizedReport = sanitizeHtml(req.body.report_text || '');
     const signedByName = resolveReportSignature(req.body.signature_name, req.user);
-    const assertReportUpdate = (existing) => {
+    const assertReportUpdate = async (existing) => {
       if (!existing) throw financeError(404, 'الفحص غير موجود.');
       const denied = checkStudyTransition(existing, req.user, 'report', targetStatus);
       if (denied) throw denied;
-      assertReportAuthor(existing, req.user);
+      await assertReportAuthor(existing, req.user);
       if (req.body.expected_report_text !== undefined && sanitizeHtml(req.body.expected_report_text) !== sanitizeHtml(existing.report_text || '')) throw financeError(409, 'تغير التقرير في جلسة أخرى؛ أعد تحميل الحالة قبل الحفظ.');
       if (existing.status === 'completed' || existing.signed_at) throw financeError(409, 'التقرير معتمد ومقفل.');
       // The displayed name is editable; authorization and audit identity still
@@ -5906,7 +5907,7 @@ app.put('/api/studies/:id/report', requireAuth, studyMutationLock, async (req, r
       // SQLite write lock, so reception/finance writes are never blocked by it.
       // The transaction then re-validates and commits only if nothing changed.
       const snapshot = await reportStudy(db, id);
-      assertReportUpdate(snapshot);
+      await assertReportUpdate(snapshot);
       const nextClinicalDataJson = sanitizeClinicalDataJson(req.body.clinical_data, snapshot.clinical_data_json);
       const parsedNextClinicalData = parseClinicalDataJson(nextClinicalDataJson);
       const renderOpts = {
@@ -5923,7 +5924,7 @@ app.put('/api/studies/:id/report', requireAuth, studyMutationLock, async (req, r
       }
       updated = await db.withTransaction(async tx => {
         const existing = await reportStudy(tx, id);
-        assertReportUpdate(existing);
+        await assertReportUpdate(existing);
         assertStudyUnchanged(snapshot, existing);
         await tx.run(
           `UPDATE studies SET report_text = ?, clinical_data_json = ?, status = ?, report_stage = ?, signed_by_name = ?,
@@ -6026,7 +6027,7 @@ app.post('/api/studies/:id/report-preview', requireRoles('doctor', 'admin'), stu
     // Read-only: no transaction, so rendering never holds the SQLite write lock.
     const study = await reportStudy(db, id);
     if (!study) throw financeError(404, 'الفحص غير موجود.');
-    assertReportAuthor(study, req.user);
+    await assertReportAuthor(study, req.user);
     if (['completed', 'cancelled'].includes(study.status) || study.signed_at) throw financeError(409, 'التقرير مقفل.');
     const previewClinicalData = req.body?.clinical_data !== undefined
       ? parseClinicalDataJson(sanitizeClinicalDataJson(req.body.clinical_data, study.clinical_data_json))
@@ -6243,7 +6244,7 @@ app.post('/api/studies/:id/word-template', requireRoles('doctor', 'admin'), stud
     if (!id || (req.body?.template_id && !templateId)) throw financeError(400, 'اختر فحصاً وقالباً صالحين.');
     const study = await reportStudy(db, id);
     if (!study) throw financeError(404, 'الفحص غير موجود.');
-    assertReportAuthor(study, req.user);
+    await assertReportAuthor(study, req.user);
     if (['completed', 'cancelled'].includes(study.status) || study.signed_at) throw financeError(409, 'التقرير مقفل.');
     const { rawToken } = await mintWordLaunchToken(id, req.user, {
       templateId,
@@ -6292,7 +6293,7 @@ app.post('/api/studies/:id/word-launch-token', requireRoles('doctor', 'admin'), 
     }
     const study = await reportStudy(db, id);
     if (!study) throw financeError(404, 'الفحص غير موجود.');
-    assertReportAuthor(study, req.user);
+    await assertReportAuthor(study, req.user);
     if (['completed', 'cancelled'].includes(study.status) || study.signed_at) {
       throw financeError(409, 'التقرير معتمد أو ملغى ولا يمكن فتحه للتعديل.');
     }
@@ -6326,7 +6327,7 @@ app.get('/api/studies/:id/word-report', authenticateWordLaunchOrSession, studyMu
     }
     const study = await reportStudy(db, id);
     if (!study) throw financeError(404, 'الفحص غير موجود.');
-    assertReportAuthor(study, req.user);
+    await assertReportAuthor(study, req.user);
     if (['completed', 'cancelled'].includes(study.status) || study.signed_at) {
       throw financeError(409, 'التقرير مقفل.');
     }
@@ -6370,11 +6371,11 @@ app.post('/api/studies/:id/word-import', requireRoles('doctor', 'admin'), studyM
       if (error instanceof WordImportError) return res.status(400).json({ error: error.message, code: error.code });
       throw error;
     }
-    const assertImportAllowed = (study) => {
+    const assertImportAllowed = async (study) => {
       if (!study) throw financeError(404, 'الفحص غير موجود.');
       const denied = checkStudyTransition(study, req.user, 'report', 'in_progress');
       if (denied) throw denied;
-      assertReportAuthor(study, req.user);
+      await assertReportAuthor(study, req.user);
     };
     // Do not start or commit an import after the uploading client has gone away.
     // A disconnect racing an in-flight database commit still has an unknown result.
@@ -6384,14 +6385,14 @@ app.post('/api/studies/:id/word-import', requireRoles('doctor', 'admin'), studyM
     // Render before the write transaction (see PUT /report), then re-validate.
     assertConnected();
     const snapshot = await reportStudy(db, id);
-    assertImportAllowed(snapshot);
+    await assertImportAllowed(snapshot);
     const revision = crypto.randomUUID();
     const merged = await renderUnifiedReport(snapshot, html, '');
     assertConnected();
     written = writeReportPdf(snapshot, revision, 'draft', merged.bytes);
     const result = await db.withTransaction(async tx => {
       const study = await reportStudy(tx, id);
-      assertImportAllowed(study);
+      await assertImportAllowed(study);
       assertStudyUnchanged(snapshot, study);
       assertConnected();
       await tx.run("UPDATE studies SET report_text=?, status='in_progress', signed_by_name='', signed_at=NULL, draft_pdf_revision=? WHERE id=?", [html, revision, id]);
@@ -6504,11 +6505,11 @@ app.post(
         ? resolveReportSignature(rawSig, req.user)
         : '';
 
-      const assertSyncAllowed = (existing) => {
+      const assertSyncAllowed = async (existing) => {
         if (!existing) throw financeError(404, 'الفحص غير موجود.');
         const denied = checkStudyTransition(existing, req.user, 'report', targetStatus);
         if (denied) throw denied;
-        assertReportAuthor(existing, req.user);
+        await assertReportAuthor(existing, req.user);
         if (existing.status === 'completed' || existing.signed_at) {
           throw financeError(409, 'التقرير معتمد ومقفل.');
         }
@@ -6526,7 +6527,7 @@ app.post(
 
       assertConnected();
       const snapshot = await reportStudy(db, id);
-      assertSyncAllowed(snapshot);
+      await assertSyncAllowed(snapshot);
       const revision = crypto.randomUUID();
       const bannerSigner = targetStatus === 'completed'
         ? signedByName
@@ -6540,7 +6541,7 @@ app.post(
 
       const result = await db.withTransaction(async (tx) => {
         const existing = await reportStudy(tx, id);
-        assertSyncAllowed(existing);
+        await assertSyncAllowed(existing);
         assertStudyUnchanged(snapshot, existing);
         assertConnected();
 
@@ -6673,9 +6674,9 @@ app.post(
     }
   }
 );
-app.get('/api/studies/:id/draft-pdf', requireRoles('doctor', 'admin'), resolveStudyMiddleware, (req, res) => {
+app.get('/api/studies/:id/draft-pdf', requireRoles('doctor', 'admin'), resolveStudyMiddleware, async (req, res) => {
   try {
-    assertReportAuthor(req.studyRecord, req.user);
+    await assertReportAuthor(req.studyRecord, req.user);
     const file = getDraftPdfPath(req.studyRecord);
     if (!file || req.query.v !== req.studyRecord.draft_pdf_revision || !fs.existsSync(file)) return res.status(404).json({error:'مسودة الملف غير متاحة.'});
     res.setHeader('Cache-Control', 'no-store');
