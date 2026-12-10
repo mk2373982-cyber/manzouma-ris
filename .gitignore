@@ -25,6 +25,7 @@ node_modules/
 
 # Local preview/test data and generated caches (never patient/demo data in Git).
 /.cache/
+/.medcore-dev/
 # Storage bootstrap: the administrator's data-location pointer and the marker
 # that proves a data root once held live medical data. Never commit either.
 /.medcore/

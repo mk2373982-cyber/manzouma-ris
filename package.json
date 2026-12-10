@@ -8,6 +8,7 @@
   },
   "scripts": {
     "dev": "node --watch --env-file-if-exists=.env server.js",
+    "dev:license": "node scripts/run-local-dev.js",
     "start": "node --env-file-if-exists=.env server.js",
     "build": "npm run build:css && npm run lint",
     "build:css": "tailwindcss -o public/tailwind.css --minify",

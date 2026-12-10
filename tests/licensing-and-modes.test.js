@@ -251,7 +251,12 @@ test('locked recovery permits administrator full restore only and leaves clinica
 test('fresh installs require activation; signed licenses unlock APIs and cannot change facility mode', { timeout: 60000 }, async (t) => {
   const devKeys = makeEd25519KeyPair();
   const attackerKeys = makeEd25519KeyPair();
-  const env = await startTestServer(t, { RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey, disableTestLicense: true });
+  const env = await startTestServer(t, {
+    RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey,
+    disableTestLicense: true,
+    NODE_ENV: 'production',
+    MEDCORE_DEV_LICENSE_BYPASS: '1'
+  });
   const admin = await env.login('admin', 'testadmin');
   const initial = (await env.call('/api/license/status', { cookie: admin })).data;
   assert.equal(initial.status, 'missing');
@@ -328,6 +333,54 @@ test('fresh installs require activation; signed licenses unlock APIs and cannot 
     cookie: admin, method: 'POST', expected: 400, body: { license_key: wrongMachineKey }
   });
   assert.equal(wrongMachineResp.data.code, 'LICENSE_HARDWARE_MISMATCH');
+});
+
+test('local development-license mode uses no commercial key and keeps auth, CSRF and add-on gates', { timeout: 60000 }, async (t) => {
+  const env = await startTestServer(t, {
+    disableTestLicense: true,
+    NODE_ENV: 'development',
+    MEDCORE_DEV_LICENSE_BYPASS: '1',
+    MEDCORE_BIND_HOST: '127.0.0.1'
+  });
+  const admin = await env.login('admin', 'testadmin');
+  const license = (await env.call('/api/license/status', { cookie: admin })).data;
+
+  assert.equal(license.is_active, true);
+  assert.equal(license.status, 'development');
+  assert.equal(license.code, 'LICENSE_DEVELOPMENT_MODE');
+  assert.equal(license.development_mode, true);
+  assert.equal(license.facility_mode, 'radiology');
+  assert.deepEqual(license.features, [], 'local mode does not grant paid add-ons');
+  assert.match(license.message, /لا يمثل ترخيصاً تجارياً/);
+  const storedLicense = await env.all('SELECT license_key FROM system_license WHERE id = 1');
+  assert.equal(storedLicense[0].license_key, '', 'development mode must not write or fabricate a commercial key');
+
+  const studyBody = {
+    full_name: 'سجل تطوير محلي',
+    modality: 'X-Ray',
+    study_name: 'X-Ray',
+    price: 10,
+    paid_amount: 0
+  };
+  await env.call('/api/studies', { method: 'POST', expected: 401, body: studyBody });
+  const invalidCsrf = await env.call('/api/studies', {
+    cookie: admin,
+    method: 'POST',
+    expected: 403,
+    headers: { 'X-CSRF-Token': '0'.repeat(64) },
+    body: studyBody
+  });
+  assert.equal(invalidCsrf.data.code, 'CSRF_TOKEN');
+
+  const me = (await env.call('/api/me', { cookie: admin })).data;
+  const created = await env.call('/api/studies', {
+    cookie: admin,
+    method: 'POST',
+    expected: 201,
+    headers: { 'X-CSRF-Token': me.csrf_token },
+    body: studyBody
+  });
+  assert.ok(created.data.id, 'an authenticated local test write should pass the license gate');
 });
 
 test('valid license activation dynamically switches Lab, Clinic (Rx PDF), and Polyclinic modes end-to-end', { timeout: 90000 }, async (t) => {

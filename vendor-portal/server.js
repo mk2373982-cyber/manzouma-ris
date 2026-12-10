@@ -96,8 +96,18 @@ function evaluateRenewalRadar(customer, nowMs = Date.now()) {
   };
 }
 
+// Keep legacy customer rows without a recorded mode readable as radiology.
+// Explicit choices at issue/renewal endpoints are validated separately and
+// never fall back to another facility type.
 function resolveModeKey(rawMode) {
   return licensing.normalizeFacilityMode(rawMode) || 'radiology';
+}
+
+function invalidFacilityModeResponse(res) {
+  return res.status(400).json({
+    error: `نوع المنشأة غير صالح. الأنماط المدعومة: ${licensing.ALLOWED_FACILITY_MODES.join(', ')}.`,
+    code: 'INVALID_FACILITY_MODE'
+  });
 }
 
 function canonicalPublicKeyDer(publicKeyPem) {
@@ -381,7 +391,10 @@ function createVendorPortalApp(options = {}) {
       if (!facility_name) return res.status(400).json({ error: 'يرجى إدخال اسم المركز أو المنشأة الطبية.' });
       if (!hardware_id) return res.status(400).json({ error: 'يرجى إدخال بصمة الجهاز (Hardware ID).' });
 
-      const facility_mode = resolveModeKey(body.facility_mode || 'radiology');
+      const facility_mode = body.facility_mode === undefined
+        ? 'radiology'
+        : licensing.normalizeFacilityMode(body.facility_mode);
+      if (!facility_mode) return invalidFacilityModeResponse(res);
       const nowMs = getNowMs();
       const todayIso = new Date(nowMs).toISOString().slice(0, 10);
       const planInfo = resolvePlanExpiry(body.plan_type || '365d', body.expires_at, nowMs, body.duration_days);
@@ -491,8 +504,12 @@ function createVendorPortalApp(options = {}) {
 
       const current = customers[idx];
       const body = req.body || {};
-      const nextMode = body.facility_mode ? resolveModeKey(body.facility_mode) : current.facility_mode;
-      const isModeUpgrade = nextMode !== current.facility_mode;
+      const currentMode = resolveModeKey(current.facility_mode);
+      const nextMode = body.facility_mode === undefined
+        ? currentMode
+        : licensing.normalizeFacilityMode(body.facility_mode);
+      if (!nextMode) return invalidFacilityModeResponse(res);
+      const isModeUpgrade = nextMode !== currentMode;
 
       const nowMs = getNowMs();
       // If renewing an active subscription that hasn't expired yet, extend from its current expiry date!

@@ -2350,6 +2350,9 @@
           } else if (inGracePeriod && isActive) {
             brandingEls.licenseExpiryBadge.textContent = `فترة سماح للتجديد (${graceDaysRemaining} يوم)`;
             brandingEls.licenseExpiryBadge.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-900 border border-amber-300';
+          } else if (status === 'development' && isActive) {
+            brandingEls.licenseExpiryBadge.textContent = 'تطوير محلي فقط — ليس ترخيصاً تجارياً';
+            brandingEls.licenseExpiryBadge.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-900 border border-amber-300';
           } else if (status === 'licensed' && isActive) {
             brandingEls.licenseExpiryBadge.textContent = isLifetime
               ? 'مرخص مدى الحياة ✓'
@@ -2364,12 +2367,12 @@
         }
 
         if (brandingEls.licenseValidityDate) {
-          const planLabels = { '14d': 'تجريبي · 14 يوماً', '30d': 'شهري · 30 يوماً', '365d': 'سنوي · 365 يوماً', lifetime: 'مدى الحياة' };
+          const planLabels = { '14d': 'تجريبي · 14 يوماً', '30d': 'شهري · 30 يوماً', '365d': 'سنوي · 365 يوماً', lifetime: 'مدى الحياة', development: 'تطوير محلي فقط' };
           const plan = src.license_type || src.plan_type || '';
           const planLabel = planLabels[plan] || plan || 'غير محدد';
           const activated = src.activated_at ? `التفعيل: ${String(src.activated_at).slice(0, 10)}` : '';
-          const expiry = isLifetime ? 'لا يوجد انتهاء' : (expiresAt ? `الانتهاء: ${expiresAt}` : 'غير مفعل');
-          const remaining = !isLifetime && Number.isFinite(Number(src.days_remaining)) && isActive
+          const expiry = status === 'development' ? 'ليس ترخيصاً تجارياً' : (isLifetime ? 'لا يوجد انتهاء' : (expiresAt ? `الانتهاء: ${expiresAt}` : 'غير مفعل'));
+          const remaining = status !== 'development' && !isLifetime && Number.isFinite(Number(src.days_remaining)) && isActive
             ? `المتبقي: ${Number(src.days_remaining)} يوم` : '';
           brandingEls.licenseValidityDate.textContent = [planLabel, activated, expiry, remaining].filter(Boolean).join(' · ');
         }
