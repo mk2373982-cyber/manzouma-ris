@@ -152,7 +152,7 @@ jobs:
           }
 
       - name: Upload MK-MedCore-Server-Setup.exe
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: MK-MedCore-Server-Setup
           path: dist/installer/MK-MedCore-Server-Setup.exe
@@ -160,7 +160,7 @@ jobs:
           retention-days: 30
 
       - name: Upload MK-MedCore-Client-Setup.exe
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: MK-MedCore-Client-Setup
           path: desktop-listener/dist/MK-MedCore-Client-Setup.exe
