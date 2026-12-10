@@ -94,17 +94,35 @@ jobs:
       - name: Verify the two installer artifacts
         shell: pwsh
         run: |
+          # Hard floor only guards against a truncated/empty output: Inno's lzma2
+          # compression brings the ~45 MB runtime payload down to ~15-20 MB.
           $artifacts = @(
-            @{ Path = "dist\installer\MK-MedCore-Server-Setup.exe";   MinMb = 20; Name = "MK-MedCore-Server-Setup.exe" },
-            @{ Path = "desktop-listener\dist\MK-MedCore-Client-Setup.exe"; MinMb = 20; Name = "MK-MedCore-Client-Setup.exe" }
+            @{ Path = "dist\installer\MK-MedCore-Server-Setup.exe";        Name = "MK-MedCore-Server-Setup.exe"; FloorMb = 5 },
+            @{ Path = "desktop-listener\dist\MK-MedCore-Client-Setup.exe";  Name = "MK-MedCore-Client-Setup.exe"; FloorMb = 5 }
           )
+          $missing = @()
           foreach ($artifact in $artifacts) {
-            if (-not (Test-Path $artifact.Path)) { throw "Missing installer artifact: $($artifact.Path)" }
+            if (-not (Test-Path $artifact.Path)) { $missing += $artifact.Path; continue }
             $item = Get-Item $artifact.Path
             $sizeMb = [math]::Round($item.Length / 1MB, 1)
-            if ($sizeMb -lt $artifact.MinMb) { throw "Installer looks too small: $($artifact.Path) ($sizeMb MB)" }
             $hash = (Get-FileHash $artifact.Path -Algorithm SHA256).Hash.ToLower()
             Write-Host ("OK  {0}  {1} MB  sha256={2}" -f $artifact.Name, $sizeMb, $hash)
+            Write-Host ("::notice title={0}::{0} - {1} MB - sha256 {2}" -f $artifact.Name, $sizeMb, $hash)
+            if ($sizeMb -lt $artifact.FloorMb) {
+              Write-Host ("::error title={0}::Suspiciously small output ({1} MB < {2} MB)" -f $artifact.Name, $sizeMb, $artifact.FloorMb)
+              $missing += "$($artifact.Path) (too small: $sizeMb MB)"
+            }
+          }
+          if ($missing.Count -gt 0) {
+            $found = @()
+            foreach ($root in @("dist", "desktop-listener\dist")) {
+              if (Test-Path $root) {
+                $found += Get-ChildItem -Path $root -Recurse -Filter *.exe -ErrorAction SilentlyContinue |
+                  ForEach-Object { "{0} ({1} MB)" -f $_.FullName.Replace($PWD.Path + '\', ''), [math]::Round($_.Length / 1MB, 1) }
+              }
+            }
+            Write-Host ("::error title=Installer artifacts::missing=[{0}] found=[{1}]" -f ($missing -join ', '), ($found -join ' | '))
+            throw "The expected installer artifacts were not produced: $($missing -join ', ')"
           }
 
       - name: Upload MK-MedCore-Server-Setup.exe
