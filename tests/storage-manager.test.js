@@ -192,7 +192,7 @@ test('startup guard refuses to create an empty database when the data root once 
   assert.equal(storageConfig.assertExistingDataAvailable({ dataRoot, dbPath, env: {} }).ok, true);
 });
 
-test('runtime paths follow the saved storage pointer and fall back when the new drive disappears', (t) => {
+test('runtime paths keep the saved pointer authoritative and fail closed when its drive disappears', (t) => {
   const root = sandbox(t);
   const configDir = path.join(root, 'config');
   const configPath = path.join(configDir, 'storage-config.json');
@@ -212,11 +212,20 @@ test('runtime paths follow the saved storage pointer and fall back when the new 
   assert.equal(path.resolve(resolved.dbPath), path.resolve(path.join(target, 'data', 'radiology.db')));
   assert.equal(resolved.managedDataMode, true, 'a saved pointer switches to the managed layout');
 
-  // Simulate the new drive being disconnected after a migration.
+  // Simulate the new drive being disconnected after a migration. The old
+  // database remains available for recovery, but startup never opens it as the
+  // active copy; the authoritative pointer is retained and the startup guard
+  // refuses to run until the target returns or an operator performs rollback.
   fs.rmSync(path.join(target, 'data', 'radiology.db'));
-  const fallback = resolveRuntimePaths({ env, isPackaged: false, platform: 'linux' });
-  assert.equal(path.resolve(fallback.dataRoot), path.resolve(original));
-  assert.equal(path.resolve(fallback.dbPath), path.resolve(path.join(original, 'data', 'radiology.db')));
+  const unavailable = resolveRuntimePaths({ env, isPackaged: false, platform: 'linux' });
+  assert.equal(path.resolve(unavailable.dataRoot), path.resolve(target));
+  assert.equal(path.resolve(unavailable.dbPath), path.resolve(path.join(target, 'data', 'radiology.db')));
+  assert.throws(
+    () => storageConfig.assertExistingDataAvailable({
+      dataRoot: unavailable.dataRoot, dbPath: unavailable.dbPath, env, configPath
+    }),
+    (err) => err.code === 'EXISTING_DATA_UNAVAILABLE'
+  );
 
   // MEDCORE_DATA_DIR always wins over the saved pointer.
   const override = resolveRuntimePaths({ env: { ...env, MEDCORE_DATA_DIR: path.join(root, 'override') }, isPackaged: false, platform: 'linux' });
@@ -286,7 +295,7 @@ test('an interrupted migration whose pointer already names the target is treated
   assert.equal(fs.existsSync(journalPath), false);
 });
 
-test('a legacy previous data root (radiology.db at the top level) is used as fallback', (t) => {
+test('a legacy previous data root is never opened when the configured target is unavailable', (t) => {
   const root = sandbox(t);
   const configDir = path.join(root, 'config');
   const configPath = path.join(configDir, 'storage-config.json');
@@ -300,6 +309,12 @@ test('a legacy previous data root (radiology.db at the top level) is used as fal
 
   const env = { MEDCORE_CONFIG_DIR: configDir };
   const resolved = resolveRuntimePaths({ env, isPackaged: false, platform: 'linux' });
-  assert.equal(path.resolve(resolved.dataRoot), path.resolve(legacy));
-  assert.equal(path.resolve(resolved.dbPath), path.resolve(legacy, 'radiology.db'));
+  assert.equal(path.resolve(resolved.dataRoot), path.resolve(target));
+  assert.equal(path.resolve(resolved.dbPath), path.resolve(target, 'data', 'radiology.db'));
+  assert.throws(
+    () => storageConfig.assertExistingDataAvailable({
+      dataRoot: resolved.dataRoot, dbPath: resolved.dbPath, env, configPath
+    }),
+    (err) => err.code === 'EXISTING_DATA_UNAVAILABLE'
+  );
 });
