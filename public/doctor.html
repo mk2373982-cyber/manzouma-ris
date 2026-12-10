@@ -254,6 +254,11 @@
       </div>
 
       <!-- Polyclinic Unified Department Switcher (visible when facility_mode === 'polyclinic') -->
+      <div id="docRecordToolbar" class="hidden px-4 py-1.5 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span class="text-slate-500 font-semibold">الملف الطبي الدائم للمريض</span>
+        <button type="button" id="docOpenRecordBtn" class="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-white text-[#0f3b68] border border-teal-300 hover:bg-teal-50 whitespace-nowrap">فتح الملف الطبي الدائم</button>
+      </div>
+
       <div id="polyclinicDeptTabs" class="hidden px-4 py-2 bg-[#0b1f3a] border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
         <div class="flex items-center gap-2 text-slate-300 font-bold">
           <span class="w-2 h-2 rounded-full bg-teal-400"></span>
@@ -999,6 +1004,7 @@
   <script src="print-engine.js"></script>
   <script src="print-ui.js"></script>
   <script src="doctor-workflow.js"></script>
+  <script src="patient-record-ui.js"></script>
 
   <script>
     (function () {
@@ -1828,6 +1834,19 @@
         setActiveSideTab('history');
       });
 
+      // Permanent patient medical record (read-only mirror of the Smart Helper
+      // record API). Notes are authored in the Word Smart Helper so there is a
+      // single clinical editing surface.
+      document.getElementById('docOpenRecordBtn')?.addEventListener('click', () => {
+        const study = state.studiesMap.get(String(state.selectedStudyId));
+        const patientId = study ? study.patient_id : null;
+        if (!patientId) {
+          RIS.showToast('اختر حالة المريض أولاً لعرض الملف الطبي الدائم.', 'warning');
+          return;
+        }
+        if (window.RISPatientRecord) window.RISPatientRecord.open(patientId, study ? study.id : null);
+      });
+
       els.docMergeArchiveBtn?.addEventListener('click', async () => {
         const study = state.studiesMap.get(String(state.selectedStudyId));
         if (!study) return;
@@ -2452,6 +2471,10 @@
         // delayed response can never overwrite a newer selection.
         visitNavSeq += 1;
         state.selectedStudyId = study.id;
+        // The permanent record entry point is tied to the SELECTED STUDY, not
+        // to whether prior studies exist, so it stays reachable on a patient's
+        // very first visit.
+        document.getElementById('docRecordToolbar')?.classList.remove('hidden');
         renderVisitTabs(study);
         hydrateVisitTabs(study);
         state.selectedStudyImages = [];

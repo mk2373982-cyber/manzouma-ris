@@ -17,6 +17,9 @@
     doctor: null,
     templates: { personal: [], center: [] },
     priorStudies: [],
+    patientRecord: null,
+    recordPermissions: {},
+    recordTab: 'card',
     activeTab: 'templates',
     templateScope: 'personal',
     modalityFilter: '',
@@ -650,6 +653,464 @@
     byId('panelTemplates').hidden = tabName !== 'templates';
     byId('panelSnippets').hidden = tabName !== 'snippets';
     byId('panelPriors').hidden = tabName !== 'priors';
+    const recordPanel = byId('panelRecord');
+    if (recordPanel) recordPanel.hidden = tabName !== 'record';
+    if (tabName === 'record' && !state.patientRecord) void loadPatientRecord(true);
+  }
+
+
+  // ─── Permanent Patient Record (Smart Helper integration) ──────────────────
+  // ONE shared implementation for all licensed facility modes; the sections that
+  // matter (radiology reports, lab results, clinic notes, physio sessions,
+  // documents) come from the SAME record response, so nothing is duplicated.
+  // Every action still depends on the SERVER-enforced permission map: the UI
+  // only mirrors it, and a 403 from the API is surfaced to the doctor.
+
+  function hasRecordPermission(key) {
+    return Boolean(state.recordPermissions && state.recordPermissions[key]);
+  }
+
+  function formatRecordDate(value) {
+    if (!value) return '—';
+    const raw = String(value);
+    const datePart = raw.slice(0, 10);
+    return datePart || raw;
+  }
+
+  function recordDepartmentLabel(dept) {
+    const labels = {
+      radiology: 'أشعة',
+      lab: 'معمل',
+      clinic: 'عيادة',
+      physio: 'تأهيل'
+    };
+    return labels[dept] || dept || '';
+  }
+
+  function renderRecordCard() {
+    const container = byId('recordCardContent');
+    if (!container) return;
+    const record = state.patientRecord;
+    if (!record) {
+      container.innerHTML = '<div class="record-empty">لم يتم تحميل الملف الطبي بعد.</div>';
+      return;
+    }
+    const patient = record.patient || {};
+    const summary = record.summary || {};
+    byId('recordPatientCode').textContent = patient.patient_code || '—';
+    byId('recordPatientName').textContent = patient.full_name || 'بطاقة المريض';
+    byId('recordVisitCount').textContent = `${summary.total_visits || 0} زيارة`;
+
+    const rows = [
+      ['رقم الملف الدائم', patient.patient_code || '—', true],
+      ['السن / النوع', `${patient.age ?? '—'} · ${patient.gender || '—'}`],
+      ['الهاتف', patient.phone || '—', true],
+      ['الطبيب المحوّل', patient.referring_doctor || '—'],
+      ['إجمالي الفحوصات', String(summary.total_examinations ?? 0)],
+      ['تقارير معتمدة', String(summary.approved_examinations ?? 0)],
+      ['قيد التنفيذ', String(summary.pending_examinations ?? 0)]
+    ];
+    if (hasRecordPermission('view_attachments')) {
+      rows.push(['المستندات المرفقة', String(summary.total_attachments ?? 0)]);
+    }
+    if (hasRecordPermission('view_clinical_notes')) {
+      rows.push(['ملاحظات سريرية', String(summary.total_notes ?? 0)]);
+    }
+
+    const departments = summary.departments && typeof summary.departments === 'object'
+      ? Object.entries(summary.departments)
+      : [];
+    const departmentChips = departments.length
+      ? `<div class="record-chip-row">${departments.map(([dept, count]) =>
+        `<span class="record-chip">${escapeHtml(recordDepartmentLabel(dept))} · ${escapeHtml(String(count))}</span>`).join('')}</div>`
+      : '';
+
+    container.innerHTML = `
+      <dl style="display:flex; flex-direction:column; gap:5px; margin:0;">
+        ${rows.map(([label, value, ltr]) => `
+          <div class="record-row">
+            <dt>${escapeHtml(label)}</dt>
+            <dd ${ltr ? 'dir="ltr"' : ''}>${escapeHtml(String(value))}</dd>
+          </div>`).join('')}
+      </dl>
+      ${departmentChips}
+      ${renderRecordNotesSection()}
+    `;
+
+    const form = byId('recordNoteForm');
+    if (form) form.hidden = !hasRecordPermission('add_clinical_notes');
+    updateRecordPermissionHints();
+  }
+
+  // Notes are shown inside the card pane: they are the classic "card" content
+  // (history / diagnosis / plan). Nothing is mandatory; a body alone is enough.
+  function renderRecordNotesSection() {
+    if (!hasRecordPermission('view_clinical_notes')) {
+      return '<div class="record-empty">عرض الملاحظات السريرية غير مصرّح لحسابك.</div>';
+    }
+    const notes = Array.isArray(state.patientRecord && state.patientRecord.notes)
+      ? state.patientRecord.notes
+      : [];
+    if (!notes.length) {
+      return '<div class="record-empty">لا توجد ملاحظات سريرية مسجلة بعد. يمكنك إضافة أول ملاحظة من النموذج أدناه.</div>';
+    }
+    const typeLabels = {
+      clinical_note: 'ملاحظة سريرية',
+      medical_history: 'تاريخ مرضي',
+      diagnosis: 'تشخيص',
+      treatment_plan: 'خطة علاج',
+      follow_up: 'متابعة'
+    };
+    return `
+      <div class="record-section-title">الملاحظات السريرية (${escapeHtml(String(notes.length))})</div>
+      <div class="record-stack">${notes.map((note) => {
+        const statusChip = note.status === 'corrected'
+          ? '<span class="record-chip is-warn">مصححة — نسخة سابقة</span>'
+          : (note.study_approved ? '<span class="record-chip is-muted">مرتبطة بتقرير معتمد</span>' : '');
+        const fields = note.specialty_fields && typeof note.specialty_fields === 'object'
+          ? Object.values(note.specialty_fields).filter(Boolean).map((v) => escapeHtml(String(v)))
+          : [];
+        return `
+          <article class="record-entry">
+            <div class="record-entry-head">
+              <span>${escapeHtml(note.title || typeLabels[note.note_type] || 'ملاحظة')}</span>
+              <span class="record-entry-meta">${escapeHtml(formatRecordDate(note.created_at))}</span>
+            </div>
+            <div class="record-chip-row" style="margin-top:3px;">
+              <span class="record-chip is-muted">${escapeHtml(typeLabels[note.note_type] || note.note_type)}</span>
+              ${note.version > 1 ? `<span class="record-chip is-muted">نسخة ${escapeHtml(String(note.version))}</span>` : ''}
+              ${statusChip}
+            </div>
+            <div class="record-entry-body">${escapeHtml(note.body || '')}</div>
+            ${fields.length ? `<div class="record-entry-body" style="color:#475569;">${fields.join(' · ')}</div>` : ''}
+            <div class="record-entry-meta" style="margin-top:3px;">${escapeHtml(note.author_name || '')}</div>
+          </article>`;
+      }).join('')}</div>
+    `;
+  }
+
+  function renderRecordHistory() {
+    const container = byId('recordHistoryContent');
+    if (!container) return;
+    const record = state.patientRecord;
+    if (!record) {
+      container.innerHTML = '<div class="record-empty">لم يتم تحميل الملف الطبي بعد.</div>';
+      return;
+    }
+    const diagnoses = Array.isArray(record.diagnoses) ? record.diagnoses : [];
+    const prescriptions = Array.isArray(record.prescriptions) ? record.prescriptions : [];
+    const labResults = Array.isArray(record.lab_results) ? record.lab_results : [];
+    const physio = Array.isArray(record.physiotherapy_sessions) ? record.physiotherapy_sessions : [];
+    const reports = Array.isArray(record.reports) ? record.reports : [];
+    const blocks = [];
+
+    if (!hasRecordPermission('view_clinical_notes') && !hasRecordPermission('view_previous_visits')) {
+      container.innerHTML = '<div class="record-empty">عرض التاريخ المرضي غير مصرّح لحسابك.</div>';
+      return;
+    }
+
+    if (reports.length) {
+      blocks.push(`
+        <div class="record-section-title">التقارير المعتمدة (${escapeHtml(String(reports.length))})</div>
+        <div class="record-stack">${reports.slice(0, 10).map((r) => `
+          <article class="record-entry">
+            <div class="record-entry-head">
+              <span>${escapeHtml(r.modality)} · ${escapeHtml(r.study_name)}</span>
+              <span class="record-entry-meta">${escapeHtml(formatRecordDate(r.created_at))}</span>
+            </div>
+            <div class="record-entry-body">${escapeHtml(r.summary || 'لا يوجد ملخص نصي')}</div>
+            <div class="record-chip-row" style="margin-top:3px;">
+              <span class="record-chip">معتمد ومقفل</span>
+              ${r.signed_by_name ? `<span class="record-chip is-muted">${escapeHtml(r.signed_by_name)}</span>` : ''}
+            </div>
+          </article>`).join('')}</div>`);
+    }
+
+    if (diagnoses.length) {
+      blocks.push(`
+        <div class="record-section-title">التشخيصات (${escapeHtml(String(diagnoses.length))})</div>
+        <div class="record-stack">${diagnoses.slice(0, 10).map((d) => `
+          <article class="record-entry">
+            <div class="record-entry-head">
+              <span>${escapeHtml(recordDepartmentLabel(d.department))}</span>
+              <span class="record-entry-meta">${escapeHtml(formatRecordDate(d.date))}</span>
+            </div>
+            <div class="record-entry-body">${escapeHtml(d.text || '')}</div>
+          </article>`).join('')}</div>`);
+    }
+
+    if (prescriptions.length) {
+      blocks.push(`
+        <div class="record-section-title">الروشتات (${escapeHtml(String(prescriptions.length))})</div>
+        <div class="record-stack">${prescriptions.slice(0, 6).map((p) => `
+          <article class="record-entry">
+            <div class="record-entry-head">
+              <span>روشتة</span>
+              <span class="record-entry-meta">${escapeHtml(formatRecordDate(p.date))}</span>
+            </div>
+            <div class="record-entry-body">${(p.medications || []).map((m) =>
+              escapeHtml([m.drug_name, m.dosage, m.frequency, m.duration].filter(Boolean).join(' — '))).join('<br>')}</div>
+          </article>`).join('')}</div>`);
+    }
+
+    if (labResults.length) {
+      blocks.push(`
+        <div class="record-section-title">نتائج التحاليل (${escapeHtml(String(labResults.length))})</div>
+        <div class="record-stack">${labResults.slice(0, 8).map((l) => `
+          <article class="record-entry">
+            <div class="record-entry-head">
+              <span>تحليل${l.sample_type ? ` · ${escapeHtml(l.sample_type)}` : ''}</span>
+              <span class="record-entry-meta">${escapeHtml(formatRecordDate(l.date))}</span>
+            </div>
+            <div class="record-entry-body">${(l.rows || []).map((row) => {
+              const flag = row.flag && row.flag !== 'normal'
+                ? ` <span class="record-chip ${row.flag === 'normal' ? 'is-muted' : 'is-warn'}">${row.flag === 'high' ? 'مرتفع' : 'منخفض'}</span>` : '';
+              return `${escapeHtml(row.test_name || '')}: <b>${escapeHtml(row.result || '')}</b> ${escapeHtml(row.unit || '')}${flag}`;
+            }).join('<br>')}</div>
+          </article>`).join('')}</div>`);
+    }
+
+    if (physio.length) {
+      blocks.push(`
+        <div class="record-section-title">جلسات العلاج الطبيعي (${escapeHtml(String(physio.length))})</div>
+        <div class="record-stack">${physio.slice(0, 8).map((p) => `
+          <article class="record-entry">
+            <div class="record-entry-head">
+              <span>${escapeHtml(p.session_label || 'جلسة تأهيل')}</span>
+              <span class="record-entry-meta">${escapeHtml(formatRecordDate(p.date))}</span>
+            </div>
+            <div class="record-entry-body">${[
+              p.pain_scale !== null && p.pain_scale !== undefined ? `الألم: ${p.pain_scale}/10` : '',
+              p.rom ? `المدى الحركي: ${p.rom}` : '',
+              p.exercises ? `التمارين: ${p.exercises}` : ''
+            ].filter(Boolean).map((line) => escapeHtml(line)).join('<br>')}</div>
+          </article>`).join('')}</div>`);
+    }
+
+    container.innerHTML = blocks.length
+      ? blocks.join('')
+      : '<div class="record-empty">لا توجد بيانات سريرية مسجلة بعد لهذا المريض.</div>';
+  }
+
+  function renderRecordVisits() {
+    const container = byId('recordVisitsContent');
+    if (!container) return;
+    const record = state.patientRecord;
+    if (!record) {
+      container.innerHTML = '<div class="record-empty">لم يتم تحميل الملف الطبي بعد.</div>';
+      return;
+    }
+    if (!hasRecordPermission('view_previous_visits')) {
+      container.innerHTML = '<div class="record-empty">عرض الزيارات السابقة غير مصرّح لحسابك.</div>';
+      return;
+    }
+    const visits = Array.isArray(record.visits) ? record.visits : [];
+    if (!visits.length) {
+      container.innerHTML = '<div class="record-empty">هذه أول زيارة مسجلة للمريض.</div>';
+      return;
+    }
+    container.innerHTML = visits.map((visit) => `
+      <article class="record-entry">
+        <div class="record-entry-head">
+          <span>زيارة #${escapeHtml(String(visit.visit_id))}</span>
+          <span class="record-entry-meta">${escapeHtml(formatRecordDate(visit.date))}</span>
+        </div>
+        <div class="record-chip-row" style="margin-top:3px;">
+          ${(visit.departments || []).map((d) => `<span class="record-chip">${escapeHtml(recordDepartmentLabel(d))}</span>`).join('')}
+          <span class="record-chip is-muted">${escapeHtml(String(visit.examination_count))} فحص</span>
+          ${visit.approved_count ? `<span class="record-chip">${escapeHtml(String(visit.approved_count))} معتمد</span>` : ''}
+        </div>
+        <div class="record-stack" style="margin-top:5px;">
+          ${(visit.examinations || []).map((exam) => `
+            <div class="record-row" style="flex-direction:column; align-items:stretch; gap:2px;">
+              <div style="display:flex; justify-content:space-between; gap:6px;">
+                <strong style="font-size:11px;">${escapeHtml(exam.modality)} · ${escapeHtml(exam.study_name)}</strong>
+                <span class="record-entry-meta">#${escapeHtml(String(exam.id))}</span>
+              </div>
+              <div style="display:flex; flex-wrap:wrap; gap:4px; align-items:center;">
+                <span class="record-chip ${exam.approved ? '' : 'is-muted'}">${exam.approved ? 'معتمد' : 'قيد التنفيذ'}</span>
+                ${exam.attachment_count ? `<span class="record-chip is-muted">${escapeHtml(String(exam.attachment_count))} مستند</span>` : ''}
+                ${exam.restricted_department ? '<span class="record-chip is-warn">قسم غير مصرّح</span>' : ''}
+              </div>
+              ${exam.report_summary && !exam.restricted_department
+                ? `<div class="record-entry-body" style="font-size:10.4px; color:#475569;">${escapeHtml(exam.report_summary)}</div>`
+                : ''}
+            </div>`).join('')}
+        </div>
+      </article>
+    `).join('');
+  }
+
+  function renderRecordDocuments() {
+    const container = byId('recordDocumentsContent');
+    if (!container) return;
+    const record = state.patientRecord;
+    if (!record) {
+      container.innerHTML = '<div class="record-empty">لم يتم تحميل الملف الطبي بعد.</div>';
+      return;
+    }
+    if (!hasRecordPermission('view_attachments')) {
+      container.innerHTML = '<div class="record-empty">عرض المستندات والمرفقات غير مصرّح لحسابك.</div>';
+      return;
+    }
+    const attachments = Array.isArray(record.attachments) ? record.attachments : [];
+    const licensed = Boolean(state.facility && state.facility.licensed_features
+      && state.facility.licensed_features.prior_studies_archive);
+    if (!licensed) {
+      container.innerHTML = `<div class="record-empty">
+        أرشيف مستندات المريض غير مفعّل في ترخيص المنشأة (إضافة مدفوعة).
+        التقارير المعتمدة للفحص الحالي تظل متاحة في التبويب «السابقة».
+      </div>`;
+      return;
+    }
+    if (!attachments.length) {
+      container.innerHTML = '<div class="record-empty">لا توجد مستندات مرفقة بهذا المريض.</div>';
+      return;
+    }
+    const categoryLabels = {
+      prior_studies: 'فحوصات سابقة',
+      lab_report: 'تقرير تحاليل',
+      radiology_report: 'تقرير أشعة',
+      prescription: 'روشتة',
+      clinical_note: 'ملاحظة سريرية',
+      discharge_summary: 'ملخص خروج',
+      referral: 'تحويل',
+      consent: 'إقرار',
+      other: 'أخرى'
+    };
+    container.innerHTML = attachments.map((att) => {
+      const canDownload = hasRecordPermission('download_attachments');
+      const typeLabel = att.document_type === 'image' ? 'صورة'
+        : att.document_type === 'pdf' ? 'PDF'
+          : att.document_type === 'word' ? 'Word'
+            : att.document_type === 'excel' ? 'Excel' : 'ملف';
+      return `
+        <article class="record-entry">
+          <div class="record-entry-head">
+            <span>${escapeHtml(att.title || 'مستند')}</span>
+            <span class="record-entry-meta">${escapeHtml(formatRecordDate(att.created_at))}</span>
+          </div>
+          <div class="record-chip-row" style="margin-top:3px;">
+            <span class="record-chip is-muted">${escapeHtml(typeLabel)}</span>
+            <span class="record-chip is-muted">${escapeHtml(categoryLabels[att.category] || att.category)}</span>
+            ${att.study_id ? `<span class="record-chip is-muted">فحص #${escapeHtml(String(att.study_id))}</span>` : ''}
+          </div>
+          ${att.notes ? `<div class="record-entry-body">${escapeHtml(att.notes)}</div>` : ''}
+          <div class="record-entry-actions">
+            <button type="button" class="record-link-btn" data-record-attachment-open="${att.id}" ${att.document_type === 'word' || att.document_type === 'excel' ? 'disabled title="لا يُعرض Word / Excel داخل المساعد — نزّله للمراجعة"' : ''}>معاينة</button>
+            <button type="button" class="record-link-btn" data-record-attachment-download="${att.id}" ${canDownload ? '' : 'disabled'}>تنزيل</button>
+          </div>
+          <div class="record-entry-meta" style="margin-top:3px;">رفع: ${escapeHtml(att.uploaded_by_name || '—')}</div>
+        </article>`;
+    }).join('');
+  }
+
+  function renderPatientRecord() {
+    if (!byId('panelRecord')) return;
+    renderRecordCard();
+    renderRecordHistory();
+    renderRecordVisits();
+    renderRecordDocuments();
+    document.querySelectorAll('[data-record-tab]').forEach((btn) => {
+      btn.classList.toggle('is-active', btn.getAttribute('data-record-tab') === state.recordTab);
+    });
+    document.querySelectorAll('[data-record-pane]').forEach((pane) => {
+      pane.hidden = pane.getAttribute('data-record-pane') !== state.recordTab;
+    });
+  }
+
+  function switchRecordTab(tabName) {
+    state.recordTab = ['card', 'history', 'visits', 'documents'].includes(tabName) ? tabName : 'card';
+    renderPatientRecord();
+  }
+
+  function updateRecordPermissionHints() {
+    const hint = byId('recordHint');
+    if (!hint) return;
+    const record = state.patientRecord;
+    if (!record) return;
+    const missing = [];
+    if (!hasRecordPermission('view_clinical_notes')) missing.push('الملاحظات السريرية');
+    if (!hasRecordPermission('view_previous_visits')) missing.push('الزيارات السابقة');
+    if (!hasRecordPermission('view_attachments')) missing.push('المستندات');
+    hint.textContent = missing.length
+      ? `صلاحيات حسابك لا تشمل: ${missing.join(' · ')}. الأقسام المخفية تُحجب من السيرفر أصلاً.`
+      : 'الملف الطبي الدائم مرتبط برقم ملف المريض؛ كل زيارة جديدة تُضاف إليه ولا تستبدله.';
+  }
+
+  async function loadPatientRecord(silent) {
+    if (!state.studyId) {
+      state.patientRecord = null;
+      renderPatientRecord();
+      return;
+    }
+    try {
+      const data = await addinFetch(`/api/word-addin/studies/${state.studyId}/patient-record`);
+      state.patientRecord = data.record || null;
+      state.recordPermissions = data.permissions || {};
+      renderPatientRecord();
+      if (!silent && state.patientRecord) showToast('تم تحديث الملف الطبي الدائم', 'success');
+    } catch (err) {
+      state.patientRecord = null;
+      renderPatientRecord();
+      if (!silent) showToast(err.message || 'تعذر تحميل الملف الطبي الدائم', 'error');
+      const container = byId('recordCardContent');
+      if (container) {
+        container.innerHTML = `<div class="record-empty">${escapeHtml(err.message || 'تعذر تحميل الملف الطبي الدائم')}</div>`;
+      }
+    }
+  }
+
+  async function saveRecordNote() {
+    const body = String(byId('recordNoteBody') ? byId('recordNoteBody').value : '').trim();
+    const title = String(byId('recordNoteTitle') ? byId('recordNoteTitle').value : '').trim();
+    if (!body && !title) {
+      showToast('أدخل نص الملاحظة أو عنوانها قبل الحفظ.', 'error');
+      return;
+    }
+    const btn = byId('recordSaveNoteBtn');
+    if (btn) { btn.disabled = true; btn.textContent = 'جاري الحفظ...'; }
+    try {
+      await addinFetch(`/api/word-addin/studies/${state.studyId}/patient-record/notes`, {
+        method: 'POST',
+        jsonBody: {
+          note_type: byId('recordNoteType') ? byId('recordNoteType').value : 'clinical_note',
+          title,
+          body
+        }
+      });
+      if (byId('recordNoteBody')) byId('recordNoteBody').value = '';
+      if (byId('recordNoteTitle')) byId('recordNoteTitle').value = '';
+      showToast('تمت إضافة الملاحظة إلى الملف الطبي الدائم.', 'success');
+      await loadPatientRecord(true);
+    } catch (err) {
+      showToast(err.message || 'تعذر حفظ الملاحظة.', 'error');
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = 'حفظ الملاحظة في الملف الدائم'; }
+    }
+  }
+
+  function bindRecordEvents() {
+    document.querySelectorAll('[data-record-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => switchRecordTab(btn.getAttribute('data-record-tab')));
+    });
+    byId('recordSaveNoteBtn')?.addEventListener('click', () => { void saveRecordNote(); });
+
+    const documentsHost = byId('recordDocumentsContent');
+    documentsHost?.addEventListener('click', (event) => {
+      const openBtn = event.target.closest('[data-record-attachment-open]');
+      const downloadBtn = event.target.closest('[data-record-attachment-download]');
+      const attachmentId = (openBtn || downloadBtn)?.getAttribute(openBtn ? 'data-record-attachment-open' : 'data-record-attachment-download');
+      if (!attachmentId) return;
+      // The taskpane has no session cookie, so the document is streamed through
+      // the token-authenticated helper route — the launch token is appended to
+      // the URL and the server verifies it belongs to this study's patient.
+      const tokenQs = state.launchToken ? `?token=${encodeURIComponent(state.launchToken)}` : '';
+      const downloadQs = `${tokenQs}${tokenQs ? '&' : '?'}download=1`;
+      const base = state.serverUrl || window.location.origin;
+      const url = `${base}/api/word-addin/studies/${state.studyId}/patient-documents/${attachmentId}${openBtn ? tokenQs : downloadQs}`;
+      window.open(url, '_blank', 'noopener');
+    });
   }
 
   // ─── License-aware Smart Helper (facility-specific commands) ───────────────
@@ -662,6 +1123,7 @@
       { key: 'templates', icon: '📂', label: 'قوالب التقارير', run: () => switchActiveTab('templates') },
       { key: 'snippets', icon: '⚡', label: 'المقتطفات السريعة', run: () => switchActiveTab('snippets'), toggle: 'enable_smart_macros' },
       { key: 'priors', icon: '🗂', label: 'التقارير السابقة', run: () => switchActiveTab('priors') },
+      { key: 'patient_record', icon: '📇', label: 'بطاقة المريض والملف الدائم', run: () => switchActiveTab('record') },
       { key: 'pacs', icon: '🩻', label: 'صور الفحص', run: () => byId('openPacsBtn')?.click(), capability: 'pacs' },
       { key: 'guard', icon: '🛡', label: 'فحص الجودة', run: () => byId('runClinicalGuardBtn')?.click() }
     ],
@@ -669,13 +1131,15 @@
       { key: 'templates', icon: '📂', label: 'قوالب التقارير المعملية', run: () => switchActiveTab('templates') },
       { key: 'snippets', icon: '⚡', label: 'المقتطفات السريعة', run: () => switchActiveTab('snippets'), toggle: 'enable_smart_macros' },
       { key: 'priors', icon: '🗂', label: 'التقارير السابقة', run: () => switchActiveTab('priors') },
-      { key: 'lab_results', icon: '🧪', label: 'إدراج نتائج التحاليل', soon: true },
+      { key: 'patient_record', icon: '📇', label: 'بطاقة المريض والملف الدائم', run: () => switchActiveTab('record') },
+      { key: 'lab_results', icon: '🧪', label: 'نتائج التحاليل السابقة', run: () => switchActiveTab('record') },
       { key: 'guard', icon: '🛡', label: 'فحص الجودة', run: () => byId('runClinicalGuardBtn')?.click() }
     ],
     clinic: [
       { key: 'templates', icon: '💊', label: 'الروشتات والتقارير', run: () => switchActiveTab('templates') },
       { key: 'snippets', icon: '⚡', label: 'المقتطفات السريعة', run: () => switchActiveTab('snippets'), toggle: 'enable_smart_macros' },
       { key: 'priors', icon: '🗂', label: 'المستندات السابقة', run: () => switchActiveTab('priors') },
+      { key: 'patient_record', icon: '📇', label: 'بطاقة المريض والملف الدائم', run: () => switchActiveTab('record') },
       { key: 'certificate', icon: '📜', label: 'شهادة طبية', soon: true },
       { key: 'guard', icon: '🛡', label: 'فحص الجودة', run: () => byId('runClinicalGuardBtn')?.click() }
     ],
@@ -683,6 +1147,7 @@
       { key: 'templates', icon: '📋', label: 'التقييمات وخطط العلاج', run: () => switchActiveTab('templates') },
       { key: 'snippets', icon: '⚡', label: 'المقتطفات السريعة', run: () => switchActiveTab('snippets'), toggle: 'enable_smart_macros' },
       { key: 'priors', icon: '🗂', label: 'مستندات المتابعة السابقة', run: () => switchActiveTab('priors') },
+      { key: 'patient_record', icon: '📇', label: 'بطاقة المريض وسجل الجلسات', run: () => switchActiveTab('record') },
       { key: 'session_report', icon: '🗓', label: 'تقرير جلسة', soon: true },
       { key: 'guard', icon: '🛡', label: 'فحص الجودة', run: () => byId('runClinicalGuardBtn')?.click() }
     ],
@@ -690,8 +1155,9 @@
       { key: 'templates', icon: '📂', label: 'قوالب أقسام المجمع', run: () => switchActiveTab('templates') },
       { key: 'snippets', icon: '⚡', label: 'المقتطفات السريعة', run: () => switchActiveTab('snippets'), toggle: 'enable_smart_macros' },
       { key: 'priors', icon: '🗂', label: 'التقارير السابقة', run: () => switchActiveTab('priors') },
+      { key: 'patient_record', icon: '📇', label: 'بطاقة المريض والملف الدائم', run: () => switchActiveTab('record') },
       { key: 'pacs', icon: '🩻', label: 'صور الفحص', run: () => byId('openPacsBtn')?.click(), capability: 'pacs' },
-      { key: 'lab_results', icon: '🧪', label: 'إدراج نتائج التحاليل', soon: true },
+      { key: 'lab_results', icon: '🧪', label: 'نتائج التحاليل السابقة', run: () => switchActiveTab('record') },
       { key: 'certificate', icon: '📜', label: 'شهادة طبية', soon: true },
       { key: 'guard', icon: '🛡', label: 'فحص الجودة', run: () => byId('runClinicalGuardBtn')?.click() }
     ]
@@ -1210,6 +1676,9 @@
       renderTemplatesPanel();
       renderSnippetsPanel();
       renderPriorsPanel();
+      // The permanent record is fetched on demand (when its tab is opened) but
+      // an already-loaded record is refreshed so notes/visits never go stale.
+      if (state.patientRecord) void loadPatientRecord(true);
       updatePacsVisibility();
       if (state.facility) renderFacilityQuickActions(state.facility);
       setSyncIndicator(true, state.mode === 'companion' ? 'متصل بـ Word 2016+ ✓' : 'متصل لحظياً ✓');
@@ -1287,6 +1756,8 @@
     document.querySelectorAll('[data-addin-tab]').forEach((btn) => {
       btn.addEventListener('click', () => switchActiveTab(btn.dataset.addinTab));
     });
+
+    bindRecordEvents();
 
     byId('scopePersonalBtn').addEventListener('click', () => {
       state.templateScope = 'personal';

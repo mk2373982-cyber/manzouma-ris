@@ -96,7 +96,7 @@ test('report-documents.js Single-Page Fit Engine: compresses multi-page clinical
 });
 
 test('Browser Single-Page A4 WYSIWYG Editor + Unified Final Approval: live overflow guard, 1-click Auto-Fit, JPG/PNG/PDF upload button, single-page report + merged attachments, and WhatsApp outbox', { timeout: 60000 }, async (t) => {
-  const { base, call, login } = await startTestServer(t, { RIS_SOFFICE_PATH: '/nonexistent/soffice' });
+  const { base, call, login, all } = await startTestServer(t, { RIS_SOFFICE_PATH: '/nonexistent/soffice' });
   const admin = await login('admin', 'testadmin');
   await call('/api/users', {
     cookie: admin,
@@ -110,6 +110,14 @@ test('Browser Single-Page A4 WYSIWYG Editor + Unified Final Approval: live overf
     }
   });
   const doctor = await login('dr_single_page', 'Password123!');
+  // This test asserts the unified-PDF/outbox handoff bytes, not authorization.
+  // Releasing a draft PDF is the share_documents capability (doctors do NOT get
+  // it by default), so grant it explicitly instead of weakening the gate.
+  const [singlePageDoc] = await all("SELECT id FROM users WHERE username = 'dr_single_page'");
+  await call(`/api/users/${singlePageDoc.id}/record-permissions`, {
+    cookie: admin, method: 'PUT', expected: 200,
+    body: { permissions: { share_documents: true } }
+  });
 
   const study = (await call('/api/studies', {
     cookie: admin,

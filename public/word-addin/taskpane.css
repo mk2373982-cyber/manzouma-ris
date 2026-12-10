@@ -540,3 +540,234 @@ body {
   border: 1px solid #fde68a;
   color: #78350f;
 }
+
+/* ─── Permanent patient record (Smart Helper) ───────────────────────────────
+   Same visual language as the existing cards: navy headings, teal accents,
+   slate borders. Compact enough for the Word taskpane width. */
+.record-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.record-head-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.record-code {
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #0f766e;
+}
+
+.record-name {
+  font-size: 13px;
+  font-weight: 800;
+  color: #0f3b68;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.record-hint {
+  font-size: 10.5px;
+  color: #64748b;
+  margin: 4px 0 8px;
+  line-height: 1.5;
+}
+
+.record-subtabs {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 3px;
+  padding: 3px;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  border-radius: 9px;
+  margin-bottom: 8px;
+}
+
+.record-subtab {
+  border: none;
+  background: transparent;
+  border-radius: 7px;
+  padding: 5px 2px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #475569;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.record-subtab.is-active {
+  background: #fff;
+  color: #0f3b68;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.12);
+}
+
+.record-body[hidden],
+.record-note-form[hidden] {
+  display: none !important;
+}
+
+.record-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.record-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  padding: 5px 8px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+}
+
+.record-row dt {
+  color: #64748b;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.record-row dd {
+  color: #0f172a;
+  font-weight: 700;
+  margin: 0;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.record-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.record-chip {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #ecfdf5;
+  color: #047857;
+  border: 1px solid #a7f3d0;
+}
+
+.record-chip.is-muted {
+  background: #f1f5f9;
+  color: #475569;
+  border-color: #e2e8f0;
+}
+
+.record-chip.is-warn {
+  background: #fffbeb;
+  color: #b45309;
+  border-color: #fde68a;
+}
+
+.record-section-title {
+  font-size: 10.5px;
+  font-weight: 800;
+  color: #334155;
+  margin: 2px 0 0;
+}
+
+.record-entry {
+  border: 1px solid #e2e8f0;
+  border-radius: 9px;
+  padding: 7px 9px;
+  background: #fff;
+}
+
+.record-entry-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 800;
+  color: #0f3b68;
+}
+
+.record-entry-meta {
+  font-size: 10px;
+  color: #64748b;
+  font-family: 'IBM Plex Mono', monospace;
+}
+
+.record-entry-body {
+  font-size: 10.8px;
+  color: #334155;
+  margin-top: 3px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.record-entry-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 5px;
+}
+
+.record-link-btn {
+  border: 1px solid #cbd5e1;
+  background: #fff;
+  color: #0f3b68;
+  font-size: 10px;
+  font-weight: 700;
+  border-radius: 6px;
+  padding: 3px 8px;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.record-link-btn:hover {
+  background: #f1f5f9;
+}
+
+.record-link-btn[disabled] {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.record-empty {
+  text-align: center;
+  padding: 14px 8px;
+  font-size: 11px;
+  color: #64748b;
+  border: 1px dashed #cbd5e1;
+  border-radius: 9px;
+}
+
+.record-note-form {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid #e2e8f0;
+}
+
+.record-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #475569;
+}
+
+.record-textarea {
+  resize: vertical;
+  min-height: 64px;
+  font-family: inherit;
+  line-height: 1.6;
+}

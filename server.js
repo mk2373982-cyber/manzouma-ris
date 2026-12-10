@@ -28,6 +28,8 @@ const { resolveRuntimePaths, ensureRuntimeDirectories } = require('./lib/runtime
 const licensing = require('./lib/licensing');
 const { createRotatingErrorLogger } = require('./lib/error-logger');
 const { spawn: spawnChildProcess } = require('child_process');
+const recordPermissions = require('./lib/patient-record-permissions');
+const medicalRecord = require('./lib/medical-record');
 
 const pacsService = createOrthancPacsService();
 const runtimePaths = ensureRuntimeDirectories(resolveRuntimePaths());
@@ -543,6 +545,257 @@ function requireRoles(...allowedRoles) {
       return res.status(500).json({ error: 'تعذر التحقق من صلاحيات المستخدم.' });
     }
   };
+}
+
+// ─── Granular patient-record permissions (server-side enforcement) ─────────
+// Resolves the caller's effective map from the role defaults plus the
+// administrator-set overrides stored on the user row. Cached per request only.
+// NOTE: the resolved map is cached in a WeakMap keyed by the request's user
+// object — never on the object itself, which /api/me serializes verbatim.
+const recordPermissionCache = new WeakMap();
+async function resolveUserRecordPermissions(user) {
+  if (!user || !user.id) return recordPermissions.resolveEffectivePermissions('reception', '{}');
+  const cached = recordPermissionCache.get(user);
+  if (cached) return cached;
+  const row = await db.getUserRecordPermissions(user.id);
+  const effective = recordPermissions.resolveEffectivePermissions(
+    (row && row.role) || user.role,
+    row ? row.record_permissions_json : '{}'
+  );
+  // The account's own clinical department (polyclinic boundary). Kept next to
+  // the permissions because both are needed to decide what a doctor may read.
+  Object.defineProperty(effective, 'department', {
+    value: row ? recordPermissions.normalizeDepartment(row.department) : '',
+    enumerable: false
+  });
+  recordPermissionCache.set(user, effective);
+  return effective;
+}
+
+async function getRecordContext() {
+  const settings = await db.getCenterSettings();
+  const facilityMode = settings.facility_mode || settings.facility_type || 'radiology';
+  return { settings, facilityMode };
+}
+
+// Builds a guard that answers 403 (Arabic, explicit code) when the caller lacks
+// a record permission. Runs AFTER requireAuth so req.user is resolved.
+function requireRecordPermission(permissionKey) {
+  return async (req, res, next) => {
+    try {
+      const user = await resolveSessionUser(req);
+      if (!user) {
+        return res.status(401).json({ error: 'يرجى تسجيل الدخول للمتابعة.', code: 'UNAUTHENTICATED' });
+      }
+      const effective = await resolveUserRecordPermissions(user);
+      if (!recordPermissions.hasPermission(effective, permissionKey)) {
+        const meta = recordPermissions.RECORD_PERMISSIONS[permissionKey];
+        return res.status(403).json({
+          error: `ليس لديك صلاحية «${meta ? meta.label_ar : permissionKey}» على ملف المريض. راجع مدير النظام.`,
+          code: 'RECORD_PERMISSION_DENIED',
+          permission: permissionKey
+        });
+      }
+      return next();
+    } catch (err) {
+      console.error('requireRecordPermission error:', err);
+      return res.status(500).json({ error: 'تعذر التحقق من صلاحيات ملف المريض.' });
+    }
+  };
+}
+
+// ─── Attachment scope ────────────────────────────────────────────────────────
+// ONE gate for every attachment surface (patient list, byte delivery, metadata
+// update, delete and the Word relay). An attachment inherits the department of
+// the study it is linked to, so a doctor who cannot open that department must
+// not read its bytes, its title or its notes — regardless of which route asks.
+//
+// Cross-department READS are allowed only with view_cross_department; that
+// grant never implies a write or a download.
+async function resolveRecordScopeFor(user) {
+  const effective = await resolveUserRecordPermissions(user);
+  const { facilityMode } = await getRecordContext();
+  return recordPermissions.createRecordScope({
+    facilityMode,
+    effectivePermissions: effective,
+    userDepartment: effective.department || ''
+  });
+}
+
+// Returns the attachment row when the caller may see it, else throws.
+// `purpose` is 'read' (list/preview) or 'write' (rename/delete).
+async function assertAttachmentScope(row, user, { purpose = 'read' } = {}) {
+  if (!row) throw financeError(404, 'المرفق غير موجود.');
+  // purpose === 'read'  → department boundary + licence (view_cross_department
+  //                       may widen it)
+  // purpose === 'write' → the stricter write predicate; the cross-department
+  //                       read grant never implies it
+  const scope = await resolveRecordScopeFor(user);
+  if (!row.study_id) {
+    // Unlinked documents belong to the patient card itself, not to a
+    // department; the patient-visibility check is the control for those.
+    return { row, scope, department: '' };
+  }
+  const study = await db.get(
+    'SELECT id, modality, clinical_data_json FROM studies WHERE id = ?',
+    [Number(row.study_id)]
+  );
+  if (!study) return { row, scope, department: '' };
+  let clinical = {};
+  try { clinical = JSON.parse(study.clinical_data_json || '{}'); } catch (_) { clinical = {}; }
+  const description = scope.describeStudy(study, clinical);
+  if (!description.content_visible) {
+    throw Object.assign(
+      financeError(403, 'هذا المستند يخص قسماً آخر؛ لا تملك صلاحية الوصول إليه.'),
+      { code: 'RECORD_DEPARTMENT_DENIED', department: description.department }
+    );
+  }
+  // Rename/delete is a WRITE. `view_cross_department` widens reads only, so a
+  // cross-department reader must not be able to retitle or remove a document
+  // that belongs to a department they cannot write.
+  if (purpose === 'write' && !scope.canWriteDepartment(description.department)) {
+    throw Object.assign(
+      financeError(403, 'لا تملك صلاحية تعديل مستند في قسم آخر.'),
+      { code: 'RECORD_DEPARTMENT_DENIED', department: description.department }
+    );
+  }
+  return { row, scope, department: description.department };
+}
+
+// Cheap inline check for routes that already resolved the caller with
+// requireAuth. Used where a *delivery* action (print / share) needs the
+// granular permission but the record permission middleware chain is too broad.
+// Some routes record WHY a request was refused (document_print_denied,
+// document_share_denied, ...) AFTER this helper returns null. Writing the
+// response here would commit the 403 to the client before that audit row
+// exists, so a caller that reads the audit log immediately after the 403 sees
+// nothing. The refusal payload is therefore stashed on req and emitted by
+// denyRecordPermissionInline() once the handler's audit write has finished.
+function buildRecordPermissionDenial(req, permissionKey) {
+  const user = req.user || null;
+  if (!user) {
+    return { status: 401, body: { error: 'يرجى تسجيل الدخول للمتابعة.', code: 'UNAUTHENTICATED' } };
+  }
+  const meta = recordPermissions.RECORD_PERMISSIONS[permissionKey];
+  return {
+    status: 403,
+    body: {
+      error: `ليس لديك صلاحية «${meta ? meta.label_ar : permissionKey}». راجع مدير النظام.`,
+      code: 'RECORD_PERMISSION_DENIED',
+      permission: permissionKey
+    }
+  };
+}
+
+/** Emits a stashed refusal, or 403s if the caller forgot to resolve it. */
+function denyRecordPermissionInline(req, res, permissionKey) {
+  const denial = req.recordPermissionDenial || buildRecordPermissionDenial(req, permissionKey);
+  req.recordPermissionDenial = null;
+  if (!res.headersSent) res.status(denial.status).json(denial.body);
+  return undefined;
+}
+
+/**
+ * Write authority over an EXISTING note.
+ *
+ * Delegates to the canonical rule in lib/medical-record.js so the pre-flight
+ * check here and the check repeated inside the write transaction are the SAME
+ * rule. A study-linked note is governed by its owning study — never by its
+ * stored `department` label, and never by a snapshot taken before a concurrent
+ * reclassification. A note whose owning study has been deleted keeps that
+ * owner's authority and is refused, rather than downgraded to a standalone note.
+ *
+ * Returns `{ status, body }` to refuse, or null to allow.
+ */
+async function authorizeNoteMutation(req, noteRow, scope) {
+  const writeScope = scope || await resolveRecordScopeFor(req.user);
+  const decision = medicalRecord.evaluateNoteWriteAuthority(noteRow, writeScope);
+  if (decision.allowed) return null;
+  return {
+    status: decision.status,
+    body: {
+      error: decision.error,
+      code: decision.code,
+      ...(decision.department ? { department: decision.department } : {})
+    }
+  };
+}
+
+/**
+ * Narrows a flat note list (the standalone notes endpoint) exactly the way
+ * `restrictToCurrentVisit` narrows the projection, so the two read paths cannot
+ * disagree about which visits the caller may see.
+ *
+ * Without `view_previous_visits` a caller is confined to the ONE visit they are
+ * working on: the study named by `?study_id=`, and only when it belongs to this
+ * patient. No study context means no authorized window at all, which yields no
+ * notes rather than the patient's whole history.
+ */
+async function restrictNotesToCurrentVisit(req, patientId, notes) {
+  const permissions = req.recordPermissions || {};
+  if (recordPermissions.hasPermission(permissions, 'view_previous_visits')) return notes;
+  const selectedId = parsePositiveId(req.query.study_id);
+  if (!selectedId) return [];
+  const selected = await db.get(
+    `SELECT id, visit_id, performing_provider_id, assigned_doctor_id
+     FROM studies WHERE id = ? AND patient_id = ?`,
+    [selectedId, patientId]
+  );
+  // A study id that is not this patient's — or not a study at all — grants no
+  // window. Fail closed.
+  if (!selected) return [];
+  // A doctor must also be allowed to OPEN the selected study under the provider
+  // privacy policy. Without this, a study they cannot read on the worklist would
+  // still open a visit window here. Uses the shared predicate, so an unassigned
+  // study follows the same strict/non-strict rule as every other study read.
+  const providerScope = await studyProviderScope(req.user);
+  if (!providerScopeAllows(providerScope, selected)) return [];
+  const visitKey = selected.visit_id ? Number(selected.visit_id) : Number(selected.id);
+  const allowedStudyIds = new Set((await db.all(
+    `SELECT id FROM studies WHERE patient_id = ? AND COALESCE(visit_id, id) = ?`,
+    [patientId, visitKey]
+  )).map((row) => Number(row.id)));
+  if (!allowedStudyIds.size) return [];
+  return notes.filter((note) => {
+    // Same rule as the projection: a study-linked note follows its STUDY, an
+    // unlinked note follows the visit it was written in.
+    if (note.study_id) return allowedStudyIds.has(Number(note.study_id));
+    return Number(note.visit_id) === visitKey;
+  });
+}
+
+async function requireRecordPermissionInline(req, res, permissionKey) {
+  const user = await resolveSessionUser(req);
+  if (!user) {
+    req.recordPermissionDenial = buildRecordPermissionDenial(req, permissionKey);
+    return null;
+  }
+  const effective = await resolveUserRecordPermissions(user);
+  if (!recordPermissions.hasPermission(effective, permissionKey)) {
+    // NB: not written to the response yet — see the comment above.
+    req.recordPermissionDenial = buildRecordPermissionDenial(req, permissionKey);
+    return null;
+  }
+  // A granted request must never inherit a refusal from an earlier attempt.
+  req.recordPermissionDenial = null;
+  return effective;
+}
+
+// Resolves the caller's permissions AND the license-derived facility mode once
+// per request, and stashes them for the handler.
+async function loadRecordAccess(req, res, next) {
+  try {
+    const user = await resolveSessionUser(req);
+    if (!user) {
+      return res.status(401).json({ error: 'يرجى تسجيل الدخول للمتابعة.', code: 'UNAUTHENTICATED' });
+    }
+    req.recordPermissions = await resolveUserRecordPermissions(user);
+    req.recordFacility = await getRecordContext();
+    return next();
+  } catch (err) {
+    console.error('loadRecordAccess error:', err);
+    return res.status(500).json({ error: 'تعذر تجهيز صلاحيات ملف المريض.' });
+  }
 }
 
 // Paid add-on gate: the feature key must be baked into the currently-active
@@ -1730,10 +1983,15 @@ app.get('/api/me', async (req, res) => {
       return res.status(401).json({ authenticated: false, error: 'غير مسجل الدخول.' });
     }
     res.setHeader('Cache-Control', 'no-store');
+    // The interface mirrors the SERVER-verified permissions so it never offers
+    // an action the API would refuse. The API remains the only control.
+    const effectivePermissions = await resolveUserRecordPermissions(user);
     return res.json({
       authenticated: true,
       csrf_token: sessionCsrfToken(extractRawSessionToken(req)),
       user,
+      record_permissions: effectivePermissions,
+      record_department: effectivePermissions.department || '',
       home_url: getHomeRouteForRole(user.role)
     });
   } catch (err) {
@@ -1771,16 +2029,136 @@ app.get('/api/doctors', requireAuth, async (_req, res) => {
 app.get('/api/users', requireRoles('admin'), async (_req, res) => {
   try {
     const rows = await db.all(
-      `SELECT id, username, full_name, role, is_active, commission_type, commission_value, created_at, updated_at
+      `SELECT id, username, full_name, role, department, is_active, commission_type, commission_value,
+              record_permissions_json, created_at, updated_at
        FROM users
        ORDER BY
          CASE role WHEN 'admin' THEN 0 WHEN 'doctor' THEN 1 ELSE 2 END,
          id ASC`
     );
-    res.json(rows);
+    res.json(rows.map((row) => {
+      const { record_permissions_json, ...rest } = row;
+      return {
+        ...rest,
+        record_permissions: recordPermissions.resolveEffectivePermissions(row.role, record_permissions_json),
+        record_permission_overrides: recordPermissions.normalizePermissionOverrides(record_permissions_json)
+      };
+    }));
   } catch (err) {
     console.error('GET /api/users error:', err);
     res.status(500).json({ error: 'تعذر جلب قائمة المستخدمين.' });
+  }
+});
+
+// Permission catalog for the admin screen: labels, descriptions and the
+// built-in default for a role. Read-only; enforcement stays on the server.
+app.get('/api/admin/record-permissions', requireRoles('admin'), (req, res) => {
+  const role = ALLOWED_ROLES.includes(req.query.role) ? req.query.role : 'doctor';
+  res.json({
+    permissions: recordPermissions.describePermissions(role),
+    role,
+    roles: ALLOWED_ROLES
+  });
+});
+
+app.put('/api/users/:id/record-permissions', requireRoles('admin'), async (req, res) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'معرّف المستخدم غير صالح.' });
+    const target = await db.get('SELECT id, username, full_name, role, department, record_permissions_json FROM users WHERE id = ?', [id]);
+    if (!target) return res.status(404).json({ error: 'المستخدم غير موجود.' });
+
+    const incoming = req.body && (req.body.permissions || req.body.record_permissions || req.body);
+    if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+      return res.status(400).json({ error: 'بيانات الصلاحيات غير صالحة.' });
+    }
+    const overrides = {};
+    for (const [key, value] of Object.entries(incoming)) {
+      if (!recordPermissions.isRecordPermissionKey(key)) continue;
+      if (typeof value === 'boolean') overrides[key] = value;
+    }
+    // The audit "before" image is re-read INSIDE the transaction below, so two
+    // concurrent administrators cannot each describe a stale prior policy (and
+    // the audit trail cannot claim a transition that never happened). This
+    // snapshot is only a placeholder for the pre-transaction response shape.
+    let before = {
+      ...recordPermissions.resolveEffectivePermissions(target.role, target.record_permissions_json),
+      department: target.department || ''
+    };
+    // Optional department assignment (polyclinic boundaries). A NON-STRING value
+    // is rejected instead of coerced: coercing it to '' would silently clear the
+    // department restriction. An explicit empty string stays the supported way
+    // to clear it.
+    let nextDepartment = target.department || '';
+    const departmentProvided = Object.hasOwn(req.body || {}, 'department');
+    if (departmentProvided) {
+      if (typeof req.body.department !== 'string') {
+        return res.status(400).json({ error: 'القسم يجب أن يكون نصاً (اتركه فارغاً لإلغاء التقييد).' });
+      }
+      const raw = req.body.department.trim().toLowerCase();
+      if (raw && !recordPermissions.ALL_DEPARTMENTS.includes(raw)) {
+        return res.status(400).json({ error: 'القسم غير صالح.' });
+      }
+      nextDepartment = raw;
+    }
+    const after = {
+      ...recordPermissions.resolveEffectivePermissions(target.role, JSON.stringify(overrides)),
+      department: nextDepartment
+    };
+    // Department, override map and audit row are ONE policy change: they commit
+    // together or not at all, so the account can never be left on a half-applied
+    // policy that access checks would immediately honour.
+    await db.withTransaction(async (tx) => {
+      // Authoritative prior state, read on the transaction connection.
+      const currentRow = await tx.get(
+        'SELECT role, record_permissions_json, department FROM users WHERE id = ?',
+        [id]
+      );
+      if (!currentRow) {
+        const gone = financeError(404, 'المستخدم غير موجود.');
+        gone.silent = true;
+        throw gone;
+      }
+      before = {
+        ...recordPermissions.resolveEffectivePermissions(currentRow.role, currentRow.record_permissions_json),
+        department: currentRow.department || ''
+      };
+      if (departmentProvided) {
+        await tx.run(
+          'UPDATE users SET department = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+          [nextDepartment, id]
+        );
+      }
+      await tx.run(
+        'UPDATE users SET record_permissions_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+        [JSON.stringify(overrides), id]
+      );
+      // Reuses the existing audit writer on the SAME transaction connection.
+      await db.createAuditLog({
+        study_id: null,
+        action_type: 'edit',
+        old_values: JSON.stringify(before),
+        new_values: JSON.stringify(after),
+        reason: `record_permissions_updated:user=${id}`,
+        changed_by: req.user.id,
+        approved_by: req.user.id
+      }, tx);
+    });
+    res.json({
+      message: `تم تحديث صلاحيات ملف المريض للموظف «${target.full_name}».`,
+      user_id: id,
+      role: target.role,
+      record_permissions: after,
+      record_permission_overrides: overrides,
+      department: nextDepartment
+    });
+  } catch (err) {
+    // A concurrent delete of the target is a 404, not a server error.
+    if (err && err.silent) {
+      return res.status(err.status || 404).json({ error: err.message });
+    }
+    console.error('PUT /api/users/:id/record-permissions error:', err);
+    res.status(500).json({ error: 'تعذر حفظ صلاحيات ملف المريض.' });
   }
 });
 
@@ -3203,12 +3581,28 @@ app.get('/api/patients/:id/history', requireAuth, async (req, res) => {
 // Files live under uploads/patient-history/<patient_id>/ — fully excluded from
 // smart image-only pruning and captured by full backup/restore.
 
-const PATIENT_ATTACHMENT_EXTS = new Set(['.pdf', '.jpg', '.jpeg', '.png', '.webp']);
-const PATIENT_ATTACHMENT_MIMES = new Set(['application/pdf', 'image/jpeg', 'image/png', 'image/webp']);
+// Uploadable document families for the permanent patient record.
+// Word (.docx) and Excel (.xlsx) are accepted as OPAQUE documents: they are
+// validated by magic bytes, stored under a server-generated name and are NEVER
+// rendered in the interface — only offered for download. This preserves the
+// existing PDF/image safety model and adds no new active content path.
+const PATIENT_ATTACHMENT_EXTS = new Set(['.pdf', '.jpg', '.jpeg', '.png', '.webp', '.docx', '.xlsx']);
+const PATIENT_ATTACHMENT_MIMES = new Set([
+  'application/pdf', 'image/jpeg', 'image/png', 'image/webp',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/octet-stream', 'application/zip'
+]);
 const PATIENT_ATTACHMENT_MIME_BY_EXT = Object.freeze({
-  '.pdf': 'application/pdf', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp'
+  '.pdf': 'application/pdf', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 });
-const PATIENT_ATTACHMENT_CATEGORIES = Object.freeze(['prior_studies', 'lab_report', 'radiology_report', 'prescription', 'other']);
+const PATIENT_ATTACHMENT_OPAQUE_EXTS = new Set(['.docx', '.xlsx']);
+const PATIENT_ATTACHMENT_CATEGORIES = Object.freeze([
+  'prior_studies', 'lab_report', 'radiology_report', 'prescription', 'other',
+  'clinical_note', 'discharge_summary', 'referral', 'consent'
+]);
 const PATIENT_ATTACHMENT_MAX_BYTES = 15 * 1024 * 1024;
 const PATIENT_ATTACHMENT_MAX_FILES = 10;
 const MOBILE_SCAN_TOKEN_TTL_MS = 30 * 60 * 1000;
@@ -3221,7 +3615,7 @@ const uploadPatientAttachments = multer({
     const ext = path.extname(file.originalname || '').toLowerCase();
     const mime = (file.mimetype || '').toLowerCase();
     if (PATIENT_ATTACHMENT_EXTS.has(ext) && PATIENT_ATTACHMENT_MIMES.has(mime)) return cb(null, true);
-    return cb(new Error('يُسمح فقط بملفات PDF أو صور JPG / PNG / WebP لأرشيف الفحوصات السابقة.'));
+    return cb(new Error('يُسمح فقط بملفات PDF أو صور JPG / PNG / WebP أو مستندات Word (.docx) و Excel (.xlsx). لا تُقبل الملفات التنفيذية أو المضغوطة.'));
   }
 });
 
@@ -3246,12 +3640,16 @@ function withPatientAttachmentUploadErrors(multerMiddleware) {
 
 // True content sniffing: the extension and declared mimetype are never trusted
 // on their own; the magic bytes must match one of the allowed formats.
-function detectPatientAttachmentMime(buffer) {
+function detectPatientAttachmentMime(buffer, declaredExt = '') {
   if (!Buffer.isBuffer(buffer) || buffer.length < 12) return null;
   if (buffer.subarray(0, 5).toString('latin1') === '%PDF-') return 'application/pdf';
   if (buffer[0] === 0xFF && buffer[1] === 0xD8 && buffer[2] === 0xFF) return 'image/jpeg';
   if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4E && buffer[3] === 0x47) return 'image/png';
   if (buffer.subarray(0, 4).toString('latin1') === 'RIFF' && buffer.subarray(8, 12).toString('latin1') === 'WEBP') return 'image/webp';
+  // OOXML (Word/Excel) files are ZIP containers. The archive is treated as an
+  // opaque blob; the declared extension only selects the stored MIME label.
+  const isZip = buffer[0] === 0x50 && buffer[1] === 0x4B && (buffer[2] === 0x03 || buffer[2] === 0x05 || buffer[2] === 0x07);
+  if (isZip && PATIENT_ATTACHMENT_OPAQUE_EXTS.has(declaredExt)) return PATIENT_ATTACHMENT_MIME_BY_EXT[declaredExt];
   return null;
 }
 
@@ -3265,9 +3663,10 @@ function getPatientHistoryDir(patientId) {
 }
 
 function savePatientAttachmentFile(file, patientDir) {
-  const realMime = detectPatientAttachmentMime(file.buffer);
+  const declaredExt = path.extname(file.originalname || '').toLowerCase();
+  const realMime = detectPatientAttachmentMime(file.buffer, declaredExt);
   if (!realMime) {
-    throw financeError(400, `محتوى الملف «${path.basename(file.originalname || 'ملف')}» لا يطابق صيغة PDF أو صورة JPG / PNG / WebP صالحة.`);
+    throw financeError(400, `محتوى الملف «${path.basename(file.originalname || 'ملف')}» لا يطابق صيغة PDF أو صورة JPG / PNG / WebP أو مستند Word / Excel صالح.`);
   }
   const ext = Object.entries(PATIENT_ATTACHMENT_MIME_BY_EXT).find(([, mime]) => mime === realMime)?.[0] || '.bin';
   const stem = path.basename(file.originalname || 'attachment', path.extname(file.originalname || ''))
@@ -3377,8 +3776,12 @@ function resolveMobileScanUploadOrigin(req) {
   }
 }
 
+// A doctor may also attach documents to the permanent record (e.g. an external
+// lab report during a consultation) when the administrator granted the granular
+// upload permission. The paid add-on still gates the archive itself.
 app.post('/api/patients/:patientId/attachments',
-  requireRoles('reception', 'admin'),
+  requireRoles('reception', 'doctor', 'admin'),
+  requireRecordPermission('upload_attachments'),
   requireLicensedFeature('prior_studies_archive'),
   withPatientAttachmentUploadErrors(uploadPatientAttachments.array('files', PATIENT_ATTACHMENT_MAX_FILES)),
   async (req, res) => {
@@ -3388,7 +3791,12 @@ app.post('/api/patients/:patientId/attachments',
       const patient = await db.get('SELECT id, patient_code, full_name FROM patients WHERE id = ?', [patientId]);
       if (!patient) throw financeError(404, 'المريض غير موجود.');
 
+      // Widening the guard to doctors must not let a doctor write into a chart
+      // that strict provider privacy prevents them from opening.
+      await assertPatientVisibleToDoctor(patientId, req.user);
+
       const category = PATIENT_ATTACHMENT_CATEGORIES.includes(req.body?.category) ? req.body.category : 'prior_studies';
+      const notes = cleanText(req.body?.notes, 500);
       const files = Array.isArray(req.files) ? req.files : [];
       if (!files.length) throw financeError(400, 'لم يتم إرفاق أي ملفات للرفع.');
 
@@ -3397,9 +3805,25 @@ app.post('/api/patients/:patientId/attachments',
       if (rawStudyId !== undefined && rawStudyId !== null && rawStudyId !== '') {
         studyId = parsePositiveId(rawStudyId);
         if (!studyId) throw financeError(400, 'معرّف الحالة المرتبط غير صالح.');
-        const study = await db.get('SELECT id, patient_id FROM studies WHERE id = ?', [studyId]);
+        const study = await db.get(
+          'SELECT id, patient_id, modality, clinical_data_json FROM studies WHERE id = ?',
+          [studyId]
+        );
         if (!study || Number(study.patient_id) !== Number(patientId)) {
           throw financeError(400, 'الحالة المحددة لا تنتمي لهذا المريض.');
+        }
+        // Patient ownership is not write scope: filing a document under another
+        // department's examination needs write access to that department, or a
+        // department-limited doctor could attach to a chart they cannot read.
+        let uploadClinical = {};
+        try { uploadClinical = JSON.parse(study.clinical_data_json || '{}'); } catch (_) { uploadClinical = {}; }
+        const uploadScope = await resolveRecordScopeFor(req.user);
+        const uploadDescription = uploadScope.describeStudy(study, uploadClinical);
+        if (!uploadScope.canWriteDepartment(uploadDescription.department)) {
+          throw Object.assign(
+            financeError(403, 'لا تملك صلاحية إضافة مستند إلى حالة في قسم آخر.'),
+            { code: 'RECORD_DEPARTMENT_DENIED', department: uploadDescription.department }
+          );
         }
       }
 
@@ -3411,9 +3835,9 @@ app.post('/api/patients/:patientId/attachments',
           || path.basename(file.originalname || 'مرفق', path.extname(file.originalname || '')).slice(0, 150)
           || 'مرفق ملف المريض';
         const insert = await db.run(
-          `INSERT INTO patient_attachments (patient_id, study_id, title, category, file_path, mime_type, file_size, uploaded_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          [patientId, studyId, title, category, saved.relative_path, saved.mime_type, saved.file_size, req.user.id]
+          `INSERT INTO patient_attachments (patient_id, study_id, title, category, notes, file_path, mime_type, file_size, uploaded_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [patientId, studyId, title, category, notes, saved.relative_path, saved.mime_type, saved.file_size, req.user.id]
         );
         created.push({
           id: Number(insert.lastID),
@@ -3457,7 +3881,11 @@ app.post('/api/patients/:patientId/attachments',
     }
   });
 
-app.get('/api/patients/:patientId/attachments', requireAuth, requireLicensedFeature('prior_studies_archive'), async (req, res) => {
+app.get('/api/patients/:patientId/attachments',
+  requireAuth,
+  requireRecordPermission('view_attachments'),
+  requireLicensedFeature('prior_studies_archive'),
+  async (req, res) => {
   try {
     const patientId = parsePositiveId(req.params.patientId);
     if (!patientId) return res.status(400).json({ error: 'معرّف المريض غير صالح.' });
@@ -3474,27 +3902,78 @@ app.get('/api/patients/:patientId/attachments', requireAuth, requireLicensedFeat
        ORDER BY pa.created_at DESC, pa.id DESC`,
       [patientId]
     );
+    // Department-scoped: documents that belong to a department this caller may
+    // not open are removed from the list, not merely hidden in the interface.
+    //
+    // The scope is resolved ONCE for the whole list and the linked studies are
+    // fetched in a single batch — resolving the facility and licence per row
+    // made the cost grow with the archive size. Only an explicit scope DENIAL
+    // drops a row; any other failure propagates, so a broken lookup cannot
+    // silently return a short list that looks complete.
+    const listScope = await resolveRecordScopeFor(req.user);
+    const linkedStudyIds = [...new Set(rows.filter((r) => r.study_id).map((r) => Number(r.study_id)))];
+    const linkedStudies = new Map();
+    if (linkedStudyIds.length) {
+      const studyRows = await db.all(
+        `SELECT id, modality, clinical_data_json FROM studies
+         WHERE id IN (${linkedStudyIds.map(() => '?').join(',')})`,
+        linkedStudyIds
+      );
+      for (const row of studyRows) linkedStudies.set(Number(row.id), row);
+    }
+    const departmentOfAttachment = (row) => {
+      if (!row.study_id) return '';
+      const linked = linkedStudies.get(Number(row.study_id));
+      if (!linked) return '';
+      let clinical = {};
+      try { clinical = JSON.parse(linked.clinical_data_json || '{}'); } catch (_) { clinical = {}; }
+      return listScope.describeStudy(linked, clinical).department;
+    };
+    const visible = rows.filter((row) => listScope.canAccessDepartment(departmentOfAttachment(row)));
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
       patient: { id: patient.id, patient_code: patient.patient_code, full_name: patient.full_name },
-      count: rows.length,
-      total_size: rows.reduce((sum, row) => sum + (Number(row.file_size) || 0), 0),
-      attachments: rows.map(sanitizePatientAttachmentRow)
+      count: visible.length,
+      total_size: visible.reduce((sum, row) => sum + (Number(row.file_size) || 0), 0),
+      attachments: visible.map(sanitizePatientAttachmentRow)
     });
   } catch (err) {
     financeFail(res, err, 'تعذر تحميل أرشيف الفحوصات السابقة للمريض.');
   }
 });
 
-app.get('/api/patient-attachments/:id/file', requireAuth, requireLicensedFeature('prior_studies_archive'), async (req, res) => {
+app.get('/api/patient-attachments/:id/file',
+  requireAuth,
+  requireRecordPermission('view_attachments'),
+  requireLicensedFeature('prior_studies_archive'),
+  async (req, res) => {
   try {
     const id = parsePositiveId(req.params.id);
     if (!id) return res.status(400).json({ error: 'معرّف المرفق غير صالح.' });
     const row = await db.get('SELECT * FROM patient_attachments WHERE id = ?', [id]);
     if (!row) return res.status(404).json({ error: 'المرفق غير موجود.' });
 
+    // A document the caller's department may not open is not served at all.
+    await assertAttachmentScope(row, req.user);
     await assertPatientVisibleToDoctor(Number(row.patient_id), req.user);
+
+    const wantsDownload = req.query.download === '1' || req.query.download === 'true';
+    // Word / Excel are OPAQUE documents: they are never rendered in-app, so
+    // "preview" and "download" are the same operation. Changing
+    // Content-Disposition is not an access control, so these types require the
+    // download grant even when the request is classified as a preview.
+    const opaqueOffice = ['word', 'excel'].includes(medicalRecord.attachmentTypeOf(row));
+    if (wantsDownload || opaqueOffice) {
+      const effective = await resolveUserRecordPermissions(req.user);
+      if (!recordPermissions.hasPermission(effective, 'download_attachments')) {
+        return res.status(403).json({
+          error: 'ليس لديك صلاحية «تنزيل المرفقات».',
+          code: 'RECORD_PERMISSION_DENIED',
+          permission: 'download_attachments'
+        });
+      }
+    }
 
     // file_path is stored relative to the managed uploads root
     // (patient-history/<patient_id>/<file>) so backups/restores stay portable.
@@ -3504,9 +3983,11 @@ app.get('/api/patient-attachments/:id/file', requireAuth, requireLicensedFeature
     if (!filePath.startsWith(historyRoot + path.sep) || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
       return res.status(404).json({ error: 'ملف المرفق غير موجود على القرص.' });
     }
-    const download = req.query.download === '1' || req.query.download === 'true';
+    const download = wantsDownload || opaqueOffice;
     const safeName = String(row.title || 'attachment').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').slice(0, 120) || 'attachment';
-    res.setHeader('Cache-Control', 'private, max-age=60');
+    // `no-store`, like the list route: a cached copy would survive a permission
+    // change for the lifetime of the cache and defeat the check above.
+    res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Type', String(row.mime_type || 'application/octet-stream'));
     res.setHeader('Content-Disposition', `${download ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(safeName)}`);
     return res.sendFile(filePath);
@@ -3524,6 +4005,7 @@ app.delete('/api/patient-attachments/:id',
       if (!id) throw financeError(400, 'معرّف المرفق غير صالح.');
       const row = await db.get('SELECT * FROM patient_attachments WHERE id = ?', [id]);
       if (!row) throw financeError(404, 'المرفق غير موجود.');
+      await assertAttachmentScope(row, req.user, { purpose: 'write' });
 
       const resolvedRoot = path.resolve(UPLOADS_DIR);
       const historyRoot = path.resolve(PATIENT_HISTORY_DIR);
@@ -3665,6 +4147,559 @@ app.post('/api/mobile-scan/:token/attachments',
       res.status(500).json({ error: 'تعذر رفع صور التصوير بالموبايل.' });
     }
   });
+
+
+// ─── Permanent Patient Medical Record API ──────────────────────────────────
+// Every route here is permission-gated SERVER-SIDE. The permission map is
+// resolved from the role defaults plus the administrator overrides and is never
+// trusted from the client. Licensing is checked BEFORE permissions: an inactive
+// license or a missing paid add-on can never be bypassed by granting a user a
+// record permission.
+
+const MEDICAL_RECORD_MAX_NOTE_BODY = 20000;
+
+async function loadPatientRecordAccess(req, res, patientId) {
+  const patient = await db.get(`SELECT * FROM patients WHERE id = ?`, [patientId]);
+  if (!patient) {
+    res.status(404).json({ error: 'ملف المريض غير موجود.' });
+    return null;
+  }
+  // Doctor-side provider privacy toggle (existing safeguard) still applies.
+  try {
+    await assertPatientVisibleToDoctor(patientId, req.user);
+  } catch (err) {
+    financeFail(res, err, 'تعذر التحقق من صلاحية الوصول لملف المريض.');
+    return null;
+  }
+  return patient;
+}
+
+async function auditRecordAccess(req, patientId, { studyId = null, visitId = null, entityType, entityId = null, action, permission, details = {} }) {
+  try {
+    await medicalRecord.recordRecordAudit(db, {
+      patientId,
+      studyId,
+      visitId,
+      entityType,
+      entityId,
+      action,
+      permission,
+      user: req.user,
+      details: { ...details, ip: req.ip || '' }
+    });
+  } catch (err) {
+    // Audit failures must never silently drop the clinical operation, but they
+    // must be loud in the server log.
+    console.error('patient record audit error:', err);
+  }
+}
+
+// The complete permanent record: demographics, visits, examinations, structured
+// clinical data, reports, laboratory results, physiotherapy sessions, documents,
+// and (only when permitted) clinical notes.
+app.get(
+  '/api/patients/:id/medical-record',
+  loadRecordAccess,
+  requireRecordPermission('view_patient_record'),
+  async (req, res) => {
+    try {
+      const patientId = parsePositiveId(req.params.id);
+      if (!patientId) return res.status(400).json({ error: 'معرّف المريض غير صالح.' });
+      const patient = await loadPatientRecordAccess(req, res, patientId);
+      if (!patient) return undefined;
+
+      const canViewNotes = recordPermissions.hasPermission(req.recordPermissions, 'view_clinical_notes');
+      const canViewPrevious = recordPermissions.hasPermission(req.recordPermissions, 'view_previous_visits');
+      // Attachment metadata (titles, notes, categories) is archive content: the
+      // same active-licence + paid add-on gate as the list and file routes must
+      // apply here too, while the REST of the record stays available.
+      const licenseState = await db.getSystemLicenseState();
+      const archiveLicensed = Boolean(licenseState.is_active)
+        && licensing.hasLicensedFeature(licenseState.features, 'prior_studies_archive');
+      const canViewAttachments = recordPermissions.hasPermission(req.recordPermissions, 'view_attachments')
+        && archiveLicensed;
+
+      const record = await medicalRecord.buildPatientRecord(db, {
+        patientId,
+        facilityMode: req.recordFacility.facilityMode,
+        effectivePermissions: req.recordPermissions,
+        userDepartment: req.recordPermissions.department || '',
+        currentStudyId: parsePositiveId(req.query.study_id) || null,
+        includeNotes: canViewNotes
+      });
+
+      // Without "view previous visits" the caller still sees the patient card,
+      // but EVERY historical projection is narrowed to the visit they are
+      // actually working on — reports, diagnoses, prescriptions, lab results,
+      // physiotherapy sessions, notes and attachments included. This decision
+      // lives in one shared helper so the Word Helper cannot diverge.
+      let scoped = record;
+      if (!canViewPrevious) {
+        // The helper rebuilds the summary from the allowed visit — do not
+        // re-add lifetime figures on top, they are exactly what must not leak.
+        scoped = medicalRecord.restrictToCurrentVisit(scoped, {
+          currentStudyId: parsePositiveId(req.query.study_id) || null
+        });
+      }
+      if (!canViewAttachments) {
+        // Denied attachment access removes the metadata AND every count that
+        // would imply it: the record-level total, the per-visit examination
+        // counts and the document list itself.
+        scoped.attachments = [];
+        scoped.unlinked_attachments = [];
+        scoped.summary = { ...scoped.summary, total_attachments: 0 };
+        scoped.examinations = scoped.examinations.map((e) => ({ ...e, attachments: [], attachment_count: 0 }));
+      }
+
+      await auditRecordAccess(req, patientId, {
+        action: 'record_viewed',
+        entityType: 'record',
+        entityId: patientId,
+        permission: 'view_patient_record',
+        details: { facility_mode: req.recordFacility.facilityMode }
+      });
+      res.json({ ok: true, record: scoped });
+    } catch (err) {
+      financeFail(res, err, 'تعذر تجهيز الملف الطبي الدائم للمريض.');
+    }
+  }
+);
+
+// Chronological visit list only (cheap refresh for the sidebar).
+app.get(
+  '/api/patients/:id/medical-record/visits',
+  loadRecordAccess,
+  requireRecordPermission('view_previous_visits'),
+  async (req, res) => {
+    try {
+      const patientId = parsePositiveId(req.params.id);
+      if (!patientId) return res.status(400).json({ error: 'معرّف المريض غير صالح.' });
+      const patient = await loadPatientRecordAccess(req, res, patientId);
+      if (!patient) return undefined;
+      const canViewNotes = recordPermissions.hasPermission(req.recordPermissions, 'view_clinical_notes');
+      const record = await medicalRecord.buildPatientRecord(db, {
+        patientId,
+        facilityMode: req.recordFacility.facilityMode,
+        effectivePermissions: req.recordPermissions,
+        userDepartment: req.recordPermissions.department || '',
+        includeNotes: canViewNotes
+      });
+      // Document counts are attachment metadata: they are withheld with the
+      // same grant as the documents themselves, so this route cannot imply how
+      // many files exist in an archive the caller may not open.
+      const visitsCanViewAttachments = recordPermissions.hasPermission(req.recordPermissions, 'view_attachments')
+        && await (async () => {
+          const licenseState = await db.getSystemLicenseState();
+          return Boolean(licenseState.is_active)
+            && licensing.hasLicensedFeature(licenseState.features, 'prior_studies_archive');
+        })();
+      const summary = visitsCanViewAttachments
+        ? record.summary
+        : { ...record.summary, total_attachments: 0 };
+      const visits = visitsCanViewAttachments ? record.visits : record.visits.map((visit) => ({
+        ...visit,
+        attachment_count: 0,
+        examinations: (visit.examinations || []).map((e) => ({ ...e, attachment_count: 0 }))
+      }));
+      res.json({ ok: true, patient: record.patient, summary, visits });
+    } catch (err) {
+      financeFail(res, err, 'تعذر تحميل زيارات المريض.');
+    }
+  }
+);
+
+app.get(
+  '/api/patients/:id/medical-record/notes',
+  loadRecordAccess,
+  // Reading notes requires the record itself AND the notes grant. The record
+  // projection applies exactly this pair, so a caller holding only the notes
+  // grant can no longer read the same rows through this second door.
+  requireRecordPermission('view_patient_record'),
+  requireRecordPermission('view_clinical_notes'),
+  async (req, res) => {
+    try {
+      const patientId = parsePositiveId(req.params.id);
+      if (!patientId) return res.status(400).json({ error: 'معرّف المريض غير صالح.' });
+      const patient = await loadPatientRecordAccess(req, res, patientId);
+      if (!patient) return undefined;
+      // Same department scope as the record projection — this route must not
+      // become an unfiltered second door onto the same notes. A study-linked
+      // note is authorized by its OWNING STUDY, exactly as in the projection;
+      // the stored label only decides for unlinked notes.
+      const scope = await resolveRecordScopeFor(req.user);
+      const rawNotes = await medicalRecord.listNotes(db, patientId, { includeVoided: true, scope });
+      const linkedIds = [...new Set(rawNotes.filter((n) => n.study_id).map((n) => Number(n.study_id)))];
+      const studyById = new Map();
+      if (linkedIds.length) {
+        const rows = await db.all(
+          `SELECT id, modality, clinical_data_json FROM studies
+           WHERE patient_id = ? AND id IN (${linkedIds.map(() => '?').join(',')})`,
+          [patientId, ...linkedIds]
+        );
+        for (const row of rows) studyById.set(Number(row.id), row);
+      }
+      // ONE rule, shared with the record projection: a linked note is
+      // authorized by its owning study, an unowned note by its label, and a
+      // note whose owner is gone or unverifiable is withheld. `listNotes` is
+      // called WITH the scope so the decision is made on the raw owner join.
+      const notes = rawNotes;
+      res.json({ ok: true, notes: await restrictNotesToCurrentVisit(req, patientId, notes) });
+    } catch (err) {
+      financeFail(res, err, 'تعذر تحميل الملاحظات السريرية.');
+    }
+  }
+);
+
+// Adding a note is always an OPTIONAL clinical action — no specialty template
+// is required. A free-text body is enough (traditional paper-card behaviour).
+app.post(
+  '/api/patients/:id/medical-record/notes',
+  loadRecordAccess,
+  requireRecordPermission('add_clinical_notes'),
+  async (req, res) => {
+    try {
+      const patientId = parsePositiveId(req.params.id);
+      if (!patientId) return res.status(400).json({ error: 'معرّف المريض غير صالح.' });
+      const patient = await loadPatientRecordAccess(req, res, patientId);
+      if (!patient) return undefined;
+
+      const body = String(req.body.body || req.body.note_body || '');
+      if (body.length > MEDICAL_RECORD_MAX_NOTE_BODY) {
+        return res.status(400).json({ error: 'نص الملاحظة أطول من الحد المسموح (٢٠٠٠٠ حرف).' });
+      }
+      let studyId = null;
+      let visitId = null;
+      if (req.body.study_id !== undefined && req.body.study_id !== null && req.body.study_id !== '') {
+        studyId = parsePositiveId(req.body.study_id);
+        if (!studyId) return res.status(400).json({ error: 'معرّف الفحص المرتبط غير صالح.' });
+        const study = await db.get(
+          `SELECT id, patient_id, visit_id, modality, clinical_data_json FROM studies WHERE id = ?`,
+          [studyId]
+        );
+        if (!study || Number(study.patient_id) !== patientId) {
+          return res.status(400).json({ error: 'الفحص المحدد لا ينتمي لهذا المريض.' });
+        }
+        // A doctor may only attach a note to a study whose department they can
+        // open: patient ownership alone is not write scope.
+        const writeScope = await resolveRecordScopeFor(req.user);
+        let studyClinical = {};
+        try { studyClinical = JSON.parse(study.clinical_data_json || '{}'); } catch (_) { studyClinical = {}; }
+        const studyDescription = writeScope.describeStudy(study, studyClinical);
+        // `view_cross_department` widens READS only; a note is a write, so the
+        // stricter write predicate decides here.
+        if (!writeScope.canWriteDepartment(studyDescription.department)) {
+          return res.status(403).json({
+            error: 'الفحص المحدد يخص قسماً آخر؛ لا تملك صلاحية إضافة ملاحظة عليه.',
+            code: 'RECORD_DEPARTMENT_DENIED',
+            department: studyDescription.department
+          });
+        }
+        // The note is stamped with the STUDY's department, not an arbitrary one.
+        req.noteDepartmentOverride = studyDescription.department;
+        visitId = study.visit_id ? Number(study.visit_id) : Number(study.id);
+      }
+      if (!studyId && req.body.visit_id !== undefined && req.body.visit_id !== '') {
+        visitId = parsePositiveId(req.body.visit_id) || null;
+        if (!visitId) return res.status(400).json({ error: 'معرّف الزيارة غير صالح.' });
+        // A visit is the `visit_id` grouping of this patient's studies. Accept
+        // the identifier only when at least one of THIS patient's studies
+        // carries it, so a note can never be filed under another patient's
+        // visit (or a visit that does not exist). Notes with no visit link stay
+        // valid, exactly as before.
+        // The grouping key is COALESCE(visit_id, id) — the same expression the
+        // record projection groups visits by — so a legacy ungrouped study is
+        // still addressable while a bare examination id that belongs to a
+        // DIFFERENT visit is rejected instead of being accepted as a visit.
+        const ownedVisit = await db.get(
+          `SELECT 1 AS ok FROM studies
+           WHERE patient_id = ? AND COALESCE(visit_id, id) = ? LIMIT 1`,
+          [patientId, visitId]
+        );
+        if (!ownedVisit) {
+          return res.status(400).json({ error: 'الزيارة المحددة لا تنتمي لهذا المريض.' });
+        }
+      }
+
+      // A single-specialty license stamps the facility's own department; a
+      // polyclinic honors the department the doctor is writing in, but only when
+      // that department is actually licensed.
+      const requestedDept = cleanText(req.body.department, 20).toLowerCase();
+      const primaryDept = recordPermissions.resolvePrimaryDepartment(req.recordFacility.facilityMode);
+      // A note linked to a study inherits that study's department, so it can
+      // never be filed under a different department than the content it is
+      // attached to. A standalone note may only be filed in a department the
+      // caller may actually WRITE: a licensed department the caller is
+      // restricted out of must not be selectable, otherwise the requested
+      // department would silently override the account's own boundary.
+      const accountDept = recordPermissions.normalizeDepartment(req.recordPermissions.department || '');
+      const noteWriteScope = await resolveRecordScopeFor(req.user);
+      const department = req.noteDepartmentOverride
+        || (requestedDept && noteWriteScope.canWriteDepartment(requestedDept)
+          ? requestedDept
+          : (primaryDept || accountDept || ''));
+      if (!req.noteDepartmentOverride && !noteWriteScope.canWriteDepartment(department)) {
+        return res.status(403).json({
+          error: 'لا تملك صلاحية إضافة ملاحظة في هذا القسم.',
+          code: 'RECORD_DEPARTMENT_DENIED'
+        });
+      }
+
+      // The owning study, its approval state and the caller's write scope are
+      // all re-asserted INSIDE createNote's transaction, so the checks above are
+      // a fast pre-flight rather than the authority: a study reclassified
+      // between them cannot slip a note through.
+      const note = await medicalRecord.createNote(db, {
+        patientId,
+        studyId,
+        visitId,
+        noteType: req.body.note_type,
+        title: req.body.title,
+        body,
+        specialtyFields: req.body.specialty_fields,
+        department,
+        user: req.user,
+        authorize: studyId ? { scope: await resolveRecordScopeFor(req.user) } : null
+      });
+      await auditRecordAccess(req, patientId, {
+        studyId,
+        visitId,
+        action: 'note_added',
+        entityType: 'note',
+        entityId: note.id,
+        permission: 'add_clinical_notes',
+        details: { note_type: note.note_type }
+      });
+      broadcastEvent('patient:record_updated', { patient_id: patientId });
+      res.status(201).json({ ok: true, note, message: 'تمت إضافة الملاحظة إلى الملف الطبي الدائم.' });
+    } catch (err) {
+      financeFail(res, err, 'تعذر حفظ الملاحظة السريرية.');
+    }
+  }
+);
+
+// Corrections create a NEW version and keep the previous one; nothing is
+// overwritten in place.
+app.post(
+  '/api/patients/:id/medical-record/notes/:noteId/correct',
+  loadRecordAccess,
+  requireRecordPermission('edit_clinical_notes'),
+  async (req, res) => {
+    try {
+      const patientId = parsePositiveId(req.params.id);
+      const noteId = parsePositiveId(req.params.noteId);
+      if (!patientId || !noteId) return res.status(400).json({ error: 'معرّف غير صالح.' });
+      const patient = await loadPatientRecordAccess(req, res, patientId);
+      if (!patient) return undefined;
+      const body = req.body.body === undefined ? undefined : String(req.body.body);
+      if (body !== undefined && body.length > MEDICAL_RECORD_MAX_NOTE_BODY) {
+        return res.status(400).json({ error: 'نص الملاحظة أطول من الحد المسموح.' });
+      }
+      // Write scope for an EXISTING note is decided by the note's OWNING STUDY,
+      // never by its stored department label. The label is what the author
+      // chose; the study is the authority, and reading already authorizes a
+      // study-linked note by that study. Authorizing the mutation by the label
+      // would let a clinician whose label happens to sit in their department
+      // replace or void a note whose study is outside their write scope.
+      // Re-read the owner through the shared loader: the same row shape the
+      // canonical rule expects, so this pre-flight cannot drift from the
+      // authoritative check inside correctNote/voidNote.
+      const existingNote = await medicalRecord.loadNoteAuthority(db, noteId, patientId);
+      if (existingNote) {
+        const deny = await authorizeNoteMutation(req, existingNote);
+        if (deny) return res.status(deny.status).json(deny.body);
+      }
+      const note = await medicalRecord.correctNote(db, {
+        noteId,
+        patientId,
+        title: req.body.title,
+        body,
+        specialtyFields: req.body.specialty_fields,
+        reason: req.body.reason,
+        user: req.user,
+        authorize: { scope: await resolveRecordScopeFor(req.user) }
+      });
+      // correctNote writes its own audit row inside the same transaction.
+      res.status(201).json({ ok: true, note, message: 'تم حفظ تصحيح الملاحظة كنسخة جديدة مع الاحتفاظ بالأصل.' });
+    } catch (err) {
+      financeFail(res, err, 'تعذر تصحيح الملاحظة.');
+    }
+  }
+);
+
+app.delete(
+  '/api/patients/:id/medical-record/notes/:noteId',
+  loadRecordAccess,
+  requireRecordPermission('edit_clinical_notes'),
+  async (req, res) => {
+    try {
+      const patientId = parsePositiveId(req.params.id);
+      const noteId = parsePositiveId(req.params.noteId);
+      if (!patientId || !noteId) return res.status(400).json({ error: 'معرّف غير صالح.' });
+      const patient = await loadPatientRecordAccess(req, res, patientId);
+      if (!patient) return undefined;
+      // Write scope, mirroring the correction route: the owning study decides.
+      // Re-read the owner through the shared loader: the same row shape the
+      // canonical rule expects, so this pre-flight cannot drift from the
+      // authoritative check inside correctNote/voidNote.
+      const existingNote = await medicalRecord.loadNoteAuthority(db, noteId, patientId);
+      if (existingNote) {
+        const deny = await authorizeNoteMutation(req, existingNote);
+        if (deny) return res.status(deny.status).json(deny.body);
+      }
+      // voidNote writes its own audit row inside the same transaction.
+      const result = await medicalRecord.voidNote(db, {
+        noteId,
+        patientId,
+        reason: req.body?.reason,
+        user: req.user,
+        authorize: { scope: await resolveRecordScopeFor(req.user) }
+      });
+      res.json({ ok: true, ...result, message: 'تم إلغاء الملاحظة مع الاحتفاظ بها في السجل.' });
+    } catch (err) {
+      financeFail(res, err, 'تعذر إلغاء الملاحظة.');
+    }
+  }
+);
+
+// Rename / recategorize / describe an uploaded document. The file itself never
+// moves and never changes bytes.
+app.put(
+  '/api/patients/:id/medical-record/attachments/:attachmentId',
+  loadRecordAccess,
+  requireRecordPermission('upload_attachments'),
+  async (req, res) => {
+    try {
+      const patientId = parsePositiveId(req.params.id);
+      const attachmentId = parsePositiveId(req.params.attachmentId);
+      if (!patientId || !attachmentId) return res.status(400).json({ error: 'معرّف غير صالح.' });
+      const patient = await loadPatientRecordAccess(req, res, patientId);
+      if (!patient) return undefined;
+      const row = await db.get(`SELECT * FROM patient_attachments WHERE id = ? AND patient_id = ?`, [attachmentId, patientId]);
+      if (!row) return res.status(404).json({ error: 'المرفق غير موجود على ملف هذا المريض.' });
+      // Renaming/recategorising another department's document is a WRITE: the
+      // cross-department read grant never implies it.
+      await assertAttachmentScope(row, req.user, { purpose: 'write' });
+
+      const title = req.body.title !== undefined ? cleanText(req.body.title, 150) : row.title;
+      if (!title) return res.status(400).json({ error: 'اسم المستند مطلوب.' });
+      const category = req.body.category !== undefined
+        ? (PATIENT_ATTACHMENT_CATEGORIES.includes(req.body.category) ? req.body.category : row.category)
+        : row.category;
+      const notes = req.body.notes !== undefined ? cleanText(req.body.notes, 500) : (row.notes || '');
+
+      await db.run(
+        `UPDATE patient_attachments SET title = ?, category = ?, notes = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+        [title, category, notes, attachmentId]
+      );
+      await auditRecordAccess(req, patientId, {
+        studyId: row.study_id,
+        action: 'attachment_updated',
+        entityType: 'attachment',
+        entityId: attachmentId,
+        permission: 'upload_attachments',
+        details: { title, category }
+      });
+      const updated = await db.get(`SELECT * FROM patient_attachments WHERE id = ?`, [attachmentId]);
+      res.json({ ok: true, attachment: medicalRecord.sanitizeAttachment(updated), message: 'تم تحديث بيانات المستند.' });
+    } catch (err) {
+      financeFail(res, err, 'تعذر تحديث بيانات المستند.');
+    }
+  }
+);
+
+// Explicit audit of a document download / print / share action. Bytes are only
+// served through the existing secure attachment route; this records intent.
+app.post(
+  '/api/patients/:id/medical-record/attachments/:attachmentId/:action(download|print|share)',
+  loadRecordAccess,
+  async (req, res) => {
+    try {
+      const patientId = parsePositiveId(req.params.id);
+      const attachmentId = parsePositiveId(req.params.attachmentId);
+      const action = String(req.params.action || '');
+      if (!patientId || !attachmentId || !['download', 'print', 'share'].includes(action)) {
+        return res.status(400).json({ error: 'طلب غير صالح.' });
+      }
+      const needed = action === 'download' ? 'download_attachments' : action === 'print' ? 'print_documents' : 'share_documents';
+      if (!recordPermissions.hasPermission(req.recordPermissions, needed)) {
+        const meta = recordPermissions.RECORD_PERMISSIONS[needed];
+        return res.status(403).json({ error: `ليس لديك صلاحية «${meta.label_ar}».`, code: 'RECORD_PERMISSION_DENIED', permission: needed });
+      }
+      const patient = await loadPatientRecordAccess(req, res, patientId);
+      if (!patient) return undefined;
+      const row = await db.get(`SELECT id, study_id FROM patient_attachments WHERE id = ? AND patient_id = ?`, [attachmentId, patientId]);
+      if (!row) return res.status(404).json({ error: 'المرفق غير موجود على ملف هذا المريض.' });
+      await auditRecordAccess(req, patientId, {
+        studyId: row.study_id,
+        action: `attachment_${action}`,
+        entityType: 'attachment',
+        entityId: attachmentId,
+        permission: needed
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      financeFail(res, err, 'تعذر تسجيل عملية المستند.');
+    }
+  }
+);
+
+// Sensitive-access audit trail for administrators (who viewed/printed/shared).
+app.get(
+  '/api/patients/:id/medical-record/audit',
+  loadRecordAccess,
+  requireRecordPermission('view_patient_record'),
+  async (req, res) => {
+    try {
+      const patientId = parsePositiveId(req.params.id);
+      if (!patientId) return res.status(400).json({ error: 'معرّف المريض غير صالح.' });
+      if (!['admin', 'doctor'].includes(req.user.role)) {
+        return res.status(403).json({ error: 'سجل التدقيق الطبي متاح للأطباء ومدير النظام فقط.' });
+      }
+      // The audit trail names documents and correction reasons, so it must be
+      // guarded by exactly the same patient-visibility rule as the record.
+      // Without this, strict provider privacy could block the record but not
+      // its access history.
+      const patient = await loadPatientRecordAccess(req, res, patientId);
+      if (!patient) return undefined;
+      const rows = await db.all(
+        `SELECT * FROM patient_record_audit WHERE patient_id = ?
+         ORDER BY datetime(created_at) DESC, id DESC LIMIT 200`,
+        [patientId]
+      );
+      // Entries about another department's studies are withheld, matching the
+      // record projection. Entries with no study link (record views, policy
+      // changes) stay visible to anyone who may open the record.
+      const auditScope = await resolveRecordScopeFor(req.user);
+      const visibleStudyIds = new Set();
+      for (const row of rows) {
+        if (!row.study_id) continue;
+        const st = await db.get('SELECT id, modality, clinical_data_json FROM studies WHERE id = ?', [Number(row.study_id)]);
+        if (!st) continue;
+        let clinical = {};
+        try { clinical = JSON.parse(st.clinical_data_json || '{}'); } catch (_) { clinical = {}; }
+        if (auditScope.describeStudy(st, clinical).content_visible) visibleStudyIds.add(Number(row.study_id));
+      }
+      res.json({
+        ok: true,
+        entries: rows.filter((row) => !row.study_id || visibleStudyIds.has(Number(row.study_id))).map((row) => ({
+          id: Number(row.id),
+          patient_id: Number(row.patient_id),
+          study_id: row.study_id ? Number(row.study_id) : null,
+          entity_type: row.entity_type,
+          entity_id: row.entity_id ? Number(row.entity_id) : null,
+          action: row.action,
+          permission: row.permission,
+          user_id: row.user_id ? Number(row.user_id) : null,
+          user_name: row.user_name,
+          details: (() => { try { return JSON.parse(row.details_json || '{}'); } catch (_) { return {}; } })(),
+          created_at: row.created_at
+        }))
+      });
+    } catch (err) {
+      financeFail(res, err, 'تعذر تحميل سجل تدقيق الملف الطبي.');
+    }
+  }
+);
 
 // ─── Quick Registration Exam Presets (Admin-Configurable Ready Forms) ───────
 
@@ -4667,6 +5702,9 @@ app.put('/api/studies/:id/report', requireAuth, studyMutationLock, async (req, r
     const enriched = attachStudyFolderMeta(updated);
 
     let whatsappOutboxResult = undefined;
+    // Enqueuing builds a DRAFT (a handoff the clinician still has to act on);
+    // the delivery itself is gated on the outbox routes. Gating here as well
+    // would silently break a documented workflow while adding no privacy.
     if (targetStatus === 'completed' && req.body.auto_queue_whatsapp === true && whatsAppOutbox) {
       try {
         const queued = await whatsAppOutbox.enqueueApprovedStudyPdf({
@@ -5307,6 +6345,8 @@ app.post(
       let whatsappOutboxResult = undefined;
       const autoQueueWa = req.query.auto_queue_whatsapp === '1'
         || (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body) && req.body.auto_queue_whatsapp === 'true');
+      // Drafts are workflow; DELIVERY is gated once, on the outbox routes
+      // (share_documents), which every send path converges on.
       if (targetStatus === 'completed' && autoQueueWa && whatsAppOutbox) {
         try {
           const queued = await whatsAppOutbox.enqueueApprovedStudyPdf({
@@ -5574,6 +6614,23 @@ app.delete('/api/studies/:id', requireAuth, enforceReceiptLockForNonAdmin('delet
 
     await db.withTransaction(async (tx) => {
       await assertReceiptLockUnlockedInTx(tx, id, req.user, true);
+      // Notes belonging to this examination SURVIVE its deletion (they are
+      // retained clinical content). Before the row goes, record that they were
+      // owned by it: the foreign key is ON DELETE SET NULL, so without this a
+      // linked note would silently become a standalone note and be scoped by
+      // its author-supplied label. Stamping the owner here keeps the note bound
+      // to an authority that no longer exists — which the read and write rules
+      // both treat as DENIED, never as unrestricted.
+      await tx.run(
+        `UPDATE patient_clinical_notes
+         SET owner_study_id = COALESCE(owner_study_id, study_id),
+             owner_department = CASE
+               WHEN owner_department <> '' THEN owner_department
+               ELSE department
+             END
+         WHERE study_id = ?`,
+        [id]
+      );
       await tx.run(`DELETE FROM studies WHERE id = ?`, [id]);
       await db.createAuditLog({
         study_id: null, action_type: 'delete',
@@ -6497,6 +7554,22 @@ async function assertUnpaidDeliveryAllowed(study, user, preloadedToggles = null)
 
 app.get('/api/studies/:id/approved-pdf', requireAuth, resolveStudyMiddleware, async (req, res) => {
   try {
+    // Delivering the approved document out of the system is the "print
+    // authorized documents" capability; it is gated server-side, never by a
+    // hidden button. Refusals are audited with the patient they belong to.
+    const perms = await requireRecordPermissionInline(req, res, 'print_documents');
+    if (!perms) {
+      await auditRecordAccess(req, req.studyRecord.patient_id, {
+        studyId: req.studyRecord.id,
+        action: 'document_print_denied',
+        entityType: 'study',
+        entityId: req.studyRecord.id,
+        permission: 'print_documents'
+      });
+        // Respond only AFTER the refusal is recorded, so the audit
+        // row exists by the time the caller sees the 403.
+        return denyRecordPermissionInline(req, res, 'print_documents');
+    }
     const study = req.studyRecord;
     await assertUnpaidDeliveryAllowed(study, req.user);
     const file = getApprovedPdfPath(study);
@@ -6521,6 +7594,19 @@ app.post('/api/studies/:id/comprehensive-pdf', requireAuth, (_req, res) => {
 
 app.get('/api/studies/:id/comprehensive-pdf', requireAuth, resolveStudyMiddleware, async (req, res) => {
   try {
+    const perms = await requireRecordPermissionInline(req, res, 'print_documents');
+    if (!perms) {
+      await auditRecordAccess(req, req.studyRecord.patient_id, {
+        studyId: req.studyRecord.id,
+        action: 'document_print_denied',
+        entityType: 'study',
+        entityId: req.studyRecord.id,
+        permission: 'print_documents'
+      });
+        // Respond only AFTER the refusal is recorded, so the audit
+        // row exists by the time the caller sees the 403.
+        return denyRecordPermissionInline(req, res, 'print_documents');
+    }
     const study = req.studyRecord;
     await assertUnpaidDeliveryAllowed(study, req.user);
     const file = getComprehensivePdfPath(study);
@@ -6860,10 +7946,13 @@ whatsAppOutbox = registerWhatsAppOutbox(app, {
   requireAuth,
   uploadsDir: UPLOADS_DIR,
   broadcastEvent,
-  getFinalPdfPath: getComprehensivePdfPath
+  getFinalPdfPath: getComprehensivePdfPath,
+  recordPermissions,
+  resolveUserRecordPermissions
 });
 whatsappCloud.registerRoutes(app, { db, requireRoles, lock: studyMutationLock, reportStudy,
-  assertAuthor: assertReportAuthor, getPdf: getComprehensivePdfPath, financeFail, broadcastEvent });
+  assertAuthor: assertReportAuthor, getPdf: getComprehensivePdfPath, financeFail, broadcastEvent,
+  recordPermissions, resolveUserRecordPermissions });
 
 // This records an operator's initiation, not proof that WhatsApp transmitted or
 // delivered the file. WhatsApp's wa.me interface supplies no delivery receipt.
@@ -6905,6 +7994,21 @@ app.post('/api/studies/:id/deliveries', requireRoles('reception', 'admin'), stud
 // ─── Mark a study as sent via WhatsApp (whatsapp_sent_at) ───────────────────
 app.post('/api/studies/:id/whatsapp-sent', requireAuth, resolveStudyMiddleware, async (req, res) => {
   try {
+    // Sharing a report through the existing WhatsApp mechanism is the "share
+    // via existing mechanisms" capability — enforced server-side.
+    const perms = await requireRecordPermissionInline(req, res, 'share_documents');
+    if (!perms) {
+      await auditRecordAccess(req, req.studyRecord.patient_id, {
+        studyId: req.studyRecord.id,
+        action: 'document_share_denied',
+        entityType: 'study',
+        entityId: req.studyRecord.id,
+        permission: 'share_documents'
+      });
+        // Respond only AFTER the refusal is recorded, so the audit
+        // row exists by the time the caller sees the 403.
+        return denyRecordPermissionInline(req, res, 'share_documents');
+    }
     const study = req.studyRecord;
     const target = new Date().toISOString();
     await db.run(`UPDATE studies SET whatsapp_sent_at = ? WHERE id = ?`, [target, study.id]);
@@ -9647,7 +10751,11 @@ app.use(
     financeError,
     financeFail,
     getEffectiveFeatureToggles,
-    whatsAppOutboxGetter: () => whatsAppOutbox
+    whatsAppOutboxGetter: () => whatsAppOutbox,
+    medicalRecord,
+    recordPermissions,
+    uploadsDir: UPLOADS_DIR,
+    patientHistoryDir: PATIENT_HISTORY_DIR
   })
 );
 
