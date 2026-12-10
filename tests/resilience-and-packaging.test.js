@@ -663,7 +663,7 @@ test('MedCore commercial packaging stages clean bundle, enforces %PROGRAMDATA%\\
 
   // 3. Validate Inno Setup installer (`installer/medcore-setup.iss`) requirements
   const issContent = fs.readFileSync(path.join(ROOT_DIR, 'installer', 'medcore-setup.iss'), 'utf8');
-  assert.match(issContent, /OutputBaseFilename=MedCore-Setup/);
+  assert.match(issContent, /OutputBaseFilename=MK-MedCore-Server-Setup/);
   assert.match(issContent, /\{commonappdata\}\\MedCore/);
   assert.match(issContent, /sc\.exe.*create \{#MyServiceName\}.*start= auto/);
   assert.match(issContent, /sc\.exe.*failure \{#MyServiceName\}.*restart\/5000/);

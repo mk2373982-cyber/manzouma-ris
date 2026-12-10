@@ -85,7 +85,32 @@ Loop
 EnsureWatchdog
 
 ' 5) Server is confirmed healthy -> open the interface.
-shell.Run APP_URL, 1, False
+'    An optional first argument opens a specific page on the same server (used
+'    by the "server & network settings" and "LAN connection test" shortcuts,
+'    for example "admin.html#system" or "connect.html"). Without it the home
+'    page opens exactly as before.
+Dim pagePath, targetUrl
+targetUrl = APP_URL
+If WScript.Arguments.Count > 0 Then
+  If LCase(WScript.Arguments(0)) <> "--watchdog" Then
+    pagePath = Trim(CStr(WScript.Arguments(0)))
+    Do While Left(pagePath, 1) = "/"
+      pagePath = Mid(pagePath, 2)
+    Loop
+    If pagePath <> "" Then
+      If LCase(Left(pagePath, 7)) = "http://" Or LCase(Left(pagePath, 8)) = "https://" Then
+        targetUrl = pagePath
+      Else
+        targetUrl = APP_URL & pagePath
+      End If
+    End If
+  End If
+End If
+If targetUrl = APP_URL Then
+  shell.Run APP_URL, 1, False
+Else
+  shell.Run targetUrl, 1, False
+End If
 
 ' ============================================================================
 ' Helpers

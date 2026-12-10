@@ -2,12 +2,21 @@
 ; MedCore Commercial Windows Installer (Inno Setup 6+)
 ; Powered by MK — Closed-Source Medical Facility Management System
 ;
+; Produces: dist\installer\MK-MedCore-Server-Setup.exe
+;
+; This is the CENTRAL SERVER installer for a clinic LAN: one machine runs the
+; server, every other machine uses MK-MedCore-Client-Setup.exe.
+;
 ; Automates:
-;   1. Closed binary deployment to C:\Program Files\MedCore (zero source / vendor-portal)
+;   1. Closed binary deployment to C:\Program Files\MedCore (zero source / vendor-portal,
+;      the bundled Node.js runtime means no Node.js installation is required)
 ;   2. Writable data, SQLite WAL DB, logs & backups in C:\ProgramData\MedCore
 ;   3. Silent Windows Service registration (MedCoreService) + Auto-Recovery on failure
-;   4. Automatic Windows Defender Firewall inbound rule on TCP port 3000 (LAN access)
-;   5. Desktop & Start Menu "MedCore" shortcuts opening http://localhost:3000/
+;      so the server starts with Windows before anybody logs in
+;   4. Automatic Windows Defender Firewall inbound rule on TCP port 3000
+;      (Private/Domain profiles, local subnet only — never the internet)
+;   5. Desktop & Start Menu shortcuts: open MedCore, server/network administration
+;      page (admin.html → الخادم والنظام) and the LAN connection tester (connect.html)
 ;   6. Clean Uninstaller removing service & firewall rule while preserving medical data
 ; ============================================================================
 
@@ -33,7 +42,7 @@ PrivilegesRequired=admin
 ; through Windows 11, and this guards the floor against future Inno defaults.
 MinVersion=6.1sp1
 OutputDir=..\dist\installer
-OutputBaseFilename=MedCore-Setup
+OutputBaseFilename=MK-MedCore-Server-Setup
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
@@ -60,8 +69,13 @@ Source: "uninstall-autostart.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "uninstall-autostart.cmd"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
+; Client workstations only need the browser; these shortcuts run on the server
+; itself and are health-gated by Open-MedCore.vbs (it starts the service if
+; needed, waits for the server to answer, then opens the page).
 Name: "{commondesktop}\{#MyAppName}"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\Open-MedCore.vbs"""; WorkingDir: "{app}"; Comment: "فتح منظومة MedCore لإدارة المنشآت الطبية (Powered by MK)"
 Name: "{group}\{#MyAppName}"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\Open-MedCore.vbs"""; WorkingDir: "{app}"; Comment: "فتح منظومة MedCore"
+Name: "{group}\إعداد الخادم والشبكة"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\Open-MedCore.vbs"" admin.html#system"; WorkingDir: "{app}"; Comment: "إعداد الخادم: العنوان والمنفذ والجلسات ومكان البيانات والنسخ الاحتياطي"
+Name: "{group}\فحص اتصال الأجهزة بالشبكة"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\Open-MedCore.vbs"" connect.html"; WorkingDir: "{app}"; Comment: "اختبار وصول محطات العمل إلى هذا الخادم عبر الشبكة المحلية"
 Name: "{group}\إلغاء تثبيت {#MyAppName}"; Filename: "{uninstallexe}"
 
 [Run]

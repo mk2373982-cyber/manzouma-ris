@@ -55,7 +55,7 @@ jobs:
         run: npm run build:word-helper
       - name: Install Inno Setup 6
         run: choco install innosetup -y
-      - name: Compile desktop-listener/installer/setup.iss with ISCC
+      - name: Compile desktop-listener/installer/setup.iss (MK-MedCore-Client-Setup.exe) with ISCC
         shell: pwsh
         run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "desktop-listener\installer\setup.iss"'
 

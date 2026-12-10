@@ -1,19 +1,30 @@
 ; =============================================================================
-; Manzouma Word Helper — Zero-Code Windows x64 Installer (Inno Setup 6+)
-; Produces: desktop-listener\dist\Manzouma-Word-Setup.exe
+; MK MedCore Client — Windows x64 installer (Inno Setup 6+)
+; Produces: desktop-listener\dist\MK-MedCore-Client-Setup.exe
+;
+; The CLIENT installer for a workstation that connects to the central server
+; installed by MK-MedCore-Server-Setup.exe. Everything is bundled: no Node.js
+; installation, no terminal commands, no internet connection are required.
 ;
 ; Features:
-;   1. Installs standalone Manzouma-Word-Helper.exe (no Node.js needed on PC)
-;      into C:\Program Files\Manzouma Word Helper\
+;   1. Installs the standalone Manzouma-Word-Helper.exe (Smart Helper, the
+;      existing Microsoft Word integration) into Program Files. The bundled
+;      Node.js runtime means the workstation never needs Node.js installed.
 ;   2. Automatically registers the manzouma:// URL protocol in Windows Registry
 ;   3. Launches the helper on demand via manzouma:// (no background services,
 ;      no startup entries — zero CMD console flash via wscript.exe //B //Nologo)
-;   4. Provides full Windows Control Panel / Settings Uninstall + Start Menu entry
-;   5. Stores runtime temp files & logs in %LOCALAPPDATA%\ManzoumaWordHelper
+;   4. Persistent server connection: a wizard asks for the central server
+;      address, tests /api/ping and saves it for every desktop shortcut
+;      (%PROGRAMDATA%\MK MedCore Client\server-url.txt + HKCU registry).
+;      Re-run it any time from the Start Menu when the server address changes.
+;   5. Desktop & Start Menu shortcuts (Reception / Doctors / Administration /
+;      LAN connection test) that open the saved server in the default browser.
+;   6. Full Control Panel / Settings uninstall; runtime temp files & logs stay
+;      in %LOCALAPPDATA%\ManzoumaWordHelper and are never deleted.
 ; =============================================================================
 
-#define MyAppName "Manzouma Word Helper"
-#define MyAppNameAr "مساعد وورد منظومة الأشعة"
+#define MyAppName "MK MedCore Client"
+#define MyAppNameAr "عميل منظومة MedCore — مساعد وورد"
 #define MyAppVersion "1.0.0"
 #define MyAppPublisher "Manzouma Medical Systems"
 #define MyAppExeName "Manzouma-Word-Helper.exe"
@@ -35,7 +46,7 @@ PrivilegesRequired=admin
 ; through Windows 11, and this guards the floor against future Inno defaults.
 MinVersion=6.1sp1
 OutputDir=..\dist
-OutputBaseFilename=Manzouma-Word-Setup
+OutputBaseFilename=MK-MedCore-Client-Setup
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
@@ -45,16 +56,34 @@ Uninstallable=yes
 UninstallDisplayName={#MyAppName} ({#MyAppNameAr})
 UninstallDisplayIcon={app}\{#MyAppExeName}
 VersionInfoVersion=1.0.0.0
-VersionInfoDescription={#MyAppName} - Zero-Download Microsoft Word Integration
+VersionInfoDescription={#MyAppName} - MedCore workstation (Word integration + server connection)
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[Dirs]
+; Writable by standard users so any clinician can re-run the connection wizard.
+Name: "{commonappdata}\MK MedCore Client"; Permissions: users-modify
+
 [Files]
 Source: "..\dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MySilentLauncher}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "MedCore-Connection-Wizard.vbs"; DestDir: "{app}"; Flags: ignoreversion
+Source: "Open-MedCore-Client.vbs"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
+; Desktop + Start Menu shortcuts for the central server (client workstation).
+; They open the address saved by the connection wizard, so changing the server
+; address later only needs the wizard — never a reinstall.
+Name: "{commondesktop}\MedCore — الاستقبال"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\Open-MedCore-Client.vbs"""; WorkingDir: "{app}"; Comment: "فتح شاشة الاستقبال على خادم MedCore"
+Name: "{commondesktop}\MedCore — الأطباء"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\Open-MedCore-Client.vbs"" doctor.html"; WorkingDir: "{app}"; Comment: "فتح شاشة الطبيب على خادم MedCore"
+Name: "{commondesktop}\MedCore — الإدارة"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\Open-MedCore-Client.vbs"" admin.html"; WorkingDir: "{app}"; Comment: "فتح لوحة الإدارة على خادم MedCore"
+Name: "{commondesktop}\MedCore — فحص الاتصال"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\Open-MedCore-Client.vbs"" connect.html"; WorkingDir: "{app}"; Comment: "اختبار الاتصال بخادم MedCore عبر الشبكة المحلية"
+Name: "{group}\MedCore — الاستقبال"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\Open-MedCore-Client.vbs"""; WorkingDir: "{app}"
+Name: "{group}\MedCore — الأطباء"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\Open-MedCore-Client.vbs"" doctor.html"; WorkingDir: "{app}"
+Name: "{group}\MedCore — الإدارة"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\Open-MedCore-Client.vbs"" admin.html"; WorkingDir: "{app}"
+Name: "{group}\MedCore — فحص الاتصال"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\Open-MedCore-Client.vbs"" connect.html"; WorkingDir: "{app}"
+Name: "{group}\معالج اتصال الخادم (Server Connection Wizard)"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\MedCore-Connection-Wizard.vbs"""; WorkingDir: "{app}"; Comment: "إدخال عنوان خادم MedCore واختباره وحفظه"
 ; Start Menu Uninstall shortcut (alongside standard Windows Control Panel Add/Remove Programs)
 Name: "{group}\Uninstall {#MyAppName} (إلغاء التثبيت)"; Filename: "{uninstallexe}"; IconFilename: "{app}\{#MyAppExeName}"
 
@@ -70,6 +99,10 @@ Root: HKA; Subkey: "Software\Classes\manzouma\shell\open\command"; ValueType: st
 ; value, never at uninstall time, and never any other Run value.
 Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "ManzoumaWordHelper"; Flags: deletevalue
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "ManzoumaWordHelper"; Flags: deletevalue
+; Central server address for this workstation (also written to
+; %PROGRAMDATA%\MK MedCore Client\server-url.txt at install time; the wizard
+; keeps both in sync when the address changes).
+Root: HKLM; Subkey: "Software\MK\MedCoreClient"; ValueType: string; ValueName: "ServerUrl"; ValueData: "{code:GetServerUrl}"; Flags: uninsdeletekey
 
 [InstallDelete]
 Type: files; Name: "{app}\node-path.txt"
@@ -77,6 +110,9 @@ Type: files; Name: "{app}\node-path.txt"
 [Run]
 ; Stop any prior running helper instance before starting the freshly installed binary
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#MyAppExeName}"; Flags: runhidden; StatusMsg: "Updating running Manzouma Word Helper instance..."
+; Offer the server connection wizard once the files are in place (GUI only,
+; skipifsilent keeps unattended deployments fully silent).
+Filename: "{sys}\wscript.exe"; Parameters: """{app}\MedCore-Connection-Wizard.vbs"""; Description: "فتح معالج اتصال الخادم الآن (اختبار العنوان وحفظه)"; Flags: postinstall nowait skipifsilent
 
 [UninstallRun]
 ; Stop any running helper before removing Program Files (no background service remains)
@@ -96,6 +132,12 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#MyAppExeName} /T"; Flags: 
 ; backup fails (see InitializeUninstall). Nothing is removed here.
 
 [Code]
+// Global state for the client connection wizard page (must be declared before
+// any routine in Pascal Script).
+var
+  ServerPage: TInputQueryWizardPage;
+  ServerUrl: string;
+
 // ---------------------------------------------------------------------------
 // Unsynchronized patient DOCX protection (inherited legacy uninstall records)
 // ---------------------------------------------------------------------------
@@ -366,4 +408,97 @@ begin
     // the required preservation already ran (and was verified) in
     // InitializeSetup, so this copy is best-effort and never aborts.
     BackupSessionsTree('on-upgrade');
+end;
+
+// ===========================================================================
+// Central server connection (client workstation)
+// ---------------------------------------------------------------------------
+// A wizard page asks for the MedCore server address, validates the format, and
+// saves it so every desktop shortcut opens the right server. The address is
+// stored twice:
+//   * %PROGRAMDATA%\MK MedCore Client\server-url.txt  (read by the shortcuts)
+//   * HKLM\Software\MK\MedCoreClient\ServerUrl        (tooling / diagnostics)
+// The standalone connection wizard (Start Menu) can change and test it later —
+// no reinstall is ever needed when the server address changes.
+// An empty address is allowed: the first shortcut then starts the wizard.
+// ===========================================================================
+function GetServerUrl(Param: String): String;
+begin
+  Result := ServerUrl;
+end;
+
+procedure InitializeWizard;
+begin
+  ServerPage := CreateInputQueryPage(wpSelectDir,
+    'MedCore Server Connection',
+    'Where is the MedCore server?',
+    'Enter the address of the central MedCore server exactly as the administrator gave it ' +
+    '(for example 192.168.1.10:3000). The connection is tested by the connection wizard, ' +
+    'which can also be re-opened later from the Start Menu.');
+  ServerPage.Add('Server address (IP or host name, optional port):', False);
+  ServerPage.Values[0] := ServerUrl;
+end;
+
+function IsValidServerText(Value: String): Boolean;
+var
+  v: String;
+  i: Integer;
+begin
+  Result := False;
+  v := Trim(Value);
+  if v = '' then Exit;
+  if Pos(' ', v) > 0 then Exit;
+  if Pos('@', v) > 0 then Exit;
+  for i := 1 to Length(v) do
+    if Pos(Copy(v, i, 1), 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.:/-_[]') = 0 then Exit;
+  Result := True;
+end;
+
+function NormalizeServerText(Value: String): String;
+var
+  v: String;
+begin
+  v := Trim(Value);
+  while (Length(v) > 0) and (Copy(v, Length(v), 1) = '/') do
+    v := Copy(v, 1, Length(v) - 1);
+  if (v <> '') and (Pos('http://', Lowercase(v)) <> 1) and (Pos('https://', Lowercase(v)) <> 1) then
+    v := 'http://' + v;
+  Result := v;
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if (ServerPage <> nil) and (CurPageID = ServerPage.ID) then
+  begin
+    if Trim(ServerPage.Values[0]) = '' then
+    begin
+      ServerUrl := '';
+      Exit;
+    end;
+    if not IsValidServerText(ServerPage.Values[0]) then
+    begin
+      MsgBox('عنوان الخادم غير صالح.' + #13#10 + #13#10
+        + 'اكتب عنوان IP أو اسم الجهاز مع المنفذ فقط، مثال: 192.168.1.10:3000' + #13#10
+        + 'بدون مسافات وبدون اسم مستخدم أو كلمة مرور.',
+        mbError, MB_OK);
+      Result := False;
+      Exit;
+    end;
+    ServerUrl := NormalizeServerText(ServerPage.Values[0]);
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  target: String;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    if ServerUrl = '' then Exit;
+    target := ExpandConstant('{commonappdata}\MK MedCore Client\server-url.txt');
+    ForceDirectories(ExtractFileDir(target));
+    if not SaveStringToFile(target, ServerUrl, False) then
+      Log('MedCore Client: could not save the server address to ' + target);
+  end;
 end;

@@ -1,0 +1,138 @@
+name: Windows Installers
+
+# Compiles BOTH Windows installers on every change to the installer surface and
+# uploads them as downloadable workflow artifacts, so a pull request can be
+# reviewed with the real .exe files in hand (no release/tag required):
+#
+#   MK-MedCore-Server-Setup.exe  — central server: bundled runtime, automatic
+#                                  Windows service, LAN firewall rule, admin and
+#                                  connection-test shortcuts
+#   MK-MedCore-Client-Setup.exe  — workstation: Smart Helper (Word integration),
+#                                  manzouma:// protocol, persistent server
+#                                  connection wizard and desktop shortcuts
+#
+# The commercial publish step (GitHub Release) lives in release.yml and runs on
+# version tags only.
+
+on:
+  pull_request:
+    paths:
+      - 'installer/**'
+      - 'desktop-listener/**'
+      - 'scripts/build-medcore.js'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/installers.yml'
+      - '.github/workflows/release.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'installer/**'
+      - 'desktop-listener/**'
+      - 'scripts/build-medcore.js'
+      - '.github/workflows/installers.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: installers-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-installers:
+    name: Build MK-MedCore installers
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Node 18 is the runtime that still loads on Windows 7 SP1 x64 (Node 20.3+
+      # imports GetSystemTimePreciseAsFileTime, a Windows 8+ symbol). The same
+      # runtime is bundled into both installers, so workstations and the server
+      # never need Node.js installed.
+      - name: Setup Node.js 18 (Windows 7-compatible toolchain)
+        uses: actions/setup-node@v6
+        with:
+          node-version: '18'
+          cache: npm
+
+      - name: Install server dependencies
+        run: npm ci
+
+      - name: Install desktop-listener dependencies (@yao-pkg/pkg)
+        run: npm ci --prefix desktop-listener
+
+      - name: Lint and verify the release bundle (no vendor-portal, no keys)
+        run: |
+          npm run lint
+          npm run build:medcore -- --verify-only
+
+      - name: Install Inno Setup 6
+        run: choco install innosetup -y
+
+      - name: Build server runtime and compile MK-MedCore-Server-Setup.exe
+        shell: pwsh
+        run: |
+          npm run build:medcore
+          if (-not (Test-Path "dist\medcore-release\MedCore-Server.exe")) {
+            throw "The packaged server runtime dist\medcore-release\MedCore-Server.exe was not produced."
+          }
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "installer\medcore-setup.iss"
+
+      - name: Build Smart Helper runtime and compile MK-MedCore-Client-Setup.exe
+        shell: pwsh
+        run: |
+          # node18-win-x64: last pkg base binaries that load on Windows 7 SP1.
+          $env:MANZOUMA_PKG_TARGET = "node18-win-x64"
+          npm run build:word-helper
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "desktop-listener\installer\setup.iss"
+
+      - name: Verify the two installer artifacts
+        shell: pwsh
+        run: |
+          $artifacts = @(
+            @{ Path = "dist\installer\MK-MedCore-Server-Setup.exe";   MinMb = 20; Name = "MK-MedCore-Server-Setup.exe" },
+            @{ Path = "desktop-listener\dist\MK-MedCore-Client-Setup.exe"; MinMb = 20; Name = "MK-MedCore-Client-Setup.exe" }
+          )
+          foreach ($artifact in $artifacts) {
+            if (-not (Test-Path $artifact.Path)) { throw "Missing installer artifact: $($artifact.Path)" }
+            $item = Get-Item $artifact.Path
+            $sizeMb = [math]::Round($item.Length / 1MB, 1)
+            if ($sizeMb -lt $artifact.MinMb) { throw "Installer looks too small: $($artifact.Path) ($sizeMb MB)" }
+            $hash = (Get-FileHash $artifact.Path -Algorithm SHA256).Hash.ToLower()
+            Write-Host ("OK  {0}  {1} MB  sha256={2}" -f $artifact.Name, $sizeMb, $hash)
+          }
+
+      - name: Upload MK-MedCore-Server-Setup.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: MK-MedCore-Server-Setup
+          path: dist/installer/MK-MedCore-Server-Setup.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload MK-MedCore-Client-Setup.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: MK-MedCore-Client-Setup
+          path: desktop-listener/dist/MK-MedCore-Client-Setup.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Write download instructions to the job summary
+        shell: pwsh
+        run: |
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value @"
+          ## Windows installers built successfully
+
+          | Installer | Purpose |
+          |---|---|
+          | `MK-MedCore-Server-Setup.exe` | Central server: bundled Node.js runtime, `MedCoreService` automatic startup, LAN-only firewall rule, admin + network-test shortcuts |
+          | `MK-MedCore-Client-Setup.exe` | Workstation: Smart Helper (Word integration), `manzouma://` protocol, server connection wizard, desktop shortcuts |
+
+          Download both from the **Artifacts** section of this workflow run.
+          "@

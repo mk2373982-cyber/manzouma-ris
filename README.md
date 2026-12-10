@@ -203,6 +203,10 @@ npm run build:css   # بعد تغيير أصناف Tailwind: أعِد توليد
 - **التشغيل التلقائي مع Windows:** [docs/WINDOWS-AUTOSTART.md](docs/WINDOWS-AUTOSTART.md) — خدمة `MedCoreService` أو مهمة `MedCoreServer`، منع التشغيل المزدوج، السجلات، وقائمة التحقق على جهاز Windows فعلي.
 - **تقرير التنفيذ وحدود التحقق:** [docs/CENTRAL-SERVER-IMPLEMENTATION-REPORT.md](docs/CENTRAL-SERVER-IMPLEMENTATION-REPORT.md).
 - **فحص الاتصال:** صفحة `http://<server>:3000/connect.html` تختبر الوصول من أي جهاز برسائل عربية واضحة.
+- **مثبّتا Windows (يبنيهما GitHub Actions):**
+  * **`MK-MedCore-Server-Setup.exe`** — للخادم: وقت تشغيل Node.js مُضمَّن، خدمة `MedCoreService` تعمل مع Windows قبل تسجيل الدخول، قاعدة جدار حماية محلية فقط، واختصارات إعداد الخادم وفحص الشبكة. لا حاجة لتثبيت Node.js أو فتح طرفية.
+  * **`MK-MedCore-Client-Setup.exe`** — لمحطات العمل: Smart Helper وتكامل Word، بروتوكول `manzouma://`، معالج اتصال الخادم (إدخال + اختبار + حفظ)، واختصارات سطح المكتب للاستقبال والأطباء والإدارة وفحص الاتصال.
+  * تُرفع نسختا الملفين كـ artifacts في كل تشغيل لسير العمل **Windows Installers**، وتُنشران على صفحة Release عند وسم الإصدار.
 
 > لا تُفتح منافذ MedCore على الإنترنت مطلقاً. الوصول من خارج المركز عبر VPN فقط.
 

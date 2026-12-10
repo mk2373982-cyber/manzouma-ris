@@ -280,7 +280,7 @@ async function main() {
     }));
   } else {
     console.log(`[MedCore Build] Ready: ${result.outputExe}`);
-    console.log(`[MedCore Build] Build Windows Installer via Inno Setup: iscc "${result.innoScriptPath}" -> dist/installer/MedCore-Setup.exe`);
+    console.log(`[MedCore Build] Build Windows Installer via Inno Setup: iscc "${result.innoScriptPath}" -> dist/installer/MK-MedCore-Server-Setup.exe`);
   }
 }
 

@@ -205,7 +205,7 @@ test('Zero-Code Word Helper: pkg bundler config, build:word-helper script & Inno
   const iss = fs.readFileSync(path.join(ROOT_DIR, 'desktop-listener/installer/setup.iss'), 'utf8');
   // 1. Installs Manzouma-Word-Helper.exe into C:\Program Files\Manzouma Word Helper\ ({autopf}\Manzouma Word Helper)
   assert.match(iss, /DefaultDirName=\{autopf\}\\Manzouma Word Helper/);
-  assert.match(iss, /OutputBaseFilename=Manzouma-Word-Setup/);
+  assert.match(iss, /OutputBaseFilename=MK-MedCore-Client-Setup/);
   assert.match(iss, /#define MyAppExeName "Manzouma-Word-Helper\.exe"/);
   assert.match(iss, /Source: "\.\.\\dist\\\{#MyAppExeName\}"; DestDir: "\{app\}"/);
 
