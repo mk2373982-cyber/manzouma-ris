@@ -23,17 +23,20 @@ namespace MedCoreServiceWrapper
         private const int RestartDelayMs = 5000;
         private const int MaxRestartDelayMs = 60000;
 
+        private readonly object _lifecycleLock = new object();
         private Process _serverProcess;
         private Thread _supervisor;
         private volatile bool _stopping;
         private string _baseDir;
         private string _logFile;
+        private string _logsDir;
         private Mutex _mutex;
 
         public MedCoreWindowsService()
         {
             ServiceName = "MedCoreService";
             CanStop = true;
+            CanShutdown = true;
             CanPauseAndContinue = false;
             AutoLog = true;
         }
@@ -154,6 +157,7 @@ namespace MedCoreServiceWrapper
                 logsDir = _baseDir;
                 Log("WARN: could not prepare ProgramData folders: " + ex.Message);
             }
+            _logsDir = logsDir;
             _logFile = Path.Combine(logsDir, "service-host.log");
             Log("Service starting. Base directory: " + _baseDir);
 
@@ -183,14 +187,17 @@ namespace MedCoreServiceWrapper
                     // leave the service idle forever: retry with the same backoff.
                     Log("No server process is running. Retrying in " + delay + " ms.");
                     Thread.Sleep(delay);
-                    if (_stopping) break;
-                    if (StartServerProcess() == 0)
+                    lock (_lifecycleLock)
                     {
-                        delay = RestartDelayMs;
-                    }
-                    else
-                    {
-                        delay = Math.Min(MaxRestartDelayMs, delay * 2);
+                        if (_stopping) break;
+                        if (StartServerProcess() == 0)
+                        {
+                            delay = RestartDelayMs;
+                        }
+                        else
+                        {
+                            delay = Math.Min(MaxRestartDelayMs, delay * 2);
+                        }
                     }
                     continue;
                 }
@@ -211,10 +218,20 @@ namespace MedCoreServiceWrapper
                 try { exitCode = process.ExitCode; } catch { }
                 Log("Server process exited with code " + exitCode + ". Restarting in " + delay + " ms.");
                 try { process.Dispose(); } catch { }
-                _serverProcess = null;
+                lock (_lifecycleLock)
+                {
+                    if (_stopping) break;
+                    _serverProcess = null;
+                }
                 Thread.Sleep(delay);
-                if (_stopping) break;
-                StartServerProcess();
+                // The service may have been asked to stop while we slept: never
+                // start a new server process for a stopping service (that would
+                // leave an orphan server holding the port and the lock file).
+                lock (_lifecycleLock)
+                {
+                    if (_stopping) break;
+                    StartServerProcess();
+                }
                 // Deliberate restart requests exit quickly; keep the delay short
                 // for those, and back off for repeated crashes.
                 if (exitCode == 0 || exitCode == 75) delay = RestartDelayMs;
@@ -222,23 +239,93 @@ namespace MedCoreServiceWrapper
             }
         }
 
-        protected override void OnStop()
+        // Ask the Node process to close SQLite/HTTP cleanly before we escalate.
+        // Killing it outright is what a service stop/shutdown used to do, and a
+        // kill during a WAL checkpoint can lose the last committed transaction.
+        private bool RequestGracefulShutdown(Process process, int timeoutMs)
         {
-            _stopping = true;
-            Log("Service stopping.");
             try
             {
-                Process process = _serverProcess;
-                if (process != null && !process.HasExited)
+                if (_logsDir != null)
                 {
-                    process.Kill();
-                    process.WaitForExit(10000);
+                    Directory.CreateDirectory(_logsDir);
+                    File.WriteAllText(Path.Combine(_logsDir, "shutdown.request"),
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("WARN: could not write the graceful shutdown request: " + ex.Message);
+                return false;
+            }
+            try
+            {
+                return process.WaitForExit(timeoutMs);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void StopServerProcess()
+        {
+            Process process;
+            lock (_lifecycleLock)
+            {
+                _stopping = true;
+                process = _serverProcess;
+            }
+            if (process == null)
+            {
+                return;
+            }
+            try
+            {
+                if (!process.HasExited)
+                {
+                    if (!RequestGracefulShutdown(process, 12000))
+                    {
+                        Log("WARN: the server did not exit after the graceful request; terminating it.");
+                        try { process.Kill(); } catch { }
+                        process.WaitForExit(8000);
+                    }
+                    else
+                    {
+                        Log("Server exited gracefully.");
+                    }
                 }
             }
             catch
             {
                 // Ignore teardown race if the process already exited cleanly.
             }
+            // The supervisor must not outlive the service: wait for it so it
+            // cannot launch a replacement server after we return.
+            try
+            {
+                Thread supervisor = _supervisor;
+                if (supervisor != null && supervisor.IsAlive && supervisor != Thread.CurrentThread)
+                {
+                    supervisor.Join(5000);
+                }
+            }
+            catch
+            {
+            }
+            try
+            {
+                process.Dispose();
+            }
+            catch
+            {
+            }
+        }
+
+        protected override void OnStop()
+        {
+            Log("Service stopping.");
+            StopServerProcess();
             try
             {
                 if (_mutex != null)
@@ -251,6 +338,14 @@ namespace MedCoreServiceWrapper
             catch
             {
             }
+        }
+
+        // Windows shutdown/restart notifications arrive here instead of OnStop.
+        // Without CanShutdown = true the SCM simply terminates the process.
+        protected override void OnShutdown()
+        {
+            Log("System shutdown requested.");
+            StopServerProcess();
         }
 
         public static void Main()

@@ -63,7 +63,10 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Dirs]
 ; Writable by standard users so any clinician can re-run the connection wizard.
-Name: "{commonappdata}\MK MedCore Client"; Permissions: users-modify
+; Administrators own the shared server address (it decides where clinicians
+; type their passwords). Standard users must be able to READ it, never to
+; change it; the connection wizard requests elevation before writing.
+Name: "{commonappdata}\MK MedCore Client"; Permissions: users-read admins-full system-full
 
 [Files]
 Source: "..\dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
@@ -112,7 +115,7 @@ Type: files; Name: "{app}\node-path.txt"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#MyAppExeName}"; Flags: runhidden; StatusMsg: "Updating running Manzouma Word Helper instance..."
 ; Offer the server connection wizard once the files are in place (GUI only,
 ; skipifsilent keeps unattended deployments fully silent).
-Filename: "{sys}\wscript.exe"; Parameters: """{app}\MedCore-Connection-Wizard.vbs"""; Description: "فتح معالج اتصال الخادم الآن (اختبار العنوان وحفظه)"; Flags: postinstall nowait skipifsilent
+Filename: "{sys}\wscript.exe"; Parameters: """{app}\MedCore-Connection-Wizard.vbs"""; Description: "فتح معالج اتصال الخادم الآن (اختبار العنوان وحفظه)"; Flags: postinstall nowait skipifsilent; Check: NeedsConnectionWizard
 
 [UninstallRun]
 ; Stop any running helper before removing Program Files (no background service remains)
@@ -135,7 +138,6 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#MyAppExeName} /T"; Flags: 
 // Global state for the client connection wizard page (must be declared before
 // any routine in Pascal Script).
 var
-  ServerPage: TInputQueryWizardPage;
   ServerUrl: string;
 
 // ---------------------------------------------------------------------------
@@ -417,26 +419,42 @@ end;
 // saves it so every desktop shortcut opens the right server. The address is
 // stored twice:
 //   * %PROGRAMDATA%\MK MedCore Client\server-url.txt  (read by the shortcuts)
-//   * HKLM\Software\MK\MedCoreClient\ServerUrl        (tooling / diagnostics)
+//   * HKLM\Software\MK\MedCoreClient\ServerUrl        (machine policy, read first)
+// Both locations are administrator-only (the folder is created with
+// "users-read admins-full"), so a standard user cannot redirect this
+// workstation to another server. A standard user CAN still read the address.
 // The standalone connection wizard (Start Menu) can change and test it later —
 // no reinstall is ever needed when the server address changes.
 // An empty address is allowed: the first shortcut then starts the wizard.
 // ===========================================================================
+// Unattended deployments may preseed the address:
+//   MK-MedCore-Client-Setup.exe /SERVERURL=192.168.1.10:3000
+// The interactive path is the connection wizard (identity-proof + elevation),
+// which runs after installation whenever no address was provided.
 function GetServerUrl(Param: String): String;
+var
+  raw: String;
 begin
-  Result := ServerUrl;
+  raw := Trim(ExpandConstant('{param:SERVERURL|}'));
+  if raw = '' then
+  begin
+    Result := '';
+    Exit;
+  end;
+  if not IsValidServerText(raw) then
+  begin
+    Log('MedCore Client: ignoring the invalid /SERVERURL parameter.');
+    Result := '';
+    Exit;
+  end;
+  Result := NormalizeServerText(raw);
 end;
 
-procedure InitializeWizard;
+// The wizard runs after a normal install only when the address is still unknown
+// (no /SERVERURL and no previously saved administrator value).
+function NeedsConnectionWizard(): Boolean;
 begin
-  ServerPage := CreateInputQueryPage(wpSelectDir,
-    'MedCore Server Connection',
-    'Where is the MedCore server?',
-    'Enter the address of the central MedCore server exactly as the administrator gave it ' +
-    '(for example 192.168.1.10:3000). The connection is tested by the connection wizard, ' +
-    'which can also be re-opened later from the Start Menu.');
-  ServerPage.Add('Server address (IP or host name, optional port):', False);
-  ServerPage.Values[0] := ServerUrl;
+  Result := ServerUrl = '';
 end;
 
 function IsValidServerText(Value: String): Boolean;
@@ -466,35 +484,13 @@ begin
   Result := v;
 end;
 
-function NextButtonClick(CurPageID: Integer): Boolean;
-begin
-  Result := True;
-  if (ServerPage <> nil) and (CurPageID = ServerPage.ID) then
-  begin
-    if Trim(ServerPage.Values[0]) = '' then
-    begin
-      ServerUrl := '';
-      Exit;
-    end;
-    if not IsValidServerText(ServerPage.Values[0]) then
-    begin
-      MsgBox('عنوان الخادم غير صالح.' + #13#10 + #13#10
-        + 'اكتب عنوان IP أو اسم الجهاز مع المنفذ فقط، مثال: 192.168.1.10:3000' + #13#10
-        + 'بدون مسافات وبدون اسم مستخدم أو كلمة مرور.',
-        mbError, MB_OK);
-      Result := False;
-      Exit;
-    end;
-    ServerUrl := NormalizeServerText(ServerPage.Values[0]);
-  end;
-end;
-
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   target: String;
 begin
   if CurStep = ssPostInstall then
   begin
+    ServerUrl := GetServerUrl('');
     if ServerUrl = '' then Exit;
     target := ExpandConstant('{commonappdata}\MK MedCore Client\server-url.txt');
     ForceDirectories(ExtractFileDir(target));

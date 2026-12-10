@@ -34,6 +34,7 @@ const storageConfig = require('./lib/storage-config');
 const { createStorageManager } = require('./lib/storage-manager');
 const { createBackupManager } = require('./lib/backup-manager');
 const { createSystemService } = require('./lib/system-service');
+const { createPublicGuard } = require('./lib/public-assets');
 const { acquireServerLock } = require('./lib/server-lock');
 const systemInfo = require('./lib/system-info');
 
@@ -1292,24 +1293,39 @@ for (const [name, css] of [
   app.use(`/vendor/fonts/${name}`, express.static(root, { index: false, maxAge: '1h' }));
 }
 
-const serveBranding = [express.static(BRANDING_DIR, { index: false }), (_req, res) => res.sendStatus(404)];
-app.use('/uploads/branding', serveBranding);
-app.use('/assets/uploads/branding', serveBranding);
-// Medical data must never be downloadable through the web server. The database
-// and its journals live outside public/ by design; this is defence in depth for
-// misconfigured or migrated installations.
-const PRIVATE_FILE_RE = /\.(?:db|sqlite|sqlite3|db-wal|db-shm|db-journal|pre-restore-full\.zip|sha256)$/i;
+// Medical data must never be downloadable through the web server. The database,
+// journals and backups live outside public/ by design; the guard below is
+// defence in depth for misconfigured or migrated installations and also defeats
+// symlink/junction escapes and case-insensitive name bypasses. It runs before
+// every static mount, including the branding folder.
+const publicGuard = createPublicGuard({ publicDir: PUBLIC_DIR });
+const brandingGuard = createPublicGuard({ publicDir: BRANDING_DIR, privateFileRe: null });
+
+function notFoundStatic(res) {
+  return res.status(404).type('text/plain; charset=utf-8').send('Not found');
+}
+
 app.use((req, res, next) => {
-  // API routes have their own role checks and may legitimately stream a
-  // database snapshot (e.g. /api/admin/backups/<file>.db).
   if (req.path.startsWith('/api/')) return next();
-  const requestPath = decodeURIComponent(String(req.path || ''));
-  if (PRIVATE_FILE_RE.test(requestPath) || /(?:^|\/)backups(?:\/|$)/i.test(requestPath) ||
-      /(?:^|\/)medcore-(?:full|db)-\d{4}-\d{2}-\d{2}_/i.test(requestPath)) {
-    return res.status(404).type('text/plain; charset=utf-8').send('Not found');
+  if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+  const verdict = publicGuard.inspect(req.path);
+  if (verdict.blocked) {
+    try { systemLog.log('warn', 'static.blocked', { path: req.path, reason: verdict.reason }); } catch (_) {}
+    return notFoundStatic(res);
   }
   next();
 });
+
+const serveBranding = [
+  (req, res, next) => {
+    if (brandingGuard.inspect(req.path).blocked) return notFoundStatic(res);
+    next();
+  },
+  express.static(BRANDING_DIR, { index: false }),
+  (_req, res) => res.sendStatus(404)
+];
+app.use('/uploads/branding', serveBranding);
+app.use('/assets/uploads/branding', serveBranding);
 
 // A completed migration only takes effect after a restart, so the running server
 // keeps the OLD database open. Any record written now would silently disappear
@@ -11623,6 +11639,10 @@ app.post('/api/admin/system/storage/migrate', requireRoles('admin'), async (req,
     });
     systemLog.log('info', 'storage.migrate.completed', { by: req.user.username, target: report.target });
     storageActivationPending = true;
+    // Belt and braces: the HTTP gate above only covers API requests, so block
+    // writes inside the database layer too (scheduled backups, audit trails,
+    // timers). The running process still holds the OLD file until the restart.
+    db.setWritesBlocked(STORAGE_ACTIVATION_MESSAGE);
     endMaintenance();
     locked = false;
     res.json({
@@ -12385,6 +12405,8 @@ async function startServer() {
       }, 6 * 60 * 60 * 1000);
       autoBackupTimer.unref();
     }
+    // Service-mode graceful stop handshake (Windows only, no-op elsewhere).
+    watchServiceStopRequests();
     // Administrator-configured scheduled backups (full archive or .db snapshot)
     // run in the background; the first check happens one minute after boot.
     backupManager.start();
@@ -12436,6 +12458,33 @@ async function startServer() {
   }
 }
 
+// The Windows service host cannot send SIGTERM to a child process, so it asks
+// for a graceful stop by creating this file instead of killing the process.
+// Killing the server during a WAL checkpoint can lose the last committed
+// transaction, so the request file is the primary path and the kill in the host
+// is only the timeout fallback.
+const SERVICE_STOP_REQUEST_FILE = 'shutdown.request';
+let serviceStopWatcher = null;
+
+function watchServiceStopRequests() {
+  if (serviceStopWatcher || process.platform !== 'win32') return;
+  if (String(process.env.MEDCORE_SERVICE_MODE || '') !== '1') return;
+  const dirs = new Set([LOGS_DIR]);
+  const programData = process.env.PROGRAMDATA || process.env.ProgramData;
+  if (programData) dirs.add(path.join(programData, 'MedCore', 'logs'));
+  const files = Array.from(dirs).map((dir) => path.join(dir, SERVICE_STOP_REQUEST_FILE));
+  serviceStopWatcher = setInterval(() => {
+    for (const file of files) {
+      if (!fs.existsSync(file)) continue;
+      try { fs.rmSync(file, { force: true }); } catch (_) {}
+      systemLog.log('info', 'service.stop.requested', { file });
+      shutdown('SERVICE_STOP');
+      return;
+    }
+  }, 500);
+  if (typeof serviceStopWatcher.unref === 'function') serviceStopWatcher.unref();
+}
+
 // Stop accepting connections, end event streams, let in-flight requests finish
 // and close SQLite cleanly (WAL checkpoint) on Ctrl+C or a service stop.
 async function shutdown(signal) {
@@ -12444,6 +12493,10 @@ async function shutdown(signal) {
   if (autoBackupTimer) {
     clearInterval(autoBackupTimer);
     autoBackupTimer = null;
+  }
+  if (serviceStopWatcher) {
+    clearInterval(serviceStopWatcher);
+    serviceStopWatcher = null;
   }
   backupManager.stop();
   systemLog.log('info', 'server.shutdown', { signal });

@@ -51,7 +51,7 @@ _التاريخ: 2026-12-10 · الفرع: `arena/…` فوق `main` (بعد PR 
 | **MK-MedCore-Client-Setup.exe** | كل محطة عمل (استقبال/أطباء/إدارة/معمل) | **Smart Helper** (`Manzouma-Word-Helper.exe` مع Node مُضمَّن) وتكامل Word كما هو، تسجيل بروتوكول `manzouma://`، **معالج اتصال الخادم** (إدخال/اختبار `/api/ping`/حفظ)، اختصارات سطح مكتب لكل دور + فحص الاتصال، إلغاء تثبيت قياسي يحفظ جلسات Word |
 
 * **إعادة استخدام البنية القائمة:** الخادم من `installer/medcore-setup.iss` (نفس منطق الخدمة والجدار والبيانات)، والعميل من `desktop-listener/installer/setup.iss` (نفس حماية جلسات DOCX غير المتزامنة، نفس `AppId` فترقية المساعد السابق تتم في مكانه، ونفس تسجيل البروتوكول).
-* **الاتصال الدائم:** يُحفظ عنوان الخادم في `%PROGRAMDATA%\MK MedCore Client\server-url.txt` و`HKCU\Software\MK\MedCoreClient`، وتقرأه الاختصارات في كل مرة؛ تغيير العنوان يتم بمعالج الاتصال بلا إعادة تثبيت.
+* **الاتصال الدائم والمحمي:** يُحفظ عنوان الخادم في `HKLM\Software\MK\MedCoreClient` و`%PROGRAMDATA%\MK MedCore Client\server-url.txt` بصلاحية كتابة للمسؤولين وقراءة للمستخدمين فقط (لا HKCU)، وتقرأه الاختصارات في كل مرة؛ تغيير العنوان يتم بمعالج الاتصال بلا إعادة تثبيت، بعد موافقة المسؤول (UAC) والتحقق من هوية خادم MedCore عبر `/api/ping`.
 * **لا Node.js ولا طرفية:** كلاهما يحمل وقت التشغيل؛ لا خطوة يدوية بعد التشغيل المزدوج للملف.
 * **البناء والتحقق في CI:** `.github/workflows/installers.yml` («Windows Installers») يبني الملفين على `windows-latest` بـ ISCC الحقيقي ويرفعهما كـ artifacts باسمَي `MK-MedCore-Server-Setup` و`MK-MedCore-Client-Setup`، ويطبع SHA-256 ويتحقق من الحجم. `release.yml` ينشر نفس الاسمين على GitHub Release عند الوسم.
 * **اختبارات المصدر:** `tests/installers.test.js` (5 اختبارات) يثبّت أسماء المخرجات، محتوى كل مثبّت، الاختصارات، المعالج، وتسلسل CI.

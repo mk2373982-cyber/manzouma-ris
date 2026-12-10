@@ -78,8 +78,15 @@ test('client installer produces MK-MedCore-Client-Setup.exe with Smart Helper, W
   // writable ProgramData folder, wizard page, registry value and postinstall run.
   assert.match(CLIENT_ISS, /Source: "MedCore-Connection-Wizard\.vbs"/);
   assert.match(CLIENT_ISS, /Source: "Open-MedCore-Client\.vbs"/);
-  assert.match(CLIENT_ISS, /Name: "\{commonappdata\}\\MK MedCore Client"; Permissions: users-modify/);
-  assert.match(CLIENT_ISS, /CreateInputQueryPage/);
+  // Only administrators may change the shared server address; standard users
+  // may read it.
+  assert.match(CLIENT_ISS, /Name: "\{commonappdata\}\\MK MedCore Client"; Permissions: users-read admins-full/);
+  assert.doesNotMatch(CLIENT_ISS, /Permissions: users-modify/);
+  // Unattended installs may preseed the address; the interactive path is the
+  // identity-checking wizard, which runs only while the address is unknown.
+  assert.match(CLIENT_ISS, /ExpandConstant\('\{param:SERVERURL\|\}'\)/);
+  assert.match(CLIENT_ISS, /function NeedsConnectionWizard\(\): Boolean;/);
+  assert.match(CLIENT_ISS, /Check: NeedsConnectionWizard/);
   assert.match(CLIENT_ISS, /SaveStringToFile\(target, ServerUrl, False\)/);
   assert.match(CLIENT_ISS, /server-url\.txt/);
   assert.match(CLIENT_ISS, /ValueData: "\{code:GetServerUrl\}"/);
@@ -102,30 +109,46 @@ test('client installer produces MK-MedCore-Client-Setup.exe with Smart Helper, W
   assert.match(CLIENT_ISS, /ArchivitecturesAllowed|x64compatible/);
 });
 
-test('connection wizard and client launcher are ASCII, test /api/ping and save the address', () => {
+test('connection wizard and client launcher are ASCII and share one administrator-only configuration', () => {
   const wizard = read('desktop-listener', 'installer', 'MedCore-Connection-Wizard.vbs');
   const launcher = read('desktop-listener', 'installer', 'Open-MedCore-Client.vbs');
   for (const [name, source] of [['wizard', wizard], ['launcher', launcher]]) {
-    assert.ok(!/[^\x00-\x7F]/.test(source), `${name} must stay ASCII-only (wscript uses the ANSI codepage)`);
-    assert.match(source, /%ProgramData%/, `${name} reads the shared ProgramData configuration`);
-    assert.match(source, /MK MedCore Client/, `${name} uses the MK MedCore Client folder`);
-    assert.match(source, /server-url\.txt/, `${name} uses the saved server address file`);
+    assert.ok(!/[^\x00-\x7F]/.test(source), name + ' must stay ASCII-only (wscript uses the ANSI codepage)');
+    assert.match(source, /%ProgramData%/, name + ' reads the shared ProgramData configuration');
+    assert.match(source, /MK MedCore Client/, name + ' uses the MK MedCore Client folder');
+    assert.match(source, /server-url\.txt/, name + ' uses the saved server address file');
+    // HKLM first, then the ProgramData file — the same order in both scripts.
+    assert.match(source, /value = ReadRegistry\(\)[\s\S]{0,80}If NormalizeServerUrl\(value\) = "" Then value = ReadConfigFile\(\)/);
+    // No per-user (HKCU) configuration: any standard user could forge it.
+    assert.doesNotMatch(source, /(?:RegRead|RegWrite)\s*\(?"?HKCU/, name + ' must never read or write HKCU');
   }
 
-  // Wizard: input, normalization, live probe, clear failure guidance, save.
+  // Wizard: elevation, strict origin validation, identity proof, dual save.
+  assert.match(wizard, /If Not IsElevated\(\) Then[\s\S]{0,40}RelaunchElevated/);
+  assert.match(wizard, /"runas"/);
   assert.match(wizard, /InputBox/);
-  assert.match(wizard, /NormalizeServerUrl/);
+  assert.match(wizard, /Function NormalizeServerUrl/);
   assert.match(wizard, /\/api\/ping/);
   assert.match(wizard, /MSXML2\.ServerXMLHTTP\.6\.0/);
   assert.match(wizard, /setTimeouts/);
-  assert.match(wizard, /MedCoreService is running/);
-  assert.match(wizard, /SaveServerUrl/);
-  assert.match(wizard, /RegWrite "HKCU\\" & REG_PATH/);
+  // MedCore identity, not just "some server answered".
+  assert.ok(wizard.includes('"""app""\\s*:\\s*""medcore"""'), 'ping must prove the MedCore identity');
+  assert.ok(wizard.includes('"""ok""\\s*:\\s*true"'), 'ping must require ok:true');
+  assert.match(wizard, /is not a MedCore server/);
+  assert.match(wizard, /RegWrite "HKLM\\" & REG_PATH/);
+  assert.match(wizard, /WriteConfigFile/);
+  // Strict origin rules: no path, query, fragment, credentials or bad ports.
+  assert.ok(!/InStr\("abcdefghijklmnopqrstuvwxyz/.test(wizard), 'the permissive character whitelist must be gone');
+  for (const rule of [/InStr\(rest, "\/"\) > 0 Then Exit Function/, /InStr\(rest, "\?"\) > 0 Then Exit Function/, /InStr\(rest, "@"\) > 0 Then Exit Function/, /\^\[0-9\]\{1,5\}\$/, /> 65535/]) {
+    assert.match(wizard, rule);
+  }
 
-  // Launcher: opens the saved server, prompts for the wizard on first use.
+  // Launcher: opens the saved server, runs the wizard on first use, validates
+  // the page argument so a shortcut cannot become a redirect.
   assert.match(launcher, /MedCore-Connection-Wizard\.vbs/);
   assert.match(launcher, /shell\.Run target, 1, False/);
   assert.match(launcher, /RegRead\("HKLM\\" & REG_PATH/);
+  assert.ok(launcher.includes('Matches(page, "^[0-9A-Za-z._~/-]+$")'), 'page argument must be a plain relative path');
 });
 
 test('GitHub Actions compiles and uploads both installers, and the release publishes them', () => {
@@ -156,4 +179,41 @@ test('GitHub Actions compiles and uploads both installers, and the release publi
 
   // The existing CI job also compiles the client installer with real ISCC.
   assert.match(read('.github', 'workflows', 'ci.yml'), /desktop-listener\\installer\\setup\.iss/);
+});
+
+// A cheap structural lint for the VBScript the installer ships: ISCC cannot
+// check it and no CI runner can execute it, so an unbalanced block or an odd
+// number of quotes would only surface on a clinician's machine.
+function vbsStructureProblems(source) {
+  const problems = [];
+  const lines = source.split(/\r?\n/);
+  const counters = { function: 0, endfunction: 0, sub: 0, endsub: 0, ifblock: 0, endif: 0, doblock: 0, loop: 0, select: 0, endselect: 0 };
+  lines.forEach((raw, index) => {
+    const code = raw.replace(/^\s*'[\s\S]*$/, '').replace(/\s+'\s[^"]*$/, '');
+    if ((code.match(/"/g) || []).length % 2 !== 0) problems.push('line ' + (index + 1) + ': odd number of double quotes');
+    const text = code.trim();
+    if (/^(Function|Private Function|Public Function)\s+\w+\s*\(/i.test(text)) counters.function += 1;
+    else if (/^End Function$/i.test(text)) counters.endfunction += 1;
+    else if (/^(Sub|Private Sub|Public Sub)\s+\w+\s*\(/i.test(text)) counters.sub += 1;
+    else if (/^End Sub$/i.test(text)) counters.endsub += 1;
+    else if (/^If\b[\s\S]*\bThen$/i.test(text)) counters.ifblock += 1;
+    else if (/^End If$/i.test(text)) counters.endif += 1;
+    else if (/^Do\b/i.test(text)) counters.doblock += 1;
+    else if (/^Loop\b/i.test(text)) counters.loop += 1;
+    else if (/^Select Case\b/i.test(text)) counters.select += 1;
+    else if (/^End Select$/i.test(text)) counters.endselect += 1;
+  });
+  if (counters.function !== counters.endfunction) problems.push('Function/End Function mismatch: ' + counters.function + '/' + counters.endfunction);
+  if (counters.sub !== counters.endsub) problems.push('Sub/End Sub mismatch: ' + counters.sub + '/' + counters.endsub);
+  if (counters.ifblock !== counters.endif) problems.push('multi-line If/End If mismatch: ' + counters.ifblock + '/' + counters.endif);
+  if (counters.doblock !== counters.loop) problems.push('Do/Loop mismatch: ' + counters.doblock + '/' + counters.loop);
+  if (counters.select !== counters.endselect) problems.push('Select/End Select mismatch: ' + counters.select + '/' + counters.endselect);
+  return problems;
+}
+
+test('the shipped VBScript files are structurally balanced', () => {
+  for (const file of ['MedCore-Connection-Wizard.vbs', 'Open-MedCore-Client.vbs']) {
+    const source = read('desktop-listener', 'installer', file);
+    assert.deepEqual(vbsStructureProblems(source), [], file + ' is not structurally balanced');
+  }
 });

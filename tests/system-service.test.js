@@ -87,10 +87,17 @@ test('restart runs stop+start in a detached shell that outlives this process', a
   assert.equal(restarted.ok, true);
   assert.equal(restarted.queued, true);
   assert.equal(spawns.length, 1);
-  assert.equal(spawns[0].file, 'cmd.exe');
+  assert.equal(spawns[0].file, 'powershell.exe');
   const script = spawns[0].args.join(' ');
-  assert.match(script, /sc stop MedCoreService/);
-  assert.match(script, /sc start MedCoreService/);
+  // Stop, wait for the SCM to report Stopped, then start: a fixed sleep races
+  // with STOP_PENDING and can leave the service stopped.
+  assert.match(script, /Stop-Service -Name \$name -Force/);
+  assert.match(script, /while \(\(Get-Service -Name \$name\)\.Status -ne 'Stopped'/);
+  assert.match(script, /Start-Sleep -Milliseconds 500/);
+  assert.match(script, /Start-Service -Name \$name/);
+  assert.doesNotMatch(script, /ping -n 8/);
+  assert.ok(script.indexOf('Stop-Service') < script.indexOf('Start-Service'), 'stop must precede start');
+  assert.ok(script.indexOf("Status -ne 'Stopped'") < script.indexOf('Start-Service'), 'start must wait for Stopped');
   assert.equal(spawns[0].options.detached, true);
 
   // A restart must not issue a bare sc stop from this process.
@@ -121,4 +128,40 @@ test('non-Windows hosts report unsupported service control instead of failing si
   assert.match(status.detail, /Windows/);
   await assert.rejects(() => service.control('restart'), /Windows فقط/);
   await assert.rejects(() => service.control('explode'), /غير معروف|Windows/);
+});
+
+test('the Windows service host asks for a graceful stop and never restarts a stopping server', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const host = fs.readFileSync(path.resolve(__dirname, '../installer/MedCoreServiceHost.cs'), 'utf8');
+
+  // Windows shutdown/restart notifies a service through OnShutdown; without
+  // CanShutdown the process is simply terminated.
+  assert.match(host, /CanShutdown = true;/);
+  assert.match(host, /protected override void OnShutdown\(\)/);
+  assert.match(host, /StopServerProcess\(\);/);
+
+  // Graceful first, kill only as the timeout fallback.
+  const graceful = host.indexOf('File.WriteAllText(Path.Combine(_logsDir, "shutdown.request")');
+  const kill = host.indexOf('process.Kill()');
+  assert.ok(graceful > 0, 'the host must write the graceful shutdown request file');
+  assert.ok(kill > graceful, 'the kill must only run after the graceful request timed out');
+
+  // A stop request must not race the supervisor into launching a new server.
+  assert.match(host, /lock \(_lifecycleLock\)\s*\n\s*\{\s*\n\s*if \(_stopping\) break;/);
+  assert.match(host, /supervisor\.Join/);
+});
+
+test('the server watches the service stop request file in service mode', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const server = fs.readFileSync(path.resolve(__dirname, '../server.js'), 'utf8');
+
+  assert.match(server, /const SERVICE_STOP_REQUEST_FILE = 'shutdown\.request';/);
+  assert.match(server, /function watchServiceStopRequests\(\)/);
+  assert.match(server, /MEDCORE_SERVICE_MODE/);
+  assert.match(server, /shutdown\('SERVICE_STOP'\)/);
+  assert.match(server, /watchServiceStopRequests\(\);/);
+  // The watcher must be cleared when the process shuts down.
+  assert.match(server, /clearInterval\(serviceStopWatcher\)/);
 });
