@@ -5929,8 +5929,7 @@ app.put('/api/studies/:id/report', requireAuth, studyMutationLock, async (req, r
         await tx.run(
           `UPDATE studies SET report_text = ?, clinical_data_json = ?, status = ?, report_stage = ?, signed_by_name = ?,
             signed_at = CASE WHEN ? IS NULL THEN NULL ELSE CURRENT_TIMESTAMP END,
-            approved_pdf_revision = ?, final_pdf_path = ?,
-            draft_pdf_revision = NULL, assigned_doctor_id = CASE WHEN ? = 'completed' AND assigned_doctor_id IS NULL AND ? = 'doctor' THEN ? ELSE assigned_doctor_id END WHERE id = ?`,
+            approved_pdf_revision = ?, final_pdf_path = ?, draft_pdf_revision = NULL WHERE id = ?`,
           [
             sanitizedReport,
             nextClinicalDataJson,
@@ -5940,9 +5939,6 @@ app.put('/api/studies/:id/report', requireAuth, studyMutationLock, async (req, r
             revision,
             revision,
             finalPdfRelativePath,
-            targetStatus,
-            req.user.role,
-            req.user.id,
             id
           ]
         );
@@ -6555,10 +6551,9 @@ app.post(
                  signed_at = CURRENT_TIMESTAMP,
                  approved_pdf_revision = ?,
                  final_pdf_path = ?,
-                 draft_pdf_revision = NULL,
-                 assigned_doctor_id = CASE WHEN assigned_doctor_id IS NULL AND ? = 'doctor' THEN ? ELSE assigned_doctor_id END
+                 draft_pdf_revision = NULL
              WHERE id = ?`,
-            [html, signedByName, revision, finalPdfRelativePath, req.user.role, req.user.id, id]
+            [html, signedByName, revision, finalPdfRelativePath, id]
           );
           await tx.run(`UPDATE word_launch_tokens SET finalized_at = CURRENT_TIMESTAMP WHERE study_id = ?`, [id]);
           await logStudyTransition(tx, existing, req.user, 'completed', 'report', 'accepted', {
