@@ -104,9 +104,6 @@ const LOGS_DIR = runtimePaths.logsDir;
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 fs.mkdirSync(BRANDING_DIR, { recursive: true });
 fs.mkdirSync(LOGS_DIR, { recursive: true });
-if (BRANDING_DIR !== path.join(PUBLIC_DIR, 'uploads', 'branding')) {
-  app.use('/uploads/branding', express.static(BRANDING_DIR));
-}
 
 const ALLOWED_ROLES = ['admin', 'reception', 'doctor'];
 const ALLOWED_FACILITY_TYPES = ['radiology', 'clinic', 'lab', 'physio', 'polyclinic'];
@@ -1304,7 +1301,7 @@ for (const [name, css] of [
 // symlink/junction escapes and case-insensitive name bypasses. It runs before
 // every static mount, including the branding folder.
 const publicGuard = createPublicGuard({ publicDir: PUBLIC_DIR });
-const brandingGuard = createPublicGuard({ publicDir: BRANDING_DIR, privateFileRe: null });
+const brandingGuard = createPublicGuard({ publicDir: BRANDING_DIR });
 
 function notFoundStatic(res) {
   return res.status(404).type('text/plain; charset=utf-8').send('Not found');
@@ -11711,14 +11708,52 @@ app.get('/api/admin/system/backup', requireRoles('admin'), async (_req, res) => 
   }
 });
 
-// A backup destination must never live in a folder the web server publishes.
+// A backup destination must never overlap a folder the web server publishes.
+// Resolve the nearest existing ancestor before checking so symlink/junction
+// aliases cannot bypass the policy, including not-yet-created child folders.
 const FORBIDDEN_BACKUP_ROOTS = [PUBLIC_DIR, BRANDING_DIR, UPLOADS_DIR];
+function canonicalPathWithMissingTail(target) {
+  const absolute = path.resolve(target);
+  let current = absolute;
+  const missing = [];
+  while (true) {
+    try {
+      fs.lstatSync(current);
+      break;
+    } catch (err) {
+      if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') return '';
+      const parent = path.dirname(current);
+      if (parent === current) return '';
+      missing.unshift(path.basename(current));
+      current = parent;
+    }
+  }
+  try {
+    const real = (fs.realpathSync.native || fs.realpathSync)(current);
+    return path.resolve(real, ...missing);
+  } catch (_) {
+    // In particular, refuse dangling links instead of comparing their lexical
+    // path and accidentally approving a target that will resolve after mkdir.
+    return '';
+  }
+}
+function pathsOverlap(left, right) {
+  const normalize = value => process.platform === 'win32' ? value.toLowerCase() : value;
+  const a = normalize(path.resolve(left));
+  const b = normalize(path.resolve(right));
+  const aToB = path.relative(a, b);
+  const bToA = path.relative(b, a);
+  const inside = relative => relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
+  return inside(aToB) || inside(bToA);
+}
 function backupDestinationProblem(target) {
-  const resolved = path.resolve(target);
+  const resolved = canonicalPathWithMissingTail(target);
+  if (!resolved) return 'تعذر التحقق من المسار الحقيقي لوجهة النسخ الاحتياطية. اختر مساراً صالحاً وغير مرتبط برابط رمزي غير متاح.';
   for (const root of FORBIDDEN_BACKUP_ROOTS) {
-    const resolvedRoot = path.resolve(root);
-    if (resolved === resolvedRoot || resolved.startsWith(resolvedRoot + path.sep)) {
-      return `لا يمكن استخدام مجلد يخدمه الخادم عبر الويب كوجهة للنسخ الاحتياطية (${resolvedRoot}). اختر مجلداً خارج ملفات التطبيق والمرفقات.`;
+    const resolvedRoot = canonicalPathWithMissingTail(root);
+    if (!resolvedRoot) return 'تعذر التحقق من مسار ملفات الويب أو المرفقات؛ أوقف إعداد النسخ الاحتياطي حتى إصلاح المسارات.';
+    if (pathsOverlap(resolved, resolvedRoot)) {
+      return `لا يمكن استخدام مسار يتداخل مع مجلد يخدمه الخادم عبر الويب أو مع المرفقات (${resolvedRoot}). اختر مجلداً مستقلاً.`;
     }
   }
   return '';

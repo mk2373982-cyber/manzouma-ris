@@ -313,6 +313,34 @@ test('backup lifecycle: manual full and database backups, integrity verification
   await env.call('/api/admin/system/backup/config', { cookie: admin, method: 'PUT', body: { destination } });
 });
 
+test('backup path aliases into served roots are rejected and branding symlinks cannot serve archives', { timeout: 90000 }, async (t) => {
+  const env = await startTestServer(t);
+  const admin = await env.login('admin', 'testadmin');
+  const brandingDir = env.env.RIS_BRANDING_DIR;
+  const servedChild = path.join(brandingDir, 'protected-backups');
+  fs.mkdirSync(servedChild, { recursive: true });
+  const alias = path.join(env.temp, 'backup-alias');
+  fs.symlinkSync(servedChild, alias, process.platform === 'win32' ? 'junction' : 'dir');
+
+  const rejected = await env.call('/api/admin/system/backup/config', {
+    cookie: admin, method: 'PUT', body: { destination: alias }, expected: 400
+  });
+  assert.match(rejected.data.error, /يتداخل|الويب/);
+  const validation = await env.call('/api/admin/system/backup/validate-destination', {
+    cookie: admin, method: 'POST', body: { path: alias }, expected: 400
+  });
+  assert.equal(validation.data.ok_to_use, false);
+
+  const outsideBackups = tempDir(t, 'medcore-external-backups-');
+  const archiveName = 'medcore-full-2026-12-10_120000.zip';
+  fs.writeFileSync(path.join(outsideBackups, archiveName), Buffer.from('synthetic backup'));
+  const brandingAlias = path.join(brandingDir, 'external-backups');
+  fs.symlinkSync(outsideBackups, brandingAlias, process.platform === 'win32' ? 'junction' : 'dir');
+  const exposed = await fetch(`${env.base}/uploads/branding/external-backups/${archiveName}`);
+  await exposed.arrayBuffer();
+  assert.equal(exposed.status, 404, 'a public branding symlink must never expose an archive');
+});
+
 test('restoring a stored full backup keeps a safety copy and rolls back on invalid archives', { timeout: 180000 }, async (t) => {
   const env = await startTestServer(t);
   let admin = await env.login('admin', 'testadmin');
