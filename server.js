@@ -418,7 +418,25 @@ const uploadBrandingAssets = multer({
 
 // ─── Real-Time Server-Sent Events (SSE) Bus ─────────────────────────────────
 // Streams are bound to the session that opened them; see lib/realtime.js.
-const { sseClients, broadcastEvent, subscribeEvents, closeEventStreams } = createEventBus({ db });
+async function shouldDeliverSseEvent(meta, eventName, payload) {
+  if (meta.role !== 'doctor' || !meta.strictProviderPrivacy) return true;
+  const scope = { userId: Number(meta.userId), strict: true };
+  const studyId = parsePositiveId(payload.study_id || (/^study:/.test(eventName) ? payload.id : null));
+  if (studyId) {
+    const study = await db.get('SELECT performing_provider_id, assigned_doctor_id FROM studies WHERE id = ?', [studyId]);
+    return Boolean(study && providerScopeAllows(scope, study));
+  }
+  const patientId = parsePositiveId(payload.patient_id);
+  if (patientId) return patientHasProviderVisibleStudy(patientId, scope);
+  const hasPatientIdentifiers = ['patient_id', 'study_id', 'patient_code', 'full_name', 'accession_number', 'study_name']
+    .some(key => payload[key] !== undefined && payload[key] !== null);
+  if (hasPatientIdentifiers || /^(study|patient|approval|pacs|finance|expense|physio):/.test(eventName)) return false;
+  return true;
+}
+const { sseClients, broadcastEvent, subscribeEvents, closeEventStreams, setStrictProviderPrivacy } = createEventBus({
+  db,
+  shouldDeliver: shouldDeliverSseEvent
+});
 
 // ─── Authentication, HTTP-Only Sessions & RBAC Guards ──────────────────────
 
@@ -2456,7 +2474,14 @@ app.put('/api/users/:id/toggle', requireRoles('admin'), async (req, res) => {
 
 // ─── Real-Time Events Stream (SSE) & Network Info ───────────────────────────
 
-app.get('/api/events', requireAuth, (req, res) => {
+app.get('/api/events', requireAuth, async (req, res) => {
+  let strictProviderPrivacy = req.user.role === 'doctor';
+  try {
+    const toggles = await getEffectiveFeatureToggles();
+    strictProviderPrivacy = Boolean(toggles.strict_provider_privacy);
+  } catch (_err) {
+    // If scope cannot be read, a doctor stream remains fail-closed.
+  }
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
@@ -2464,7 +2489,12 @@ app.get('/api/events', requireAuth, (req, res) => {
   res.flushHeaders();
   releaseRequest(req); // Long-lived event streams do not touch the DB after setup.
 
-  sseClients.set(res, { tokenHash: req.sessionTokenHash, userId: req.user.id });
+  sseClients.set(res, {
+    tokenHash: req.sessionTokenHash,
+    userId: req.user.id,
+    role: req.user.role,
+    strictProviderPrivacy
+  });
   res.write(`event: connected\ndata: ${JSON.stringify({ status: 'ok', clients: sseClients.size })}\n\n`);
 
   req.on('close', () => {
@@ -2661,6 +2691,7 @@ app.put('/api/admin/feature-toggles', requireRoles('admin'), async (req, res) =>
       feature_toggles: resolved.toggles,
       available_feature_toggles: resolved.available
     };
+    setStrictProviderPrivacy(Boolean(resolved.toggles.strict_provider_privacy));
     broadcastEvent('settings:updated', payload);
     res.json({
       message: 'تم حفظ إعدادات ميزات التشغيل بنجاح.',
@@ -2971,27 +3002,42 @@ app.put('/api/admin/social-qr', requireRoles('admin'), (req, res, next) => {
 app.get('/api/patients', requireAuth, async (req, res) => {
   try {
     const q = cleanText(req.query.q, 100);
+    const scope = await studyProviderScope(req.user);
+    const countScope = providerScopeSql(scope, 'cs');
+    const dateScope = providerScopeSql(scope, 'ds');
+    const existsScope = providerScopeSql(scope, 'es');
+    const countFilter = countScope.sql ? ` AND ${countScope.sql}` : '';
+    const dateFilter = dateScope.sql ? ` AND ${dateScope.sql}` : '';
+    const patientFilter = existsScope.sql
+      ? `WHERE EXISTS (SELECT 1 FROM studies es WHERE es.patient_id = p.id AND ${existsScope.sql})`
+      : '';
     let rows;
     if (q) {
       const like = `%${q}%`;
+      const where = existsScope.sql
+        ? `WHERE (p.full_name LIKE ? OR p.phone LIKE ? OR p.patient_code LIKE ?)
+           AND EXISTS (SELECT 1 FROM studies es WHERE es.patient_id = p.id AND ${existsScope.sql})`
+        : `WHERE p.full_name LIKE ? OR p.phone LIKE ? OR p.patient_code LIKE ?`;
       rows = await db.all(
         `SELECT p.*,
-                (SELECT COUNT(*) FROM studies s WHERE s.patient_id = p.id) AS studies_count,
-                (SELECT MAX(created_at) FROM studies s WHERE s.patient_id = p.id) AS last_visit
+                (SELECT COUNT(*) FROM studies cs WHERE cs.patient_id = p.id${countFilter}) AS studies_count,
+                (SELECT MAX(ds.created_at) FROM studies ds WHERE ds.patient_id = p.id${dateFilter}) AS last_visit
          FROM patients p
-         WHERE p.full_name LIKE ? OR p.phone LIKE ? OR p.patient_code LIKE ?
+         ${where}
          ORDER BY p.id DESC
          LIMIT 50`,
-        [like, like, like]
+        [...countScope.params, ...dateScope.params, like, like, like, ...existsScope.params]
       );
     } else {
       rows = await db.all(
         `SELECT p.*,
-                (SELECT COUNT(*) FROM studies s WHERE s.patient_id = p.id) AS studies_count,
-                (SELECT MAX(created_at) FROM studies s WHERE s.patient_id = p.id) AS last_visit
+                (SELECT COUNT(*) FROM studies cs WHERE cs.patient_id = p.id${countFilter}) AS studies_count,
+                (SELECT MAX(ds.created_at) FROM studies ds WHERE ds.patient_id = p.id${dateFilter}) AS last_visit
          FROM patients p
+         ${patientFilter}
          ORDER BY p.id DESC
-         LIMIT 200`
+         LIMIT 200`,
+        [...countScope.params, ...dateScope.params, ...existsScope.params]
       );
     }
     res.json(rows);
@@ -3013,6 +3059,15 @@ app.get('/api/patients/check-duplicate', requireAuth, async (req, res) => {
       return res.json({ matches: [] });
     }
 
+    const scope = await studyProviderScope(req.user);
+    const countScope = providerScopeSql(scope, 'cs');
+    const dateScope = providerScopeSql(scope, 'ds');
+    const existsScope = providerScopeSql(scope, 'es');
+    const countFilter = countScope.sql ? ` AND ${countScope.sql}` : '';
+    const dateFilter = dateScope.sql ? ` AND ${dateScope.sql}` : '';
+    const visiblePatientFilter = existsScope.sql
+      ? ` AND EXISTS (SELECT 1 FROM studies es WHERE es.patient_id = p.id AND ${existsScope.sql})`
+      : '';
     const conditions = [];
     const params = [];
 
@@ -3027,10 +3082,10 @@ app.get('/api/patients/check-duplicate', requireAuth, async (req, res) => {
 
     const rows = await db.all(
       `SELECT p.*,
-              (SELECT COUNT(*) FROM studies s WHERE s.patient_id = p.id) AS studies_count,
-              (SELECT MAX(created_at) FROM studies s WHERE s.patient_id = p.id) AS last_visit
+              (SELECT COUNT(*) FROM studies cs WHERE cs.patient_id = p.id${countFilter}) AS studies_count,
+              (SELECT MAX(ds.created_at) FROM studies ds WHERE ds.patient_id = p.id${dateFilter}) AS last_visit
        FROM patients p
-       WHERE ${conditions.join(' OR ')}
+       WHERE (${conditions.join(' OR ')})${visiblePatientFilter}
        ORDER BY
          CASE
            WHEN ? != '' AND REPLACE(REPLACE(REPLACE(COALESCE(p.phone, ''), ' ', ''), '-', ''), '+', '') = ? THEN 0
@@ -3039,7 +3094,8 @@ app.get('/api/patients/check-duplicate', requireAuth, async (req, res) => {
          END,
          p.id DESC
        LIMIT 5`,
-      [...params, phoneDigits, phoneDigits, normalizedName, normalizedName]
+      [...countScope.params, ...dateScope.params, ...params, ...existsScope.params,
+        phoneDigits, phoneDigits, normalizedName, normalizedName]
     );
 
     const matches = rows.map((p) => {
@@ -3060,17 +3116,32 @@ app.get('/api/patients/check-duplicate', requireAuth, async (req, res) => {
   }
 });
 
+// Every ID-based patient route (record, history, attachments, archive and
+// medical-record APIs) shares the same provider visibility gate. A doctor may
+// open a patient only when at least one study is in their provider scope.
+app.use('/api/patients/:id', requireAuth, enforcePatientProviderScope);
+
 app.get('/api/patients/:id', requireAuth, async (req, res) => {
   try {
     const id = parsePositiveId(req.params.id);
     if (!id) return res.status(400).json({ error: 'معرّف المريض غير صالح.' });
 
-    const patient = await db.get(`SELECT * FROM patients WHERE id = ?`, [id]);
+    const readScope = Object.hasOwn(req, 'patientProviderScope')
+      ? req.patientProviderScope
+      : await studyProviderScope(req.user);
+    const patientScope = providerScopeSql(readScope, 'visible');
+    const patient = await db.get(
+      `SELECT p.* FROM patients p WHERE p.id = ?${patientScope.sql
+        ? ` AND EXISTS (SELECT 1 FROM studies visible WHERE visible.patient_id = p.id AND ${patientScope.sql})`
+        : ''}`,
+      [id, ...patientScope.params]
+    );
     if (!patient) return res.status(404).json({ error: 'المريض غير موجود.' });
 
+    const studyScope = providerScopeSql(readScope, 's');
     const studies = await db.all(
-      `SELECT * FROM studies WHERE patient_id = ? ORDER BY id DESC`,
-      [id]
+      `SELECT s.* FROM studies s WHERE s.patient_id = ?${studyScope.sql ? ` AND ${studyScope.sql}` : ''} ORDER BY s.id DESC`,
+      [id, ...studyScope.params]
     );
     res.json({ ...patient, studies: studies.map(sanitizeStudyReport) });
   } catch (err) {
@@ -3338,6 +3409,38 @@ function providerScopeAllows(scope, row) {
   if (!prov) return !scope.strict;
   return prov === scope.userId;
 }
+async function patientHasProviderVisibleStudy(patientId, scope) {
+  if (!scope) return true;
+  const visible = providerScopeSql(scope, 's');
+  const row = await db.get(
+    `SELECT 1 FROM studies s WHERE s.patient_id = ? AND ${visible.sql} LIMIT 1`,
+    [patientId, ...visible.params]
+  );
+  return Boolean(row);
+}
+async function enforcePatientProviderScope(req, res, next) {
+  try {
+    const patientId = parsePositiveId(req.params.id || req.params.patientId);
+    if (!patientId) return next();
+    const scope = await studyProviderScope(req.user);
+    req.patientProviderScope = scope;
+    if (!await patientHasProviderVisibleStudy(patientId, scope)) {
+      return res.status(403).json({ error: 'لا تملك صلاحية الوصول إلى ملف هذا المريض.', code: 'PROVIDER_PRIVACY_LOCKED' });
+    }
+    return next();
+  } catch (err) {
+    console.error('Patient provider-scope check failed:', err);
+    return res.status(503).json({ error: 'تعذر التحقق من صلاحية الوصول؛ أعد المحاولة لاحقاً.' });
+  }
+}
+async function countPatientStudies(patientId, scope) {
+  const visible = providerScopeSql(scope, 's');
+  const row = await db.get(
+    `SELECT COUNT(*) AS total FROM studies s WHERE s.patient_id = ?${visible.sql ? ` AND ${visible.sql}` : ''}`,
+    [patientId, ...visible.params]
+  );
+  return Number(row && row.total) || 0;
+}
 
 app.get('/api/studies', requireAuth, async (req, res) => {
   try {
@@ -3547,7 +3650,10 @@ app.get('/api/studies/:id', requireAuth, async (req, res) => {
 
 // ─── Unified Case ID Lookup & Longitudinal Patient History ──────────────────
 
-async function buildPatientCaseDossier(patientRow, matchedStudyId = null) {
+async function buildPatientCaseDossier(patientRow, matchedStudyId = null, readScope = null) {
+  const rowScope = providerScopeSql(readScope, 's');
+  const visitScope = providerScopeSql(readScope, 'sv');
+  const visitFilter = visitScope.sql ? ` AND ${visitScope.sql}` : '';
   const studyRows = await db.all(
     `SELECT s.*,
             p.patient_code,
@@ -3558,16 +3664,17 @@ async function buildPatientCaseDossier(patientRow, matchedStudyId = null) {
             p.referring_doctor,
             doc.full_name AS assigned_doctor_name,
             doc.username AS assigned_doctor_username,
-            (SELECT COUNT(*) FROM studies sv WHERE COALESCE(sv.visit_id, sv.id) = COALESCE(s.visit_id, s.id) AND sv.status <> 'cancelled') AS visit_study_count,
-            (SELECT group_concat(sv.study_name, ' · ') FROM studies sv WHERE COALESCE(sv.visit_id, sv.id) = COALESCE(s.visit_id, s.id) AND sv.status <> 'cancelled') AS visit_study_names,
-            (SELECT group_concat(sv.id, ',') FROM studies sv WHERE COALESCE(sv.visit_id, sv.id) = COALESCE(s.visit_id, s.id) AND sv.status <> 'cancelled') AS visit_study_ids
+            (SELECT COUNT(*) FROM studies sv WHERE COALESCE(sv.visit_id, sv.id) = COALESCE(s.visit_id, s.id) AND sv.status <> 'cancelled'${visitFilter}) AS visit_study_count,
+            (SELECT group_concat(sv.study_name, ' · ') FROM studies sv WHERE COALESCE(sv.visit_id, sv.id) = COALESCE(s.visit_id, s.id) AND sv.status <> 'cancelled'${visitFilter}) AS visit_study_names,
+            (SELECT group_concat(sv.id, ',') FROM studies sv WHERE COALESCE(sv.visit_id, sv.id) = COALESCE(s.visit_id, s.id) AND sv.status <> 'cancelled'${visitFilter}) AS visit_study_ids
      FROM studies s
      INNER JOIN patients p ON p.id = s.patient_id
-     LEFT JOIN users doc ON doc.id = s.assigned_doctor_id
-     WHERE s.patient_id = ?
+     LEFT JOIN users doc ON doc.id = COALESCE(s.performing_provider_id, s.assigned_doctor_id)
+     WHERE s.patient_id = ?${rowScope.sql ? ` AND ${rowScope.sql}` : ''}
      ORDER BY datetime(s.created_at) DESC, s.id DESC`,
-    [patientRow.id]
+    [...visitScope.params, ...visitScope.params, ...visitScope.params, patientRow.id, ...rowScope.params]
   );
+  if (readScope && !studyRows.length) return null;
 
   let completedCount = 0;
   let totalImages = 0;
@@ -3590,8 +3697,9 @@ async function buildPatientCaseDossier(patientRow, matchedStudyId = null) {
     };
   });
 
-  const resolvedMatchedStudyId = matchedStudyId
-    || (enrichedStudies.length > 0 ? enrichedStudies[0].id : null);
+  const resolvedMatchedStudyId = enrichedStudies.some(study => Number(study.id) === Number(matchedStudyId))
+    ? Number(matchedStudyId)
+    : (enrichedStudies.length > 0 ? enrichedStudies[0].id : null);
 
   return {
     patient: {
@@ -3620,6 +3728,7 @@ app.get('/api/cases/lookup', requireAuth, async (req, res) => {
       return res.status(400).json({ error: 'أدخل رقم الحالة (ID) أو كود المريض أو رقم الفحص للبحث.' });
     }
 
+    const readScope = await studyProviderScope(req.user);
     const normalized = rawQuery.replace(/^#/, '').trim();
     let matchedPatient = null;
     let matchedStudyId = null;
@@ -3673,24 +3782,25 @@ app.get('/api/cases/lookup', requireAuth, async (req, res) => {
         [like, like, like, like]
       );
 
-      if (candidates.length === 1) {
-        matchedPatient = candidates[0];
+      const visibleCandidates = [];
+      for (const candidate of candidates) {
+        if (await patientHasProviderVisibleStudy(candidate.id, readScope)) visibleCandidates.push(candidate);
+      }
+      if (visibleCandidates.length === 1) {
+        matchedPatient = visibleCandidates[0];
         const matchingStudy = await db.get(
           `SELECT id FROM studies WHERE patient_id = ? AND UPPER(accession_number) LIKE UPPER(?) ORDER BY id DESC LIMIT 1`,
           [matchedPatient.id, like]
         );
         if (matchingStudy) matchedStudyId = matchingStudy.id;
-      } else if (candidates.length > 1) {
+      } else if (visibleCandidates.length > 1) {
         const listWithCounts = await Promise.all(
-          candidates.map(async (p) => {
-            const c = await db.get(`SELECT COUNT(*) AS total FROM studies WHERE patient_id = ?`, [p.id]);
-            return {
-              ...p,
-              case_id: p.patient_code,
-              short_case_id: `#${p.id}`,
-              study_count: c ? c.total : 0
-            };
-          })
+          visibleCandidates.map(async (p) => ({
+            ...p,
+            case_id: p.patient_code,
+            short_case_id: `#${p.id}`,
+            study_count: await countPatientStudies(p.id, readScope)
+          }))
         );
         return res.json({
           multiple: true,
@@ -3703,7 +3813,8 @@ app.get('/api/cases/lookup', requireAuth, async (req, res) => {
       return res.status(404).json({ error: `لم يتم العثور على ملف حالة مطابق لـ "${rawQuery}".` });
     }
 
-    const dossier = await buildPatientCaseDossier(matchedPatient, matchedStudyId);
+    const dossier = await buildPatientCaseDossier(matchedPatient, matchedStudyId, readScope);
+    if (!dossier) return res.status(404).json({ error: `لم يتم العثور على ملف حالة مطابق لـ "${rawQuery}".` });
     res.json({ multiple: false, ...dossier });
   } catch (err) {
     console.error('GET /api/cases/lookup error:', err);
@@ -3719,7 +3830,11 @@ app.get('/api/patients/:id/history', requireAuth, async (req, res) => {
     const patient = await db.get(`SELECT * FROM patients WHERE id = ?`, [patientId]);
     if (!patient) return res.status(404).json({ error: 'ملف المريض غير موجود.' });
 
-    const dossier = await buildPatientCaseDossier(patient);
+    const readScope = Object.hasOwn(req, 'patientProviderScope')
+      ? req.patientProviderScope
+      : await studyProviderScope(req.user);
+    const dossier = await buildPatientCaseDossier(patient, null, readScope);
+    if (!dossier) return res.status(404).json({ error: 'ملف المريض غير موجود.' });
     res.json(dossier);
   } catch (err) {
     console.error('GET /api/patients/:id/history error:', err);
@@ -7430,6 +7545,10 @@ async function resolveStudyMiddleware(req, res, next) {
       [id]
     );
     if (!study) return res.status(404).json({ error: 'الفحص غير موجود.' });
+    const scope = await studyProviderScope(req.user);
+    if (!providerScopeAllows(scope, study)) {
+      return res.status(403).json({ error: 'هذه الحالة مسندة لطبيب/أخصائي آخر.', code: 'PROVIDER_PRIVACY_LOCKED' });
+    }
 
     // Reads must not create empty folders for every study that is merely viewed.
     const readOnly = req.method === 'GET' || req.method === 'HEAD';
