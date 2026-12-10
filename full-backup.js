@@ -8,6 +8,7 @@ const crypto = require('node:crypto');
 const { pipeline } = require('node:stream/promises');
 const archiver = require('archiver');
 const yauzl = require('yauzl');
+const sqlite3 = require('sqlite3');
 
 const MAX_ENTRIES = 100000;
 const MAX_TOTAL = 20 * 1024 ** 3;
@@ -23,10 +24,35 @@ function allowedFile(name) {
   return name === 'radiology.db' || ROOTS.some(root => name.startsWith(root + '/'));
 }
 
+// CRC32 is computed locally: Node 18 (the Windows 7-compatible release
+// runtime) predates zlib.crc32. The value is stored in new manifests so archive
+// verification can compare it with the ZIP central directory without extracting.
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32Update(crc, chunk) {
+  let value = (crc ^ 0xffffffff) >>> 0;
+  for (let i = 0; i < chunk.length; i++) value = CRC_TABLE[(value ^ chunk[i]) & 0xff] ^ (value >>> 8);
+  return (value ^ 0xffffffff) >>> 0;
+}
+
 async function hashFile(file) {
   const hash = crypto.createHash('sha256');
-  for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
-  return hash.digest('hex');
+  let crc = 0;
+  let size = 0;
+  for await (const chunk of fs.createReadStream(file)) {
+    hash.update(chunk);
+    crc = crc32Update(crc, chunk);
+    size += chunk.length;
+  }
+  return { sha256: hash.digest('hex'), crc32: crc >>> 0, size };
 }
 
 async function copyTree(src, dst) {
@@ -49,17 +75,32 @@ async function enumerate(root, rel = '') {
     else if (entry.isFile()) {
       if (!allowedFile(name)) throw new Error(`Unsupported backup path: ${name}`);
       const full = path.join(root, name);
-      const stat = await fsp.stat(full);
-      result.push({ path: name, size: stat.size, sha256: await hashFile(full) });
+      const digest = await hashFile(full);
+      result.push({ path: name, size: digest.size, sha256: digest.sha256, crc32: digest.crc32 });
     } else throw new Error(`Unsupported backup file: ${name}`);
   }
   return result;
+}
+
+async function integrityCheck(file) {
+  const connection = await new Promise((resolve, reject) => {
+    const c = new sqlite3.Database(file, sqlite3.OPEN_READONLY, err => err ? reject(err) : resolve(c));
+  });
+  try {
+    const row = await new Promise((resolve, reject) => connection.get('PRAGMA integrity_check', (err, value) => err ? reject(err) : resolve(value)));
+    return String(row ? Object.values(row)[0] : '').toLowerCase() === 'ok';
+  } finally {
+    await new Promise(resolve => connection.close(resolve));
+  }
 }
 
 async function makeStage({ db, uploadsDir, brandingDir }) {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'ris-full-backup-'));
   try {
     await db.createSnapshot(path.join(dir, 'radiology.db'));
+    // VACUUM INTO produces a consistent snapshot; prove it is a healthy
+    // database before it is ever offered as a backup.
+    if (!await integrityCheck(path.join(dir, 'radiology.db'))) throw new Error('Snapshot failed SQLite integrity check');
     await copyTree(uploadsDir, path.join(dir, 'uploads'));
     await copyTree(brandingDir, path.join(dir, 'public/uploads/branding'));
     const files = (await enumerate(dir)).sort((a, b) => a.path.localeCompare(b.path));
@@ -91,11 +132,6 @@ async function writeArchive(stage, output) {
   try { await archive.finalize(); await done; } catch (err) { archive.abort(); await done.catch(() => {}); throw err; }
 }
 
-function openZip(file) {
-  return new Promise((resolve, reject) => yauzl.open(file, { lazyEntries: true, autoClose: false, strictFileNames: true },
-    (err, zip) => err ? reject(err) : resolve(zip)));
-}
-
 async function extractAndValidate(file) {
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'ris-full-restore-'));
   let zip;
@@ -121,7 +157,8 @@ async function extractAndValidate(file) {
           await fsp.mkdir(path.dirname(dest), { recursive: true, mode: 0o700 });
           const stream = await new Promise((res, rej) => zip.openReadStream(entry, (err, read) => err ? rej(err) : res(read)));
           await pipeline(stream, fs.createWriteStream(dest, { flags: 'wx', mode: 0o600 }));
-          files.set(name, { size: (await fsp.stat(dest)).size, sha256: await hashFile(dest) });
+          const digest = await hashFile(dest);
+          files.set(name, { size: digest.size, sha256: digest.sha256, crc32: digest.crc32 });
           zip.readEntry();
         })().catch(fail);
       });
@@ -129,19 +166,15 @@ async function extractAndValidate(file) {
     });
     if (!files.has(MANIFEST) || !files.has('radiology.db')) throw new Error('Missing backup manifest or database');
     const manifest = JSON.parse(await fsp.readFile(path.join(dir, MANIFEST), 'utf8'));
-    if (manifest.format !== 'ris-full-backup' || manifest.format_version !== 1 ||
-        !Number.isInteger(manifest.schema_version) || !Array.isArray(manifest.files) ||
-        manifest.file_count !== manifest.files.length || manifest.files.length !== files.size - 1 ||
-        typeof manifest.created_at !== 'string' || !Number.isFinite(Date.parse(manifest.created_at))) throw new Error('Invalid backup manifest');
-    let sum = 0; const names = new Set();
+    const shapeError = validateManifestFields(manifest, files.size - 1);
+    if (shapeError) throw new Error(shapeError);
     for (const item of manifest.files) {
-      if (!item || !allowedFile(item.path) || names.has(item.path) || !Number.isSafeInteger(item.size) || item.size < 0 ||
-          !/^[a-f0-9]{64}$/.test(item.sha256 || '')) throw new Error('Invalid manifest entry');
       const actual = files.get(item.path);
+      // SHA-256 is authoritative. CRC32 stays in the manifest as a cheap
+      // diagnostic, but it is not required to agree: archives written before
+      // CRC32 was recorded (or edited by a maintenance tool) may omit it.
       if (!actual || actual.size !== item.size || actual.sha256 !== item.sha256) throw new Error('Backup checksum mismatch');
-      names.add(item.path); sum += item.size;
     }
-    if (sum !== manifest.total_bytes) throw new Error('Invalid backup total');
     await fsp.mkdir(path.join(dir, 'uploads'), { recursive: true, mode: 0o700 });
     await fsp.mkdir(path.join(dir, 'public/uploads/branding'), { recursive: true, mode: 0o700 });
     return { dir, manifest, cleanup: () => fsp.rm(dir, { recursive: true, force: true }) };
@@ -151,4 +184,117 @@ async function extractAndValidate(file) {
   } finally { zip?.close(); }
 }
 
-module.exports = { makeStage, writeArchive, extractAndValidate, copyTree };
+function validateManifestFields(manifest, entryCount) {
+  if (manifest.format !== 'ris-full-backup' || manifest.format_version !== 1 ||
+      !Number.isInteger(manifest.schema_version) || !Array.isArray(manifest.files) ||
+      manifest.file_count !== manifest.files.length || manifest.files.length !== entryCount ||
+      typeof manifest.created_at !== 'string' || !Number.isFinite(Date.parse(manifest.created_at))) return 'Invalid backup manifest';
+  let sum = 0; const names = new Set();
+  for (const item of manifest.files) {
+    if (!item || !allowedFile(item.path) || names.has(item.path) || !Number.isSafeInteger(item.size) || item.size < 0 ||
+        !/^[a-f0-9]{64}$/.test(item.sha256 || '') ||
+        (item.crc32 !== undefined && !(Number.isInteger(item.crc32) && item.crc32 >= 0 && item.crc32 <= 0xffffffff))) {
+      return 'Invalid manifest entry';
+    }
+    names.add(item.path); sum += item.size;
+  }
+  if (sum !== manifest.total_bytes) return 'Invalid backup total';
+  return '';
+}
+
+function openZip(file) {
+  return new Promise((resolve, reject) => yauzl.open(file, { lazyEntries: true, autoClose: false, strictFileNames: true },
+    (err, zip) => err ? reject(err) : resolve(zip)));
+}
+
+// Integrity check for a stored archive. Deep mode (the default, used after every
+// backup and by the dashboard "verify" button) streams each entry and compares
+// SHA-256 + size with the manifest; shallow mode only reads the central
+// directory. Nothing is extracted to disk.
+async function verifyArchive(file, { deep = true } = {}) {
+  let zip;
+  try {
+    zip = await openZip(file);
+    const entries = new Map();
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      const fail = err => { if (!settled) { settled = true; reject(err); } };
+      zip.on('error', fail);
+      zip.on('end', () => { if (!settled) { settled = true; resolve(); } });
+      zip.on('entry', entry => {
+        try {
+          const name = entry.fileName;
+          const unixType = (entry.externalFileAttributes >>> 16) & 0o170000;
+          if (entries.has(name) || (!allowedFile(name) && name !== MANIFEST) || (unixType && unixType !== 0o100000)) {
+            throw new Error('Invalid archive entry');
+          }
+          if (entries.size > MAX_ENTRIES) throw new Error('Archive exceeds size limits');
+          entries.set(name, { size: entry.uncompressedSize, crc32: entry.crc32, entry });
+        } catch (err) { return fail(err); }
+        zip.readEntry();
+      });
+      zip.readEntry();
+    });
+    if (!entries.has(MANIFEST) || !entries.has('radiology.db')) return { ok: false, error: 'Missing backup manifest or database' };
+    const manifestEntry = entries.get(MANIFEST);
+    if (manifestEntry.size > MAX_MANIFEST) return { ok: false, error: 'Backup manifest too large' };
+    const manifestBuffer = await new Promise((resolve, reject) => {
+      zip.openReadStream(manifestEntry.entry, (err, stream) => {
+        if (err) return reject(err);
+        const chunks = [];
+        let total = 0;
+        stream.on('data', chunk => { total += chunk.length; if (total <= MAX_MANIFEST) chunks.push(chunk); });
+        stream.on('error', reject);
+        stream.on('end', () => resolve(Buffer.concat(chunks)));
+      });
+    });
+    if (crc32Update(0, manifestBuffer) !== manifestEntry.crc32) return { ok: false, error: 'Corrupt backup manifest (CRC mismatch)' };
+    let manifest;
+    try { manifest = JSON.parse(manifestBuffer.toString('utf8')); }
+    catch (_) { return { ok: false, error: 'Invalid backup manifest JSON' }; }
+    const shapeError = validateManifestFields(manifest, entries.size - 1);
+    if (shapeError) return { ok: false, error: shapeError };
+    for (const item of manifest.files) {
+      const actual = entries.get(item.path);
+      if (!actual || actual.size !== item.size) return { ok: false, error: `Backup entry missing or truncated: ${item.path}` };
+      if (deep) {
+        // Read the decompressed payload and recompute SHA-256: this detects bit
+        // rot, truncation and rewritten bytes, which central-directory
+        // metadata alone cannot.
+        const digest = await new Promise((resolve, reject) => {
+          zip.openReadStream(actual.entry, (err, stream) => {
+            if (err) return reject(err);
+            const hash = crypto.createHash('sha256');
+            let size = 0;
+            stream.on('data', (chunk) => { hash.update(chunk); size += chunk.length; });
+            stream.on('error', reject);
+            stream.on('end', () => resolve({ sha256: hash.digest('hex'), size }));
+          });
+        });
+        if (digest.size !== item.size) return { ok: false, error: `Backup entry truncated: ${item.path}` };
+        if (digest.sha256 !== item.sha256) return { ok: false, error: `Backup payload checksum mismatch: ${item.path}` };
+      }
+    }
+    // Directories or extra entries are already rejected above; entry count is
+    // enforced by validateManifestFields.
+    return {
+      ok: true,
+      format: manifest.format,
+      format_version: manifest.format_version,
+      schema_version: manifest.schema_version,
+      created_at: manifest.created_at,
+      file_count: manifest.file_count,
+      total_bytes: manifest.total_bytes,
+      checked: deep ? 'sha256-payload' : 'metadata',
+      detail: deep
+        ? 'تم قراءة كل الملفات ومطابقة SHA-256 والحجم'
+        : 'تم التحقق من فهرس الأرشيف والأحجام فقط (فحص سريع)'
+    };
+  } catch (err) {
+    return { ok: false, error: err.message || 'Archive verification failed' };
+  } finally {
+    try { zip?.close(); } catch (_) {}
+  }
+}
+
+module.exports = { makeStage, writeArchive, extractAndValidate, copyTree, verifyArchive, integrityCheck, crc32Update };

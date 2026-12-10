@@ -54,6 +54,10 @@ Name: "{commonappdata}\MedCore\logs"; Permissions: admins-full system-full users
 Source: "..\dist\medcore-release\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "MedCoreServiceHost.cs"; DestDir: "{app}"; Flags: ignoreversion
 Source: "Open-MedCore.vbs"; DestDir: "{app}"; Flags: ignoreversion
+Source: "install-autostart.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "install-autostart.cmd"; DestDir: "{app}"; Flags: ignoreversion
+Source: "uninstall-autostart.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "uninstall-autostart.cmd"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{commondesktop}\{#MyAppName}"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\Open-MedCore.vbs"""; WorkingDir: "{app}"; Comment: "فتح منظومة MedCore لإدارة المنشآت الطبية (Powered by MK)"
@@ -73,9 +77,11 @@ Filename: "{sys}\sc.exe"; Parameters: "description {#MyServiceName} ""MedCore Lo
 Filename: "{sys}\sc.exe"; Parameters: "failure {#MyServiceName} reset= 86400 actions= restart/5000/restart/10000/restart/30000"; Flags: runhidden waituntilterminated; StatusMsg: "Configuring Auto-Recovery policy..."
 Filename: "{sys}\sc.exe"; Parameters: "failureflag {#MyServiceName} 1"; Flags: runhidden waituntilterminated
 
-; 4. Open TCP port 3000 in Windows Defender Firewall for clinic/center LAN devices
+; 4. Open TCP port 3000 in Windows Defender Firewall for clinic/center LAN devices.
+;    Restricted to the local subnet on Private/Domain profiles: the medical server
+;    must never be reachable from the internet.
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""MedCore Medical System (TCP {#MyAppPort})"""; Flags: runhidden waituntilterminated
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""MedCore Medical System (TCP {#MyAppPort})"" dir=in action=allow protocol=TCP localport={#MyAppPort} profile=private,domain,public"; Flags: runhidden waituntilterminated; StatusMsg: "Opening port {#MyAppPort} in Windows Defender Firewall..."
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""MedCore Medical System (TCP {#MyAppPort})"" dir=in action=allow protocol=TCP localport={#MyAppPort} profile=private,domain remoteip=LocalSubnet"; Flags: runhidden waituntilterminated; StatusMsg: "Opening port {#MyAppPort} in Windows Defender Firewall (local subnet only)..."
 
 ; 5. Start MedCoreService immediately and offer to launch MedCore in browser
 Filename: "{sys}\sc.exe"; Parameters: "start {#MyServiceName}"; Flags: runhidden waituntilterminated; StatusMsg: "Starting MedCore server..."

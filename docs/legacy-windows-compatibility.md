@@ -1,6 +1,6 @@
 # MedCore RIS — Legacy Windows & Microsoft Word Compatibility
 
-_Last updated: 2026-12-09 (round-5 release-blocker stabilization) · Scope: Word Helper (desktop-listener), MedCore server installers, the Word taskpane add-in, and the RIS web UI._
+_Last updated: 2026-12-10 (central server, Windows service autostart, storage relocation and backups) · Scope: Word Helper (desktop-listener), MedCore server installers, the Word taskpane add-in, and the RIS web UI._
 
 > **Honesty banner.** This document records *statically verified* contracts (CI-enforced source checks, installer floors, and loopback benchmarks) plus a *manual verification matrix* that must be run on **physical machines** before any cell is claimed as physically verified. **No physical Windows/Word hardware was used for this document.** Rows marked "not yet verified" are not supported claims. Do not delay the PR #66 release over this file — it is the checklist for the release-candidate sign-off, not a release blocker. The closure-confirmation wait, the companion-failure path and the install/uninstall session backups added in the latest stabilization round have likewise **not** been exercised on physical Windows/Word hardware — they are source-verified and unit-tested only.
 
@@ -115,6 +115,24 @@ For each cell: install **elevated as an administrator** (UAC prompt; a reboot is
 | x86 Windows | ✗ unsupported — do not test | | | | | | |
 
 Also verify, per machine class: a second Windows user launching the helper cannot see or affect the first user's session (per-user profile, per-user lock, one Word instance at a time); a visibly-dead helper's stale lock blocks launch with a clear Arabic dialog naming the **full** lock-file path — **no** second session starts and the clinician is told exactly how to recover: (1) verify in Task Manager that the helper process for that session is terminated (not merely «not responding»), and (2) verify that the specific `Report_Case_*.docx` of that session is closed inside Word (no window, nothing open on it); only then delete `word-helper.lock` once, or restart the PC. The three-second launch grace is never accepted as proof the document closed; when document closure is uncertain the DOCX is preserved (copy it to safe storage) and the lock is left in place — PACS chip appears only on imaging studies; `/api/word-addin/config` with a valid `wlt_` Bearer returns 200 and contains no patient identifiers (DevTools/Fiddler); the helper never deletes or renames `%LOCALAPPDATA%\ManzoumaWordHelper\sessions` (contents survive uninstall/upgrade); and the timestamped backups (`preserved-on-upgrade-*` / `preserved-on-uninstall-*`) appear next to `sessions\` after install/uninstall whenever sessions hold files — verify them, then decide whether to keep or purge them per center policy. **Inherited legacy uninstall records** from builds whose rules removed `sessions\` recursively cannot be intercepted by the current uninstaller; the upgrade/uninstall backups above are the mitigation. Verify the **multi-profile** coverage: with sessions under at least two Windows accounts (e.g. `C:\Users\DrA\AppData\Local\ManzoumaWordHelper\sessions` and `C:\Users\DrB\...`), an install/upgrade or uninstall run from a third, elevated account must create `preserved-*` siblings inside **each** of those profiles. Verify the abort path works on both paths: with a non-empty `sessions\` tree in any profile, an unreadable session file must make the **installer/upgrade** and the **uninstaller** abort (Arabic error dialog, sessions untouched, nothing installed or removed) — and with healthy `sessions\` trees, the `preserved-*` folders must appear next to each `sessions\` before anything is changed. Verify the **server-first upgrade order**: after upgrading the server, then the helper, every companion feature works; an add-in served by the previous server build must receive `401` from the bridge (authentication is never relaxed). If rolling back to a **legacy** installer build, copy any preserved clinical DOCX to approved storage *before* running that uninstaller.
+
+## 7.1 Central server, Windows service and automatic startup (current release)
+
+The central-server work added a Windows service host, a portable scheduled-task launcher, an admin system tab, data-location migration and managed backups. None of it removes a Windows 7/8.1 code path, and nothing in it requires Windows 10+ exclusively — but the Windows-specific parts below are **source-verified and unit-tested only**.
+
+| Item | Static / CI status | Physical Windows status |
+|---|---|---|
+| `installer/MedCoreServiceHost.cs` compiles with the in-box .NET Framework 4 `csc.exe` (C# 5 syntax only, no `async`/`await`, no LINQ) | Enforced by `tests/win7-compat.test.js` (file is listed and scanned for banned ES features) | **Not compiled or run on a Windows machine in this round** |
+| Service registration `sc create ... start= auto obj= LocalSystem` + `failure` restart policy | Present in `medcore-setup.iss`, asserted by installer tests | Not executed |
+| Startup **before** interactive login | Design of `AtStartup`/service start | Not executed |
+| Portable `install-autostart.ps1` (SYSTEM task, `AtStartup`, restart 999×) | Script reviewed; behaviour mirrors the service host | Not executed |
+| Firewall rule `Private,Domain` + `RemoteAddress LocalSubnet` | Narrowed in both the installer and the PowerShell script | Not executed |
+| Duplicate-instance protection (lock file, port probe, named mutex) | **Automated**: `tests/system-operations.test.js` (refuses a second instance, keeps the first serving) and `tests/server-lock.test.js` | Mutex path not executed (Linux has no named mutexes) |
+| Crash recovery with backoff 5→60 s | Supervisor logic reviewed | Not executed |
+| Windows 7 SP1 / 8.1 | Target, as before | **Unverified** — remains a documented target, not a support claim |
+| Windows 10 / 11 x64 | Target | **Unverified** in this round; manual checklist in [WINDOWS-AUTOSTART.md](WINDOWS-AUTOSTART.md#6-قائمة-التحقق-على-جهاز-windows-فعلي-مطلوبة-قبل-الإصدار) |
+
+Known limitation to fix before release: stopping the service terminates the child process (`Process.Kill()`) without an in-process graceful-shutdown handshake. SQLite WAL keeps the database consistent, but in-flight HTTP requests are cut. This is tracked as a mandatory pre-release task in the implementation report.
 
 ## 8. Sign-off (to be completed on physical machines)
 
