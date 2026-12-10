@@ -421,32 +421,6 @@ end;
 //   MK-MedCore-Client-Setup.exe /SERVERURL=192.168.1.10:3000
 // The interactive path is the connection wizard (identity-proof + elevation),
 // which runs after installation whenever no address was provided.
-function GetServerUrl(Param: String): String;
-var
-  raw: String;
-begin
-  raw := Trim(ExpandConstant('{param:SERVERURL|}'));
-  if raw = '' then
-  begin
-    Result := '';
-    Exit;
-  end;
-  if not IsValidServerText(raw) then
-  begin
-    Log('MedCore Client: ignoring the invalid /SERVERURL parameter.');
-    Result := '';
-    Exit;
-  end;
-  Result := NormalizeServerText(raw);
-end;
-
-// The wizard runs after a normal install only when the address is still unknown
-// (no /SERVERURL parameter; the wizard itself fills HKLM when it saves).
-function NeedsConnectionWizard(): Boolean;
-begin
-  Result := GetServerUrl('') = '';
-end;
-
 function IsValidServerText(Value: String): Boolean;
 var
   v: String;
@@ -473,3 +447,30 @@ begin
     v := 'http://' + v;
   Result := v;
 end;
+
+function GetServerUrl(Param: String): String;
+var
+  raw: String;
+begin
+  raw := Trim(ExpandConstant('{param:SERVERURL|}'));
+  if raw = '' then
+  begin
+    Result := '';
+    Exit;
+  end;
+  if not IsValidServerText(raw) then
+  begin
+    Log('MedCore Client: ignoring the invalid /SERVERURL parameter.');
+    Result := '';
+    Exit;
+  end;
+  Result := NormalizeServerText(raw);
+end;
+
+// The wizard runs after a normal install only when the address is still unknown
+// (no /SERVERURL parameter; the wizard itself fills HKLM when it saves).
+function NeedsConnectionWizard(): Boolean;
+begin
+  Result := GetServerUrl('') = '';
+end;
+
