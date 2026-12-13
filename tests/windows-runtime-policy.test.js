@@ -82,8 +82,10 @@ test('licensing hostname fallback remains safe when platform hostname APIs fail'
   assert.doesNotMatch(licensing, /String\(os\.hostname\(\)/);
 });
 
-test('the license paste button and silent watchdog launcher remain available', () => {
+test('the license panel is hidden in development but can return when enforcement is enabled', () => {
   const admin = read('public', 'admin.html');
+  assert.match(admin, /id="licenseSystemCard" class="hidden/);
+  assert.match(admin, /classList\.toggle\('hidden', !enforcementEnabled\)/);
   assert.match(admin, /id="pasteLicenseKeyBtn"/);
   assert.match(admin, /navigator\.clipboard\.readText\(\)/);
   assert.match(admin, /credentials: 'include'/);

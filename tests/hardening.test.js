@@ -364,7 +364,7 @@ test('server shuts down cleanly on SIGTERM and explains a busy port', { timeout:
   const listener = net.createServer();
   await new Promise(resolve => listener.listen(0, '0.0.0.0', resolve));
   const port = listener.address().port;
-  const env = { ...process.env, PORT: String(port), RIS_DB_PATH: path.join(temp, 'db.sqlite'),
+  const env = { ...process.env, PORT: String(port), RIS_LICENSE_ENFORCEMENT: 'true', RIS_DB_PATH: path.join(temp, 'db.sqlite'),
     RIS_UPLOADS_DIR: path.join(temp, 'uploads'), RIS_BRANDING_DIR: path.join(temp, 'branding'), DEFAULT_ADMIN_PASSWORD: 'testadmin' };
   const busy = spawnSync(process.execPath, ['server.js'], { cwd: root, env, encoding: 'utf8', timeout: 20000 });
   await new Promise(resolve => listener.close(resolve));

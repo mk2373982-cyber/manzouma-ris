@@ -25,7 +25,7 @@ test('study transitions are role- and workflow-gated, terminal and audited', { t
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-transitions-'));
   const port = 32000 + Math.floor(Math.random() * 20000);
   const testKeys = crypto.generateKeyPairSync('ed25519', { publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
-  const env = { ...process.env, PORT: String(port), RIS_LICENSE_PUBLIC_KEY: testKeys.publicKey, RIS_DB_PATH: path.join(temp, 'db.sqlite'),
+  const env = { ...process.env, PORT: String(port), RIS_LICENSE_ENFORCEMENT: 'true', RIS_LICENSE_PUBLIC_KEY: testKeys.publicKey, RIS_DB_PATH: path.join(temp, 'db.sqlite'),
     RIS_UPLOADS_DIR: path.join(temp, 'uploads'), RIS_BRANDING_DIR: path.join(temp, 'branding'), DEFAULT_ADMIN_PASSWORD: 'testadmin' };
   const child = spawn(process.execPath, ['server.js'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const closed = new Promise(resolve => child.once('close', resolve));
@@ -191,7 +191,7 @@ test('sensitive study edits require authorization and preserve finance and audit
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-sensitive-edits-'));
   const port = 32000 + Math.floor(Math.random() * 20000);
   const testKeys = crypto.generateKeyPairSync('ed25519', { publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
-  const env = { ...process.env, PORT: String(port), RIS_LICENSE_PUBLIC_KEY: testKeys.publicKey, RIS_DB_PATH: path.join(temp, 'db.sqlite'),
+  const env = { ...process.env, PORT: String(port), RIS_LICENSE_ENFORCEMENT: 'true', RIS_LICENSE_PUBLIC_KEY: testKeys.publicKey, RIS_DB_PATH: path.join(temp, 'db.sqlite'),
     RIS_UPLOADS_DIR: path.join(temp, 'uploads'), RIS_BRANDING_DIR: path.join(temp, 'branding'), DEFAULT_ADMIN_PASSWORD: 'testadmin' };
   const child = spawn(process.execPath, ['server.js'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const closed = new Promise(resolve => child.once('close', resolve));

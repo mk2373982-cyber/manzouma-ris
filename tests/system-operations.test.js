@@ -43,6 +43,7 @@ async function startManualServer(t, overrides = {}) {
   const licenseKeys = createTestLicenseKeys();
   const env = {
     ...process.env,
+    RIS_LICENSE_ENFORCEMENT: 'true',
     PORT: String(port),
     RIS_LICENSE_PUBLIC_KEY: licenseKeys.publicKey,
     RIS_DB_PATH: path.join(temp, 'db.sqlite'),

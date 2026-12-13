@@ -18,7 +18,7 @@ test('API, permissions, audit, approvals, expenses and realtime', { timeout: 600
     publicKeyEncoding: { type: 'spki', format: 'pem' },
     privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
   });
-  const env = { ...process.env, PORT: String(port), RIS_DB_PATH: path.join(temp, 'db.sqlite'), RIS_UPLOADS_DIR: path.join(temp, 'uploads'), RIS_BRANDING_DIR: path.join(temp, 'branding'), DEFAULT_ADMIN_PASSWORD: 'testadmin', DEFAULT_RECEPTION_PASSWORD: 'testrec', RIS_LICENSE_PUBLIC_KEY: keys.publicKey };
+  const env = { ...process.env, PORT: String(port), RIS_LICENSE_ENFORCEMENT: 'true', RIS_DB_PATH: path.join(temp, 'db.sqlite'), RIS_UPLOADS_DIR: path.join(temp, 'uploads'), RIS_BRANDING_DIR: path.join(temp, 'branding'), DEFAULT_ADMIN_PASSWORD: 'testadmin', DEFAULT_RECEPTION_PASSWORD: 'testrec', RIS_LICENSE_PUBLIC_KEY: keys.publicKey };
   const child = spawn(process.execPath, ['server.js'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const childClosed = new Promise(resolve => child.once('close', resolve));
   let output = ''; child.stdout.on('data', b => output += b); child.stderr.on('data', b => output += b);

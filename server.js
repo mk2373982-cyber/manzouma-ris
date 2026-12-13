@@ -2555,6 +2555,7 @@ function removeOldBrandingFileIfManaged(assetUrl) {
 }
 
 app.get('/api/license/status', requireAuth, async (_req, res) => {
+  if (!db.isLicenseEnforcementEnabled()) return res.status(404).json({ error: 'Not found' });
   try {
     const license = await db.getSystemLicenseState();
     res.json(license);
@@ -2565,6 +2566,7 @@ app.get('/api/license/status', requireAuth, async (_req, res) => {
 });
 
 app.post('/api/license/activate', requireRoles('admin'), async (req, res) => {
+  if (!db.isLicenseEnforcementEnabled()) return res.status(404).json({ error: 'Not found' });
   try {
     const rawKey = typeof req.body?.license_key === 'string' ? req.body.license_key.trim() : '';
     if (!rawKey) {
