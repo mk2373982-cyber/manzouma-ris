@@ -706,6 +706,8 @@ test('MedCore commercial packaging stages clean bundle, enforces %PROGRAMDATA%\\
     assert.ok(result.auditedFiles > 10);
     assert.equal(fs.existsSync(path.join(stageDir, 'vendor-portal')), false);
     assert.equal(fs.existsSync(path.join(stageDir, 'tests')), false);
+    assert.equal(fs.existsSync(path.join(stageDir, 'scripts', 'run-local-dev.js')), false,
+      'the local development launcher must never enter the commercial bundle');
 
     // Prove auditStagedClientTree rejects planted private keys or vendor-portal files
     const leakedDir = path.join(stageDir, 'vendor-portal');
@@ -724,6 +726,7 @@ test('MedCore commercial packaging stages clean bundle, enforces %PROGRAMDATA%\\
   // 3. Validate Inno Setup installer (`installer/medcore-setup.iss`) requirements
   const issContent = fs.readFileSync(path.join(ROOT_DIR, 'installer', 'medcore-setup.iss'), 'utf8');
   assert.match(issContent, /OutputBaseFilename=MK-MedCore-Server-Setup/);
+  assert.doesNotMatch(issContent, /MEDCORE_DEV_LICENSE_BYPASS/);
   assert.match(issContent, /\{commonappdata\}\\MedCore/);
   assert.match(issContent, /sc\.exe.*create \{#MyServiceName\}.*start= auto/);
   assert.match(issContent, /sc\.exe.*failure \{#MyServiceName\}.*restart\/5000/);
