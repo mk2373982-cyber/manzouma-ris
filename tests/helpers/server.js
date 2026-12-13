@@ -54,7 +54,7 @@ async function startTestServer(t, overrides = {}) {
     // can never influence the developer's real data root.
     MEDCORE_CONFIG_DIR: path.join(temp, 'config'), RIS_LOGS_DIR: path.join(temp, 'logs'),
     RIS_BACKUPS_DIR: path.join(temp, 'backups'),
-    RIS_TRUST_PROXY: 'false', RIS_PUBLIC_ORIGIN: '',
+    RIS_TRUST_PROXY: 'false', RIS_PUBLIC_ORIGIN: '', RIS_LICENSE_ENFORCEMENT: 'true',
     MEDCORE_BIND_HOST: '127.0.0.1', MEDCORE_ALLOW_INSECURE_LAN_HTTP: '',
     ...(testLicenseKeys ? { RIS_LICENSE_PUBLIC_KEY: testLicenseKeys.publicKey } : {}),
     ...overrides };

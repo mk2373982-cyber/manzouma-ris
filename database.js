@@ -1198,7 +1198,46 @@ async function recordSystemClockActivity(customNowMs = null) {
   } catch (_) {}
 }
 
+function isLicenseEnforcementEnabled() {
+  return /^(1|true|yes|on)$/i.test(String(process.env.RIS_LICENSE_ENFORCEMENT || '').trim());
+}
+
 async function getSystemLicenseState(options = null) {
+  if (!isLicenseEnforcementEnabled()) {
+    // Temporary development bypass: keep the application fully usable while
+    // the licensing system is being developed. Set RIS_LICENSE_ENFORCEMENT=true
+    // to restore signed-key checks and the facility/add-on entitlements.
+    const mode = licensing.getFacilityModeMeta('polyclinic');
+    return {
+      is_active: true,
+      status: 'disabled',
+      code: 'LICENSE_ENFORCEMENT_DISABLED',
+      clock_rollback: false,
+      message: 'التحقق من التراخيص معطل مؤقتاً أثناء التطوير.',
+      hardware_id: licensing.getServerHardwareId(),
+      facility_mode: mode.mode,
+      facility_mode_label_ar: mode.labelAr,
+      facility_mode_label_en: mode.labelEn,
+      facility_mode_badge_ar: mode.badgeAr,
+      allowed_modalities: [...mode.modalities],
+      capabilities: { ...mode.capabilities },
+      licensed_facility_name: '',
+      features: [...licensing.KNOWN_LICENSE_FEATURES],
+      expires_at: 'lifetime',
+      is_lifetime: true,
+      days_remaining: null,
+      renewal_warning: false,
+      in_grace_period: false,
+      grace_days_remaining: 0,
+      issued_at: null,
+      plan_type: 'development-bypass',
+      trial: null,
+      enforcement_enabled: false,
+      activated_at: null,
+      license_type: 'development-bypass'
+    };
+  }
+
   let licRow = await get(`SELECT * FROM system_license WHERE id = 1`).catch(() => null);
   if (!licRow) {
     await run(`CREATE TABLE IF NOT EXISTS system_license (
@@ -1231,6 +1270,7 @@ async function getSystemLicenseState(options = null) {
   });
   return {
     ...state,
+    enforcement_enabled: true,
     activated_at: licRow && licRow.activated_at ? licRow.activated_at : null,
     license_type: state.plan_type || null
   };
@@ -1328,6 +1368,7 @@ async function getCenterSettings() {
     capabilities: licenseState.capabilities,
     hardware_id: licenseState.hardware_id,
     license_status: licenseState.status,
+    license_enforcement_enabled: licenseState.enforcement_enabled !== false,
     license_active: licenseState.is_active,
     license_message: licenseState.message,
     licensed_facility_name: licenseState.licensed_facility_name,
@@ -2023,6 +2064,7 @@ module.exports = {
   all,
   getCenterSettings,
   getSystemLicenseState,
+  isLicenseEnforcementEnabled,
   getLatestObservedTimestampMs,
   recordSystemClockActivity,
   activateLicenseKey,

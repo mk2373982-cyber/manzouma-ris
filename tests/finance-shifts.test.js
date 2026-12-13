@@ -12,7 +12,7 @@ test('refunds reconcile with the executing shift and transaction-date dashboard'
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ris-refunds-'));
   const port = 32000 + Math.floor(Math.random() * 20000);
   const licenseKeys = createTestLicenseKeys();
-  const env = { ...process.env, PORT: String(port), RIS_LICENSE_PUBLIC_KEY: licenseKeys.publicKey, RIS_DB_PATH: path.join(temp, 'db.sqlite'),
+  const env = { ...process.env, PORT: String(port), RIS_LICENSE_ENFORCEMENT: 'true', RIS_LICENSE_PUBLIC_KEY: licenseKeys.publicKey, RIS_DB_PATH: path.join(temp, 'db.sqlite'),
     RIS_UPLOADS_DIR: path.join(temp, 'uploads'), RIS_BRANDING_DIR: path.join(temp, 'branding'), DEFAULT_ADMIN_PASSWORD: 'testadmin' };
   const child = spawn(process.execPath, ['server.js'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const closed = new Promise(resolve => child.once('close', resolve));
