@@ -61,7 +61,8 @@
              </select>
            </label>`
         : '';
-      const { overlay, close } = dialog('اختر مسار كتابة التقرير', `<div class="workflow-patient"><strong>${RIS.escapeHtml(study.full_name)}</strong><span>ملف ${RIS.escapeHtml(study.patient_code)} · ${RIS.escapeHtml(study.study_name)}</span></div>
+      const studyNameEn = typeof RIS.toEnglishExamName === 'function' ? RIS.toEnglishExamName(study.study_name) : study.study_name;
+      const { overlay, close } = dialog('اختر مسار كتابة التقرير', `<div class="workflow-patient"><strong>${RIS.escapeHtml(study.full_name)}</strong><span>ملف ${RIS.escapeHtml(study.patient_code)} · ${RIS.escapeHtml(studyNameEn)}</span></div>
         ${templateSelectHtml}
         <div class="workflow-choices">
           <button type="button" data-editor="word-direct" class="is-primary-choice"><span class="workflow-choice-icon">W⚡</span><strong>الفتح في الوورد</strong><small>يفتح التقرير بالترويسة الرسمية مباشرة في Microsoft Word مع النافذة المرافقة الذكية والاعتماد والطباعة الفورية.</small></button>

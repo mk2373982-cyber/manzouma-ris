@@ -199,6 +199,7 @@
             <span class="font-mono font-bold text-[#0f766e]" id="hdrModality"></span>
             <span class="text-slate-400">·</span>
             <span class="doc-text-primary font-semibold truncate" id="hdrStudyName"></span>
+            <span class="font-semibold text-slate-600 shrink-0" id="hdrPatientAgeSex"></span>
           </div>
           <div class="flex flex-wrap items-center gap-2 text-xs shrink-0" id="hdrQuickActions">
             <button type="button" id="writeReportWordBtn" disabled class="px-3.5 py-1.5 rounded-lg bg-[#0f3b68] hover:bg-[#154e87] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-extrabold shadow-sm flex items-center gap-1.5 transition-colors whitespace-nowrap" title="فتح التقرير بالترويسة مباشرة في Microsoft Word مع النافذة المرافقة الذكية (manzouma://)">
@@ -999,6 +1000,7 @@
     </div>
   </div>
 
+  <script src="/clinical-terms.js"></script>
   <script src="common.js"></script>
   <script src="facility-mode.js"></script>
   <script src="print-engine.js"></script>
@@ -1077,6 +1079,7 @@
         hdrAccession: document.getElementById('hdrAccession'),
         hdrModality: document.getElementById('hdrModality'),
         hdrStudyName: document.getElementById('hdrStudyName'),
+        hdrPatientAgeSex: document.getElementById('hdrPatientAgeSex'),
         hdrStatusText: document.getElementById('hdrStatusText'),
         hdrTechNotesWrap: document.getElementById('hdrTechNotesWrap'),
         visitStudyTabs: document.getElementById('visitStudyTabs'),
@@ -1693,7 +1696,7 @@
           if (state.docStatusFilter === 'ready_for_review' && s.status !== 'in_review' && s.status !== 'ready_for_review') return false;
           if (state.docStatusFilter === 'completed' && s.status !== 'completed') return false;
           if (q) {
-            const hay = `${s.full_name} #${s.patient_id} ${s.patient_id} ${s.accession_number} ${s.patient_code} ${s.phone || ''} ${s.study_name} ${s.assigned_doctor_name || ''}`.toLowerCase();
+            const hay = `${s.full_name} #${s.patient_id} ${s.patient_id} ${s.accession_number} ${s.patient_code} ${s.phone || ''} ${s.study_name} ${RIS.toEnglishExamName(s.study_name)} ${s.assigned_doctor_name || ''}`.toLowerCase();
             if (!hay.includes(q)) return false;
           }
           return true;
@@ -1779,7 +1782,7 @@
                 <span class="text-[11px] font-mono font-bold text-teal-300 shrink-0">${RIS.escapeHtml(s.modality)}</span>
               </div>
               <div class="flex items-center justify-between gap-2">
-                <div class="text-xs text-slate-300 truncate">${RIS.escapeHtml(s.study_name)}</div>
+                <div class="text-xs text-slate-300 truncate" title="${RIS.escapeHtml(s.study_name)}">${RIS.escapeHtml(RIS.toEnglishExamName(s.study_name))}</div>
                 ${showDayChip ? `<span class="text-[10px] font-mono text-slate-400 bg-slate-900/80 border border-slate-700/70 px-1.5 py-0.5 rounded shrink-0" dir="ltr">${RIS.escapeHtml(studyDay)}</span>` : ''}
               </div>
               ${(() => {
@@ -1789,7 +1792,7 @@
                 const vNames = String(s.visit_study_names || '').split(' · ');
                 return `<div class="visit-chip-row" title="عناصر الزيارة الموحدة">${vNames.map((nm, i) => {
                   const own = String(vIds[i] || '') === String(s.id);
-                  return `<span class="visit-chip ${own ? 'is-own' : ''}">${i + 1}. ${RIS.escapeHtml(nm)}</span>`;
+                  return `<span class="visit-chip ${own ? 'is-own' : ''}">${i + 1}. ${RIS.escapeHtml(RIS.toEnglishExamName(nm))}</span>`;
                 }).join('')}</div>`;
               })()}
               <div class="flex items-center justify-between gap-2 mt-2 text-[11px]">
@@ -1885,7 +1888,13 @@
         els.hdrPatientCaseId.textContent = `Case ID: ${study.patient_code || study.patient_id || '—'}`;
         els.hdrAccession.textContent = study.accession_number;
         els.hdrModality.textContent = study.modality;
-        els.hdrStudyName.textContent = study.study_name;
+        const examNameEn = RIS.toEnglishExamName(study.study_name) || '—';
+        els.hdrStudyName.textContent = examNameEn;
+        els.hdrStudyName.title = study.study_name || '';
+        if (els.hdrPatientAgeSex) {
+          const ageSex = [study.age ? `${study.age} Y` : '', RIS.genderToEnglish(study.gender)].filter(Boolean).join(' · ');
+          els.hdrPatientAgeSex.textContent = ageSex ? `· ${ageSex}` : '';
+        }
         els.hdrStatusText.textContent = st.shortLabel;
         els.hdrStatusText.className = st.textClass;
 
@@ -2071,7 +2080,7 @@
 
         const count = state.patientPriorStudies.length;
         const latestPrior = state.patientPriorStudies[0];
-        els.docPriorHistoryAlertText.textContent = `يوجد ${count} ${count === 1 ? 'فحص سابق' : 'فحوصات سابقة'} لهذا المريض (أحدثها: ${latestPrior.modality} · ${latestPrior.study_name} بتاريخ ${RIS.formatDateEn(latestPrior.created_at)})`;
+        els.docPriorHistoryAlertText.textContent = `يوجد ${count} ${count === 1 ? 'فحص سابق' : 'فحوصات سابقة'} لهذا المريض (أحدثها: ${latestPrior.modality} · ${RIS.toEnglishExamName(latestPrior.study_name)} بتاريخ ${RIS.formatDateEn(latestPrior.created_at)})`;
         els.docOpenPriorTabBtn.textContent = `عرض الفحوصات السابقة (${count})`;
         els.docPriorHistoryAlertBar.classList.remove('hidden');
 
@@ -2088,7 +2097,7 @@
                     <span class="text-slate-300">·</span>
                     <span class="text-slate-500">${RIS.escapeHtml(RIS.formatDateEn(p.created_at))}</span>
                   </div>
-                  <div class="doc-text-primary text-xs font-bold text-[#0B1F3A] mt-0.5">${RIS.escapeHtml(p.study_name)}</div>
+                  <div class="doc-text-primary text-xs font-bold text-[#0B1F3A] mt-0.5" title="${RIS.escapeHtml(p.study_name)}">${RIS.escapeHtml(RIS.toEnglishExamName(p.study_name))}</div>
                   <div class="text-[10.5px] font-mono text-slate-500 mt-0.5">${RIS.escapeHtml(p.accession_number)} · <span class="${st.textClass}">${RIS.escapeHtml(st.shortLabel)}</span></div>
                 </div>
               </div>
@@ -2141,7 +2150,7 @@
             RIS.openPriorReportModal(prior, {
               onInsertComparison: (priorStudy) => {
                 const dateLabel = RIS.formatDateEn(priorStudy.created_at);
-                const compHtml = `<p style="color:#142c57;"><b><u>COMPARISON:</u></b> Compared with prior ${RIS.escapeHtml(priorStudy.study_name)} (${RIS.escapeHtml(priorStudy.modality)}, Acc: ${RIS.escapeHtml(priorStudy.accession_number)}) dated ${RIS.escapeHtml(dateLabel)}.</p><p><br></p>`;
+                const compHtml = `<p style="color:#142c57;"><b><u>COMPARISON:</u></b> Compared with prior ${RIS.escapeHtml(RIS.toEnglishExamName(priorStudy.study_name))} (${RIS.escapeHtml(priorStudy.modality)}, Acc: ${RIS.escapeHtml(priorStudy.accession_number)}) dated ${RIS.escapeHtml(dateLabel)}.</p><p><br></p>`;
                 insertHtmlAtEditorCursor(compHtml);
                 RIS.showToast('تم إدراج مرجع المقارنة داخل التقرير الحالي', 'success', 2400);
               }
@@ -2351,10 +2360,10 @@
               aria-controls="liveAlamalA4Sheet"
               data-visit-tab="${it.id}"
               class="visit-tab-btn ${active ? 'is-active' : ''} ${done ? 'is-done' : ''}"
-              title="${RIS.escapeHtml(it.study_name)} · ${RIS.escapeHtml(visitItemStatusLabel(it.status))}"
+              title="${RIS.escapeHtml(RIS.toEnglishExamName(it.study_name))} · ${RIS.escapeHtml(visitItemStatusLabel(it.status))}"
             >
               <span class="visit-tab-no">${idx + 1}.</span>
-              <span class="visit-tab-name">${RIS.escapeHtml(it.study_name)}</span>
+              <span class="visit-tab-name">${RIS.escapeHtml(RIS.toEnglishExamName(it.study_name))}</span>
               <span class="visit-tab-type">${RIS.escapeHtml(it.modality)}</span>
               <span class="visit-tab-status">${mark}</span>
             </button>`;
@@ -2378,7 +2387,7 @@
         if (panel) panel.setAttribute('aria-labelledby', `visit-tab-${active.id}`);
         banner.classList.remove('hidden');
         if (els.visitActiveItemNo) els.visitActiveItemNo.textContent = `عنصر ${activeIdx + 1} من ${items.length}`;
-        if (els.visitActiveItemName) els.visitActiveItemName.textContent = active.study_name || '—';
+        if (els.visitActiveItemName) els.visitActiveItemName.textContent = RIS.toEnglishExamName(active.study_name) || '—';
         if (els.visitActiveItemType) {
           const typeMeta = window.RISFacilityMode && window.RISFacilityMode.MODALITY_META ? window.RISFacilityMode.MODALITY_META[active.modality] : null;
           els.visitActiveItemType.textContent = (typeMeta && typeMeta.labelAr) ? typeMeta.labelAr : (active.modality || '—');
@@ -4384,7 +4393,7 @@
           : 'حالة جاهزة للمراجعة الفورية:';
         const assignedNote = data.assigned_doctor_name ? ` · إلى: ${data.assigned_doctor_name}` : '';
         els.reviewAlertTitle.textContent = `${prefix} ${data.full_name || 'مريض'}`;
-        els.reviewAlertSubtitle.textContent = `${data.modality || ''} · ${data.study_name || ''} · رقم ${data.accession_number || ''} · ${data.image_count || 0} صور مرفوعة${assignedNote}`;
+        els.reviewAlertSubtitle.textContent = `${data.modality || ''} · ${RIS.toEnglishExamName(data.study_name || '')} · رقم ${data.accession_number || ''} · ${data.image_count || 0} صور مرفوعة${assignedNote}`;
         els.reviewAlertBanner.classList.remove('hidden');
       }
 
@@ -4491,8 +4500,8 @@
               pushAlert({
                 study_id: data.study_id,
                 title: `حالة جديدة: ${data.full_name || 'مريض'}`,
-                body: `${data.modality || ''} · ${data.study_name || ''} · رقم ${data.accession_number || ''}`,
-                toast: `حالة جديدة من الريسبشن: ${data.full_name || 'مريض'} (${data.study_name || data.modality || ''})`,
+                body: `${data.modality || ''} · ${RIS.toEnglishExamName(data.study_name || '')} · رقم ${data.accession_number || ''}`,
+                toast: `حالة جديدة من الريسبشن: ${data.full_name || 'مريض'} (${RIS.toEnglishExamName(data.study_name || data.modality || '')})`,
                 type: 'info'
               });
             }
@@ -4514,7 +4523,7 @@
               pushAlert({
                 study_id: data.study_id,
                 title: `تحديث حالة: ${data.full_name || 'مريض'}`,
-                body: `${data.modality || ''} · ${data.study_name || ''} · الحالة: ${data.status === 'pending' ? 'قيد الانتظار' : 'قيد الفحص'}`,
+                body: `${data.modality || ''} · ${RIS.toEnglishExamName(data.study_name || '')} · الحالة: ${data.status === 'pending' ? 'قيد الانتظار' : 'قيد الفحص'}`,
                 toast: `تم تحويل حالة ${data.full_name || 'المريض'} إلى ${data.status === 'pending' ? 'قيد الانتظار' : 'قيد الفحص'}`,
                 type: 'warning'
               });
@@ -4571,8 +4580,8 @@
               pushAlert({
                 study_id: data.study_id,
                 title: `حالة جديدة مرسلة لك: ${data.full_name || 'مريض'}`,
-                body: `${data.modality || ''} · ${data.study_name || ''} · رقم ${data.accession_number || ''}`,
-                toast: `حالة جديدة من الريسبشن: ${data.full_name || 'مريض'} (${data.study_name || ''}) في أعلى القائمة`,
+                body: `${data.modality || ''} · ${RIS.toEnglishExamName(data.study_name || '')} · رقم ${data.accession_number || ''}`,
+                toast: `حالة جديدة من الريسبشن: ${data.full_name || 'مريض'} (${RIS.toEnglishExamName(data.study_name || '')}) في أعلى القائمة`,
                 type: 'info'
               });
             }
@@ -4584,7 +4593,7 @@
               pushAlert({
                 study_id: data.study_id,
                 title: `صور جاهزة للتقرير: ${data.full_name || 'مريض'}`,
-                body: `${data.modality || ''} · ${data.study_name || ''} · ${data.image_count || 0} صور`,
+                body: `${data.modality || ''} · ${RIS.toEnglishExamName(data.study_name || '')} · ${data.image_count || 0} صور`,
                 toast: `تنبيه مراجعة: صور ${data.full_name || 'المريض'} جاهزة للتقرير في أعلى القائمة`,
                 type: 'warning'
               });
@@ -4602,8 +4611,8 @@
               pushAlert({
                 study_id: data.study_id,
                 title: `صور PACS جاهزة (Images Ready): ${data.full_name || 'مريض'}`,
-                body: `${data.modality || ''} · ${data.study_name || ''} · رقم ${data.accession_number || ''}`,
-                toast: `وصلت صور PACS لفحص ${data.full_name || 'المريض'} (${data.study_name || ''}) — اضغط View Images للمراجعة`,
+                body: `${data.modality || ''} · ${RIS.toEnglishExamName(data.study_name || '')} · رقم ${data.accession_number || ''}`,
+                toast: `وصلت صور PACS لفحص ${data.full_name || 'المريض'} (${RIS.toEnglishExamName(data.study_name || '')}) — اضغط View Images للمراجعة`,
                 type: 'info'
               });
             }

@@ -55,7 +55,8 @@ test('fallback wraps Arabic by logical line and paginates without dropping repor
   const pages = await pdfPages(await fallback(paragraphs, {report_paper_size:'A5'}));
   assert.ok(pages.length > 1);
   const items = pages.flat().filter(item => item.str);
-  assert.equal(items.filter(item => item.str.includes('الركبة')).length, 90 + pages.length); // examination repeats on every report page
+  assert.equal(items.filter(item => item.str.includes('الركبة')).length, 90); // report body keeps every paragraph
+  assert.equal(items.filter(item => item.str.includes('Knee')).length, pages.length); // English examination repeats on every report page
   for (let i = 100; i < 190; i++) assert.ok(items.some(item => item.str.includes(String(i))), `missing ${i}`);
 });
 

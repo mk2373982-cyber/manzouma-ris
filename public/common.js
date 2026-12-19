@@ -983,9 +983,35 @@
     `;
   }
 
+  // Shared Arabic→English clinical vocabulary (lib/clinical-terms.js, served at
+  // /clinical-terms.js). Falls back to the raw value when the helper is absent.
+  function clinicalVocabulary() {
+    return global.RISClinicalTerms || null;
+  }
+
+  function toEnglishExamName(value) {
+    const vocab = clinicalVocabulary();
+    return vocab && typeof vocab.toEnglishExamName === 'function'
+      ? vocab.toEnglishExamName(value)
+      : String(value ?? '');
+  }
+
+  function genderToEnglish(value) {
+    const vocab = clinicalVocabulary();
+    return vocab && typeof vocab.genderToEnglish === 'function'
+      ? vocab.genderToEnglish(value)
+      : String(value ?? '');
+  }
+
+  function studyNameToEnglish(study) {
+    if (!study) return '';
+    const manual = String(study.study_name_en || '').trim();
+    return manual || toEnglishExamName(study.study_name || '');
+  }
+
   function buildReportMetaTableHtml(study = {}) {
     const has = Boolean(study && (study.id || study.full_name));
-    const genderEn = study.gender === 'أنثى' ? 'Female' : study.gender === 'ذكر' ? 'Male' : (study.gender || '—');
+    const genderEn = genderToEnglish(study.gender) || '—';
     const ageDisplay = study.age ? `${study.age} Y` : '—';
     const refDoctor = study.referring_doctor || (has ? 'Self / Not specified' : '—');
     const cell = (labelEn, labelAr, valueHtml, extraClass = '') => `
@@ -994,7 +1020,7 @@
         <div class="lh-meta-value">${valueHtml}</div>
       </td>`;
     const examHtml = has
-      ? `${escapeHtml(study.study_name || '—')}${study.modality ? ` <span class="lh-meta-muted">(${escapeHtml(study.modality)})</span>` : ''}`
+      ? `${escapeHtml(studyNameToEnglish(study) || '—')}${study.modality ? ` <span class="lh-meta-muted">(${escapeHtml(study.modality)})</span>` : ''}`
       : '—';
     const codeHtml = has
       ? `<span class="lh-mono">${escapeHtml(study.patient_code || study.patient_id || '—')}</span>${study.accession_number ? ` <span class="lh-meta-muted lh-mono">· ${escapeHtml(study.accession_number)}</span>` : ''}`
@@ -1600,7 +1626,7 @@
           <div class="mt-3 max-h-[55vh] space-y-2 overflow-auto">
             ${studies.map((study, index) => `<label class="flex items-center gap-2 rounded-xl border border-slate-200 p-3">
               <input type="checkbox" name="prior" value="${index}">
-              <span>${escapeHtml(study.study_name || study.modality || 'فحص')}
+              <span>${escapeHtml(toEnglishExamName(study.study_name) || study.modality || 'فحص')}
                 · ${escapeHtml(formatDateTime(study.created_at))} · ${escapeHtml(study.accession_number)}</span>
             </label>`).join('')}
           </div>
@@ -1845,7 +1871,7 @@
 
           <div class="arabic-text" style="text-align:right; min-width:0;">
             <div style="font-size:15px; font-weight:800; color:#142c57; line-height:1.25;">${escapeHtml(study.full_name || '—')}</div>
-            <div style="font-size:12px; font-weight:600; color:#006794; margin-top:2px;">${escapeHtml(study.study_name || '—')} (${escapeHtml(study.modality || '')})</div>
+            <div style="font-size:12px; font-weight:600; color:#006794; margin-top:2px;">${escapeHtml(studyNameToEnglish(study) || '—')} (${escapeHtml(study.modality || '')})</div>
           </div>
         </div>
         <div style="height:2.5px; background:#006794;"></div>
@@ -4030,6 +4056,9 @@
     buildAlamalFooterHtml,
     buildContactQrOverlayHtml,
     buildReportMetaTableHtml,
+    toEnglishExamName,
+    genderToEnglish,
+    studyNameToEnglish,
     buildReportTitleHtml,
     buildDoctorSignatureHtml,
     resolveSignatureForStudy,

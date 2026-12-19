@@ -30,6 +30,7 @@ const { createRotatingErrorLogger, createRotatingEventLogger, readLogTail } = re
 const { spawn: spawnChildProcess } = require('child_process');
 const recordPermissions = require('./lib/patient-record-permissions');
 const medicalRecord = require('./lib/medical-record');
+const clinicalTerms = require('./public/clinical-terms');
 const storageConfig = require('./lib/storage-config');
 const { createStorageManager } = require('./lib/storage-manager');
 const { createBackupManager } = require('./lib/backup-manager');
@@ -1893,7 +1894,7 @@ function stripHtmlToPlainText(html) {
 function buildStandaloneReportHtml(study, imageFilenames = [], settings = null) {
   const cfg = settings || db.DEFAULT_CENTER_SETTINGS;
   const safeReport = sanitizeHtml(study.report_text || '<p>Report pending radiologist sign-off.</p>');
-  const genderEn = study.gender === 'أنثى' ? 'Female' : study.gender === 'ذكر' ? 'Male' : (study.gender || '—');
+  const genderEn = clinicalTerms.genderToEnglish(study.gender) || '—';
   const ageDisplay = study.age ? `${study.age} Yrs` : '—';
   const refDoctor = study.referring_doctor || 'Self / Not Specified';
   const studyDate = study.created_at ? study.created_at.slice(0, 10) : getTodayDateString();
@@ -1966,7 +1967,7 @@ function buildStandaloneReportHtml(study, imageFilenames = [], settings = null) 
         <td class="lbl">Modality</td>
         <td style="font-weight:700; color:#0f766e;">${escapeHtmlServer(study.modality)}</td>
         <td class="lbl">Examination</td>
-        <td style="font-weight:700;">${escapeHtmlServer(study.study_name)}</td>
+        <td style="font-weight:700;">${escapeHtmlServer(clinicalTerms.studyNameToEnglish(study))}</td>
       </tr>
     </table>
 

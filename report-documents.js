@@ -17,6 +17,7 @@ const LineBreaker = require('linebreak');
 const { PDFDocument: PdfLib } = require('pdf-lib');
 const { Parser, parseDocument } = require('htmlparser2');
 const { createSofficeResolver } = require('./lib/soffice-locator');
+const { genderToEnglish, studyNameToEnglish } = require('./public/clinical-terms');
 const execFileAsync = promisify(execFile);
 // Auto-discovered once per process: RIS_SOFFICE_PATH wins, then PATH and the
 // default LibreOffice install locations (Windows installers never set PATH).
@@ -37,9 +38,9 @@ function plainText(html) {
 function details(study, settings) {
   return [settings.center_name_ar || settings.center_name_en || 'Radiology Center',
     settings.address || '', settings.phones || '',
-    `Patient: ${study.full_name || ''}   Age: ${study.age ?? '-'}   Sex: ${study.gender || '-'}`,
+    `Patient: ${study.full_name || ''}   Age: ${study.age ?? '-'}   Sex: ${genderToEnglish(study.gender) || '-'}`,
     `Date: ${(study.created_at || '').slice(0, 10)}   ID: ${study.patient_code || ''}   Accession: ${study.accession_number || ''}`,
-    `Examination: ${study.study_name || ''} (${study.modality || ''})`].filter(Boolean);
+    `Examination: ${studyNameToEnglish(study) || ''} (${study.modality || ''})`].filter(Boolean);
 }
 
 function parseStyleProp(styleAttr, propName) {

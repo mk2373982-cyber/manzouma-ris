@@ -46,6 +46,15 @@
       .replace(/"/g, '&quot;');
   }
 
+  // Arabic study names entered at reception are shown to the doctor in English
+  // (shared dictionary served at /clinical-terms.js).
+  function examNameEn(value) {
+    const terms = window.RISClinicalTerms;
+    return terms && typeof terms.toEnglishExamName === 'function'
+      ? terms.toEnglishExamName(value)
+      : String(value ?? '');
+  }
+
   function htmlToPlainText(html) {
     const raw = String(html || '');
     if (!raw) return '';
@@ -519,7 +528,7 @@
     ageGenderEl.textContent = `${s.age ?? '—'} Y · ${genderLabel}`;
     ageGenderEl.className = `meta-chip ${normGender === 'male' ? 'gender-male' : (normGender === 'female' ? 'gender-female' : '')}`;
 
-    byId('studyModalityNameChip').textContent = `${s.modality || ''} · ${s.study_name || ''}`;
+    byId('studyModalityNameChip').textContent = `${s.modality || ''} · ${examNameEn(s.study_name) || ''}`;
     byId('accessionChip').textContent = `${s.patient_code || ''} ${s.accession_number ? `· ${s.accession_number}` : ''}`.trim();
 
     const sigInput = byId('doctorSignatureInput');
@@ -623,7 +632,7 @@
       const hasReport = Boolean(p.report_plain_text && p.report_plain_text.trim());
       return `<article class="item-card" data-prior-card="${p.id}">
         <div class="item-card-head">
-          <span class="item-title">${escapeHtml(p.modality)} · ${escapeHtml(p.study_name)}</span>
+          <span class="item-title">${escapeHtml(p.modality)} · ${escapeHtml(examNameEn(p.study_name))}</span>
           <span class="meta-chip" dir="ltr">${escapeHtml(formatDateShort(p.created_at))}</span>
         </div>
         <div style="font-size:11px; color:#0f766e; font-weight:700;" dir="auto">
@@ -815,7 +824,7 @@
         <div class="record-stack">${reports.slice(0, 10).map((r) => `
           <article class="record-entry">
             <div class="record-entry-head">
-              <span>${escapeHtml(r.modality)} · ${escapeHtml(r.study_name)}</span>
+              <span>${escapeHtml(r.modality)} · ${escapeHtml(examNameEn(r.study_name))}</span>
               <span class="record-entry-meta">${escapeHtml(formatRecordDate(r.created_at))}</span>
             </div>
             <div class="record-entry-body">${escapeHtml(r.summary || 'لا يوجد ملخص نصي')}</div>
@@ -924,7 +933,7 @@
           ${(visit.examinations || []).map((exam) => `
             <div class="record-row" style="flex-direction:column; align-items:stretch; gap:2px;">
               <div style="display:flex; justify-content:space-between; gap:6px;">
-                <strong style="font-size:11px;">${escapeHtml(exam.modality)} · ${escapeHtml(exam.study_name)}</strong>
+                <strong style="font-size:11px;">${escapeHtml(exam.modality)} · ${escapeHtml(examNameEn(exam.study_name))}</strong>
                 <span class="record-entry-meta">#${escapeHtml(String(exam.id))}</span>
               </div>
               <div style="display:flex; flex-wrap:wrap; gap:4px; align-items:center;">
@@ -1919,7 +1928,7 @@
       if (compBtn) {
         const prior = state.priorStudies.find((p) => String(p.id) === String(compBtn.dataset.priorCompare));
         if (prior) {
-          const line = `COMPARISON: Compared with prior ${prior.study_name || prior.modality} (${prior.modality}) dated ${formatDateShort(prior.created_at)}.\n`;
+          const line = `COMPARISON: Compared with prior ${examNameEn(prior.study_name) || prior.modality} (${prior.modality}) dated ${formatDateShort(prior.created_at)}.\n`;
           try {
             await insertTextAtWordCursor(line);
             showToast('تم إدراج سطر المقارنة في موضع المؤشر ✓', 'success');

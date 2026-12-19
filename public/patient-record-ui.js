@@ -24,6 +24,13 @@
     generation: 0
   };
 
+  function examNameEn(value) {
+    const terms = global.RISClinicalTerms;
+    return terms && typeof terms.toEnglishExamName === 'function'
+      ? terms.toEnglishExamName(value)
+      : String(value === undefined || value === null ? '' : value);
+  }
+
   function esc(value) {
     return String(value === undefined || value === null ? '' : value)
       .replace(/&/g, '&amp;')
@@ -97,7 +104,7 @@
         ${reports.slice(0, 12).map((r) => `
           <div class="border border-slate-200 rounded-lg px-3 py-2 bg-white">
             <div class="flex items-center justify-between gap-2 text-[11px] font-bold text-[#0f3b68]">
-              <span>${esc(r.modality)} · ${esc(r.study_name)}</span>
+              <span>${esc(r.modality)} · ${esc(examNameEn(r.study_name))}</span>
               <span class="font-mono text-slate-500">${esc(shortDate(r.created_at))}</span>
             </div>
             <div class="text-[11px] text-slate-600 mt-1 leading-relaxed">${esc(r.summary || 'لا يوجد ملخص')}</div>
@@ -187,7 +194,7 @@
         <div class="mt-1.5 space-y-1">
           ${(visit.examinations || []).map((exam) => `
             <div class="flex items-center justify-between gap-2 text-[11px] bg-slate-50 border border-slate-100 rounded px-2 py-1">
-              <span class="font-bold text-slate-800">${esc(exam.modality)} · ${esc(exam.study_name)}</span>
+              <span class="font-bold text-slate-800">${esc(exam.modality)} · ${esc(examNameEn(exam.study_name))}</span>
               <span class="${exam.approved ? 'text-emerald-700' : 'text-amber-700'} font-bold">${exam.approved ? 'معتمد' : 'قيد التنفيذ'}</span>
             </div>`).join('')}
         </div>
