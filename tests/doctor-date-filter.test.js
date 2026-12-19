@@ -167,7 +167,7 @@ test('Doctor worklist date filter (Today / Yesterday / Last 7 Days / Custom Date
   const yesterdayPending = await registerCase('مريض الأمس المتبقي', drOne.id);
   const weekPending = await registerCase('مريض الأسبوع الحالي', drOne.id);
   const customOldPending = await registerCase('مريض الشهر الماضي', drOne.id);
-  const otherDoctorToday = await registerCase('مريض طبيب آخر اليوم', drTwo.id, 'CLINIC', 'كشف باطنة');
+  const otherDoctorToday = await registerCase('مريض طبيب آخر اليوم', drTwo.id, 'CT', 'CT Brain');
 
   // Complete todayCompleted so we can verify status=pending vs status=completed vs status=all
   await env.call(`/api/studies/${todayCompleted.id}/report`, {

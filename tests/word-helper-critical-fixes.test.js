@@ -38,7 +38,6 @@ const { JSDOM } = require('jsdom');
 const {
   downloadStudyDocx
 } = require('../desktop-listener/listener');
-const licensing = require('../lib/licensing');
 const { startTestServer } = require('./helpers/server');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -119,25 +118,14 @@ test('/api/word-addin/config authenticates the Bearer launch token (valid / unkn
   assert.equal(ctxOwn.data.study.id, studyCT.id);
 });
 
-// ─── 2. Word launch token is issuable in EVERY licensed facility mode ──────
-test('word-launch-token succeeds in radiology, lab, clinic, physio and polyclinic licenses (PACS stays radiology/polyclinic-only)', { timeout: 180000 }, async (t) => {
+// ─── 2. Word launch token is issuable for every radiology modality ──────────
+test('word-launch-token succeeds for every radiology modality in local no-license mode', { timeout: 180000 }, async (t) => {
   const devKeys = makeEd25519KeyPair();
   const { call, login } = await startTestServer(t, {
     RIS_SOFFICE_PATH: '/nonexistent/soffice',
     RIS_LICENSE_PUBLIC_KEY: devKeys.publicKey
   });
   const admin = await login('admin', 'testadmin');
-  const hwId = (await call('/api/license/status', { cookie: admin })).data.hardware_id;
-  const activate = async (facilityMode) => {
-    const key = licensing.signLicensePayload({
-      facility_name: `منشأة ${facilityMode}`,
-      facility_mode: facilityMode,
-      hardware_id: hwId,
-      plan_type: 'lifetime',
-      expires_at: null
-    }, devKeys.privateKey);
-    await call('/api/license/activate', { cookie: admin, method: 'POST', expected: 200, body: { license_key: key } });
-  };
   const registerStudy = async (modality, name) => (await call('/api/studies', {
     cookie: admin,
     method: 'POST',
@@ -145,16 +133,13 @@ test('word-launch-token succeeds in radiology, lab, clinic, physio and polyclini
     body: { full_name: name, age: 35, gender: 'ذكر', modality, study_name: `${name} study`, price: 200, paid_amount: 200 }
   })).data;
 
-  // Radiology (default trial), lab, clinic, physio, polyclinic — in order.
   const steps = [
-    { mode: 'radiology', modality: 'CT', studyName: 'مريض أشعة لايسन्स' },
-    { mode: 'lab', modality: 'LAB', studyName: 'مريض معمل لايسन्स' },
-    { mode: 'clinic', modality: 'CLINIC', studyName: 'مريض عيادة لايسन्स' },
-    { mode: 'physio', modality: 'PHYSIO', studyName: 'مريض تأهيل لايسन्स' },
-    { mode: 'polyclinic', modality: 'CT', studyName: 'مريض مجمع لايسन्स' }
+    { modality: 'CT', studyName: 'مريض أشعة مقطعية' },
+    { modality: 'MRI', studyName: 'مريض رنين مغناطيسي' },
+    { modality: 'US', studyName: 'مريض سونار' },
+    { modality: 'X-Ray', studyName: 'مريض أشعة سينية' }
   ];
   for (const step of steps) {
-    if (step.mode !== 'radiology') await activate(step.mode);
     const study = await registerStudy(step.modality, step.studyName);
     const minted = await call(`/api/studies/${study.id}/word-launch-token`, {
       cookie: admin,
@@ -162,7 +147,7 @@ test('word-launch-token succeeds in radiology, lab, clinic, physio and polyclini
       expected: 201,
       body: mintTokenBody(study.id)
     });
-    assert.match(minted.data.token, /^wlt_[0-9a-f]{64}$/, `${step.mode} must mint a Word launch token`);
+    assert.match(minted.data.token, /^wlt_[0-9a-f]{64}$/, `${step.modality} must mint a Word launch token`);
   }
 });
 
@@ -500,7 +485,7 @@ async function bootCompanionTaskpane({ base, studyId, token }) {
   return dom;
 }
 
-test('PACS shortcut follows the licensed mode AND the study department AND a valid viewer URL', { timeout: 240000 }, async (t) => {
+test('PACS shortcut is available for radiology studies when a valid viewer URL is configured', { timeout: 240000 }, async (t) => {
   const devKeys = makeEd25519KeyPair();
   const { base, call, login } = await startTestServer(t, {
     RIS_SOFFICE_PATH: '/nonexistent/soffice',
@@ -508,17 +493,6 @@ test('PACS shortcut follows the licensed mode AND the study department AND a val
     ORTHANC_PUBLIC_URL: 'https://pacs.example.test/orthanc'
   });
   const admin = await login('admin', 'testadmin');
-  const hwId = (await call('/api/license/status', { cookie: admin })).data.hardware_id;
-  const activate = async (facilityMode) => {
-    const key = licensing.signLicensePayload({
-      facility_name: `منشأة ${facilityMode}`,
-      facility_mode: facilityMode,
-      hardware_id: hwId,
-      plan_type: 'lifetime',
-      expires_at: null
-    }, devKeys.privateKey);
-    await call('/api/license/activate', { cookie: admin, method: 'POST', expected: 200, body: { license_key: key } });
-  };
   const registerStudy = async (modality, fullName) => (await call('/api/studies', {
     cookie: admin,
     method: 'POST',
@@ -530,21 +504,13 @@ test('PACS shortcut follows the licensed mode AND the study department AND a val
   })).data.token;
 
   const scenarios = [
-    // Default radiology license — CT imaging study with PACS configured → VISIBLE
-    { name: 'radiology CT', modality: 'CT', fullName: 'مريض باكس شعاعي', mode: 'radiology', visible: true },
-    // Lab license — LAB study → HIDDEN (capability false for lab)
-    { name: 'lab LAB', modality: 'LAB', fullName: 'مريض باكس معملي', mode: 'lab', visible: false },
-    // Polyclinic: PACS is department-scoped — LAB study HIDDEN, CT study VISIBLE
-    { name: 'polyclinic LAB', modality: 'LAB', fullName: 'مريض باكس مجمع معملي', mode: 'polyclinic', visible: false },
-    { name: 'polyclinic CT', modality: 'CT', fullName: 'مريض باكس مجمع شعاعي', mode: 'polyclinic', visible: true }
+    { name: 'radiology CT', modality: 'CT', fullName: 'مريض باكس شعاعي', visible: true },
+    { name: 'radiology MRI', modality: 'MRI', fullName: 'مريض باكس رنين', visible: true },
+    { name: 'radiology US', modality: 'US', fullName: 'مريض باكس سونار', visible: true },
+    { name: 'radiology X-Ray', modality: 'X-Ray', fullName: 'مريض باكس سيني', visible: true }
   ];
 
-  let currentMode = 'radiology';
   for (const scenario of scenarios) {
-    if (scenario.mode !== currentMode) {
-      await activate(scenario.mode);
-      currentMode = scenario.mode;
-    }
     const study = await registerStudy(scenario.modality, scenario.fullName);
     const token = await mint(study.id);
     const dom = await bootCompanionTaskpane({ base, studyId: study.id, token });

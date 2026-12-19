@@ -103,14 +103,18 @@ async function startTestServer(t, overrides = {}) {
     const fixtureHeaders = env.RIS_PUBLIC_ORIGIN ? { origin: env.RIS_PUBLIC_ORIGIN } : {};
     const cookie = await login('admin', fixtureLoginPassword, fixtureHeaders);
     const status = (await call('/api/license/status', { cookie })).data;
-    const fixtureKey = licensing.signLicensePayload({
-      hardware_id: status.hardware_id,
-      facility_name: 'Automated Test Facility',
-      facility_mode: 'radiology',
-      expires_at: 'lifetime',
-      plan_type: 'lifetime'
-    }, testLicenseKeys.privateKey);
-    await call('/api/license/activate', { cookie, method: 'POST', body: { license_key: fixtureKey }, headers: fixtureHeaders });
+    // Licensing is disabled for local use: the server already reports an
+    // active licensed state, so there is nothing to activate with fixture keys.
+    if (!status.is_active) {
+      const fixtureKey = licensing.signLicensePayload({
+        hardware_id: status.hardware_id,
+        facility_name: 'Automated Test Facility',
+        facility_mode: 'radiology',
+        expires_at: 'lifetime',
+        plan_type: 'lifetime'
+      }, testLicenseKeys.privateKey);
+      await call('/api/license/activate', { cookie, method: 'POST', body: { license_key: fixtureKey }, headers: fixtureHeaders });
+    }
     // Do not leak fixture branding into tests that verify initial settings.
     await run("UPDATE center_settings SET center_name_ar = '' WHERE id = 1");
   }

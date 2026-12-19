@@ -16,6 +16,9 @@ async function activateTestLicense(fetch, base, cookie, keys, {
   const statusResponse = await fetch(`${base}/api/license/status`, { headers: { cookie } });
   if (!statusResponse.ok) throw new Error(`Unable to read test license status (${statusResponse.status})`);
   const status = await statusResponse.json();
+  // Licensing is disabled for local use: the server is already active and
+  // licence activation is unnecessary (and its pseudo hardware id is not signable).
+  if (status.is_active) return { licenseKey: null, license: status };
   const licenseKey = licensing.signLicensePayload({
     hardware_id: status.hardware_id,
     facility_name: facilityName,
